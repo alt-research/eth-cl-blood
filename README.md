@@ -54,7 +54,7 @@ All 97,952 published cases that eth-cl-rattle is tested with pass here too.
 | eth-cl-rattle v0.5.1 | TCP | mplex | The same, when we dial and name nothing but mplex |
 | Lighthouse v8.4.0-rc.2, two nodes | TCP | yamux | Everything. One was full and left after 7 seconds, the other one after a minute with 5 new blocks and 460 votes |
 | Prysm v7.4.0 | TCP | yamux | Everything, with 6 new blocks and 610 votes in 70 seconds |
-| Teku v26.11.1 and v26.12.0, three nodes | TCP | mplex | The handshake, identify and the status. All three were full and left within half a second |
+| Teku v26.11.1 and v26.12.0, three nodes | TCP | mplex, noted only with the third | The handshake, identify and the status. All three were full and left within half a second |
 | Nimbus | TCP | mplex | The handshake, identify, the status, the metadata and the ping, for 70 seconds. This node knew no blocks and followed no topics |
 | Lodestar, Grandine | | | None of the nodes that answered was one of them |
 
