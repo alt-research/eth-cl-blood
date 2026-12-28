@@ -281,6 +281,7 @@ Times on one thread with a million validators and a chain of 320 blocks that isn
 - **Only accepted messages are noted.** Otherwise, a wrong one could keep the right one out.
 - **Which state has the duties.** The head's state knows the committees of its epoch and the ones before and after, and is used if the vote's chain has the same ones. Votes for another chain are checked with its own state. If that state first has to be moved on to a later epoch, this takes long, and nobody has checked a signature yet. So it is done for only four such blocks in an epoch, and votes for others are ignored.
 - **Columns that come together.** The proofs of many columns of one block take much less time together. So they also have two halves.
+- **Updates for light clients** have no signature check. They go on only if the node has made the same one.
 - **Blocks are noted by their proposer and slot.** A second one is ignored, whatever is in it. Nothing here makes proofs against such proposers yet.
 
 16,384 validators, 512 votes for one block, on one thread of a busy machine, best of four. `speed gossip` repeats this.
