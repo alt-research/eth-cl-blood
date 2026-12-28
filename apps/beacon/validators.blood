@@ -64,13 +64,22 @@ priv fn take_things(chain: Chain, hall: Hall, service: libp2p.node.Service, move
     let messages: Vec<(Message, u64)> = []
     let missives: Vec<Missive> = []
     let owners: Vec<Own> = []
+    let signers: Vec<(u64, u64)> = []
+    for thing in things { if thing is .SyncMessage(message) { signers.push((message.slot, message.validator_index)) } }
+    let parts = parts_of(chain, hall, signers)?
+    let signer: u64 = 0
     let index: u64 = 0
     for thing in move things {
         if thing is .Preferences(signed) {
             let wanted = signed.message
             owners.push(Own { index, validator: wanted.validator_index, recipient: wanted.fee_recipient, epoch: hall.station.epoch_of(wanted.proposal_slot) })
         }
-        match (try address(chain, hall, index, thing)) {
+        let seats: Vec<u64> = []
+        if thing is .SyncMessage(_) {
+            seats = parts[signer].clone()
+            signer += 1
+        }
+        match (try address(chain, hall, index, thing, seats)) {
             .Ok(found) => for (message, missive) in found {
                 messages.push((message.clone(), missive.bytes.len()))
                 missives.push(missive.clone())
@@ -91,8 +100,9 @@ priv fn pack<T: ssz.Ssz>(hall: Hall, index: u64, slot: u64, rules_slot: u64, top
     (message, Missive { index, slot, topic, bytes: ssz.encode(value, hall.station.rules_of(hall.station.era_at_slot(rules_slot).fork)) })
 }
 
-/// Finds out where a message belongs in the network. That of a validator of the sync committee can belong to several parts.
-priv fn address(chain: Chain, hall: Hall, index: u64, thing: beacon_api.Handed) -> Vec<(Message, Missive)> needs { std.sys.Clock } fails { web.Refusal } {
+/// Finds out where a message belongs in the network. `seats` are the parts of the sync committee that its signer is in: such
+/// a message goes to each of them.
+priv fn address(chain: Chain, hall: Hall, index: u64, thing: beacon_api.Handed, seats: Vec<u64>) -> Vec<(Message, Missive)> needs { std.sys.Clock } fails { web.Refusal } {
     // What isn't about a slot goes to the network of now.
     let now = hall.station.slot_at(chain.now_ms())
     match thing {
@@ -105,10 +115,9 @@ priv fn address(chain: Chain, hall: Hall, index: u64, thing: beacon_api.Handed) 
             [pack(hall, index, slot, slot, .Aggregate, signed, .Aggregate(signed.clone()))]
         }
         .SyncMessage(message) => {
-            let parts = parts_of(chain, hall, message.slot, message.validator_index)?
-            if parts.is_empty() { fail wrong("the validator isn't in the sync committee") }
+            if seats.is_empty() { fail wrong("the validator isn't in the sync committee") }
             let all: Vec<(Message, Missive)> = []
-            for part in parts { all.push(pack(hall, index, message.slot, message.slot, .SyncMessage(part), message, .SyncMessage { message: message.clone(), subnet: part })) }
+            for part in seats { all.push(pack(hall, index, message.slot, message.slot, .SyncMessage(part), message, .SyncMessage { message: message.clone(), subnet: part })) }
             all
         }
         .Contribution(signed) => {
@@ -165,26 +174,60 @@ priv fn subnet_of(chain: Chain, hall: Hall, vote: types.SingleAttestation, now: 
     (count * (slot % s.slots_per_epoch) + vote.committee_index) % std.num.max<u64>(s.attestation_subnet_count, 1)
 }
 
-/// The parts of the sync committee that a validator is in when it signs at a slot.
-priv fn parts_of(chain: Chain, hall: Hall, slot: u64, validator: u64) -> Vec<u64> fails { web.Refusal } {
+/// The seats of a sync committee, in the order of their keys, each with its part.
+priv struct Seats {
+    period: u64
+    list: Vec<([u8; 48], u64)>
+}
+
+priv fn seats_of(period: u64, committee: types.SyncCommittee) -> Seats {
+    let list: Vec<([u8; 48], u64)> = []
+    let size = std.num.max<u64>(committee.pubkeys.items.len() / SYNC_PARTS, 1)
+    for i in 0..committee.pubkeys.items.len() { list.push((committee.pubkeys.items[i], i / size)) }
+    list.sort_by { a, b => a.0.cmp(b.0) }
+    Seats { period, list }
+}
+
+/// The parts with a key, each once.
+priv fn Seats.parts(seats: Seats, key: [u8; 48]) -> Vec<u64> {
+    let (low, high) = (0u64, seats.list.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if seats.list[middle].0.cmp(key) == .Less { low = middle + 1 } else { high = middle }
+    }
+    let parts: Vec<u64> = []
+    while low < seats.list.len() && seats.list[low].0 == key {
+        if !parts.contains(seats.list[low].1) { parts.push(seats.list[low].1) }
+        low += 1
+    }
+    parts
+}
+
+/// The parts of the sync committee that validators are in when they sign at some slots. Looks through the committees
+/// once, however many ask.
+priv fn parts_of(chain: Chain, hall: Hall, asked: Vec<(u64, u64)>) -> Vec<Vec<u64>> fails { web.Refusal } {
+    if asked.is_empty() { return [] }
     let state = move head_state(chain)?
     defer ssz.Live.release(move state)
     let s = hall.station.rules_of(hall.station.era_at_slot(state.slot).fork)
-    if !s.has(.Altair) || validator >= state.validators.len() { return [] }
-    let key = state.validators.at(validator).pubkey
-    // What is signed in a period's last slot is for the first block of the next one.
-    let period = slot.saturating_add(1) / s.slots_per_epoch / s.epochs_per_sync_committee_period
+    if !s.has(.Altair) { return Vec.filled(asked.len(), []) }
     let current = state.slot / s.slots_per_epoch / s.epochs_per_sync_committee_period
-    if period == current { state.current_sync_committee.with { committee => parts_with(committee, key) } }
-    else if period == current + 1 { state.next_sync_committee.with { committee => parts_with(committee, key) } }
-    else { [] }
-}
-
-priv fn parts_with(committee: types.SyncCommittee, key: [u8; 48]) -> Vec<u64> {
-    let parts: Vec<u64> = []
-    let size = std.num.max<u64>(committee.pubkeys.items.len() / SYNC_PARTS, 1)
-    for i in 0..committee.pubkeys.items.len() { if committee.pubkeys.items[i] == key && !parts.contains(i / size) { parts.push(i / size) } }
-    parts
+    let known: Vec<Seats> = []
+    let all: Vec<Vec<u64>> = Vec.with_capacity(asked.len())
+    for (slot, validator) in asked {
+        // What is signed in a period's last slot is for the first block of the next one.
+        let period = slot.saturating_add(1) / s.slots_per_epoch / s.epochs_per_sync_committee_period
+        if validator >= state.validators.len() || period != current && period != current + 1 {
+            all.push([])
+            continue
+        }
+        if !known.any({ one => one.period == period }) {
+            known.push(if period == current { state.current_sync_committee.with { committee => seats_of(period, committee) } } else { state.next_sync_committee.with { committee => seats_of(period, committee) } })
+        }
+        let key = state.validators.with(validator) { one => one.pubkey }
+        for one in known { if one.period == period { all.push(one.parts(key)) } }
+    }
+    all
 }
 
 // ── What to vote for ──
@@ -255,26 +298,35 @@ priv fn who_was_seen(chain: Chain, hall: Hall, epoch: u64, indices: Vec<u64>) ->
 
 // ── What validators need ──
 
+/// How many validators there are. Whoever isn't one of them has nothing to wish for.
+priv fn count_validators(chain: Chain) -> u64 fails { web.Refusal } {
+    let state = move head_state(chain)?
+    let count = state.validators.len()
+    ssz.Live.release(move state)
+    count
+}
+
 /// Notes the subnets whose votes a validator will put together.
-priv fn join_subnets(hall: Hall, now: u64, wishes: Vec<beacon_api.CommitteeWish>) {
+priv fn join_subnets(hall: Hall, now: u64, validators: u64, wishes: Vec<beacon_api.CommitteeWish>) {
     let network = hall.station.network
     Shared.with_mutex(hall.wishes) { mut all =>
         for wish in wishes {
             // The others only need nodes to send their votes to.
-            if !wish.is_aggregator || wish.slot < now || wish.slot / network.slots_per_epoch > now / network.slots_per_epoch + 2 { continue }
+            if !wish.is_aggregator || wish.validator >= validators || wish.slot < now || wish.slot / network.slots_per_epoch > now / network.slots_per_epoch + 2 { continue }
             if network.fork_at(wish.slot / network.slots_per_epoch) >= .Izar || wish.committees_at_slot > network.max_committees_per_slot || wish.committee >= wish.committees_at_slot { continue }
             all.join_votes((wish.committees_at_slot * (wish.slot % network.slots_per_epoch) + wish.committee) % std.num.max<u64>(network.attestation_subnet_count, 1), wish.slot)
         }
     }
 }
 
-priv fn join_parts(hall: Hall, now: u64, wishes: Vec<beacon_api.SyncWish>) {
+priv fn join_parts(hall: Hall, now: u64, validators: u64, wishes: Vec<beacon_api.SyncWish>) {
     let network = hall.station.network
     let size = std.num.max<u64>(network.sync_committee_size / SYNC_PARTS, 1)
     // Nobody knows more than the next committee.
     let last = now / network.slots_per_epoch + 2 * network.epochs_per_sync_committee_period
     Shared.with_mutex(hall.wishes) { mut all =>
         for wish in wishes {
+            if wish.validator >= validators { continue }
             for place in wish.places { if place / size < SYNC_PARTS { all.join_messages(place / size, now, std.num.min<u64>(wish.until_epoch, last) * network.slots_per_epoch) } }
         }
     }
@@ -282,9 +334,7 @@ priv fn join_parts(hall: Hall, now: u64, wishes: Vec<beacon_api.SyncWish>) {
 
 /// Notes who gets the fees, for validators that the chain knows.
 priv fn note_recipients(chain: Chain, hall: Hall, now: u64, wishes: Vec<beacon_api.FeeWish>) fails { web.Refusal } {
-    let state = move head_state(chain)?
-    let count = state.validators.len()
-    ssz.Live.release(move state)
+    let count = count_validators(chain)?
     let has_room = Shared.with_mutex(hall.wishes) { mut all =>
         let is_room = true
         for wish in wishes { if wish.validator < count && !all.prepare(wish.validator, wish.recipient, now / hall.station.network.slots_per_epoch) { is_room = false } }
@@ -333,9 +383,9 @@ pub layer NodeWork(chain: Chain, hall: Hall, service: libp2p.node.Service): beac
 
     fn take(move things: Vec<beacon_api.Handed>) -> Vec<(u64, web.Refusal)> fails { web.Refusal } { take_things(chain, hall, service, move things)? }
 
-    fn join_committees(wishes: Vec<beacon_api.CommitteeWish>) fails { web.Refusal } { join_subnets(hall, hall.station.slot_at(chain.now_ms()), wishes) }
+    fn join_committees(wishes: Vec<beacon_api.CommitteeWish>) fails { web.Refusal } { join_subnets(hall, hall.station.slot_at(chain.now_ms()), count_validators(chain)?, wishes) }
 
-    fn join_sync_committees(wishes: Vec<beacon_api.SyncWish>) fails { web.Refusal } { join_parts(hall, hall.station.slot_at(chain.now_ms()), wishes) }
+    fn join_sync_committees(wishes: Vec<beacon_api.SyncWish>) fails { web.Refusal } { join_parts(hall, hall.station.slot_at(chain.now_ms()), count_validators(chain)?, wishes) }
 
     fn prepare(wishes: Vec<beacon_api.FeeWish>) fails { web.Refusal } { note_recipients(chain, hall, hall.station.slot_at(chain.now_ms()), wishes)? }
 

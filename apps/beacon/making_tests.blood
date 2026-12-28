@@ -64,21 +64,29 @@ priv fn read_as<T: ssz.Ssz>(s: spec.Spec, bytes: [u8]) -> T fails { Trouble } { 
 /// get into the next slot.
 priv fn set_clock(w: World, chain: Chain, slot: u64, more_ms: u64) needs { std.sys.Clock } { chain.ahead_ms.store(w.time_of(slot, more_ms).to_i64() - std.sys.Clock.wall().ns / 1_000_000, .Relaxed) }
 
+/// Asks for the block of a slot with the reveal that somebody signs.
+priv fn ask_block(w: World, chain: Chain, api: u64, slot: u64, someone: u64) -> (u64, Vec<u8>) needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let s = w.rules_at(slot)
+    let reveal = "0x"
+    std.enc.push_hex(mut reveal, w.signed_for(someone, slot, slot / s.slots_per_epoch, transition.DOMAIN_RANDAO), 96)
+    let query = "$slot?randao_reveal=$reveal&graffiti=${hex_of([7; 32])}"
+    let accept = web.Field { name: "Accept", value: "application/octet-stream" }
+    set_clock(w, chain, slot, 100)
+    if !s.has(.Gloas) { return ask_raw(api, "GET", "/eth/v3/validator/blocks/$query", [accept], []) }
+    let fields: Vec<web.Field> = [web.Field { name: "Eth-Consensus-Version", value: s.fork.name() }, accept, web.Field { name: "Content-Type", value: "application/json" }]
+    ask_raw(api, "POST", "/eth/v4/validator/blocks/$query&include_payload=false", fields, std.bytes.of_str("{\"min_bid\":\"0\",\"builder_boost_factor\":\"100\",\"builders\":[]}"))
+}
+
 /// Lets the node make the block of a slot, signs it as its proposer does, and hands it in. First somebody else signs it.
 priv fn make_own(w: World, chain: Chain, api: u64, slot: u64, proposer: u64) -> types.BeaconBlock
     needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { Trouble } {
     let s = w.rules_at(slot)
-    let reveal = "0x"
-    std.enc.push_hex(mut reveal, w.signed_for(proposer, slot, slot / s.slots_per_epoch, transition.DOMAIN_RANDAO), 96)
     let version = web.Field { name: "Eth-Consensus-Version", value: s.fork.name() }
     let accept = web.Field { name: "Accept", value: "application/octet-stream" }
     let is_ssz = web.Field { name: "Content-Type", value: "application/octet-stream" }
-    let is_json = web.Field { name: "Content-Type", value: "application/json" }
-    let query = "$slot?randao_reveal=$reveal&graffiti=${hex_of([7; 32])}"
-    set_clock(w, chain, slot, 100)
-    let made = if s.has(.Gloas) {
-        ask_raw(api, "POST", "/eth/v4/validator/blocks/$query&include_payload=false", [version.clone(), accept.clone(), is_json], std.bytes.of_str("{\"min_bid\":\"0\",\"builder_boost_factor\":\"100\",\"builders\":[]}"))
-    } else { ask_raw(api, "GET", "/eth/v3/validator/blocks/$query", [accept.clone()], []) }
+    let wrong = ask_block(w, chain, api, slot, (proposer + 1) % VALIDATORS)
+    need(wrong.0 == 400 && words_in(wrong).contains("reveal"), "a block for slot $slot with a wrong reveal: ${words_in(wrong)}")?
+    let made = ask_block(w, chain, api, slot, proposer)
     need(made.0 == 200, "a block for slot $slot: ${words_in(made)}")?
     let contents = if s.has(.Gloas) {
         types.BlockContents { block: read_as<types.BeaconBlock>(s, made.1)?, kzg_proofs: ssz.Seq { items: [] }, blobs: ssz.Seq { items: [] } }
@@ -134,8 +142,6 @@ priv fn make_two(mut w: World, chain: Chain, last: u64, api: u64, book: Shared<M
     }
     let vote = w.votes(last, first, false)?[0].clone()
     let fields: Vec<web.Field> = [web.Field { name: "Content-Type", value: "application/json" }, web.Field { name: "Eth-Consensus-Version", value: s.fork.name() }]
-    let missing = ask_raw(api, "GET", "/eth/v3/validator/blocks/$first?randao_reveal=0x${"00".repeat(96)}", [], [])
-    need(missing.0 == 400, "a block with a wrong reveal: ${words_in(missing)}")?
     let wishes = "["
     // From Gloas on, the second one says what it wants in another way.
     let is_late = s.has(.Gloas)
@@ -173,9 +179,9 @@ priv fn make_two(mut w: World, chain: Chain, last: u64, api: u64, book: Shared<M
         }
     }
     // Before the next slot, the client is told to build.
-    let orders = Shared.with_mutex(book) { mut all => all.orders.len() }
     let asked = clock_ms()
-    while Shared.with_mutex(book, { mut all => all.orders.len() }) == orders {
+    let time = w.time_of(first + 1, 0) / 1_000
+    while !Shared.with_mutex(book, { mut all => all.orders.any { one => one.1.timestamp == time } }) {
         // However slow the machine is, it stays shortly before the slot.
         set_clock(w, chain, first, w.network.slot_duration_ms - 1_000)
         need(clock_ms() - asked < POOL_MS, "the client isn't told to build in time")?
