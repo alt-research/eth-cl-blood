@@ -41,7 +41,7 @@ priv fn settle(mut gate: gossip_rules.Gate, move left: gossip_rules.Unsettled) n
 }
 
 /// Asks the gate about a message.
-priv fn ask(s: spec.Spec, place: str, mut store: fork_choice.Store, mut gate: gossip_rules.Gate, doc: yaml.Doc, message: yaml.NodeId)
+priv fn ask(s: spec.Spec, setup: kzg.Setup, place: str, mut store: fork_choice.Store, mut gate: gossip_rules.Gate, doc: yaml.Doc, message: yaml.NodeId)
     needs { std.sys.Fs, bls.Blst, kzg.Ckzg }
     fails { std.sys.IoError, snappy.Error, ssz.Fault, BadInput, Unknown, gossip_rules.Refusal } {
     let name = name_at(doc, message, "message")?
@@ -76,6 +76,17 @@ priv fn ask(s: spec.Spec, place: str, mut store: fork_choice.Store, mut gate: go
             let left = gate.contribution(mut store, read_value<types.SignedContributionAndProof>(s, place, name)?)?
             settle(mut gate, move left)?
         }
+        "blob_sidecar" => gate.blob(mut store, read_value<types.BlobSidecar>(s, place, name)?, subnet, setup)?,
+        "data_column_sidecar" => {
+            let column = read_value<types.DataColumnSidecar>(s, place, name)?
+            let commitments = gate.column(mut store, column, subnet)?
+            gate.settle_column(store, column, sidecars.is_column_proved(setup, column, commitments))?
+        }
+        "partial_data_column_sidecar" => {
+            let part = read_value<types.PartialDataColumnSidecar>(s, place, name)?
+            let group = read_value<types.PartialDataColumnGroupId>(s, place, name_at(doc, message, "group_id")?)?
+            gate.partial_column(mut store, part, group, number_at(doc, message, "column_index")?, setup)?
+        }
         "voluntary_exit" => gate.voluntary_exit(mut store, read_value<types.SignedVoluntaryExit>(s, place, name)?)?,
         "proposer_slashing" => gate.proposer_slashing(mut store, read_value<types.ProposerSlashing>(s, place, name)?)?,
         "attester_slashing" => gate.attester_slashing(mut store, read_value<types.AttesterSlashing>(s, place, name)?)?,
@@ -85,7 +96,7 @@ priv fn ask(s: spec.Spec, place: str, mut store: fork_choice.Store, mut gate: go
 }
 
 /// Asks about all messages of a case. Gives the first wrong answer.
-priv fn ask_all(s: spec.Spec, planned: spec.Spec, place: str, mut store: fork_choice.Store, doc: yaml.Doc, top: yaml.NodeId) -> Option<str>
+priv fn ask_all(s: spec.Spec, setup: kzg.Setup, planned: spec.Spec, place: str, mut store: fork_choice.Store, doc: yaml.Doc, top: yaml.NodeId) -> Option<str>
     needs { std.sys.Fs, bls.Blst, kzg.Ckzg }
     fails { std.sys.IoError, snappy.Error, ssz.Fault, BadInput, Unknown, transition.Invalid } {
     let gate = gossip_rules.Gate.new(planned, CHAIN_SECRET)
@@ -118,7 +129,7 @@ priv fn ask_all(s: spec.Spec, planned: spec.Spec, place: str, mut store: fork_ch
         store.time_ms = time_ms
         gate.start(time_ms)
         let (ours, why) = try {
-            ask(s, place, mut store, mut gate, doc, message)?
+            ask(s, setup, place, mut store, mut gate, doc, message)?
             ("valid", "")
         } catch {
             gossip_rules.Refusal.Ignore(why) | gossip_rules.Refusal.Known(why) => ("ignore", why),
@@ -134,7 +145,7 @@ priv fn ask_all(s: spec.Spec, planned: spec.Spec, place: str, mut store: fork_ch
     .None
 }
 
-priv fn run_gossip(s: spec.Spec, place: str) -> Option<Option<str>>
+priv fn run_gossip(s: spec.Spec, place: str, setup: kzg.Setup) -> Option<Option<str>>
     needs { std.sys.Fs, bls.Blst, kzg.Ckzg }
     fails { std.sys.IoError, snappy.Error, yaml.Error, ssz.Fault, BadInput } {
     let planned = read_network(s, place)?
@@ -149,7 +160,7 @@ priv fn run_gossip(s: spec.Spec, place: str) -> Option<Option<str>>
         .Err(transition.Invalid { why }) => .Some(.Some("can't start: $why")),
         .Ok(store) => {
             let outcome: Option<Option<str>> = try {
-                .Some(ask_all(own, planned, place, mut store, doc, top)?)
+                .Some(ask_all(own, setup, planned, place, mut store, doc, top)?)
             } catch {
                 Unknown { .. } => .None,
                 transition.Invalid { why } => .Some(.Some("a block doesn't fit: $why")),
@@ -167,16 +178,22 @@ priv fn run_gossip(s: spec.Spec, place: str) -> Option<Option<str>>
 /// `networking`: whether a node passes on what it gets. Cases with messages that this program doesn't
 /// know count as not run.
 pub fn check_gossip(s: spec.Spec, folder: str, mut tally: Tally)
-    needs { std.sys.Fs, std.sys.Stdio, bls.Blst, kzg.Ckzg } fails { std.sys.IoError } {
-    for case in std.sys.Fs.list(folder)? {
-        let place = "$folder/${case.name}"
-        let outcome: Option<Option<str>> = try { run_gossip(s, place)? } catch {
+    needs { std.sys.Fs, std.sys.Stdio, bls.Blst, kzg.Ckzg } fails { std.sys.IoError, kzg.Error } {
+    let cases = std.sys.Fs.list(folder)?
+    let outcomes: Vec<Option<Option<str>>> = []
+    let setup = kzg.Setup.load(0)?
+    for case in cases {
+        let outcome: Option<Option<str>> = try { run_gossip(s, "$folder/${case.name}", setup)? } catch {
             std.sys.IoError { .. } => .Some(.Some("one of its files doesn't read")),
             ssz.Fault { at } => .Some(.Some("doesn't read at $at")),
             BadInput { what } => .Some(.Some("the test has no $what")),
             yaml.Error { .. } => .Some(.Some("one of its files isn't YAML")),
             e => .Some(.Some("one of its files doesn't unpack: $e")),
         }
-        if outcome is .Some(wrong) { tally.note(place, wrong)? } else { tally.not_run += 1 }
+        outcomes.push(outcome)
+    }
+    setup.free()
+    for i in 0..cases.len() {
+        if outcomes[i] is .Some(wrong) { tally.note("$folder/${cases[i].name}", wrong)? } else { tally.not_run += 1 }
     }
 }
