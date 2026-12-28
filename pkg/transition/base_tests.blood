@@ -209,3 +209,112 @@ test "domains" {
     let domain = compute_domain(DOMAIN_BEACON_ATTESTER, [0; 4], root, s)
     assert domain[0] == 1 && domain[1] == 0 && domain[4] == 0xb5 && domain[7] == 0x2a
 }
+
+test "credentials with more balance only count from Electra on" {
+    for (fork, prefix, counts) in [
+        (spec.Fork.Capella, 0u8, false), (.Capella, 1, true), (.Capella, 2, false), (.Deneb, 2, false), (.Electra, 0, false),
+        (.Electra, 1, true), (.Electra, 2, true), (.Electra, 3, false),
+    ] {
+        let s = spec.Spec.minimal(fork)
+        let validator = ssz.Ssz.zero<types.Validator>(s)
+        validator.withdrawal_credentials[0] = prefix
+        assert has_execution_withdrawal_credential(validator, s) == counts
+    }
+}
+
+test "nobody's balance counts as one increment" {
+    let s = spec.Spec.minimal(.Deneb)
+    let state = example_state(s, 3)
+    try {
+        assert get_total_balance(state, s, [])? == s.effective_balance_increment
+        assert get_total_balance(state, s, [0, 2])? == 2 * s.max_effective_balance
+        for i in 0..3u64 { state.validators.edit(i) { mut validator => validator.effective_balance = 0 } }
+        assert get_total_balance(state, s, [0, 2])? == s.effective_balance_increment
+        assert get_total_active_balance(state, s)? == s.effective_balance_increment
+        let c = example_context()
+        assert c.total_active_balance(state, s)? == s.effective_balance_increment
+    } catch { Invalid { why } => assert why == "" }
+    assert try { get_total_balance(state, s, [3])? == 0 } catch { Invalid { .. } => true }
+    ssz.Live.release(move state)
+}
+
+test "only some epochs' attesters and payload committees are known" {
+    let s = started_with(.Izar)
+    let state = example_state(s, 16)
+    for _ in state.ptc_window.len()..3 * s.slots_per_epoch { state.ptc_window.push(ssz.Ssz.zero<ssz.Seq<u64, types.shape.PtcSize>>(s)) }
+    for epoch in 0..12u64 {
+        let is_known = epoch >= 4 && epoch <= 6
+        assert try { check_attesting_set(state, s, epoch)? == epoch % 3 } catch { Invalid { .. } => false } == is_known
+        assert try { get_ptc(state, s, epoch * s.slots_per_epoch)?.len() > 0 } catch { Invalid { .. } => false } == is_known
+    }
+    ssz.Live.release(move state)
+}
+
+test "a validator with all the balance that there can be is always taken" {
+    for (fork, size) in [(spec.Fork.Deneb, 10_000u64), (.Electra, 400_000)] {
+        let s = spec.Spec.minimal(fork)
+        let state = example_state(s, 2)
+        for i in 0..2u64 { state.validators.edit(i) { mut validator => validator.effective_balance = largest_effective_balance(s) } }
+        try {
+            let selected = compute_balance_weighted_selection(state, s, [0, 1], [7; 32], size, false)?
+            // A random number as large as there can be comes up, and still they take turns.
+            let randomness = Randomness.new([7; 32])
+            let has_largest = false
+            for i in 0..size {
+                if (if s.has(.Electra) { randomness.pair(i) == 0xffff } else { randomness.byte(i) == 0xff }) { has_largest = true }
+                if selected[i] != i % 2 { assert false }
+            }
+            assert has_largest
+        } catch { Invalid { why } => assert why == "" }
+        ssz.Live.release(move state)
+    }
+}
+
+/// The first four bytes of a number in hexadecimal digits.
+priv fn four_bytes(x: u32) -> [u8; 4] {
+    [(x >> 24).to_u8(), (x >> 16 & 255).to_u8(), (x >> 8 & 255).to_u8(), (x & 255).to_u8()]
+}
+
+/// These are from Teku's and Lodestar's own tests.
+test "each change of the number of blobs has a digest of its own" {
+    let changes: [(u64, u32, u32); 5] = [
+        (100, 0x44a571e8, 0xdf67557b), (150, 0x1171afca, 0x8ab38b59), (200, 0x427a30ab, 0xd9b81438), (250, 0xd5310ef1, 0x4ef32a62),
+        (300, 0x51d229f7, 0xca100d64),
+    ]
+    for is_mainnet in [false, true] {
+        let s = if is_mainnet { spec.Spec.mainnet(.Fulu) } else { spec.Spec.minimal(.Fulu) }
+        for fork in spec.FORKS { s.epochs[fork.index()] = if fork < spec.Fork.Electra { 0 } else { spec.FAR_FUTURE } }
+        s.epochs[spec.Fork.Electra.index()] = 9
+        s.epochs[spec.Fork.Fulu.index()] = 100
+        s.versions[spec.Fork.Fulu.index()] = [6, 0, 0, if is_mainnet { 0 } else { 1 }]
+        s.max_blobs_per_block_electra = 9
+        s.blob_schedule = [(100, 100), (150, 175), (200, 200), (250, 275), (300, 300)]
+        for (epoch, minimal, mainnet) in changes {
+            let expected = four_bytes(if is_mainnet { mainnet } else { minimal })
+            for later in [0u64, 1, 49] { assert compute_fork_digest(epoch + later, ssz.ZERO_ROOT, s) == expected }
+        }
+    }
+}
+
+test "each branch and epoch has committees of its own" {
+    let s = started_with(.Electra)
+    let state = example_state(s, 64)
+    let c = example_context()
+    try {
+        // Epoch 5 is the state's own. Another block before epoch 4 decided about its committees.
+        let first = c.find_committees(state, s, 5)?
+        let ours = c.committees[first].members.clone()
+        assert ours == shuffle_committees(state, s, 5, ssz.ZERO_ROOT)?.members
+        let sixth = c.find_committees(state, s, 6)?
+        assert c.committees[sixth].members != ours
+        let place = (4 * s.slots_per_epoch - 1) % s.slots_per_historical_root
+        state.block_roots.set(place, [99; 32])
+        // The seed is another one, too.
+        let mix = (5 + s.epochs_per_historical_vector - s.min_seed_lookahead - 1) % s.epochs_per_historical_vector
+        state.randao_mixes.set(mix, [98; 32])
+        let other = c.find_committees(state, s, 5)?
+        assert other != first && c.committees[other].members != ours
+        assert c.committees[other].members == shuffle_committees(state, s, 5, ssz.ZERO_ROOT)?.members
+    } catch { Invalid { why } => assert why == "" }
+    ssz.Live.release(move state)
+}
