@@ -1,0 +1,385 @@
+/// A small network for the tests of the chain. Everyone knows the keys of its 64 validators, a block
+/// may build on any other one, and nothing here goes through the chain that is tested.
+///
+/// The network starts in Phase 0 without blocks, and all forks up to the one that a test is about
+/// come at once, at slot 8.
+namespace beacon
+
+priv const VALIDATORS: u64 = 64
+
+/// The columns that the tested node needs, and one that it doesn't.
+priv const SOME_COLUMNS: [u64; 4] = [3, 17, 64, 127]
+priv const OTHER_COLUMN: u64 = 5
+
+/// A block with all that belongs to it.
+priv linear struct Made {
+    root: [u8; 32]
+    parent: u64
+    slot: u64
+    signed: types.SignedBeaconBlock
+    /// The hash of its payload.
+    hash: [u8; 32]
+    /// From Gloas on.
+    envelope: Option<types.SignedExecutionPayloadEnvelope>
+    columns: Vec<types.DataColumnSidecar>
+    /// The state after it.
+    state: types.BeaconState
+}
+
+priv linear struct World {
+    network: spec.Spec
+    c: transition.Context
+    keys: Vec<[u8; 48]>
+    /// The first one is what the network starts with.
+    made: Vec<Made>
+}
+
+/// What a block has.
+priv struct Wish {
+    /// Whether it builds on its parent's payload. Counts from Gloas on.
+    takes_payload: bool
+    blobs: u64
+    votes: Vec<types.Attestation>
+    /// Blocks that differ in nothing else have other roots because of it.
+    mark: u8
+}
+
+priv fn numbers(from: u64, to: u64) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for i in from..to { all.push(i) }
+    all
+}
+
+priv fn plain_wish() -> Wish { Wish { takes_payload: true, blobs: 0, votes: [], mark: 0 } }
+
+priv fn test_network(fork: spec.Fork) -> spec.Spec {
+    let s = spec.Spec.minimal(.Phase0)
+    for one in spec.FORKS { s.epochs[one.index()] = if one == .Phase0 { 0 } else if one <= fork { 1 } else { spec.FAR_FUTURE } }
+    s
+}
+
+/// The signature of all validators whose places plus one have this sum. The sum of some signatures is
+/// that of the sum of their keys, so it costs as much as one.
+priv fn signed_with(sum: u64, message: [u8; 32]) -> [u8; 96] needs { bls.Blst } {
+    let secret: [u8; 32] = [0; 32]
+    for i in 0..8 { secret[31 - i] = (sum >> (8 * i) & 0xff).to_u8() }
+    let bytes: [u8; 96] = [0; 96]
+    if move bls.SecretKey.read(secret) is .Some(key) {
+        bytes = key.sign(message).write()
+        bls.SecretKey.wipe(move key)
+    }
+    bytes
+}
+
+priv fn key_with(sum: u64) -> [u8; 48] needs { bls.Blst } {
+    let secret: [u8; 32] = [0; 32]
+    for i in 0..8 { secret[31 - i] = (sum >> (8 * i) & 0xff).to_u8() }
+    let bytes: [u8; 48] = [0; 48]
+    if move bls.SecretKey.read(secret) is .Some(key) {
+        bytes = key.public_key().write()
+        bls.SecretKey.wipe(move key)
+    }
+    bytes
+}
+
+/// The network before its first block.
+priv fn World.new(fork: spec.Fork) -> World needs { bls.Blst } {
+    let network = test_network(fork)
+    let s = network.at(.Phase0)
+    let keys: Vec<[u8; 48]> = []
+    for i in 0..VALIDATORS { keys.push(key_with(i + 1)) }
+    let state = ssz.Live.zero<types.BeaconState>(s)
+    state.genesis_time = 1_700_000_000
+    state.genesis_validators_root = [9; 32]
+    let version = s.version_of(.Phase0)
+    state.fork = types.Fork { previous_version: version, current_version: version, epoch: 0 }
+    state.latest_block_header.body_root = ssz.Ssz.root(ssz.Ssz.zero<types.BeaconBlockBody>(s), s)
+    for i in 0..s.epochs_per_historical_vector { state.randao_mixes.set(i, ssz.number_chunk(1000 + i)) }
+    for key in keys {
+        let validator = ssz.Ssz.zero<types.Validator>(s)
+        validator.pubkey = key
+        validator.withdrawal_credentials[0] = 1
+        validator.effective_balance = s.max_effective_balance
+        validator.exit_epoch = spec.FAR_FUTURE
+        validator.withdrawable_epoch = spec.FAR_FUTURE
+        state.validators.push(validator)
+        state.balances.push(s.max_effective_balance)
+    }
+    let signed = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+    signed.message.state_root = ssz.Live.root(mut state, s)
+    let root = ssz.Ssz.root(signed.message, s)
+    let made: Vec<Made> = Vec.new_linear()
+    made.push_linear(Made { root, parent: 0, slot: 0, signed, hash: [0; 32], envelope: .None, columns: [], state: move state })
+    World { network, c: transition.Context.new(std.crypto.SipKey.from_bytes([3; 16])), keys, made: move made }
+}
+
+priv fn World.release(move w: World) {
+    let World { made, .. } = move w
+    std.Vec.drain_with(move made) { move one => drop_made(move one) }
+}
+
+priv fn drop_made(move one: Made) {
+    let Made { state, .. } = move one
+    ssz.Live.release(move state)
+}
+
+priv fn World.fork_of(w: World, slot: u64) -> spec.Fork { w.network.fork_at(slot / w.network.slots_per_epoch) }
+
+priv fn World.rules_at(w: World, slot: u64) -> spec.Spec { w.network.at(w.fork_of(slot)) }
+
+/// The state after a block, moved on to a slot. The caller has to give it back.
+priv fn World.state_at(mut w: World, block: u64, slot: u64) -> types.BeaconState needs { bls.Blst } fails { transition.Invalid } {
+    let state = share_state(w.made[block].state)
+    if state.slot >= slot { return move state }
+    let s = w.rules_at(state.slot)
+    match (try transition.process_slots(mut state, mut s, mut w.c, slot)) {
+        .Ok(_) => move state,
+        .Err(error) => {
+            ssz.Live.release(move state)
+            fail error
+        }
+    }
+}
+
+/// What a validator signs for a purpose, as a state sees it.
+priv fn message_in<T: ssz.Ssz>(state: types.BeaconState, s: spec.Spec, x: T, purpose: [u8; 4], epoch: u64) -> [u8; 32] {
+    transition.compute_signing_root(x, transition.get_domain(state, s, purpose, epoch), s)
+}
+
+/// Makes a block that builds on another one, and gives its place.
+priv fn World.build(mut w: World, parent: u64, slot: u64, wish: Wish) -> u64 needs { bls.Blst } fails { transition.Invalid } {
+    let state = w.state_at(parent, slot)?
+    match (try w.finish(mut state, parent, slot, wish)) {
+        .Ok((signed, envelope, hash, root)) => {
+            let columns = columns_of(w.rules_at(slot), signed, root, wish.blobs)
+            w.made.push_linear(Made { root, parent, slot, signed, hash, envelope, columns, state: move state })
+            w.made.len_linear() - 1
+        }
+        .Err(error) => {
+            ssz.Live.release(move state)
+            fail error
+        }
+    }
+}
+
+priv fn World.finish(mut w: World, mut state: types.BeaconState, parent: u64, slot: u64, wish: Wish)
+    -> (types.SignedBeaconBlock, Option<types.SignedExecutionPayloadEnvelope>, [u8; 32], [u8; 32])
+    needs { bls.Blst } fails { transition.Invalid } {
+    let s = w.rules_at(slot)
+    let epoch = slot / s.slots_per_epoch
+    let proposer = w.c.proposer(state, s)?
+    let asked = produce.Wish.new()
+    asked.randao_reveal = signed_with(proposer + 1, message_in(state, s, epoch, transition.DOMAIN_RANDAO, epoch))
+    asked.graffiti[0] = wish.mark
+    if s.has(.Gloas) && wish.takes_payload { asked.parent_requests = .Some(ssz.Ssz.zero<types.ExecutionRequests>(s)) }
+    let contents = pools.Contents.none(s)
+    contents.attestations = wish.votes.clone()
+    let built = w.payload(state, s, asked, wish)?
+    let hash = built.payload.block_hash
+    let made = produce.make_block(mut state, s, mut w.c, asked, contents, .Own { built }, [8; 32])?
+    transition.check(made.why == "", made.why)?
+    let signed = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+    signed.message = made.block.clone()
+    signed.signature = signed_with(proposer + 1, transition.signing_root_of(made.root, transition.get_domain(state, s, transition.DOMAIN_BEACON_PROPOSER, epoch)))
+    let envelope: Option<types.SignedExecutionPayloadEnvelope> = .None
+    if made.envelope is .Some(message) {
+        let sealed = ssz.Ssz.zero<types.SignedExecutionPayloadEnvelope>(s)
+        sealed.message = message.clone()
+        sealed.signature = signed_with(proposer + 1, message_in(state, s, message, transition.DOMAIN_BEACON_BUILDER, epoch))
+        envelope = .Some(sealed)
+    }
+    (signed, envelope, hash, made.root)
+}
+
+/// A payload with the hash that it should have.
+priv fn World.payload(mut w: World, state: types.BeaconState, s: spec.Spec, asked: produce.Wish, wish: Wish) -> engine.BuiltPayload needs { bls.Blst } fails { transition.Invalid } {
+    let order = produce.payload_attributes(state, s, mut w.c, asked.parent_requests, [5; 20], 30_000_000)?
+    let payload = ssz.Ssz.zero<types.ExecutionPayload>(s)
+    payload.parent_hash = produce.parent_hash(state, s, asked.parent_requests is .Some(_))
+    payload.fee_recipient = order.suggested_fee_recipient
+    payload.prev_randao = order.prev_randao
+    payload.block_number = state.slot
+    payload.gas_limit = 30_000_000
+    payload.timestamp = order.timestamp
+    payload.base_fee_per_gas[0] = 7
+    payload.withdrawals.items = order.withdrawals.clone()
+    payload.extra_data.items = [wish.mark]
+    if s.has(.Gloas) { payload.slot_number = order.slot_number }
+    let requests = ssz.Ssz.zero<types.ExecutionRequests>(s)
+    let commitments: Vec<[u8; 48]> = Vec.filled(wish.blobs, ZERO_POINT)
+    payload.block_hash = payload_hash.block_hash(s, payload, order.parent_beacon_block_root, requests)
+    engine.BuiltPayload { payload, value: [0; 32], blobs: engine.BlobsBundle { commitments, proofs: [], blobs: [] }, requests, should_override_builder: false }
+}
+
+/// The point at infinity: the commitment to a blob that is all zeros, and the proof of its cells.
+priv const ZERO_POINT: [u8; 48] = [0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// Some columns of a block whose blobs are all zeros. Their cells are zeros too, so the columns are
+/// right for whoever checks them.
+priv fn columns_of(s: spec.Spec, signed: types.SignedBeaconBlock, root: [u8; 32], blobs: u64) -> Vec<types.DataColumnSidecar> {
+    let columns: Vec<types.DataColumnSidecar> = []
+    if blobs == 0 || !s.has(.Fulu) { return columns }
+    for index in [SOME_COLUMNS[0], SOME_COLUMNS[1], SOME_COLUMNS[2], SOME_COLUMNS[3], OTHER_COLUMN] {
+        let column = ssz.Ssz.zero<types.DataColumnSidecar>(s)
+        column.index = index
+        for _ in 0..blobs {
+            column.column.items.push(ssz.Seq { items: Vec.zeroed_u8(2048) })
+            column.kzg_proofs.items.push(ZERO_POINT)
+        }
+        if s.has(.Gloas) {
+            column.slot = signed.message.slot
+            column.beacon_block_root = root
+        } else {
+            column.kzg_commitments = signed.message.body.blob_kzg_commitments.clone()
+            column.signed_block_header = produce.signed_header(signed, s)
+            if (try ssz.Ssz.index<types.BeaconBlockBody>(s, [.Field("blob_kzg_commitments")])) is .Ok(place) {
+                if (try ssz.prove(signed.message.body, s, place)) is .Ok(proof) { column.kzg_commitments_inclusion_proof.items = proof.branch.clone() }
+            }
+        }
+        columns.push(move column)
+    }
+    columns
+}
+
+/// The members of a committee who say the same.
+priv struct Vote {
+    data: types.AttestationData
+    committee: u64
+    members: Vec<u64>
+    per_slot: u64
+}
+
+/// What each committee of a slot says that takes a block for the head. `is_full` says from Gloas on
+/// that the block's payload is there, which nobody can say in the block's own slot.
+priv fn World.votes(mut w: World, block: u64, slot: u64, is_full: bool) -> Vec<Vote> needs { bls.Blst } fails { transition.Invalid } {
+    let state = w.state_at(block, slot)?
+    let s = w.rules_at(slot)
+    let epoch = slot / s.slots_per_epoch
+    let start = epoch * s.slots_per_epoch
+    let root = w.made[block].root
+    let votes = try {
+        let target = if w.made[block].slot <= start { root } else { transition.get_block_root_at_slot(state, s, start)? }
+        let place = w.c.find_committees(state, s, epoch)?
+        let per_slot = w.c.committees_per_slot(place)
+        let all: Vec<Vote> = []
+        for committee in 0..per_slot {
+            let members: Vec<u64> = []
+            w.c.add_committee(place, slot, committee, s, mut members)
+            let index: u64 = if s.has(.Gloas) { if is_full { 1 } else { 0 } } else if s.has(.Electra) { 0 } else { committee }
+            let data = types.AttestationData {
+                slot, index, beacon_block_root: root, source: state.current_justified_checkpoint, target: types.Checkpoint { epoch, root: target }
+            }
+            all.push(Vote { data, committee, members, per_slot })
+        }
+        all
+    } catch {
+        error => {
+            ssz.Live.release(move state)
+            fail error
+        }
+    }
+    ssz.Live.release(move state)
+    votes
+}
+
+/// What someone signs who votes.
+priv fn World.vote_message(w: World, vote: Vote) -> [u8; 32] {
+    let s = w.rules_at(vote.data.slot)
+    let version = s.version_of(s.fork)
+    transition.compute_signing_root(vote.data, transition.compute_domain(transition.DOMAIN_BEACON_ATTESTER, version, [9; 32], s), s)
+}
+
+/// The votes of the members at some places of a committee, as a block has them.
+priv fn World.together(w: World, vote: Vote, places: [u64]) -> types.Attestation needs { bls.Blst } {
+    let s = w.rules_at(vote.data.slot)
+    let attestation = ssz.Ssz.zero<types.Attestation>(s)
+    attestation.data = vote.data
+    attestation.aggregation_bits = ssz.Bits { bytes: Vec.zeroed_u8((vote.members.len() + 7) / 8), len: vote.members.len() }
+    let sum: u64 = 0
+    for place in places {
+        transition.set_bit(mut attestation.aggregation_bits, place, true)
+        sum += vote.members[place] + 1
+    }
+    if s.has(.Electra) { transition.set_bit(mut attestation.committee_bits, vote.committee, true) }
+    attestation.signature = signed_with(sum, w.vote_message(vote))
+    attestation
+}
+
+/// All votes of a slot for a block, as the next block has them.
+priv fn World.all_votes(mut w: World, block: u64, slot: u64, is_full: bool) -> Vec<types.Attestation> needs { bls.Blst } fails { transition.Invalid } {
+    let all: Vec<types.Attestation> = []
+    for vote in w.votes(block, slot, is_full)? { all.push(w.together(vote, numbers(0, vote.members.len()))) }
+    all
+}
+
+/// The vote of one member as it goes through the network, with its subnet.
+priv fn World.alone(w: World, vote: Vote, place: u64) -> Message needs { bls.Blst } {
+    let s = w.rules_at(vote.data.slot)
+    let subnet = (vote.per_slot * (vote.data.slot % s.slots_per_epoch) + vote.committee) % 64
+    if !s.has(.Electra) { return .OldVote { attestation: w.together(vote, [place]), subnet } }
+    let attestation = ssz.Ssz.zero<types.SingleAttestation>(s)
+    attestation.committee_index = vote.committee
+    attestation.attester_index = vote.members[place]
+    attestation.data = vote.data
+    attestation.signature = signed_with(vote.members[place] + 1, w.vote_message(vote))
+    .Vote { attestation, subnet }
+}
+
+/// Goes on with a chain for some slots. Each block has all votes of the slot before it.
+priv fn World.grow(mut w: World, from: u64, first: u64, count: u64, wish: Wish) -> u64 needs { bls.Blst } fails { transition.Invalid } {
+    let last = from
+    for slot in first..first + count {
+        let next = wish.clone()
+        if slot > 8 { next.votes = w.all_votes(last, slot - 1, w.fork_of(slot - 1) >= .Gloas && w.made[last].slot < slot - 1 && wish.takes_payload)? }
+        last = w.build(last, slot, next)?
+    }
+    last
+}
+
+/// The head of the network if someone hears of all blocks and payloads at a time, in their order, and
+/// then of some votes.
+priv fn World.head_of(w: World, now_ms: u64, blocks: [u64], votes: [types.Attestation]) -> (fork_choice.Status, [u8; 32], types.Checkpoint) needs { bls.Blst } fails { transition.Invalid } {
+    let store = fork_choice.Store.new(w.network, share_state(w.made[0].state), w.made[0].signed.message, [7; 32])?
+    let found = try {
+        store.on_tick(now_ms)
+        for i in blocks {
+            if store.begin_block(w.made[i].signed, true)? is .Some(begun) { store.finish_block(w.made[i].signed, move begun, .Valid)? }
+            if w.made[i].envelope is .Some(envelope) {
+                let begun = store.begin_payload(envelope)?
+                store.finish_payload(begun, .Valid)?
+            }
+        }
+        for vote in votes { store.on_checked_attestation(vote)? }
+        let node = store.head()?
+        (node.status, store.blocks[node.place].root, store.finalized)
+    } catch {
+        error => {
+            fork_choice.Store.release(move store)
+            fail error
+        }
+    }
+    fork_choice.Store.release(move store)
+    found
+}
+
+/// The time at which a slot starts, and some milliseconds more.
+priv fn World.time_of(w: World, slot: u64, more_ms: u64) -> u64 { 1_700_000_000_000 + slot * w.network.slot_duration_ms + more_ms }
+
+/// The slot after which a chain with all votes makes its third epoch final.
+priv const TWO_FINAL_EPOCHS: u64 = 40
+
+test "the test network grows and gets final in each fork" {
+    provide { bls.Blst } {
+        for fork in [spec.Fork.Capella, .Electra, .Fulu, .Gloas] {
+            let w = World.new(fork)
+            defer World.release(move w)
+            let last = w.grow(0, 8, 30, Wish { blobs: if fork >= .Fulu { 1 } else { 0 }, ..plain_wish() })?
+            assert w.made[last].slot == 37
+            assert w.made[last].envelope.is_some() == (fork == .Gloas)
+            assert w.made[last].columns.len() == (if fork >= .Fulu { 5u64 } else { 0u64 })
+            let (_, head, finalized) = w.head_of(w.time_of(37, 100), numbers(1, last + 1), [])?
+            assert head == w.made[last].root
+            assert finalized.epoch == 2
+        }
+    }
+}
