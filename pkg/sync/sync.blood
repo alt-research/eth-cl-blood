@@ -1,0 +1,521 @@
+/// The whole: what happens goes in, and what to do comes out.
+///
+/// A program makes a `Sync`, tells it of peers, of answers and of blocks, and after each of these
+/// calls does what `next` says until that has nothing more. If nothing happens, it calls `next`
+/// again at `wake_at`. Times are in milliseconds, all from the same clock.
+namespace sync
+
+/// What doesn't change while a program runs.
+@derive(Copy)
+pub struct Config {
+    /// When slot 0 began.
+    pub genesis_ms: u64
+    pub slot_ms: u64
+    pub slots_per_epoch: u64
+    /// The root of the first block of all, if it is known.
+    pub genesis_root: Option<[u8; 32]> = .None
+    /// Random, so that nobody can choose roots that make maps slow.
+    pub secret: [u8; 16]
+}
+
+pub struct Sync<T> {
+    priv config: Config
+    priv d: Desk
+    priv forward: Forward<T>
+    priv backward: Backward<T>
+    priv lookups: Lookups<T>
+    priv parts: Vec<Part<T>>
+    /// What the program gets next, the first one last.
+    priv out: Vec<Action<T>>
+    priv has_work: bool
+    /// Until when no older blocks are asked for.
+    priv held_until: u64
+    /// When to look at the heads of the peers again.
+    priv heads_at: u64
+    /// The digest that a peer has to have.
+    priv fork_digest: [u8; 4]
+    /// The epoch of the last final block, if it is known.
+    priv final_epoch: u64
+    /// The most requests, batches, searches and bytes that there have been at once.
+    priv most: Report
+}
+
+/// How a search stands.
+@derive(Copy, Eq, Show)
+pub struct Report {
+    /// The last block, and how far the peers are.
+    pub head_slot: u64
+    pub target_slot: u64
+    /// Whether there are peers, and none of them has anything that is missing here. It says nothing about
+    /// how old the last block is.
+    pub is_synced: bool
+    /// The oldest block, and whether that is old enough.
+    pub oldest_slot: u64
+    pub is_backfilled: bool
+    pub peers: u64
+    pub requests: u64
+    pub batches: u64
+    pub lookups: u64
+    /// The bytes of the blocks that wait here or that the program has, and those that may still come for the
+    /// open requests.
+    pub bytes: u64
+    pub awaited_bytes: u64
+}
+
+/// Where a node starts.
+@derive(Copy)
+pub struct Start {
+    /// The last final block that the node has: that of a checkpoint, or a later one that it stored.
+    pub block: Facts
+    /// The epoch that it is final for, or 0 if the program doesn't know. Whoever has another block
+    /// for the same epoch is on another chain.
+    pub epoch: u64 = 0
+    /// How far the older blocks are here: `Record.start` for a new checkpoint.
+    pub record: Record
+}
+
+/// Starts from a final block. Tell it of later blocks that the node has with `on_block`, and of
+/// payloads with `on_payload`, also of that of the first block.
+///
+/// `columns` are those that the node keeps.
+pub fn Sync.new<T: std.Storable>(config: Config, start: Start, columns: std.BitSet128, window: Window, now: u64) -> Sync<T> {
+    let key = std.crypto.SipKey.from_bytes(config.secret)
+    let d = Desk {
+        peers: Peers.new(), chain: Chain.new(start.block, key), open: [], claims: [], lacks: [], denials: [], columns, window
+        slots_per_epoch: config.slots_per_epoch, now
+        slot: now.saturating_sub(config.genesis_ms) / config.slot_ms, wake: 0, next_id: 0, has_news: true, asks: [], stops: [], leaves: [], given_up: [], is_short: [false; 2]
+        held: [0; 2], asked: [0; 2]
+    }
+    let empty = Report {
+        head_slot: 0, target_slot: 0, is_synced: false, oldest_slot: 0, is_backfilled: false, peers: 0, requests: 0, batches: 0
+        lookups: 0, bytes: 0, awaited_bytes: 0
+    }
+    Sync {
+        config, d: move d, forward: new_forward(), backward: new_backward(start.record, config.genesis_root), lookups: new_lookups(key), parts: []
+        out: [], has_work: true, held_until: 0, heads_at: 0, fork_digest: [0; 4], final_epoch: start.epoch, most: empty
+    }
+}
+
+priv fn tick<T: std.Storable>(mut s: Sync<T>, now: u64) {
+    // A clock that goes back changes nothing.
+    s.d.now = std.num.max<u64>(s.d.now, now)
+    s.d.slot = s.d.now.saturating_sub(s.config.genesis_ms) / s.config.slot_ms
+    s.has_work = true
+}
+
+// ── Peers ──
+
+/// What a peer's status means.
+@derive(Copy, Eq, Show)
+pub enum Welcome {
+    Fine
+    /// It is on another network, or its clock is wrong. Leave it.
+    OtherNetwork
+    /// It has another final block than we do. Leave it.
+    OtherChain
+    /// There are too many already.
+    TooMany
+}
+
+/// Sets the digest of the current fork, which a peer's status has to have. Zeros accept any.
+pub fn Sync.set_fork_digest<T: std.Storable>(mut s: Sync<T>, digest: [u8; 4]) { s.fork_digest = digest }
+
+/// Notes a new peer, or a new status of one. `columns` are those that it keeps.
+pub fn Sync.on_peer<T: std.Storable>(mut s: Sync<T>, id: u64, status: Status, columns: std.BitSet128, now: u64) -> Welcome {
+    tick(mut s, now)
+    let verdict = judge_status(s, status)
+    if verdict != .Fine {
+        s.on_gone(id, now)
+        return verdict
+    }
+    s.d.has_news = true
+    // A peer can say any number here. One that hasn't come yet only means that it has nothing.
+    let known = Status { earliest_slot: std.num.min<u64>(status.earliest_slot, s.d.slot + 1), ..status }
+    if s.d.peers.put(id, known, columns, now) { .Fine } else { .TooMany }
+}
+
+priv fn judge_status<T: std.Storable>(s: Sync<T>, status: Status) -> Welcome {
+    if s.fork_digest != [0u8; 4] && status.fork_digest != s.fork_digest { return .OtherNetwork }
+    // A clock may be a slot off, but not more.
+    let final_slot = status.finalized.epoch.saturating_mul(s.config.slots_per_epoch)
+    if status.head_slot > s.d.slot + 1 || final_slot > status.head_slot { return .OtherNetwork }
+    let own = s.d.chain
+    let is_same = s.final_epoch > 0 && status.finalized.epoch == s.final_epoch && own.final_root != status.finalized.root
+    if is_same { return .OtherChain }
+    .Fine
+}
+
+/// Notes that a peer has gone. What it was asked for is asked elsewhere.
+pub fn Sync.on_gone<T: std.Storable>(mut s: Sync<T>, id: u64, now: u64) {
+    tick(mut s, now)
+    s.d.peers.remove(id)
+    s.d.has_news = true
+    drop_requests(mut s, id)
+}
+
+priv fn drop_requests<T: std.Storable>(mut s: Sync<T>, id: u64) {
+    loop {
+        let .Some(i) = s.d.open.find_index() { open => open.peer == id } else { return }
+        let request = s.d.open[i].id
+        end_request(mut s, request, .Cut)
+    }
+}
+
+/// Notes a fault that was seen elsewhere, for example in gossip.
+pub fn Sync.on_fault<T: std.Storable>(mut s: Sync<T>, id: u64, fault: Fault, now: u64) {
+    tick(mut s, now)
+    s.d.peers.blame(id, fault, s.d.now)
+}
+
+// ── Answers ──
+
+/// Notes that more of an answer has come, so that a long one isn't cut off.
+pub fn Sync.on_chunk<T: std.Storable>(mut s: Sync<T>, request: u64, now: u64) {
+    s.d.now = std.num.max<u64>(s.d.now, now)
+    let .Some(i) = s.d.open.find_index() { open => open.id == request } else { return }
+    s.d.open[i].until = std.num.min<u64>(s.d.now + ANSWER_MS, s.d.open[i].asked_at + LONGEST_ANSWER_MS)
+}
+
+/// Takes the blocks that came for a request, and how the answer ended. Their roots have to be
+/// computed, and nothing else has to be checked. An answer that nobody waits for is dropped.
+pub fn Sync.on_blocks<T: std.Storable>(mut s: Sync<T>, request: u64, move blocks: Vec<BlockItem<T>>, end: End, now: u64) {
+    tick(mut s, now)
+    let .Some(open) = take_open(mut s.d, request) else { return }
+    if open.kind != .Blocks && open.kind != .BlockRoots { return }
+    match (open.goal, open.use) {
+        (.Forward, .Body) => put_bodies(mut s.forward, mut s.d, open, move blocks, end),
+        (.Forward, .Before) => put_before(mut s.forward, mut s.d, open, move blocks, end),
+        (.Backward, .Body) => put_older(mut s.backward, mut s.d, open, move blocks, end),
+        (.Lookup, .Body) => put_single(mut s.lookups, mut s.d, open, move blocks, end),
+        _ => put_again(mut s, open, move blocks, end),
+    }
+}
+
+priv fn put_again<T: std.Storable>(mut s: Sync<T>, open: Open, move blocks: Vec<BlockItem<T>>, end: End) {
+    match open.goal {
+        .Forward => if place_of_batch(s.forward.batches, open.batch) is .Some(i) { put_block(mut s.forward.batches[i], mut s.d, open, move blocks, end) },
+        .Backward => if place_of_batch(s.backward.batches, open.batch) is .Some(i) { put_block(mut s.backward.batches[i], mut s.d, open, move blocks, end) },
+        .Lookup => if place_of_lookup(s.lookups, open.batch) is .Some(i) { put_block(mut s.lookups.list[i].batch, mut s.d, open, move blocks, end) },
+    }
+}
+
+/// Takes the envelopes or columns that came for a request. Nothing about them has to be checked yet.
+pub fn Sync.on_sides<T: std.Storable>(mut s: Sync<T>, request: u64, move sides: Vec<SideItem<T>>, end: End, now: u64) {
+    tick(mut s, now)
+    let .Some(open) = take_open(mut s.d, request) else { return }
+    if open.kind == .Blocks || open.kind == .BlockRoots { return }
+    match open.goal {
+        .Forward => if place_of_batch(s.forward.batches, open.batch) is .Some(i) { put_sides(mut s.forward.batches[i], mut s.d, open, move sides, end) },
+        .Backward => if place_of_batch(s.backward.batches, open.batch) is .Some(i) { put_sides(mut s.backward.batches[i], mut s.d, open, move sides, end) },
+        .Lookup => if place_of_lookup(s.lookups, open.batch) is .Some(i) { put_sides(mut s.lookups.list[i].batch, mut s.d, open, move sides, end) },
+    }
+}
+
+/// Ends a request without an answer.
+pub fn Sync.on_end<T: std.Storable>(mut s: Sync<T>, request: u64, end: End, now: u64) {
+    tick(mut s, now)
+    end_request(mut s, request, end)
+}
+
+priv fn end_request<T: std.Storable>(mut s: Sync<T>, request: u64, end: End) {
+    let .Some(i) = s.d.open.find_index() { open => open.id == request } else { return }
+    let now = s.d.now
+    match s.d.open[i].kind {
+        .Blocks | .BlockRoots => s.on_blocks(request, [], end, now),
+        _ => s.on_sides(request, [], end, now),
+    }
+}
+
+// ── The chain ──
+
+/// Notes a block that the node has got and applied from elsewhere, also each one that it had when it
+/// started.
+pub fn Sync.on_block<T: std.Storable>(mut s: Sync<T>, facts: Facts, now: u64) {
+    tick(mut s, now)
+    s.d.chain.add(facts)
+}
+
+/// Notes the payload of a block that came apart from it.
+pub fn Sync.on_payload<T: std.Storable>(mut s: Sync<T>, root: [u8; 32], now: u64) {
+    tick(mut s, now)
+    s.d.chain.add_payload(root)
+    drop_need(mut s.lookups, root, .None)
+}
+
+/// Notes a column that came by itself.
+pub fn Sync.on_column<T: std.Storable>(mut s: Sync<T>, root: [u8; 32], index: u64, now: u64) {
+    tick(mut s, now)
+    drop_need(mut s.lookups, root, .Some(index))
+}
+
+/// Sets the last final block, and the epoch that it is final for.
+pub fn Sync.on_final<T: std.Storable>(mut s: Sync<T>, epoch: u64, slot: u64, root: [u8; 32], now: u64) {
+    tick(mut s, now)
+    judge_final(mut s.d, slot, root)
+    s.d.chain.set_final(slot, root)
+    s.final_epoch = epoch
+    s.d.claims.retain() { claim => claim.to > slot || claim.from < s.backward.record.slot }
+}
+
+/// Sets from when on things have to be kept. It moves on with every epoch.
+pub fn Sync.set_window<T: std.Storable>(mut s: Sync<T>, window: Window) { s.d.window = window }
+
+/// Sets the columns that the node keeps, for all that it asks for from now on. For blocks that it has
+/// already, ask for the new ones with `want`.
+pub fn Sync.set_columns<T: std.Storable>(mut s: Sync<T>, columns: std.BitSet128) { s.d.columns = columns }
+
+/// Asks for no older blocks until some time, so that a new block and its votes have the network for
+/// themselves.
+pub fn Sync.hold_back<T: std.Storable>(mut s: Sync<T>, until: u64) { s.held_until = until }
+
+/// How far the older blocks are here. A program stores it after each part of them.
+pub fn Sync.record<T: std.Storable>(s: Sync<T>) -> Record { s.backward.record }
+
+/// Says how a part went: the first `done` units were applied. If that aren't all, `flaw` is about
+/// the next one, and `rest` has all units from it on, as they came.
+///
+/// Parts end in their order. If one fails, those after it are given back with `done` 0 and the flaw
+/// `Unready`.
+pub fn Sync.on_part<T: std.Storable>(mut s: Sync<T>, id: u64, done: u64, flaw: Option<Flaw>, move rest: Vec<Unit<T>>, now: u64) {
+    tick(mut s, now)
+    if place_of_batch(s.forward.batches, id).is_some() {
+        let _ = end_forward(mut s.forward, mut s.d, id, done, flaw, move rest)
+    } else if place_of_batch(s.backward.batches, id).is_some() {
+        let _ = end_backward(mut s.backward, mut s.d, id, done, flaw, move rest)
+    } else {
+        let _ = end_lookup(mut s.lookups, mut s.d, id, done, flaw, move rest)
+    }
+}
+
+// ── Single blocks ──
+
+/// Whether the node is so far behind that single blocks would only be in the way.
+priv fn is_far_behind<T: std.Storable>(s: Sync<T>) -> bool { s.forward.is_on && s.forward.target > s.d.chain.head_slot + 2 * BATCH_SLOTS }
+
+/// Looks for a block that a peer named, for example in a vote. False if it is known, looked for
+/// already, or not worth it.
+pub fn Sync.look_up<T: std.Storable>(mut s: Sync<T>, root: [u8; 32], peer: u64, now: u64) -> bool {
+    tick(mut s, now)
+    if s.d.chain.has(root) || s.d.chain.is_bad(root, s.d.now) || is_far_behind(s) { return false }
+    if noted_at(s.lookups.lost, root) is .Some(time) && s.d.now < time + LOST_MS { return false }
+    if is_looked_for(mut s.lookups, root, peer) || !may_begin(s.lookups, mut s.d, peer, SMALL_ANSWER) { return false }
+    begin_lookup(mut s.lookups, mut s.d, .Some(root), std.u64.MAX, .Some(peer), now, [])
+    true
+}
+
+/// Keeps a block whose parent isn't here, and looks for that. False if the block isn't worth it.
+pub fn Sync.hold<T: std.Storable>(mut s: Sync<T>, move block: BlockItem<T>, peer: u64, now: u64) -> bool {
+    tick(mut s, now)
+    let facts = block.facts
+    if s.d.chain.has(facts.root) || facts.slot <= s.d.chain.final_slot || facts.slot > s.d.slot + 1 || facts.blobs > MOST_BLOBS || is_far_behind(s) { return false }
+    if s.d.chain.is_bad(facts.root, s.d.now) || s.d.chain.is_bad(facts.parent, s.d.now) {
+        if s.d.chain.is_bad(facts.parent, s.d.now) { condemn(mut s.d.chain, facts.root, s.d.now) }
+        return false
+    }
+    // A search for this block has what it looked for now.
+    for i in 0..s.lookups.list.len() {
+        if !(s.lookups.list[i].awaits is .Some(root) && root == facts.root) || facts.slot >= s.lookups.list[i].below { continue }
+        if s.lookups.list[i].batch.units.len() >= MOST_DEPTH || !fits(mut s.d, .Lookup, block.size, false) { return false }
+        stop_all(mut s.d, .Lookup, s.lookups.list[i].batch.id)
+        s.d.held[1] += block.size
+        s.lookups.list[i].batch.bodies = 0
+        s.lookups.list[i].batch.units.insert(0, unit_of(move block, peer)) ?? {}
+        s.lookups.list[i].awaits = .Some(facts.parent)
+        s.lookups.list[i].below = facts.slot
+        s.lookups.list[i].tries = 0
+        s.lookups.list[i].is_large = false
+        return true
+    }
+    if is_looked_for(mut s.lookups, facts.root, peer) || !may_begin(s.lookups, mut s.d, peer, block.size) { return false }
+    s.d.held[1] += block.size
+    begin_lookup(mut s.lookups, mut s.d, .Some(facts.parent), facts.slot, .Some(peer), now, [unit_of(move block, peer)])
+    true
+}
+
+/// Looks for the envelope or for columns of a block that the node has. They may still come by
+/// themselves for a moment: tell of that with `on_payload` and `on_column`. If all comes that way, there
+/// is no part for it, since the program has it already.
+pub fn Sync.want<T: std.Storable>(mut s: Sync<T>, facts: Facts, needs_envelope: bool, columns: std.BitSet128, now: u64) -> bool {
+    tick(mut s, now)
+    for i in 0..s.lookups.list.len() { if find_in(s.lookups.list[i].batch, facts.root).is_some() { return false } }
+    if s.lookups.list.len() >= MOST_LOOKUPS || (!needs_envelope && columns.is_empty()) { return false }
+    // The program has this block, so nobody has to be asked for it any more. A search for nothing else ends, and
+    // one for the parent of others waits until this is applied.
+    let i: u64 = 0
+    while i < s.lookups.list.len() {
+        if s.lookups.list[i].awaits is .Some(root) && root == facts.root {
+            stop_all(mut s.d, .Lookup, s.lookups.list[i].batch.id)
+            s.lookups.list[i].batch.bodies = 0
+            if s.lookups.list[i].batch.units.len() == 0 {
+                let _ = s.lookups.list.try_remove(i)
+                continue
+            }
+        }
+        i += 1
+    }
+    let unit = unit_without_block(facts, if needs_envelope { .Yes } else { .No }, columns)
+    begin_lookup(mut s.lookups, mut s.d, .None, 0, .None, now + GRACE_MS, [move unit])
+    true
+}
+
+// ── What to do ──
+
+/// The next thing to do, if there is any. Call it until there is none.
+pub fn Sync.next<T: std.Storable>(mut s: Sync<T>, now: u64) -> Option<Action<T>> {
+    if s.out.len() == 0 && (s.has_work || now >= s.d.wake) {
+        tick(mut s, now)
+        plan(mut s)
+    }
+    s.out.try_pop()
+}
+
+/// When `next` has to be called again if nothing happens before.
+pub fn Sync.wake_at<T: std.Storable>(s: Sync<T>) -> u64 { if s.has_work { s.d.now } else { s.d.wake } }
+
+priv fn plan<T: std.Storable>(mut s: Sync<T>) {
+    s.has_work = false
+    s.d.wake = s.d.now + LONGEST_SLEEP_MS
+    count_bytes(mut s)
+    s.d.is_short = [false; 2]
+    end_late_ones(mut s)
+    while take_leaving(mut s.d.peers, s.d.now) is .Some(leave) {
+        s.d.leaves.push(leave)
+        s.d.has_news = true
+        drop_requests(mut s, leave.peer)
+    }
+    if s.lookups.has_long_branch {
+        s.lookups.has_long_branch = false
+        s.forward.has_to_rewind = true
+    }
+    plan_forward(mut s.forward, mut s.d, mut s.parts)
+    look_for_heads(mut s)
+    plan_lookups(mut s.lookups, mut s.d, mut s.parts)
+    if s.d.now < s.held_until {
+        wake_at(mut s.d, s.held_until)
+    } else if !s.forward.is_on {
+        plan_backward(mut s.backward, mut s.d, mut s.parts)
+    }
+    make_room(mut s)
+    let report = s.report()
+    s.most = Report {
+        requests: std.num.max<u64>(s.most.requests, report.requests), batches: std.num.max<u64>(s.most.batches, report.batches)
+        lookups: std.num.max<u64>(s.most.lookups, report.lookups), bytes: std.num.max<u64>(s.most.bytes, report.bytes)
+        awaited_bytes: std.num.max<u64>(s.most.awaited_bytes, report.awaited_bytes), ..report
+    }
+    s.has_work = false
+    // The first one has to be last. Parts come after requests, so that peers don't wait for the program.
+    for part in move take_reversed(mut s.parts) { s.out.push(.Take(move part)) }
+    for request in move take_reversed(mut s.d.asks) { s.out.push(.Ask(move request)) }
+    for (peer, request) in move take_reversed(mut s.d.stops) { s.out.push(.Stop { peer, request }) }
+    for root in move take_reversed(mut s.d.given_up) { s.out.push(.Lost { root }) }
+    for leave in move take_reversed(mut s.d.leaves) { s.out.push(.Leave(leave)) }
+}
+
+/// Lets go of some blocks if the program can't get any more otherwise. Those that are needed last go first:
+/// older ones as long as the node is behind, else the last batch that has some.
+priv fn make_room<T: std.Storable>(mut s: Sync<T>) {
+    let is_stuck = s.d.is_short[0] && s.d.asked[0] == 0
+    if !is_stuck && !(s.forward.is_on && s.backward.batches.len() > 0) { return }
+    if fits(mut s.d, .Forward, MOST_ANSWER, false) { return }
+    let k = s.backward.batches.len()
+    while k > (if s.forward.is_on { 0 } else { 1 }) {
+        k -= 1
+        if s.backward.batches[k].state != .Here || s.backward.batches[k].units.len() == 0 { continue }
+        start_over(mut s.backward.batches[k], mut s.d, .Backward)
+        wake_at(mut s.d, s.d.now + 1)
+        return
+    }
+    if !is_stuck { return }
+    let k = s.forward.batches.len()
+    while k > 1 {
+        k -= 1
+        if s.forward.batches[k].state != .Here || s.forward.batches[k].units.len() == 0 { continue }
+        restart(mut s.forward, mut s.d, k)
+        wake_at(mut s.d, s.d.now + 1)
+        return
+    }
+}
+
+/// Counts the bytes that are here or at the program.
+priv fn count_bytes<T: std.Storable>(mut s: Sync<T>) {
+    let held = [0u64; 2]
+    for batch in s.forward.batches { held[0] += bytes_of(batch) }
+    for batch in s.backward.batches { held[0] += bytes_of(batch) }
+    for one in s.lookups.list { held[1] += bytes_of(one.batch) }
+    s.d.held = held
+}
+
+/// How often to look at the heads of the peers.
+const HEADS_MS: u64 = 1_000
+
+/// Looks for heads that aren't here though the node isn't behind: blocks that it missed, or those of
+/// another branch. If a branch turns out to be long, all is looked at from the last final block on.
+priv fn look_for_heads<T: std.Storable>(mut s: Sync<T>) {
+    if s.forward.is_on { return }
+    wake_at(mut s.d, s.heads_at)
+    if s.d.now < s.heads_at { return }
+    s.heads_at = s.d.now + HEADS_MS
+    wake_at(mut s.d, s.heads_at)
+    for i in 0..s.d.peers.list.len() {
+        let peer = s.d.peers.list[i]
+        let (slot, root) = (peer.status.head_slot, peer.status.head_root)
+        // A new block comes by itself.
+        let is_new = slot + 1 >= s.d.slot
+        if is_new || slot <= s.d.chain.final_slot || is_apart(peer, s.d.now) { continue }
+        let _ = s.look_up(root, peer.id, s.d.now)
+    }
+}
+
+priv fn take_reversed<T: std.Storable>(mut list: Vec<T>) -> Vec<T> {
+    let all = std.mem.replace(mut list, [])
+    all.reverse()
+    all
+}
+
+/// Ends the requests that nobody waits for any more, and has others asked where an answer is late.
+priv fn end_late_ones<T: std.Storable>(mut s: Sync<T>) {
+    let i: u64 = 0
+    while i < s.d.open.len() {
+        if s.d.now >= s.d.open[i].until {
+            let (peer, request) = (s.d.open[i].peer, s.d.open[i].id)
+            s.d.stops.push((peer, request))
+            // Not even to begin is worse than to be slow.
+            s.d.peers.blame(peer, .Useless, s.d.now)
+            end_request(mut s, request, .Cut)
+            // Another one has its place now, or it is gone with more of them.
+            i = 0
+            continue
+        }
+        wake_at(mut s.d, s.d.open[i].until)
+        if !s.d.open[i].is_late {
+            let time = expected(s.d.peers, s.d.open[i].peer, s.d.open[i].kind)
+            let late = s.d.open[i].asked_at + std.num.min<u64>(2 * time + LEEWAY_MS, LATEST_MS)
+            if s.d.now >= late { mark_late(mut s, i) } else { wake_at(mut s.d, late) }
+        }
+        i += 1
+    }
+}
+
+priv fn mark_late<T: std.Storable>(mut s: Sync<T>, i: u64) {
+    let (goal, batch, peer) = (s.d.open[i].goal, s.d.open[i].batch, s.d.open[i].peer)
+    match goal {
+        .Forward => if place_of_batch(s.forward.batches, batch) is .Some(k) { let_go(mut s.forward.batches[k], s.d.open[i]) },
+        .Backward => if place_of_batch(s.backward.batches, batch) is .Some(k) { let_go(mut s.backward.batches[k], s.d.open[i]) },
+        .Lookup => if place_of_lookup(s.lookups, batch) is .Some(k) { let_go(mut s.lookups.list[k].batch, s.d.open[i]) },
+    }
+    s.d.open[i].is_late = true
+    s.d.peers.blame(peer, .Slow, s.d.now)
+}
+
+/// How everything stands.
+pub fn Sync.report<T: std.Storable>(s: Sync<T>) -> Report {
+    Report {
+        head_slot: s.d.chain.head_slot, target_slot: std.num.max<u64>(s.forward.target, s.d.chain.head_slot)
+        is_synced: !s.forward.is_on && !s.d.has_news && s.d.peers.len() > 0, oldest_slot: s.backward.record.slot, is_backfilled: s.backward.record.is_done
+        peers: s.d.peers.len(), requests: s.d.open.len(), batches: s.forward.batches.len() + s.backward.batches.len()
+        lookups: s.lookups.list.len(), bytes: s.d.held[0] + s.d.held[1], awaited_bytes: s.d.asked[0] + s.d.asked[1]
+    }
+}
+
+/// The most of everything that there has been at once.
+pub fn Sync.peak<T: std.Storable>(s: Sync<T>) -> Report { s.most }

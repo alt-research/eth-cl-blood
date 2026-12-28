@@ -1,0 +1,162 @@
+/// The nodes that this one has heard of, and which of them to dial next.
+namespace beacon
+
+/// A node, as its record or a user names it.
+@derive(Copy)
+pub struct Known {
+    pub id: libp2p.PeerId
+    pub tcp: Option<std.sys.SocketAddr>
+    pub quic: Option<std.sys.SocketAddr>
+    /// The columns that it keeps, and a bit for each subnet of votes that it is in.
+    pub columns: std.BitSet128
+    pub votes: u64
+    /// The digest of the rules that it follows, and that of the next ones if it says so.
+    pub digest: [u8; 4]
+    pub next: [u8; 4]
+    /// The number of its record. A later one is newer.
+    pub sequence: u64
+    /// Whether the user has named it. It is always worth another try.
+    pub is_trusted: bool
+    priv rests_until: u64
+    /// How often in a row it couldn't be reached.
+    priv misses: u64
+    priv heard_at: u64
+}
+
+/// The most nodes that are remembered.
+pub const MOST_KNOWN: u64 = 4096
+/// How long a node is left alone after it couldn't be reached. It gets twice as long each time.
+priv const FIRST_REST_MS_OF_NODE: u64 = 30_000
+priv const MOST_MISSES: u64 = 8
+
+pub struct Book {
+    list: Vec<Known>
+    /// Where each node is in the list.
+    places: std.SecureMap<libp2p.PeerId, u64>
+}
+
+pub fn Book.new(key: std.crypto.SipKey) -> Book { Book { list: [], places: std.SecureMap.with_key(key) } }
+
+pub fn Book.len(book: Book) -> u64 { book.list.len() }
+
+/// What a record says, if this node could talk with the one that it is of. Its digest has to be one of `digests`.
+pub fn read_known(record: discv5.Record, s: spec.Spec, digests: [[u8; 4]]) -> Option<Known> {
+    let .Some(entry) = record.get("eth2") else { return .None }
+    if entry.len() < 4 { return .None }
+    let digest: [u8; 4] = [entry[0], entry[1], entry[2], entry[3]]
+    if !digests.any({ one => one == digest }) { return .None }
+    let tcp = usable(record.address_v4("tcp"))
+    let quic = usable(record.address_v4("quic"))
+    if tcp is .None && quic is .None { return .None }
+    let next: [u8; 4] = [0; 4]
+    if record.get("nfd") is .Some(bytes) { if bytes.len() == 4 { let _ = std.slice.copy_bytes(mut next, bytes) } }
+    let votes: u64 = 0
+    if record.get("attnets") is .Some(bits) { for i in 0..std.num.min<u64>(bits.len(), 8) { votes |= bits[i].to_u64() << (8 * i) } }
+    let groups = std.num.max<u64>(record.number("cgc") ?? s.custody_requirement, s.custody_requirement)
+    let key = record.key()
+    .Some(Known {
+        id: libp2p.PublicKey { bytes: key.write() }.peer_id(), tcp, quic, columns: node_columns(s, record.id().bytes, groups), votes, digest, next
+        sequence: record.sequence(), is_trusted: false, rests_until: 0, misses: 0, heard_at: 0
+    })
+}
+
+/// An address with a port.
+priv fn usable(address: Option<std.sys.SocketAddr>) -> Option<std.sys.SocketAddr> {
+    let .Some(at) = address else { return .None }
+    let port = match at {
+        .V4 { port, .. } => port,
+        .V6 { port, .. } => port,
+    }
+    if port == 0 { .None } else { address }
+}
+
+/// Notes a node. What an older record says of it doesn't count any more.
+pub fn Book.add(mut book: Book, known: Known, now: u64) {
+    if book.places.get_cloned(known.id) is .Some(place) {
+        let old = book.list[place]
+        if known.sequence < old.sequence && !known.is_trusted { return }
+        book.list[place] = Known { is_trusted: old.is_trusted || known.is_trusted, rests_until: old.rests_until, misses: old.misses, heard_at: now, ..known }
+        return
+    }
+    if book.list.len() >= MOST_KNOWN && !book.forget_one() { return }
+    book.places.insert(known.id, book.list.len())
+    book.list.push(Known { heard_at: now, ..known })
+}
+
+/// Makes room: the node goes that was away most often, and of those the one that was heard of first.
+priv fn Book.forget_one(mut book: Book) -> bool {
+    let worst: Option<u64> = .None
+    for i in 0..book.list.len() {
+        if book.list[i].is_trusted { continue }
+        let .Some(other) = worst else {
+            worst = .Some(i)
+            continue
+        }
+        let a = book.list[i]
+        let b = book.list[other]
+        if a.misses > b.misses || a.misses == b.misses && a.heard_at < b.heard_at { worst = .Some(i) }
+    }
+    let .Some(place) = worst else { return false }
+    let _ = book.places.remove(book.list[place].id)
+    let .Some(last) = book.list.try_pop() else { return false }
+    if place < book.list.len() {
+        book.list[place] = last
+        book.places.insert(last.id, place)
+    }
+    true
+}
+
+pub fn Book.find(book: Book, id: libp2p.PeerId) -> Option<Known> {
+    if book.places.get_cloned(id) is .Some(place) { .Some(book.list[place]) } else { .None }
+}
+
+/// Leaves a node alone for some milliseconds.
+pub fn Book.rest(mut book: Book, id: libp2p.PeerId, now: u64, time: u64) {
+    if book.places.get_cloned(id) is .Some(place) { book.list[place].rests_until = std.num.max<u64>(book.list[place].rests_until, now + time) }
+}
+
+/// Notes that a node couldn't be reached.
+pub fn Book.miss(mut book: Book, id: libp2p.PeerId, now: u64) {
+    let .Some(place) = book.places.get_cloned(id) else { return }
+    let misses = book.list[place].misses
+    let shift = if book.list[place].is_trusted { std.num.min<u64>(misses, 2) } else { misses }
+    book.list[place].rests_until = now + (FIRST_REST_MS_OF_NODE << shift)
+    book.list[place].misses = std.num.min<u64>(misses + 1, MOST_MISSES)
+}
+
+pub fn Book.met(mut book: Book, id: libp2p.PeerId) {
+    if book.places.get_cloned(id) is .Some(place) { book.list[place].misses = 0 }
+}
+
+/// What this node is short of.
+@derive(Copy)
+pub struct Wanting {
+    /// The columns, and a bit for each subnet of votes, that too few of its peers have.
+    pub columns: std.BitSet128
+    pub votes: u64
+    /// The digest of the rules of now.
+    pub digest: [u8; 4]
+}
+
+/// Picks nodes to dial, those that help most first, and has them rest, so that they aren't picked again
+/// at once. `is_taken` says whether there is a connection already.
+pub fn Book.pick(mut book: Book, count: u64, wanting: Wanting, now: u64, is_taken: |libp2p.PeerId| -> bool) -> Vec<Known> {
+    let picked: Vec<Known> = []
+    while picked.len() < count {
+        let best: Option<(u64, u64)> = .None
+        for i in 0..book.list.len() {
+            let known = book.list[i]
+            if known.rests_until > now || known.digest != wanting.digest && !known.is_trusted { continue }
+            let help = known.columns.intersection(wanting.columns).count_ones() + 2 * (known.votes & wanting.votes).popcount()
+            // Among equal ones, those come first that weren't away and that were heard of last.
+            let worth = (if known.is_trusted { 1u64 << 60 } else { 0 }) + (help << 8) + (MOST_MISSES - known.misses)
+            if best is .Some((_, most)) && most >= worth { continue }
+            if is_taken(known.id) { continue }
+            best = .Some((i, worth))
+        }
+        let .Some((place, _)) = best else { break }
+        book.list[place].rests_until = now + FIRST_REST_MS_OF_NODE
+        picked.push(book.list[place])
+    }
+    picked
+}

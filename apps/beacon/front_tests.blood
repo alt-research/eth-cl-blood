@@ -1,0 +1,483 @@
+/// The front alone, among peers that are good, slow, silent, wrong, greedy or on another network. The
+/// test is the network, the peers and the chain.
+namespace beacon
+
+@derive(Copy, Eq, Show)
+pub enum Temper {
+    Good
+    /// Nobody is at its address.
+    Away
+    /// It connects and says nothing.
+    Silent
+    /// It says nothing, and nobody says that no answer comes.
+    Mute
+    /// It answers with bytes that are nothing.
+    Garbage
+    /// It says it has the chain, but answers each request for blocks with an error.
+    Refuses
+    /// Its blocks aren't those that were asked for.
+    Wrong
+    /// It follows other rules.
+    Elsewhere
+    /// Its answers for ranges end too early, and look as if they were whole.
+    Short
+    /// The same, but some of its answers have nothing at all.
+    Empty
+    /// It has no room.
+    Full
+}
+
+pub struct Model {
+    temper: Temper
+    known: Known
+    conn: Option<libp2p.node.Conn>
+    /// How often it was dialed, and what it was told as a goodbye.
+    dials: u64
+    farewells: u64
+}
+
+pub struct Crowd {
+    /// Only gives names for connections.
+    host: libp2p.node.Host
+    models: Vec<Model>
+    clock: u64
+    wall: u64
+    /// The answers that are on their way: when they come, and what.
+    coming: Vec<(u64, libp2p.node.Event)>
+    /// The slots of the payloads that were asked for.
+    payloads: Vec<u64>
+    /// The blocks that the chain has got, in this order.
+    got: Vec<[u8; 32]>
+    /// How many answers ended too early.
+    shorted: u64
+    most_peers: u64
+    most_asked: u64
+    disconnects: u64
+}
+
+priv fn known_with(number: u8, digest: [u8; 4], columns: std.BitSet128) -> Known needs { secp256k1.Native } {
+    let bytes: [u8; 33] = [2; 33]
+    if move secp256k1.SecretKey.read([number; 32]) is .Some(secret) {
+        bytes = secret.public_key().write()
+        secret.wipe()
+    }
+    Known {
+        id: libp2p.PublicKey { bytes }.peer_id(), tcp: .Some(std.sys.SocketAddr.localhost(1000 + number.to_u16())), quic: .None, columns, votes: 0, digest, next: [0; 4]
+        sequence: 1, is_trusted: false, rests_until: 0, misses: 0, heard_at: 0
+    }
+}
+
+pub fn Crowd.new(station: Station, tempers: [Temper], wall: u64) -> Option<Crowd> needs { secp256k1.Native } {
+    let .Some(secret) = move secp256k1.SecretKey.read([99; 32]) else { return .None }
+    let host = libp2p.node.Host.new(secret, [1; 32], libp2p.node.Settings { agent: "names" }, station.network, libp2p.gossip.Config.new(libp2p.gossip.Pace {}), 0)
+    secret.wipe()
+    let models: Vec<Model> = []
+    for i in 0..tempers.len() {
+        let known = known_with(i.to_u8() + 1, station.era(station.epoch_of(station.slot_at(wall))).digest, station.columns)
+        models.push(Model { temper: tempers[i], known, conn: .None, dials: 0, farewells: 0 })
+    }
+    .Some(Crowd { host, models, clock: 1_000, wall, coming: [], payloads: [], got: [], shorted: 0, most_peers: 0, most_asked: 0, disconnects: 0 })
+}
+
+pub fn Crowd.with(crowd: Crowd, conn: libp2p.node.Conn) -> Option<u64> { crowd.models.find_index() { model => model.conn == .Some(conn) } }
+
+pub fn Crowd.later(mut crowd: Crowd, ms: u64, move event: libp2p.node.Event) { crowd.coming.push((crowd.clock + ms, event)) }
+
+/// A peer connects, or is dialed. Its connection is there after some milliseconds.
+pub fn Crowd.connect(mut crowd: Crowd, i: u64, is_dialed: bool) -> libp2p.node.Conn {
+    let known = crowd.models[i].known
+    let address = libp2p.Multiaddr.from_tcp(known.tcp ?? std.sys.SocketAddr.localhost(1))
+    let conn = crowd.host.dial(address, .Some(known.id), [i.to_u8(); 32], crowd.clock)
+    let _ = crowd.host.take_events()
+    crowd.models[i].conn = .Some(conn)
+    if is_dialed { crowd.later(0, .Dialing { conn, id: .Some(known.id), tcp: known.tcp, quic: .None }) }
+    if crowd.models[i].temper == .Away { crowd.later(3_000, .Disconnected { conn, why: .Unreachable }) } else { crowd.later(50, .Connected { conn, id: known.id, address, is_dialed }) }
+    conn
+}
+
+/// What a peer answers, as chunks and an end.
+pub fn Crowd.reply(mut crowd: Crowd, w: World, f: Front, i: u64, request: u64, ask: libp2p.node.Ask) {
+    let .Some(conn) = crowd.models[i].conn else { return }
+    let temper = crowd.models[i].temper
+    let digest = f.station.era(f.now_epoch()).digest
+    let s = w.network
+    let chunks: Vec<Vec<u8>> = []
+    let last = w.made.len_linear() - 1
+    match ask.protocol {
+        .StatusV2 => chunks.push(ssz.encode(libp2p.reqresp.StatusV2 {
+            fork_digest: if temper == .Elsewhere { [9, 9, 9, 9] } else { digest }, finalized_root: ssz.ZERO_ROOT, finalized_epoch: 0, head_root: w.made[last].root
+            head_slot: w.made[last].slot, earliest_available_slot: 0
+        }, s)),
+        .MetaDataV4 | .MetaDataV3 | .MetaDataV2 => chunks.push(f.station.metadata(ask.protocol, f.now_epoch(), 7)),
+        .Ping => chunks.push([7, 0, 0, 0, 0, 0, 0, 0]),
+        .Goodbye => {
+            crowd.models[i].farewells += 1
+            crowd.later(20, .Answered { conn, request })
+            return
+        }
+        .BlocksByRange => {
+            let from = std.bytes.load_u64_le(ask.ssz, 0)
+            let count = std.bytes.load_u64_le(ask.ssz, 8)
+            for k in 1..last + 1 { if w.made[k].slot >= from && w.made[k].slot < from + count { chunks.push(ssz.encode(w.made[if temper == .Wrong { last } else { k }].signed, w.rules_at(w.made[k].slot))) } }
+        }
+        .BlocksByRoot => for at in 0..ask.ssz.len() / 32 {
+            for k in 1..last + 1 { if w.made[k].root == ask.ssz[32 * at..32 * at + 32] { chunks.push(ssz.encode(w.made[if temper == .Wrong { 1 } else { k }].signed, w.rules_at(w.made[k].slot))) } }
+        },
+        .PayloadsByRange => {
+            let from = std.bytes.load_u64_le(ask.ssz, 0)
+            let count = std.bytes.load_u64_le(ask.ssz, 8)
+            for k in 1..last + 1 { if w.made[k].slot >= from && w.made[k].slot < from + count && w.made[k].envelope is .Some(envelope) {
+                crowd.payloads.push(w.made[k].slot)
+                chunks.push(ssz.encode(envelope, w.rules_at(w.made[k].slot)))
+            } }
+        }
+        .PayloadsByRoot => for at in 0..ask.ssz.len() / 32 {
+            for k in 1..last + 1 { if w.made[k].root == ask.ssz[32 * at..32 * at + 32] && w.made[k].envelope is .Some(envelope) {
+                crowd.payloads.push(w.made[k].slot)
+                chunks.push(ssz.encode(envelope, w.rules_at(w.made[k].slot)))
+            } }
+        },
+        _ => {}
+    }
+    if ask.protocol == .BlocksByRange && (temper == .Short || temper == .Empty) {
+        crowd.shorted += 1
+        let most = if temper == .Empty && crowd.shorted % 2 == 0 { 0 } else { (chunks.len() + 1) / 2 }
+        chunks.truncate(most)
+    }
+    let is_of_blocks = ask.protocol is .BlocksByRange | .BlocksByRoot
+    if temper == .Refuses && is_of_blocks {
+        crowd.later(30, .Chunk { conn, request, chunk: .Error { code: .ServerError, message: [] } })
+        crowd.later(30, .Answered { conn, request })
+        return
+    }
+    if temper == .Garbage { for k in 0..chunks.len() { chunks[k] = [255, 1, 2] } }
+    for chunk in chunks { crowd.later(30, .Chunk { conn, request, chunk: .Data { digest, ssz: chunk.clone() } }) }
+    crowd.later(30, .Answered { conn, request })
+}
+
+/// Does what the front wants of the network and the chain. What it did wrong, if anything.
+pub fn Crowd.obey(mut crowd: Crowd, w: World, mut f: Front) -> str needs { secp256k1.Native } {
+    let out = std.mem.replace(mut f.out, FrontOut.new())
+    for command in out.commands {
+        match command {
+            .Dial { id, .. } => {
+                let .Some(i) = crowd.models.find_index() { model => id == Option.Some(model.known.id) } else { return "it dials somebody whom nobody named" }
+                if crowd.models[i].conn is .Some(_) { return "it dials ${crowd.models[i].temper} twice" }
+                crowd.models[i].dials += 1
+                let _ = crowd.connect(i, true)
+            }
+            .Disconnect(conn) => {
+                crowd.disconnects += 1
+                crowd.later(10, .Disconnected { conn, why: .Ended })
+            }
+            .Ask { conn, request, asks } => {
+                let .Some(i) = crowd.with(conn) else { continue }
+                match crowd.models[i].temper {
+                    .Silent => crowd.later(10_000, .Failed { conn, request, failure: .TooSlow }),
+                    .Mute => {}
+                    .Full => {
+                        crowd.later(20, .Asked { conn, stream: 1, protocol: .Goodbye, ssz: [129, 0, 0, 0, 0, 0, 0, 0] })
+                        crowd.later(30, .Disconnected { conn, why: .Left })
+                    }
+                    _ => if !asks.is_empty() { crowd.reply(w, f, i, request, asks[0]) },
+                }
+            }
+            _ => {}
+        }
+    }
+    for part in out.parts {
+        for unit in part.units {
+            if crowd.got.contains(unit.root) { return "the chain gets a block twice" }
+            if unit.block is .None { return "a unit has no block" }
+            crowd.got.push(unit.root)
+        }
+        f.learn_of_chain(.PartDone { id: part.id, done: part.units.len(), flaw: .None, rest: [] })
+        for unit in part.units {
+            for k in 1..w.made.len_linear() { if w.made[k].root == unit.root { f.learn_of_chain(.Head { root: unit.root, slot: w.made[k].slot, is_optimistic: true }) } }
+        }
+    }
+    crowd.most_asked = std.num.max<u64>(crowd.most_asked, f.asked.len())
+    ""
+}
+
+/// Lets some time go by, in steps of ten milliseconds or up to the next thing that comes.
+pub fn Crowd.pass(mut crowd: Crowd, w: World, mut f: Front, ms: u64) -> str needs { secp256k1.Native } {
+    let end = crowd.clock + ms
+    while crowd.clock < end {
+        crowd.clock += 10
+        crowd.wall += 10
+        let i: u64 = 0
+        while i < crowd.coming.len() {
+            if crowd.coming[i].0 > crowd.clock {
+                i += 1
+                continue
+            }
+            let .Some((_, event)) = crowd.coming.try_remove(i) else { break }
+            if event is .Disconnected { conn, .. } {
+                if crowd.with(conn) is .Some(k) { crowd.models[k].conn = .None }
+                crowd.coming.retain() { one => match one.1 {
+                    .Chunk { conn: other, .. } | .Answered { conn: other, .. } | .Failed { conn: other, .. } | .Asked { conn: other, .. } | .Disconnected { conn: other, .. } => other != conn,
+                    _ => true,
+                } }
+                i = 0
+            }
+            f.hear(event)
+        }
+        // Also when they all come at the same moment.
+        crowd.most_peers = std.num.max<u64>(crowd.most_peers, f.peer_count())
+        f.tick(crowd.clock, crowd.wall)
+        let trouble = crowd.obey(w, mut f)
+        if trouble != "" { return trouble }
+    }
+    ""
+}
+
+/// A front that knows only the network's first block, and as many nodes as there are.
+priv fn new_front(w: World, crowd: Crowd, station: Station, target: u64) -> Option<Front> needs { bls.Blst } fails { transition.Invalid } {
+    let d = new_desk(w, test_settings(w))?
+    d.tick(crowd.wall)
+    let view = d.view()
+    Desk.release(move d)
+    front_with(crowd, station, target, view)
+}
+
+priv fn front_with(crowd: Crowd, station: Station, target: u64, view: View) -> Option<Front> {
+    let own = known_with_number(crowd)
+    let f = Front.new(station.clone(), FrontSettings { own, target, secret: [4; 32], first_slot: 0, view: view.clone() }, crowd.clock, crowd.wall)
+    for model in crowd.models { f.book.add(model.known, crowd.clock) }
+    .Some(f)
+}
+
+priv fn known_with_number(crowd: Crowd) -> libp2p.PeerId { crowd.host.id }
+
+/// Blocks in a row, some of them with an empty slot before them.
+priv fn row_world(count: u64) -> World needs { bls.Blst } fails { transition.Invalid } {
+    let w = World.new(.Electra)
+    errdefer World.release(move w)
+    let slot: u64 = 8
+    for i in 0..count {
+        let _ = w.build(i, slot, plain_wish())?
+        slot += if i % 5 == 4 { 2 } else { 1 }
+    }
+    move w
+}
+
+priv fn station_of(w: World, wall: u64) -> Station { Station.new(w.network, 1_700_000_000_000, [9; 32], [5; 32], 0) }
+
+/// What went wrong if the peers have been named in some order.
+priv fn meet_everybody(seed: u64) needs { bls.Blst, secp256k1.Native, std.r#test.Asserts } fails { transition.Invalid, std.NotFound } {
+    let w = row_world(40)?
+    defer World.release(move w)
+    let last = w.made.len_linear() - 1
+    let wall = w.time_of(w.made[last].slot + 1, 100)
+    let station = station_of(w, wall)
+    let tempers: Vec<Temper> = [.Good, .Away, .Silent, .Mute, .Garbage, .Refuses, .Wrong, .Elsewhere, .Full, .Good, .Away]
+    // Each seed has them in another order, so another one is dialed first.
+    for _ in 0..seed {
+        let .Some(first) = tempers.try_remove(0) else { break }
+        tempers.push(first)
+    }
+    let .Some(crowd) = Crowd.new(station, tempers, wall) else { fail std.NotFound {} }
+    let .Some(f) = new_front(w, crowd, station, 10)? else { fail std.NotFound {} }
+    std.r#test.assert_eq_str("seed $seed", crowd.pass(w, mut f, 120_000), "")
+    let wanted: Vec<[u8; 32]> = []
+    for k in 1..last + 1 { wanted.push(w.made[k].root) }
+    std.r#test.assert_msg(crowd.got == wanted, "seed $seed: the chain has ${crowd.got.len()} of $last blocks")
+    for model in crowd.models {
+        let is_here = model.conn is .Some(_)
+        match model.temper {
+            .Good | .Short | .Empty => std.r#test.assert_msg(is_here && model.dials == 1 && model.farewells == 0, "seed $seed: a good one was dialed ${model.dials} times, told goodbye ${model.farewells} times, is here: $is_here"),
+            .Away => std.r#test.assert_msg(model.dials >= 2 && model.dials <= 4, "seed $seed: one that is away was dialed ${model.dials} times"),
+            // Each of them was called once and is left alone for longer than this test.
+            .Silent | .Mute | .Garbage | .Elsewhere | .Full => std.r#test.assert_msg(!is_here && model.dials == 1, "seed $seed: ${model.temper} was dialed ${model.dials} times, is here: $is_here"),
+            .Wrong | .Refuses => std.r#test.assert_msg(model.dials <= 1, "seed $seed: ${model.temper} was dialed ${model.dials} times"),
+        }
+    }
+    assert crowd.most_asked <= 64
+    // The user stops the node: everybody hears of it.
+    f.leave_all()
+    std.r#test.assert_eq_str("seed $seed, at the end", crowd.pass(w, mut f, 2_000), "")
+    for model in crowd.models { if model.temper == .Good { assert model.farewells == 1 && model.conn is .None } }
+}
+
+test "the front gets the chain from the good peers, and leaves the others alone" {
+    provide { bls.Blst, secp256k1.Native } { for seed in 0..11 { meet_everybody(seed)? } }
+}
+
+test "a front has room for so many peers, and answers so many questions" {
+    provide { bls.Blst, secp256k1.Native } {
+        let w = row_world(3)?
+        defer World.release(move w)
+        let wall = w.time_of(12, 100)
+        let station = station_of(w, wall)
+        let tempers: Vec<Temper> = Vec.filled(20, Temper.Good)
+        let .Some(crowd) = Crowd.new(station, tempers, wall) else { fail std.NotFound {} }
+        let .Some(f) = new_front(w, crowd, station, 4)? else { fail std.NotFound {} }
+        f.book = Book.new(std.crypto.SipKey.from_bytes([1; 16]))
+        for i in 0..20 { let _ = crowd.connect(i, false) }
+        assert crowd.pass(w, mut f, 5_000) == ""
+        assert f.peer_count() == f.most_peers() && f.most_peers() == 5 && crowd.most_peers == 5
+        // One of them asks and asks. The others go on getting answers.
+        let .Some(greedy) = f.peers.find_index() { peer => peer.left_at is .None } else { fail std.NotFound {} }
+        let conn = f.peers[greedy].conn
+        let answered: u64 = 0
+        let refused: u64 = 0
+        for turn in 0..200 {
+            f.hear(.Asked { conn, stream: turn.to_u32(), protocol: .Ping, ssz: [(turn & 255).to_u8(), 1, 0, 0, 0, 0, 0, 0] })
+            for command in f.out.commands {
+                match command {
+                    .Respond { .. } => { answered += 1 }
+                    .Refuse { code, .. } => {
+                        assert code == .RateLimited
+                        refused += 1
+                    }
+                    _ => {}
+                }
+            }
+            f.out = FrontOut.new()
+            if f.peers[greedy].left_at is .Some(_) { break }
+        }
+        std.r#test.assert_msg(answered >= 4 && answered <= 10, "$answered pings were answered, $refused refused")
+        assert f.peers[greedy].left_at is .Some(_)
+        for i in 0..f.peers.len() {
+            if i == greedy || f.peers[i].left_at is .Some(_) { continue }
+            let other = f.peers[i].conn
+            f.hear(.Asked { conn: other, stream: 1, protocol: .Ping, ssz: [1, 0, 0, 0, 0, 0, 0, 0] })
+            assert f.out.commands.any() { command => command is .Respond { conn: to, .. } && to == other }
+            f.out = FrontOut.new()
+        }
+    }
+}
+
+test "a front that starts with a part of the chain asks for the rest of it only" {
+    provide { bls.Blst, secp256k1.Native, std.tasks.Tasks.Deterministic } {
+        let stage = Stage.new(World.new(.Gloas), 5, 20)?
+        defer Stage.release(move stage)
+        let last = stage.w.grow(0, 8, 8, plain_wish())?
+        for i in 1..6 { stage.all_of(i) }
+        assert stage.play() == ""
+        let view = stage.d.view()
+        assert view.places.len() == 6 && view.places[5].has_payload
+        let wall = stage.w.time_of(stage.w.made[last].slot + 3, 100)
+        let station = station_of(stage.w, wall)
+        let .Some(crowd) = Crowd.new(station, [.Good], wall) else { fail std.NotFound {} }
+        let .Some(f) = front_with(crowd, station, 2, view) else { fail std.NotFound {} }
+        std.r#test.assert_eq_str("", crowd.pass(stage.w, mut f, 20_000), "")
+        std.r#test.assert_msg(crowd.got == [stage.w.made[6].root, stage.w.made[7].root, stage.w.made[8].root], "the chain gets ${crowd.got.len()} blocks")
+        for slot in crowd.payloads { std.r#test.assert_msg(slot > stage.w.made[5].slot, "the payload of slot $slot is asked for, which is here") }
+        assert crowd.payloads.len() >= 3
+    }
+}
+
+test "an answer that ends too early doesn't hide the blocks that it lacks" {
+    provide { bls.Blst, secp256k1.Native, std.tasks.Tasks.Deterministic } {
+        let w = row_world(24)?
+        defer World.release(move w)
+        let last = w.made.len_linear() - 1
+        let wall = w.time_of(w.made[last].slot + 3, 100)
+        let station = station_of(w, wall)
+        for tempers in [[Temper.Short, .Short, .Short], [.Empty, .Good, .Empty]] {
+            let .Some(crowd) = Crowd.new(station, tempers, wall) else { fail std.NotFound {} }
+            let .Some(f) = new_front(w, crowd, station, 4)? else { fail std.NotFound {} }
+            std.r#test.assert_eq_str("", crowd.pass(w, mut f, 60_000), "")
+            assert crowd.shorted > 0
+            std.r#test.assert_msg(crowd.got.len() == last, "${tempers[0]}: the chain gets ${crowd.got.len()} of $last blocks")
+            for k in 1..last + 1 { assert crowd.got[k - 1] == w.made[k].root }
+        }
+    }
+}
+
+test "the search learns how each request ended" {
+    for (failure, code, end) in [
+        (Option<libp2p.node.Failure>.None, Option<libp2p.reqresp.Code>.None, sync.End.Done),
+        (.None, .Some(.RateLimited), .Busy),
+        (.None, .Some(.ResourceUnavailable), .Missing),
+        (.None, .Some(.BlobsNotFound), .Missing),
+        (.None, .Some(.ServerError), .Refused),
+        (.None, .Some(.InvalidRequest), .Refused),
+        (.None, .Some(.Other(77)), .Refused),
+        (.Some(.Unknown), .None, .Refused),
+        (.Some(.Cut), .None, .Cut),
+        (.Some(.TooSlow), .None, .Cut),
+        (.Some(.NotAsked), .None, .Busy),
+        (.Some(.Malformed(.TooLong)), .None, .Broken),
+    ] {
+        std.r#test.assert_eq_str("$failure, $code", "${end_of(failure, code)}", "$end")
+    }
+}
+
+test "nothing stays of a request whose answer can't be read, or whose peer has gone" {
+    provide { bls.Blst, secp256k1.Native } {
+        let w = row_world(3)?
+        defer World.release(move w)
+        let wall = w.time_of(12, 100)
+        let station = station_of(w, wall)
+        for goes in [false, true] {
+            let .Some(crowd) = Crowd.new(station, [.Good], wall) else { fail std.NotFound {} }
+            let .Some(f) = new_front(w, crowd, station, 4)? else { fail std.NotFound {} }
+            while !f.asked.any({ asked => asked.purpose == .Search }) {
+                assert crowd.clock < 10_000
+                assert crowd.pass(w, mut f, 10) == ""
+            }
+            let .Some(at) = f.asked.find_index() { asked => asked.purpose == .Search } else { fail std.NotFound {} }
+            let number = f.asked[at].number
+            let conn = f.peers[0].conn
+            f.out = FrontOut.new()
+            if goes {
+                f.hear(.Disconnected { conn, why: .Left })
+                assert f.asked.is_empty() && f.peers.is_empty()
+            } else {
+                f.hear(.Chunk { conn, request: number, chunk: .Data { digest: f.station.era(f.now_epoch()).digest, ssz: [1, 2, 3] } })
+                assert !f.asked.any() { asked => asked.number == number }
+                assert f.out.commands.any() { command => command is .Cancel { request, .. } && request == number }
+                assert crowd.got.is_empty()
+            }
+        }
+    }
+}
+
+test "those who come by themselves can't take all places" {
+    provide { bls.Blst, secp256k1.Native } {
+        let w = row_world(3)?
+        defer World.release(move w)
+        let wall = w.time_of(12, 100)
+        let station = station_of(w, wall)
+        let tempers: Vec<Temper> = Vec.filled(20, Temper.Good)
+        let .Some(crowd) = Crowd.new(station, tempers, wall) else { fail std.NotFound {} }
+        let .Some(f) = new_front(w, crowd, station, 10)? else { fail std.NotFound {} }
+        // Fifteen come before the node knows anybody whom it could dial.
+        f.book = Book.new(std.crypto.SipKey.from_bytes([1; 16]))
+        for i in 0..15 { let _ = crowd.connect(i, false) }
+        std.r#test.assert_eq_str("", crowd.pass(w, mut f, 1_000), "")
+        for i in 15..20 { f.book.add(crowd.models[i].known, crowd.clock) }
+        std.r#test.assert_eq_str("", crowd.pass(w, mut f, 30_000), "")
+        let dialed = f.peers.count() { peer => peer.is_dialed && peer.is_ready && peer.left_at is .None }
+        std.r#test.assert_msg(dialed == 2, "$dialed of ${f.peer_count()} peers were dialed")
+        assert f.peer_count() <= f.most_peers() && f.peer_count() >= 10
+        for i in 15..20 { assert crowd.models[i].dials <= 1 && crowd.models[i].farewells == 0 }
+    }
+}
+
+test "who sends wrong messages again and again has to go" {
+    provide { bls.Blst, secp256k1.Native } {
+        let w = row_world(3)?
+        defer World.release(move w)
+        let wall = w.time_of(12, 100)
+        let station = station_of(w, wall)
+        let .Some(crowd) = Crowd.new(station, Vec.filled(8, Temper.Good), wall) else { fail std.NotFound {} }
+        let .Some(f) = new_front(w, crowd, station, 8)? else { fail std.NotFound {} }
+        assert crowd.pass(w, mut f, 10_000) == ""
+        assert f.peer_count() == 8
+        let digest = station.era(f.now_epoch()).digest
+        // One sends what is no message, and one a block that the chain finds wrong.
+        for turn in 0..6u64 {
+            for (i, bytes) in [(0u64, [1u8, 2, 3].to_vec()), (1, ssz.encode(w.made[1].signed, w.rules_at(w.made[1].slot)))] {
+                let .Some(conn) = crowd.models[i].conn else { continue }
+                f.hear(.Message { conn, id: libp2p.gossip.MessageId { bytes: [(8 * i + turn).to_u8() + 1; 20] }, digest, topic: .Block, ssz: bytes.clone() })
+                if i == 1 { f.learn_of_chain(.Judged { ticket: f.tickets, judgement: .Reject }) }
+            }
+            assert crowd.pass(w, mut f, 1_000) == ""
+        }
+        for i in 0..8 { std.r#test.assert_msg((crowd.models[i].conn is .None) == (i < 2), "peer $i is here: ${crowd.models[i].conn is .Some(_)}") }
+    }
+}
