@@ -1,0 +1,175 @@
+/// The file in which clients hand over what has been signed (EIP-3076).
+namespace slashing_protection
+
+priv const VERSION: str = "5"
+
+/// Why a file can't be taken over.
+@derive(Eq, Show)
+pub enum BadFile {
+    /// It isn't such a file, or something in it is missing or wrong.
+    Unreadable { why: str }
+    /// It has another version of the format.
+    Version { version: str }
+    /// It is about another network.
+    Network
+}
+
+/// A number, which the format has in quotes, since not every reader of JSON knows large ones.
+/// Files without the quotes are read too.
+@derive(Copy)
+priv struct Number { value: u64 }
+
+/// The digits of a number that fits. Nothing if there is anything else.
+priv fn parse_number(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let digit = text.byte(i)
+        if digit < '0' || digit > '9' { return .None }
+        value = try { value.checked_mul(10)?.checked_add((digit - '0').to_u64())? } catch {
+            std.Overflow => return .None
+        }
+    }
+    .Some(value)
+}
+
+impl std.Json for Number {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, "${x.value}") }
+    fn from_json(bytes: [u8], mut at: u64) -> Number fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Number fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if start >= bytes.len() || bytes[start] != '"' {
+            let value: u64 = std.Json.from_json_at(bytes, mut at, depth)?
+            return Number { value }
+        }
+        let text: str = std.Json.from_json_at(bytes, mut at, depth)?
+        let .Some(value) = parse_number(text) else {
+            fail std.json.Bad { at: start, field: .None, expected: "a number in quotes", found: .Str }
+        }
+        Number { value }
+    }
+    fn absent() -> Number fails { std.json.Bad } { Number { value: 0 } }
+}
+
+@derive(std.Json)
+priv struct Block {
+    slot: Number
+    @std.Json(omit_empty)
+    signing_root: Option<str>
+}
+
+@derive(std.Json)
+priv struct Vote {
+    source_epoch: Number
+    target_epoch: Number
+    @std.Json(omit_empty)
+    signing_root: Option<str>
+}
+
+@derive(std.Json)
+priv struct Validator {
+    pubkey: str
+    signed_blocks: Vec<Block>
+    signed_attestations: Vec<Vote>
+}
+
+@derive(std.Json)
+priv struct Metadata {
+    interchange_format_version: str
+    genesis_validators_root: str
+}
+
+/// What every version of the format has.
+@derive(std.Json)
+priv struct Envelope { metadata: Metadata }
+
+@derive(std.Json)
+priv struct File {
+    metadata: Metadata
+    data: Vec<Validator>
+}
+
+/// The bytes of a key or a root. The format has `0x` before all of them, and no digit may be
+/// missing: what a key has signed would count for another key.
+priv fn read_hex(text: str, mut into: [u8]) fails { BadFile } {
+    if !text.starts_with("0x") || text.len() != 2 + 2 * into.len() {
+        fail .Unreadable { why: "not 0x and ${into.len()} bytes: $text" }
+    }
+    try { let _ = std.enc.hex_decode(text[2..], mut into)? } catch {
+        std.Malformed { .. } => fail .Unreadable { why: "not hexadecimal: $text" }
+    }
+}
+
+priv fn read_root(text: Option<str>) -> Option<[u8; 32]> fails { BadFile } {
+    let .Some(digits) = text else { return .None }
+    let root: [u8; 32] = [0; 32]
+    read_hex(digits, mut root)?
+    .Some(root)
+}
+
+priv fn hex_text(bytes: [u8]) -> str {
+    "0x${std.enc.hex_str(bytes)}"
+}
+
+priv fn root_text(root: Option<[u8; 32]>) -> Option<str> {
+    if root is .Some(bytes) { .Some(hex_text(bytes)) } else { .None }
+}
+
+/// Adds what a file says has been signed, or nothing at all if any of it can't be read.
+pub fn Protection.import(mut protection: Protection, text: [u8]) fails { BadFile } {
+    let envelope: Envelope = try { std.json.decode_bytes(text)? } catch {
+        bad => fail .Unreadable { why: bad.format() }
+    }
+    if envelope.metadata.interchange_format_version != VERSION {
+        fail .Version { version: envelope.metadata.interchange_format_version }
+    }
+    let network: [u8; 32] = [0; 32]
+    read_hex(envelope.metadata.genesis_validators_root, mut network)?
+    if network != protection.network { fail .Network }
+    let file: File = try { std.json.decode_bytes(text)? } catch {
+        bad => fail .Unreadable { why: bad.format() }
+    }
+    let all: Vec<([u8; 48], Signed)> = []
+    for validator in file.data {
+        let pubkey: [u8; 48] = [0; 48]
+        read_hex(validator.pubkey, mut pubkey)?
+        let more = Signed {}
+        for block in validator.signed_blocks {
+            more.add_block(block.slot.value, read_root(block.signing_root)?)
+        }
+        for vote in validator.signed_attestations {
+            more.add_vote(vote.source_epoch.value, vote.target_epoch.value, read_root(vote.signing_root)?)
+        }
+        all.push((pubkey, more))
+    }
+    for (pubkey, more) in all { protection.merge(pubkey, more) }
+}
+
+/// A file that any client can read, with the newest messages of each key.
+pub fn Protection.export(protection: Protection) -> str {
+    let data: Vec<Validator> = []
+    protection.keys.for_each { key, signed =>
+        let blocks: Vec<Block> = []
+        if signed.block is .Some(block) {
+            blocks.push(Block { slot: Number { value: block.number }, signing_root: root_text(block.root) })
+        }
+        let votes: Vec<Vote> = []
+        if signed.target is .Some(target) {
+            votes.push(Vote {
+                source_epoch: Number { value: signed.source ?? 0 }
+                target_epoch: Number { value: target.number }
+                signing_root: root_text(target.root)
+            })
+        }
+        data.push(Validator { pubkey: hex_text(key.bytes), signed_blocks: blocks, signed_attestations: votes })
+    }
+    std.json.encode(File {
+        metadata: Metadata {
+            interchange_format_version: VERSION
+            genesis_validators_root: hex_text(protection.network)
+        }
+        data
+    })
+}

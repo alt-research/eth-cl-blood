@@ -1,0 +1,182 @@
+/// New blocks.
+namespace fork_choice
+
+/// A block that was applied to its parent's state, and has nothing wrong as far as that says.
+pub struct Begun {
+    priv root: [u8; 32]
+    priv unrealized_justified: types.Checkpoint
+    priv unrealized_finalized: types.Checkpoint
+    /// What the execution layer has to check. Nothing if the block has no payload of its own.
+    pub request: Option<types.NewPayloadRequest>
+    priv state: types.BeaconState
+}
+
+/// Gives back what `begin_block` made, if the block isn't to be added.
+pub fn Begun.release(move begun: Begun) {
+    let Begun { state, .. } = move begun
+    ssz.Live.release(move state)
+}
+
+/// Whether a number is at least as large as a limit. Both are little-endian.
+priv fn has_reached(number: [u8; 32], limit: [u8; 32]) -> bool {
+    let i: u64 = 32
+    while i > 0 {
+        i -= 1
+        if number[i] != limit[i] { return number[i] > limit[i] }
+    }
+    true
+}
+
+/// Tells the store about a block of the chain before the merge. The first block with a payload can
+/// only be added if its parent and grandparent there are known.
+pub fn Store.learn_pow_block(mut store: Store, block: types.PowBlock) { store.pow_blocks.push(block) }
+
+priv fn pow_block(store: Store, hash: [u8; 32]) -> Option<types.PowBlock> {
+    for block in store.pow_blocks { if block.block_hash == hash { return .Some(block) } }
+    .None
+}
+
+/// Checks that the first payload builds on the last block of the old chain (EIP-3675).
+priv fn check_merge(store: Store, block: types.BeaconBlock) fails { transition.Invalid } {
+    let s = store.rules[0]
+    let parent_hash = block.body.execution_payload.parent_hash
+    if s.terminal_block_hash != ssz.ZERO_ROOT {
+        transition.check(store.epoch_of(block.slot) >= s.terminal_block_hash_activation_epoch, "the merge is too early")?
+        transition.check(parent_hash == s.terminal_block_hash, "the merge has another parent")?
+        return
+    }
+    let .Some(last) = pow_block(store, parent_hash) else { fail transition.Invalid { why: "the merge's parent isn't known" } }
+    transition.check(has_reached(last.total_difficulty, s.terminal_total_difficulty), "the merge comes before the old chain's last block")?
+    // The first block of all has no parent.
+    if last.parent_hash == ssz.ZERO_ROOT { return }
+    let .Some(before) = pow_block(store, last.parent_hash) else { fail transition.Invalid { why: "the merge's grandparent isn't known" } }
+    transition.check(!has_reached(before.total_difficulty, s.terminal_total_difficulty), "the merge's parent isn't the last block of its chain")?
+}
+
+/// Whether a block can be looked at now. Gives its parent.
+priv fn check_place(store: Store, block: types.BeaconBlock) -> u64 fails { transition.Invalid } {
+    let .Some(parent) = store.find(block.parent_root) else { fail transition.Invalid { why: "a block's parent isn't known" } }
+    transition.check(!store.blocks[parent].is_invalid, "a block builds on an invalid one")?
+    transition.check(store.current_slot() >= block.slot, "a block is from the future")?
+    transition.check(block.slot > store.blocks[parent].slot, "a block isn't later than its parent")?
+    let final_slot = store.finalized.epoch.saturating_mul(store.rules[0].slots_per_epoch)
+    transition.check(block.slot > final_slot, "a block is older than what is final")?
+    transition.check(store.has_checkpoint(parent, store.finalized), "a block doesn't build on what is final")?
+    let parent_hash = block.body.signed_execution_payload_bid.message.parent_block_hash
+    let is_there = status_of_parent(store, parent, parent_hash) != .Full || store.has_payload(parent)
+    transition.check(is_there, "a block builds on an unknown payload")?
+    parent
+}
+
+/// The state that a block of a slot changes: that after its parent, moved on to the start of the
+/// slot's epoch. That one is kept, since it is also a checkpoint's.
+priv fn state_before(mut store: Store, parent: u64, slot: u64) -> (types.BeaconState, spec.Fork) needs { bls.Blst } fails { transition.Invalid } {
+    let epoch = store.epoch_of(slot)
+    if store.epoch_of(store.blocks[parent].state_slot) >= epoch { return (ssz.Live.share(store.states[parent]), store.blocks[parent].fork) }
+    let at = advance_to(mut store, types.Checkpoint { epoch, root: store.blocks[parent].root })?
+    (ssz.Live.share(store.advanced[at].state), store.advanced[at].fork)
+}
+
+/// Looks at a new block: whether it fits here, and whether it leads to the state that it says, with
+/// all signatures. After that, the caller asks the execution layer about `request` if there is one,
+/// and calls `finish_block`. `is_data_available` says whether the block's blobs are there, which
+/// matters from Deneb until Fulu. `None` if the block is known
+/// already. Then only its votes count again, since blocks that some of them are for may have come later
+/// than it.
+pub fn Store.begin_block(mut store: Store, signed: types.SignedBeaconBlock, is_data_available: bool) -> Option<Begun>
+    needs { bls.Blst } fails { transition.Invalid } {
+    let block = signed.message
+    let epoch = store.epoch_of(block.slot)
+    let fork = store.rules[0].fork_at(epoch)
+    let root = ssz.Ssz.root(block, store.rules[fork.index()])
+    if store.find(root) is .Some(place) {
+        take_votes(mut store, place, block.body)
+        return .None
+    }
+    let parent = check_place(store, block)?
+    let can_slash = store.rules[0].slashes_attesters(epoch) || block.body.attester_slashings.items.is_empty()
+    transition.check(can_slash, "a block slashes attesters, which is turned off")?
+    transition.check(is_data_available || fork < .Deneb || fork >= .Gloas, "a block's blobs aren't available")?
+    let request: Option<types.NewPayloadRequest> = if fork < .Bellatrix || fork >= .Gloas { .None } else {
+        transition.make_payload_request(block, store.rules[fork.index()])
+    }
+    if request is .Some(asked) { transition.check(transition.has_whole_transactions(asked.execution_payload), "a payload has an empty transaction")? }
+    let (state, from) = state_before(mut store, parent, block.slot)?
+    let s = store.rules[from.index()].clone()
+    let seed = next_seed(mut store)
+    try {
+        let s_new = store.rules[fork.index()]
+        let was_merged = transition.is_merge_transition_complete(state, s_new)
+        transition.state_transition(mut state, mut s, mut store.c, signed)?
+        store.c.verify_claims(state, seed)?
+        if fork == .Bellatrix && !was_merged && request is .Some(_) { check_merge(store, block)? }
+        let finality = transition.compute_unrealized_finality(state, s_new, mut store.c)?
+        .Some(Begun { root, unrealized_justified: finality.current_justified, unrealized_finalized: finality.finalized, request: move request, state: move state })
+    } catch {
+        transition.Invalid { why } => {
+            store.c.drop_claims()
+            ssz.Live.release(move state)
+            fail transition.Invalid { why }
+        }
+    }
+}
+
+/// Adds a block that `begin_block` has passed, with what the execution layer says about its payload.
+/// The votes in it count from now on. Other blocks may have come in between, and old ones may be
+/// gone.
+pub fn Store.finish_block(mut store: Store, signed: types.SignedBeaconBlock, move begun: Begun, verdict: Verdict)
+    needs { bls.Blst } fails { transition.Invalid } {
+    let Begun { root, unrealized_justified, unrealized_finalized, request, state } = move begun
+    let block = signed.message
+    let found = store.find(block.parent_root)
+    if found is .None || store.find(root) is .Some(_) {
+        ssz.Live.release(move state)
+        return transition.check(found is .Some(_), "a block's parent isn't known any more")?
+    }
+    let parent = found ?? 0
+    if store.blocks[parent].is_invalid {
+        ssz.Live.release(move state)
+        fail transition.Invalid { why: "a block builds on an invalid one" }
+    }
+    if request is .Some(_) && verdict is .Invalid(last_valid) {
+        ssz.Live.release(move state)
+        // It says where a chain of payloads went wrong, which can be before this block.
+        if last_valid is .Some(hash) && store.blocks[parent].block_hash != hash { mark_invalid(mut store, parent, last_valid) }
+        fail transition.Invalid { why: "a block's payload is invalid" }
+    }
+    let s = store.rules[store.rules[0].fork_at(store.epoch_of(block.slot)).index()]
+    let status = status_of_parent(store, parent, block.body.signed_execution_payload_bid.message.parent_block_hash)
+    let new = new_block(s, state, block, root, .Some(parent), status)
+    new.unrealized_justified = unrealized_justified
+    if request is .Some(_) { new.payload = if verdict is .Valid { .Valid } else { .Optimistic } }
+    let is_now = store.current_slot() == block.slot
+    let time = store.time_into_slot_ms()
+    new.is_timely = is_now && time < store.moment_ms(if s.has(.Gloas) { s.attestation_due_bps_gloas } else { s.attestation_due_bps })
+    new.is_timely_for_ptc = is_now && time < store.moment_ms(s.payload_attestation_due_bps)
+    let is_timely = new.is_timely
+    let justified = new.justified
+    let finalized = new.finalized
+    let is_valid = request is .Some(_) && verdict is .Valid
+    // The first block that comes in time counts for more, if it has the same proposers as the head.
+    let rival: Option<u64> = .None
+    if is_timely && store.boosted is .None {
+        match (try store.head()) {
+            .Ok(head) => { rival = .Some(head.place) }
+            .Err(transition.Invalid { why }) => {
+                ssz.Live.release(move state)
+                fail transition.Invalid { why }
+            }
+        }
+    }
+    let place = insert(mut store, move new, move state)
+    if is_valid && store.blocks[parent].payload == .Optimistic { mark_valid(mut store, parent) }
+    if rival is .Some(head) {
+        let epoch = store.current_epoch()
+        if store.dependent_block(head, epoch) == store.dependent_block(place, epoch) { store.boosted = .Some(place) }
+    }
+    update_checkpoints(mut store, justified, finalized)
+    update_unrealized(mut store, unrealized_justified, unrealized_finalized)
+    if store.epoch_of(block.slot) < store.current_epoch() { update_checkpoints(mut store, unrealized_justified, unrealized_finalized) }
+    take_payload_votes(mut store, place, block.body)
+    take_votes(mut store, place, block.body)
+}

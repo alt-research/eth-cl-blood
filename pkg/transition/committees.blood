@@ -1,0 +1,160 @@
+/// Who has which duty: proposers, committees of attesters, and those that others watch.
+namespace transition
+
+/// The committees of one epoch.
+pub struct Committees {
+    pub epoch: u64
+    /// The last block that had a say in them.
+    priv decision: [u8; 32]
+    /// Whether they are made of an attesting set, as from Izar on.
+    priv is_set: bool
+    /// How many there are in each slot.
+    pub per_slot: u64
+    /// Everyone who attests in the epoch, in their shuffled order.
+    priv members: Vec<u32>
+}
+
+priv fn are_of(committees: Committees, epoch: u64, decision: [u8; 32], is_set: bool) -> bool {
+    committees.epoch == epoch && committees.decision == decision && committees.is_set == is_set
+}
+
+/// Appends the members of a committee. There are none if `index` is too large.
+pub fn Committees.add_members(committees: Committees, slot: u64, index: u64, s: spec.Spec, mut members: Vec<u64>) {
+    if index >= committees.per_slot { return }
+    let (from, to) = committee_span(committees, slot, index, s)
+    members.reserve(to - from)
+    for i in from..to { members.push(committees.members[i].to_u64()) }
+}
+
+/// Where a committee starts and ends in `members`.
+priv fn committee_span(committees: Committees, slot: u64, index: u64, s: spec.Spec) -> (u64, u64) {
+    let count = committees.per_slot * s.slots_per_epoch
+    let place = slot % s.slots_per_epoch * committees.per_slot + index
+    let length = committees.members.len()
+    (length * place / count, length * (place + 1) / count)
+}
+
+/// How many committees share the attesters of a slot.
+priv fn committees_for(attesters: u64, s: spec.Spec) -> u64 {
+    let wanted = attesters / s.slots_per_epoch / s.target_committee_size
+    std.num.max<u64>(1, std.num.min<u64>(s.max_committees_per_slot, wanted))
+}
+
+/// All committees of an epoch. `Context.find_committees` keeps them.
+pub fn compute_committees(state: types.BeaconState, s: spec.Spec, epoch: u64) -> Committees fails { Invalid } {
+    shuffle_committees(state, s, epoch, ssz.ZERO_ROOT)?
+}
+
+priv fn shuffle_committees(state: types.BeaconState, s: spec.Spec, epoch: u64, decision: [u8; 32]) -> Committees fails { Invalid } {
+    let attesters = get_active_validator_indices(state, s, epoch)?
+    let members = shuffled(attesters, get_seed(state, s, epoch, DOMAIN_BEACON_ATTESTER), s)?
+    Committees { epoch, decision, is_set: s.has(.Izar), per_slot: committees_for(attesters.len(), s), members }
+}
+
+pub fn get_committee_count_per_slot(state: types.BeaconState, s: spec.Spec, epoch: u64) -> u64 fails { Invalid } {
+    committees_for(get_active_validator_indices(state, s, epoch)?.len(), s)
+}
+
+/// One committee. This shuffles all attesters of the epoch each time, so use the context for more.
+pub fn get_beacon_committee(state: types.BeaconState, s: spec.Spec, slot: u64, index: u64) -> Vec<u64> fails { Invalid } {
+    let committees = compute_committees(state, s, compute_epoch_at_slot(slot, s))?
+    let members: Vec<u64> = []
+    committees.add_members(slot, index, s, mut members)
+    members
+}
+
+// ── Proposers ──
+
+/// The proposer of the state's slot. `Context.proposer` remembers it.
+pub fn get_beacon_proposer_index(state: types.BeaconState, s: spec.Spec) -> u64 fails { Invalid } {
+    let proposer = if s.has(.Fulu) {
+        let place = state.slot % s.slots_per_epoch
+        check(place < state.proposer_lookahead.items.len(), "the proposers aren't known")?
+        state.proposer_lookahead.items[place]
+    } else {
+        let epoch = get_current_epoch(state, s)
+        let seed = get_slot_seed(state, s, state.slot, DOMAIN_BEACON_PROPOSER)
+        compute_proposer_index(state, s, active_indices(state, epoch), seed)?
+    }
+    check(proposer < state.validators.len(), "there is no such validator")?
+    proposer
+}
+
+/// One of some validators, those with more balance more often.
+pub fn compute_proposer_index(state: types.BeaconState, s: spec.Spec, indices: [u64], seed: [u8; 32]) -> u64 fails { Invalid } {
+    compute_balance_weighted_selection(state, s, indices, seed, 1, true)?[0]
+}
+
+/// The proposers of an epoch whose randomness is fixed, one for each slot.
+pub fn get_beacon_proposer_indices(state: types.BeaconState, s: spec.Spec, epoch: u64) -> Vec<u64> fails { Invalid } {
+    // From Gloas on, those who were slashed can't propose (EIP-8045).
+    let indices = if s.has(.Gloas) { get_attesting_candidates(state, epoch) } else { active_indices(state, epoch) }
+    let seed = get_seed(state, s, epoch, DOMAIN_BEACON_PROPOSER)
+    let first = compute_start_slot_at_epoch(epoch, s)?
+    let proposers: Vec<u64> = Vec.with_capacity(s.slots_per_epoch)
+    for i in 0..s.slots_per_epoch {
+        proposers.push(compute_proposer_index(state, s, indices, hash_with_number(seed, first + i))?)
+    }
+    proposers
+}
+
+// ── Payload timeliness committees (EIP-7732) ──
+
+/// The committee of a slot, whose epoch's committees are `committees`.
+pub fn compute_ptc(state: types.BeaconState, s: spec.Spec, slot: u64, committees: Committees) -> ssz.Seq<u64, types.shape.PtcSize> fails { Invalid } {
+    let candidates: Vec<u64> = []
+    for index in 0..committees.per_slot { committees.add_members(slot, index, s, mut candidates) }
+    let seed = get_slot_seed(state, s, slot, DOMAIN_PTC_ATTESTER)
+    ssz.Seq { items: compute_balance_weighted_selection(state, s, candidates, seed, s.ptc_seats(), false)? }
+}
+
+/// The committees of all slots of an epoch.
+pub fn compute_ptcs(state: types.BeaconState, s: spec.Spec, epoch: u64) -> Vec<ssz.Seq<u64, types.shape.PtcSize>> fails { Invalid } {
+    let committees = compute_committees(state, s, epoch)?
+    let first = compute_start_slot_at_epoch(epoch, s)?
+    let ptcs: Vec<ssz.Seq<u64, types.shape.PtcSize>> = []
+    for i in 0..s.slots_per_epoch { ptcs.push(compute_ptc(state, s, first + i, committees)?) }
+    ptcs
+}
+
+/// The committee of a slot in the previous epoch, this one or the next.
+pub fn get_ptc(state: types.BeaconState, s: spec.Spec, slot: u64) -> Vec<u64> fails { Invalid } {
+    let epoch = compute_epoch_at_slot(slot, s)
+    let now = get_current_epoch(state, s)
+    check(epoch + 1 >= now && epoch <= now + s.min_seed_lookahead, "a slot's payload committee isn't known")?
+    check(epoch >= s.start_of(.Gloas), "there were no payload committees yet")?
+    let place = (epoch + 1 - now) * s.slots_per_epoch + slot % s.slots_per_epoch
+    check(place < state.ptc_window.len(), "a slot's payload committee isn't known")?
+    state.ptc_window.with(place) { ptc => ptc.items.clone() }
+}
+
+// ── Sync committees ──
+
+/// Who is in the committee that starts after the next one. A validator can be in it more than once.
+pub fn get_next_sync_committee_indices(state: types.BeaconState, s: spec.Spec) -> Vec<u64> fails { Invalid } {
+    let epoch = get_current_epoch(state, s) + 1
+    let seed = get_seed(state, s, epoch, DOMAIN_SYNC_COMMITTEE)
+    let candidates = active_indices(state, epoch)
+    if !s.has(.Electra) {
+        return compute_balance_weighted_selection(state, s, candidates, seed, s.sync_committee_size, true)?
+    }
+    // From Electra on, a validator with little balance is seldom taken, so there are ten thousands
+    // of tries. One place of the shuffled list takes as many hashes as there are rounds, and all
+    // places together take less than those.
+    let order: Vec<u64> = Vec.with_capacity(candidates.len())
+    for index in shuffled(candidates, seed, s)? { order.push(index.to_u64()) }
+    compute_balance_weighted_selection(state, s, order, seed, s.sync_committee_size, false)?
+}
+
+/// The committee that starts after the next one.
+pub fn get_next_sync_committee(state: types.BeaconState, s: spec.Spec, mut c: Context) -> types.SyncCommittee needs { bls.Blst } fails { Invalid } {
+    let pubkeys: Vec<[u8; 48]> = Vec.with_capacity(s.sync_committee_size)
+    let points: Vec<bls.PublicKey> = Vec.with_capacity(s.sync_committee_size)
+    for index in get_next_sync_committee_indices(state, s)? {
+        let .Some(point) = c.point_of(state, index)? else { fail Invalid { why: "a public key is no valid point" } }
+        points.push(point)
+        pubkeys.push(state.validators.with(index) { validator => validator.pubkey })
+    }
+    let .Some(sum) = bls.PublicKey.sum(points) else { fail Invalid { why: "there are no keys to add up" } }
+    types.SyncCommittee { pubkeys: ssz.Seq { items: pubkeys }, aggregate_pubkey: sum.write() }
+}

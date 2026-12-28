@@ -1,0 +1,124 @@
+/// A tree of keys from one seed (EIP-2333). Each child comes from its parent by way of two
+/// Lamport keys, whose hashes would still be safe if the curve weren't.
+///
+/// A key is 32 bytes, a big-endian number that isn't zero and is below the order of the curve's
+/// groups. `bls.SecretKey.read` makes a key to sign with from it.
+namespace keystore
+
+/// How many hashes a Lamport key has: as many as HKDF gives.
+priv const PIECES: u64 = 255
+/// How many bytes are taken modulo the order. That is 128 bits more than it has, so no key is
+/// much more likely than another.
+priv const WIDE: u64 = 48
+
+/// The order of the curve's groups, from its lowest word on.
+priv const ORDER: [u64; 4] = [
+    0xffff_ffff_0000_0001, 0x53bd_a402_fffe_5bfe, 0x3339_d808_09a1_d805, 0x73ed_a753_299d_7d48,
+]
+
+/// A seed needs at least 32 bytes.
+@derive(Copy, Eq, Show)
+pub struct ShortSeed { pub length: u64 }
+
+/// The key at the root of the tree.
+pub fn master_key(seed: [u8]) -> std.crypto.Secret<[u8; 32]> fails { ShortSeed } {
+    if seed.len() < 32 { fail ShortSeed { length: seed.len() } }
+    key_from(seed)
+}
+
+/// Child `index` of a key.
+pub fn child_key(parent: std.crypto.Secret<[u8; 32]>, index: u32) -> std.crypto.Secret<[u8; 32]> {
+    let root = lamport_root(parent.expose_bytes(), index)
+    defer std.crypto.Wipe.wipe_in_place(mut root)
+    key_from(root)
+}
+
+/// The key at a path from the root.
+pub fn key_at(seed: [u8], path: Path) -> std.crypto.Secret<[u8; 32]> fails { ShortSeed } {
+    let key = master_key(seed)?
+    for level in path.levels {
+        let child = child_key(key, level)
+        std.mem.replace(mut key, move child).wipe()
+    }
+    key
+}
+
+/// `HKDF_mod_r`, which is also `KeyGen` of the BLS signature standard.
+priv fn key_from(material: [u8]) -> std.crypto.Secret<[u8; 32]> {
+    let longer: Vec<u8> = Vec.with_capacity(material.len() + 1)
+    defer std.crypto.Wipe.wipe_in_place(mut longer)
+    longer.push_bytes(material)
+    longer.push(0)
+    let salt = std.crypto.sha256("BLS-SIG-KEYGEN-SALT-")
+    let extracted: [u8; 32] = [0; 32]
+    defer std.crypto.Wipe.wipe_in_place(mut extracted)
+    let wide: [u8; 48] = [0; 48]
+    defer std.crypto.Wipe.wipe_in_place(mut wide)
+    loop {
+        std.crypto.hkdf_sha256_extract_into(salt, longer, mut extracted)
+        expand(extracted, [0, WIDE.to_u8()], mut wide)
+        let key = std.crypto.Secret.init_with<[u8; 32]>([0; 32]) { mut bytes => reduce(wide, mut bytes) }
+        // Once is enough, but for one seed in 2^255.
+        if !std.crypto.ct_eq(key.expose_bytes(), [0u8; 32]) { return key }
+        key.wipe()
+        salt = std.crypto.sha256(salt)
+    }
+}
+
+/// `hkdf_sha256_expand_into` for lengths that it takes: at most 255 hashes.
+priv fn expand(key: [u8; 32], info: [u8], mut out: [u8]) requires out.len() <= 32 * PIECES {
+    match try std.crypto.hkdf_sha256_expand_into(key, info, mut out) {
+        .Ok(_) => ()
+        .Err(_) => { assert false }
+    }
+}
+
+/// A big-endian number of 48 bytes, modulo the order. It takes the same steps for every number.
+priv fn reduce(wide: [u8; 48], mut out: [u8; 32]) {
+    let rest: [u64; 4] = [0; 4]
+    defer std.mem.volatile_zero_slice(mut rest)
+    let less: [u64; 4] = [0; 4]
+    defer std.mem.volatile_zero_slice(mut less)
+    for i in 0..8 * WIDE {
+        // Twice the rest, and the next bit. The order is below 2^255, so this fits.
+        let carry = wide[i / 8].to_u64() >> (7 - i % 8) & 1
+        for k in 0..4 {
+            let next = rest[k] >> 63
+            rest[k] = (rest[k] & 0x7fff_ffff_ffff_ffff) << 1 | carry
+            carry = next
+        }
+        let borrow: u64 = 0
+        for k in 0..4 {
+            let step = rest[k].wrapping_sub(ORDER[k])
+            less[k] = step.wrapping_sub(borrow)
+            borrow = (~rest[k] & ORDER[k] | (~rest[k] | ORDER[k]) & less[k]) >> 63
+        }
+        // The difference counts if there is no borrow at its end.
+        let mask = borrow.wrapping_sub(1)
+        for k in 0..4 { rest[k] = (less[k] & mask) | (rest[k] & ~mask) }
+    }
+    for i in 0..32 { out[31 - i] = (rest[i / 8] >> (8 * (i % 8)) & 255).to_u8() }
+}
+
+/// The hash of the two Lamport public keys that belong to child `index`.
+priv fn lamport_root(parent: [u8], index: u32) -> [u8; 32] requires parent.len() == 32 {
+    let flipped: [u8; 32] = [0; 32]
+    defer std.crypto.Wipe.wipe_in_place(mut flipped)
+    for i in 0..32 { flipped[i] = ~parent[i] }
+    let salt: [u8; 4] = [0; 4]
+    for i in 0..4 { salt[i] = (index >> (24 - 8 * i.to_u32()) & 255).to_u8() }
+    let all = std.crypto.Sha256.new()
+    add_lamport_key(mut all, parent, salt)
+    add_lamport_key(mut all, flipped, salt)
+    all.finish()
+}
+
+priv fn add_lamport_key(mut all: std.crypto.Sha256, secret: [u8], salt: [u8; 4]) {
+    let extracted: [u8; 32] = [0; 32]
+    defer std.crypto.Wipe.wipe_in_place(mut extracted)
+    std.crypto.hkdf_sha256_extract_into(salt, secret, mut extracted)
+    let pieces: Vec<u8> = Vec.filled(32 * PIECES, 0u8)
+    defer std.crypto.Wipe.wipe_in_place(mut pieces)
+    expand(extracted, [], mut pieces)
+    for i in 0..PIECES { all.update(std.crypto.sha256(pieces[32 * i..32 * i + 32])) }
+}

@@ -1,0 +1,312 @@
+/// What a light client knows, and how it gets to know more.
+namespace light
+
+/// Why data was refused.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// The bootstrap is for another block than the trusted one.
+    OtherBlock
+    /// A header names a payload that its block doesn't have.
+    WrongPayload
+    /// The proof of a sync committee doesn't fit, or there is a committee without a proof.
+    WrongCommittee
+    /// The proof of the last final block doesn't fit, or there is such a block without a proof.
+    WrongFinality
+    TooFewSigners
+    /// Slots in an order that can't be, or a signature from the future.
+    WrongSlots
+    /// Signed by a committee that this client doesn't know yet, or no longer.
+    UnknownCommittee
+    /// Nothing that this client doesn't know already.
+    NothingNew
+    WrongSignature
+    /// Final in a period that this client can't get to from its own.
+    SkipsCommittee
+}
+
+/// A light client.
+pub struct Client {
+    /// Has the fork whose form all data in here has.
+    priv s: spec.Spec
+    priv genesis_validators_root: [u8; 32]
+    /// The newest header that is final.
+    pub finalized_header: types.LightClientHeader
+    /// The newest header that enough of a committee has signed.
+    pub optimistic_header: types.LightClientHeader
+    /// Those who sign in the period of the final header.
+    priv current: types.SyncCommittee
+    /// Those who sign in the period after, once they are known.
+    priv next: Option<types.SyncCommittee>
+    /// The keys of both as points, once a signature had to be checked. Reading a key costs a square
+    /// root, and the same committee signs for a day.
+    priv current_keys: Vec<bls.PublicKey>
+    priv next_keys: Vec<bls.PublicKey>
+    /// What to go on with if nothing gets final for long.
+    priv best: Option<types.LightClientUpdate>
+    /// The most signers of an update in the period before and in this one.
+    priv previous_most: u64
+    priv current_most: u64
+}
+
+// ── What an update has ──
+
+priv fn has_proof<S>(branch: ssz.Seq<[u8; 32], S>) -> bool {
+    for sibling in branch.items {
+        if sibling != ssz.ZERO_ROOT { return true }
+    }
+    false
+}
+
+priv fn has_committee(update: types.LightClientUpdate) -> bool { has_proof(update.next_sync_committee_branch) }
+
+priv fn has_finality(update: types.LightClientUpdate) -> bool { has_proof(update.finality_branch) }
+
+priv fn signers_of(update: types.LightClientUpdate) -> u64 {
+    let count: u64 = 0
+    for byte in update.sync_aggregate.sync_committee_bits.bytes { count += byte.popcount().to_u64() }
+    count
+}
+
+priv fn is_same_committee(a: types.SyncCommittee, b: types.SyncCommittee) -> bool {
+    a.aggregate_pubkey == b.aggregate_pubkey && a.pubkeys.items == b.pubkeys.items
+}
+
+priv fn is_two_thirds(count: u64, all: u64) -> bool { 3 * count >= 2 * all }
+
+/// Whether an update has the next committee, signed for by the one before.
+priv fn helps_on(s: spec.Spec, update: types.LightClientUpdate) -> bool {
+    has_committee(update)
+        && period_of(s, update.attested_header.beacon.slot) == period_of(s, update.signature_slot)
+}
+
+/// Whether the last final block is from the period of the signed one.
+priv fn is_final_in_period(s: spec.Spec, update: types.LightClientUpdate) -> bool {
+    period_of(s, update.finalized_header.beacon.slot) == period_of(s, update.attested_header.beacon.slot)
+}
+
+/// Whether one update of a period is worth more than another.
+pub fn is_better(s: spec.Spec, new: types.LightClientUpdate, old: types.LightClientUpdate) -> bool {
+    let all = new.sync_aggregate.sync_committee_bits.len
+    let count = signers_of(new)
+    let old_count = signers_of(old)
+    let is_enough = is_two_thirds(count, all)
+    if is_enough != is_two_thirds(old_count, all) { return is_enough }
+    if !is_enough && count != old_count { return count > old_count }
+    if helps_on(s, new) != helps_on(s, old) { return helps_on(s, new) }
+    if has_finality(new) != has_finality(old) { return has_finality(new) }
+    if has_finality(new) && is_final_in_period(s, new) != is_final_in_period(s, old) {
+        return is_final_in_period(s, new)
+    }
+    if count != old_count { return count > old_count }
+    // Older data is less likely to change again.
+    let slot = new.attested_header.beacon.slot
+    let old_slot = old.attested_header.beacon.slot
+    if slot != old_slot { slot < old_slot } else { new.signature_slot < old.signature_slot }
+}
+
+// ── The client ──
+
+/// Starts from a block that is known to be in the chain. `s` has the fork whose form the bootstrap
+/// has.
+pub fn Client.start(
+    s: spec.Spec, genesis_validators_root: [u8; 32], trusted: [u8; 32], bootstrap: types.LightClientBootstrap,
+) -> Client fails { Refusal } {
+    let header = bootstrap.header
+    let beacon = header.beacon
+    if !is_valid_header(s, header) { fail .WrongPayload }
+    if ssz.Ssz.root(beacon, s) != trusted { fail .OtherBlock }
+    if !ssz.is_valid_padded_branch(
+        ssz.Ssz.root(bootstrap.current_sync_committee, s),
+        bootstrap.current_sync_committee_branch.items,
+        state_index(rules_at(s, beacon.slot).fork, CURRENT_COMMITTEE),
+        beacon.state_root,
+    ) { fail .WrongCommittee }
+    Client {
+        s: s.clone(),
+        genesis_validators_root,
+        finalized_header: header.clone(),
+        optimistic_header: header.clone(),
+        current: bootstrap.current_sync_committee.clone(),
+        next: .None,
+        current_keys: [],
+        next_keys: [],
+        best: .None,
+        previous_most: 0,
+        current_most: 0,
+    }
+}
+
+/// The rules whose form this client's data has.
+pub fn Client.rules(c: Client) -> spec.Spec { c.s.clone() }
+
+/// Goes over to the form of a later fork. This has to happen before the client can take updates in
+/// that form.
+pub fn Client.upgrade(mut c: Client, fork: spec.Fork) {
+    let to = c.s.at(fork)
+    c.finalized_header = header_to(c.s, to, c.finalized_header)
+    c.optimistic_header = header_to(c.s, to, c.optimistic_header)
+    let best: Option<types.LightClientUpdate> = match c.best {
+        .Some(update) => .Some(update_to(c.s, to, update)),
+        .None => .None,
+    }
+    c.best = best
+    c.s = to
+}
+
+/// Learns from an update, if it's right. It needs the form of the client's data.
+pub fn Client.on_update(mut c: Client, update: types.LightClientUpdate, current_slot: u64)
+    needs { bls.Blst } fails { Refusal } {
+    c.check(update, current_slot)?
+    let is_best = match c.best {
+        .Some(best) => is_better(c.s, update, best),
+        .None => true,
+    }
+    if is_best { c.best = .Some(update.clone()) }
+
+    let count = signers_of(update)
+    c.current_most = std.num.max<u64>(c.current_most, count)
+    let threshold = std.num.max<u64>(c.previous_most, c.current_most) / 2
+    let attested = update.attested_header.beacon.slot
+    if count > threshold && attested > c.optimistic_header.beacon.slot {
+        c.optimistic_header = update.attested_header.clone()
+    }
+
+    let shows_next = c.next.is_none() && has_committee(update) && has_finality(update)
+        && is_final_in_period(c.s, update)
+    let is_newer = update.finalized_header.beacon.slot > c.finalized_header.beacon.slot
+    if is_two_thirds(count, update.sync_aggregate.sync_committee_bits.len) && (is_newer || shows_next) {
+        c.take_over(update, update.finalized_header)?
+        c.best = .None
+    }
+}
+
+/// Goes on with the best update if nothing got final for a whole period. The header that it signs
+/// then counts as final, so that the client still gets to the next committee.
+pub fn Client.on_timeout(mut c: Client, current_slot: u64) fails { Refusal } {
+    let slot = c.finalized_header.beacon.slot
+    let patience = c.s.slots_per_epoch * c.s.epochs_per_sync_committee_period
+    if current_slot <= slot || current_slot - slot <= patience { return }
+    let .Some(best) = c.best.take() else { return }
+    let is_newer = best.finalized_header.beacon.slot > slot
+    c.take_over(best, if is_newer { best.finalized_header } else { best.attested_header })?
+}
+
+/// Takes over what an update says that has been checked, with this header as the final one.
+priv fn Client.take_over(
+    mut c: Client, update: types.LightClientUpdate, header: types.LightClientHeader,
+) fails { Refusal } {
+    let period = period_of(c.s, c.finalized_header.beacon.slot)
+    let final_in = period_of(c.s, header.beacon.slot)
+    if c.next.is_none() {
+        if final_in != period { fail .SkipsCommittee }
+        c.next = next_committee_in(update)
+    } else if final_in == period + 1 {
+        if move c.next.take() is .Some(known) { c.current = known }
+        c.current_keys = std.mem.take(mut c.next_keys)
+        c.next = next_committee_in(update)
+        c.previous_most = c.current_most
+        c.current_most = 0
+    }
+    if header.beacon.slot > c.finalized_header.beacon.slot {
+        c.finalized_header = header.clone()
+        if header.beacon.slot > c.optimistic_header.beacon.slot { c.optimistic_header = header.clone() }
+    }
+}
+
+priv fn next_committee_in(update: types.LightClientUpdate) -> Option<types.SyncCommittee> {
+    if !has_committee(update) { return .None }
+    .Some(update.next_sync_committee.clone())
+}
+
+priv fn Client.check(mut c: Client, update: types.LightClientUpdate, current_slot: u64)
+    needs { bls.Blst } fails { Refusal } {
+    if signers_of(update) < c.s.min_sync_committee_participants { fail .TooFewSigners }
+    if !is_valid_header(c.s, update.attested_header) { fail .WrongPayload }
+    let attested = update.attested_header.beacon
+    let finalized = update.finalized_header.beacon
+    let is_in_order = current_slot >= update.signature_slot && update.signature_slot > attested.slot
+        && attested.slot >= finalized.slot
+    if !is_in_order { fail .WrongSlots }
+
+    let period = period_of(c.s, c.finalized_header.beacon.slot)
+    let signed_in = period_of(c.s, update.signature_slot)
+    let knows_next = c.next.is_some()
+    if signed_in != period && !(knows_next && signed_in == period + 1) { fail .UnknownCommittee }
+    let attested_in = period_of(c.s, attested.slot)
+    let shows_next = !knows_next && has_committee(update) && attested_in == period
+    if attested.slot <= c.finalized_header.beacon.slot && !shows_next { fail .NothingNew }
+
+    let fork = rules_at(c.s, attested.slot).fork
+    c.check_finality(update, finalized_index(fork))?
+    c.check_next_committee(update, state_index(fork, NEXT_COMMITTEE), attested_in == period)?
+    c.check_signature(update, signed_in == period)?
+}
+
+/// What the state of the signed block says is final.
+priv fn Client.check_finality(c: Client, update: types.LightClientUpdate, index: u64) fails { Refusal } {
+    let header = update.finalized_header
+    let is_empty = is_nothing(c.s, header)
+    if !has_finality(update) {
+        if !is_empty { fail .WrongFinality }
+        return
+    }
+    // As long as nothing is final, states have zeros there, and that can be proved too.
+    if !is_empty && !is_valid_header(c.s, header) { fail .WrongPayload }
+    let root = if is_empty { ssz.ZERO_ROOT } else { ssz.Ssz.root(header.beacon, c.s) }
+    let state_root = update.attested_header.beacon.state_root
+    if !ssz.is_valid_padded_branch(root, update.finality_branch.items, index, state_root) { fail .WrongFinality }
+}
+
+/// The committee that the state of the signed block has for the period after its own.
+priv fn Client.check_next_committee(
+    c: Client, update: types.LightClientUpdate, index: u64, is_current: bool,
+) fails { Refusal } {
+    let committee = update.next_sync_committee
+    if !has_committee(update) {
+        if !is_nothing(c.s, committee) { fail .WrongCommittee }
+        return
+    }
+    if is_current && c.next is .Some(known) && !is_same_committee(committee, known) { fail .WrongCommittee }
+    let root = ssz.Ssz.root(committee, c.s)
+    let state_root = update.attested_header.beacon.state_root
+    if !ssz.is_valid_padded_branch(root, update.next_sync_committee_branch.items, index, state_root) {
+        fail .WrongCommittee
+    }
+}
+
+priv fn Client.check_signature(mut c: Client, update: types.LightClientUpdate, is_current: bool)
+    needs { bls.Blst } fails { Refusal } {
+    if !c.s.checks_signatures { return }
+    // A committee signs the block of the slot before.
+    let version = c.s.version_of(rules_at(c.s, update.signature_slot - 1).fork)
+    let domain = sync_domain(c.s, version, c.genesis_validators_root)
+    let message = ssz.hash_pair(ssz.Ssz.root(update.attested_header.beacon, c.s), domain)
+    let aggregate = update.sync_aggregate
+    if is_current {
+        if c.current_keys.is_empty() { c.current_keys = keys_of(c.current) }
+    } else if c.next_keys.is_empty() && c.next is .Some(next) {
+        c.next_keys = keys_of(next)
+    }
+    if !is_signed(if is_current { c.current_keys } else { c.next_keys }, aggregate, message) { fail .WrongSignature }
+}
+
+/// The members' keys. None at all if one of them isn't a key.
+priv fn keys_of(committee: types.SyncCommittee) -> Vec<bls.PublicKey> needs { bls.Blst } {
+    let keys: Vec<bls.PublicKey> = Vec.with_capacity(committee.pubkeys.items.len())
+    for bytes in committee.pubkeys.items {
+        let .Some(key) = bls.PublicKey.read(bytes) else { return [] }
+        keys.push(key)
+    }
+    keys
+}
+
+/// Whether the members with a bit have signed.
+priv fn is_signed(keys: Vec<bls.PublicKey>, aggregate: types.SyncAggregate, message: [u8; 32]) -> bool
+    needs { bls.Blst } {
+    let .Some(signature) = bls.Signature.read(aggregate.sync_committee_signature) else { return false }
+    let signers: Vec<bls.PublicKey> = []
+    for i in 0..keys.len() {
+        if aggregate.sync_committee_bits.get(i) { signers.push(keys[i]) }
+    }
+    bls.fast_aggregate_verify(signers, message, signature)
+}
