@@ -129,6 +129,18 @@ class Node:
         self.net.running.pop(f"{self.number} {part}", None)
         self.net.save()
 
+    def kill(self, part):
+        """As if the machine had lost its power, except that its disk goes on."""
+        if self.is_up(part):
+            pid = self.net.running[f"{self.number} {part}"][0]
+            os.kill(pid, signal.SIGKILL)
+            # Its files stay open and locked until the last of its threads is gone.
+            for process in self.net.processes:
+                if process.pid == pid:
+                    process.wait()
+            while self.is_up(part):
+                time.sleep(0.01)
+
     def start_execution(self):
         self.start("execution", programs.EXECUTION[self.kinds["execution"]](self.net, self, self.net.files))
 
@@ -140,6 +152,13 @@ class Node:
         self.start("beacon", programs.BEACON[self.kinds["beacon"]](self.net, self, self.net.files, friends))
 
     def start_validator(self):
+        # A number that is lower than the one in the folder changes nothing, so this can be done each time.
+        for path in (self.file("signed.json"), self.file("leaves.json")):
+            if os.path.exists(path):
+                line = programs.IMPORT[self.kinds["validator"]](self.net, self, self.net.files, path)
+                done = subprocess.run(line, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+                if done.returncode != 0:
+                    raise Trouble(f"node {self.number}: {(done.stderr or done.stdout).strip()}")
         self.start("validator", programs.VALIDATOR[self.kinds["validator"]](self.net, self, self.net.files))
 
     def wait(self, what, seconds, test):

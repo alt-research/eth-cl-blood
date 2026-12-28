@@ -13,7 +13,7 @@ priv fn settings_at(fork: spec.Fork) -> spec.Spec {
     let odd: u64 = 1_001
     for name in TIMES {
         let _ = s.set(name, odd)
-        odd += 1_000
+        odd += 900
     }
     s
 }
@@ -176,6 +176,30 @@ priv fn is_same(blobs: beacon_api.Blobs, other: beacon_api.Blobs) -> bool {
     true
 }
 
+/// The same block with the payload of a builder, of which it has only the header.
+priv fn blinded_at(s: spec.Spec, slot: u64, reveal: [u8; 96], graffiti: [u8; 32]) -> types.BlindedBeaconBlock {
+    let whole = block_at(s, slot, reveal, graffiti)
+    let block = ssz.Ssz.zero<types.BlindedBeaconBlock>(s)
+    block.slot = slot
+    block.proposer_index = whole.proposer_index
+    block.parent_root = whole.parent_root
+    block.state_root = whole.state_root
+    block.body.randao_reveal = reveal
+    block.body.graffiti = graffiti
+    block.body.execution_payload_header.block_hash = [0x61; 32]
+    block.body.execution_payload_header.fee_recipient = [0x62; 20]
+    block
+}
+
+/// And from Gloas on, the one with a builder's bid.
+priv fn bid_at(s: spec.Spec, slot: u64, reveal: [u8; 96], graffiti: [u8; 32]) -> types.BeaconBlock {
+    let block = block_at(s, slot, reveal, graffiti)
+    block.body.signed_execution_payload_bid.message.builder_index = 3
+    block.body.signed_execution_payload_bid.message.value = 77
+    block.body.signed_execution_payload_bid.signature = [0x63; 96]
+    block
+}
+
 /// Writes down what the node is told and gets.
 priv layer MadeUpWork(s: spec.Spec, heard: std.sync.Shared<std.sync.Mutex<Vec<str>>>): beacon_api.Work {
     fn vote_data(slot: u64, _committee: u64) -> types.AttestationData fails { web.Refusal } { vote_at(slot) }
@@ -194,7 +218,16 @@ priv layer MadeUpWork(s: spec.Spec, heard: std.sync.Shared<std.sync.Mutex<Vec<st
 
     fn new_block(slot: u64, move reveal: beacon_api.Reveal, graffiti: [u8; 32], move wishes: beacon_api.Wishes) -> beacon_api.NewBlock fails { web.Refusal } {
         let .Signature(signature) = reveal else { fail web.Refusal { status: 400, why: "a secret" } }
-        if wishes.boost_factor != 0 || wishes.min_bid != 0 || wishes.builders.len() != 0 { fail web.Refusal { status: 400, why: "a builder's block" } }
+        if wishes.boost_factor != 0 {
+            hear(heard, "wishes ${wishes.boost_factor} ${wishes.min_bid} ${std.text.join([mark(s, one) for one in wishes.builders], " ")}")
+            let block: beacon_api.Unsigned = if s.has(.Gloas) {
+                .Whole { block: bid_at(s, slot, signature, graffiti), blobs: beacon_api.Blobs.none(), envelope: .None }
+            } else {
+                .Blinded { block: blinded_at(s, slot, signature, graffiti) }
+            }
+            return beacon_api.NewBlock { block, payload_value: [1; 32], reward: 3, builder_url: if s.has(.Gloas) { .Some("https://b.example") } else { .None } }
+        }
+        if wishes.min_bid != 0 || wishes.builders.len() != 0 { fail web.Refusal { status: 400, why: "wishes without a builder" } }
         let envelope: Option<types.ExecutionPayloadEnvelope> = if s.has(.Gloas) { .Some(envelope_at(s, slot)) } else { .None }
         beacon_api.NewBlock {
             block: .Whole { block: block_at(s, slot, signature, graffiti), blobs: blobs_at(s), envelope }
@@ -204,7 +237,12 @@ priv layer MadeUpWork(s: spec.Spec, heard: std.sync.Shared<std.sync.Mutex<Vec<st
 
     fn take_block(move block: beacon_api.SignedBlock, _level: beacon_api.Level) -> bool fails { web.Refusal } {
         let has_blobs = is_same(block.blobs, if s.has(.Gloas) { beacon_api.Blobs.none() } else { blobs_at(s) })
-        hear(heard, "block ${mark(s, block.signed)} $has_blobs")
+        hear(heard, "block ${mark(s, block.signed)} $has_blobs${match block.builder_url { .Some(url) => " for $url", .None => "" }}")
+        true
+    }
+
+    fn take_blinded(move block: types.SignedBlindedBeaconBlock, _level: beacon_api.Level) -> bool fails { web.Refusal } {
+        hear(heard, "blinded ${mark(s, block)}")
         true
     }
 
@@ -242,6 +280,16 @@ priv layer MadeUpWork(s: spec.Spec, heard: std.sync.Shared<std.sync.Mutex<Vec<st
         for wish in wishes { hear(heard, "fees ${wish.validator} ${std.enc.hex_str(wish.recipient)}") }
     }
 
+    fn register(move registrations: Vec<types.SignedValidatorRegistration>) fails { web.Refusal } {
+        for one in registrations { hear(heard, "registration ${mark(s, one)}") }
+    }
+
+    /// The second one can't be handed on.
+    fn submit_preferences(move entries: Vec<types.BuilderPreferencesEntry>) -> Vec<(u64, web.Refusal)> fails { web.Refusal } {
+        for one in entries { hear(heard, "for a builder ${mark(s, one)}") }
+        if entries.len() < 2 { [] } else { [(1, web.Refusal { status: 502, why: "the builder is away" })] }
+    }
+
     fn liveness(epoch: u64, indices: Vec<u64>) -> Vec<bool> fails { web.Refusal } { [i % 2 == epoch % 2 for i in indices] }
 }
 
@@ -274,6 +322,52 @@ priv fn compare_network(s: spec.Spec) needs { Nodes, std.test.Asserts } fails { 
         head_slot: 8, sync_distance: 3, is_syncing: true, is_optimistic: true, is_execution_offline: true
     }
     assert validator_core.read_tip(asked(validator_core.ask_tip()))?.root == head_root()
+}
+
+/// Does with a network's settings what the program does with them. A sum that doesn't fit would stop it.
+priv fn use_settings(s: spec.Spec) -> u64 {
+    let sum: u64 = 0
+    let clock = validator_core.Clock.new(s, TIME)
+    let last = clock.slot_at(4 * TIME * 1_000) ?? 0
+    for slot in [0u64, last] {
+        for moment in [validator_core.Moment.Block, .Vote, .Aggregate, .SyncMessage, .Contribution, .PayloadVote] { sum = sum.wrapping_add(clock.due(s, slot, moment)) }
+        for part in [clock.slot_length / 4, clock.slot_length * 8, (clock.epoch_of(slot) + 2) * s.slots_per_epoch] { sum = sum.wrapping_add(part) }
+    }
+    for fork in [spec.Fork.Electra, .Fulu, .Gloas, .Izar] {
+        let s = s.at(fork)
+        let roots = [
+            mark(s, ssz.Ssz.zero<types.BeaconBlock>(s)), mark(s, ssz.Ssz.zero<types.ExecutionPayloadEnvelope>(s)), mark(s, ssz.Ssz.zero<types.SyncCommitteeContribution>(s))
+            mark(s, ssz.Ssz.zero<types.AggregateAndProof>(s)), mark(s, ssz.Ssz.zero<types.PayloadAttestationMessage>(s))
+        ]
+        let bytes = ssz.encode(ssz.Ssz.zero<types.BeaconBlock>(s), s)
+        let _ = try { let contents = validator_core.Contents.read(s, bytes)?; sum = sum.wrapping_add(contents.block.slot) } catch { validator_core.Unfit { .. } => {} }
+        sum = sum.wrapping_add(roots.len())
+    }
+    sum
+}
+
+/// Puts odd numbers in the place of each setting. Whatever isn't refused, the program has to bear.
+priv fn change_settings(answer: [u8]) needs { std.test.Asserts } {
+    let (changed, refused) = (0u64, 0u64)
+    let start: u64 = 0
+    for i in 0..answer.len() {
+        if answer[i] != '"' {
+            if answer[i] < '0' || answer[i] > '9' { start = 0 }
+            continue
+        }
+        let from = start
+        start = i + 1
+        if from == 0 || from == i { continue }
+        changed += 1
+        for number in [0u64, 1, 65_536, 1 << 47, u64.MAX] {
+            let odd = answer[..from].to_vec()
+            odd.push_bytes(std.bytes.of_str("$number"))
+            odd.push_bytes(answer[i..])
+            let s = try { validator_core.read_settings(odd)? } catch { validator_core.BadAnswer { .. } => { refused += 1; continue } }
+            assert use_settings(s) != 1
+        }
+    }
+    assert changed > 120 && refused > changed && refused < 4 * changed
 }
 
 priv fn compare_duties(s: spec.Spec) needs { Nodes, std.test.Asserts } fails { validator_core.BadAnswer } {
@@ -339,7 +433,7 @@ priv fn compare_signed(s: spec.Spec, heard: std.sync.Shared<std.sync.Mutex<Vec<s
     vote.attester_index = 7
     vote.data = data
     vote.signature = [0x41; 96]
-    let request = validator_core.send_votes(fork, [validator_core.SignedVote { duty, data, signature: [0x41; 96] }])
+    let request = validator_core.send_votes(fork, [validator_core.SignedVote { duty, data, signature: vote.signature[..].to_vec() }])
     assert sent(heard, request) == ["vote ${mark(s, vote)}"]
 
     let sum = validator_core.read_aggregate(s, asked(validator_core.ask_aggregate(ssz.Ssz.root(data, s), 9, 1)))?
@@ -392,7 +486,11 @@ priv fn compare_signed(s: spec.Spec, heard: std.sync.Shared<std.sync.Mutex<Vec<s
 priv fn compare_block(s: spec.Spec, heard: std.sync.Shared<std.sync.Mutex<Vec<str>>>) needs { Nodes, std.test.Asserts } fails { validator_core.Unfit } {
     let reveal: [u8; 96] = [0x51; 96]
     let graffiti: [u8; 32] = [0x52; 32]
-    let contents = validator_core.Contents.read(s, asked(validator_core.ask_block(s, 9, reveal, graffiti)))?
+    let question = validator_core.ask_block(s, 9, .Signature(reveal), graffiti, validator_core.builder_config(validator_core.no_bargain(), [0; 48], 9, []))
+    let answer = try { Nodes.ask(0, question, 20_000)? } catch { Silence { why } => { std.test.fail_msg(why); return } }
+    // What the head of an answer says is read, too.
+    assert answer.status == 200 && answer.fork == .Some(s.fork) && !answer.is_blinded && answer.has_payload == (if s.has(.Gloas) { .Some(true) } else { .None }) && answer.builder_url == ""
+    let contents = validator_core.Contents.read(s, answer.body)?
     let block = block_at(s, 9, reveal, graffiti)
     assert mark(s, contents.block) == mark(s, block)
     let signed = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
@@ -406,13 +504,61 @@ priv fn compare_block(s: spec.Spec, heard: std.sync.Shared<std.sync.Mutex<Vec<st
     assert sent(heard, validator_core.send_payload(s.fork, contents.signed_payload([0x54u8; 96]))) == ["payload ${mark(s, payload)} true"]
 }
 
+/// What is said to builders and about them, and their blocks, there and back.
+priv fn compare_builders(s: spec.Spec, heard: std.sync.Shared<std.sync.Mutex<Vec<str>>>) needs { Nodes, std.test.Asserts } fails { validator_core.Unfit, validator_core.BadAnswer } {
+    let reveal: [u8; 96] = [0x51; 96]
+    let graffiti: [u8; 32] = [0x52; 32]
+    let bargains = validator_core.Bargains.new(7, 90)
+    if !s.has(.Gloas) {
+        let answer = try { Nodes.ask(0, validator_core.ask_block(s, 9, .Signature(reveal), graffiti, validator_core.builder_config(bargains.of([8; 48]), [8; 48], 9, [])), 20_000)? } catch { Silence { why } => { std.test.fail_msg(why); return } }
+        assert answer.status == 200 && answer.is_blinded && answer.fork == .Some(s.fork) && answer.has_payload is .None && answer.builder_url == ""
+        let blinded = validator_core.Blinded.read(s, answer.body)?
+        let block = blinded_at(s, 9, reveal, graffiti)
+        assert mark(s, blinded.block) == mark(s, block)
+        let signed = ssz.Ssz.zero<types.SignedBlindedBeaconBlock>(s)
+        signed.message = block
+        signed.signature = [0x53; 96]
+        assert sent(heard, validator_core.send_blinded(s.fork, blinded.signed([0x53u8; 96]))) == ["wishes 90 0 ", "blinded ${mark(s, signed)}"]
+        let one = types.SignedValidatorRegistration { message: types.ValidatorRegistration { fee_recipient: [0x64; 20], gas_limit: 60_000_000, timestamp: TIME, pubkey: [8; 48] }, signature: [0x65; 96] }
+        let other = one
+        other.message.pubkey = [9; 48]
+        assert sent(heard, validator_core.send_registrations(s, [one, other])) == ["registration ${mark(s, one)}", "registration ${mark(s, other)}"]
+        return
+    }
+    bargains.read(std.bytes.of_str("{'builders':[{'url':'https://b.example','max_execution_payment':70,'builder_pubkeys':['0x${"07".repeat(48)}']},{'url':'https://c.example/x','auth_data':'0x0102','max_execution_payment':18446744073709551615,'min_bid':3,'builder_boost_factor':18446744073709551615}]}".replace("'", "\"")))?
+    let bargain = bargains.of([8; 48])
+    let auths = [validator_core.SignedAuth { slot: 9, pubkey: [8; 48], auth_data: one.auth_data.clone(), signature: [0x66; 96] } for one in bargain.builders]
+    let config = validator_core.builder_config(bargain, [8; 48], 9, auths)
+    let answer = try { Nodes.ask(0, validator_core.ask_block(s, 9, .Signature(reveal), graffiti, config), 20_000)? } catch { Silence { why } => { std.test.fail_msg(why); return } }
+    assert answer.status == 200 && !answer.is_blinded && answer.fork == .Some(s.fork) && answer.has_payload == .Some(false) && answer.builder_url == "https://b.example"
+    let contents = validator_core.Contents.read_bid(s, answer.body)?
+    let block = bid_at(s, 9, reveal, graffiti)
+    assert mark(s, contents.block) == mark(s, block)
+    let signed = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+    signed.message = block
+    signed.signature = [0x53; 96]
+    let marks = [mark(s, one) for one in config.builders.items]
+    assert marks.len() == 2
+    assert sent(heard, validator_core.send_bid(s.fork, contents.signed([0x53u8; 96]), answer.builder_url)) == ["wishes 90 7 ${marks[0]} ${marks[1]}", "block ${mark(s, signed)} true for https://b.example"]
+    assert sent(heard, validator_core.send_bid(s.fork, contents.signed([0x53u8; 96]), "")) == ["block ${mark(s, signed)} true"]
+
+    // The second entry isn't handed on, and the answer says so.
+    let entries: Vec<types.BuilderPreferencesEntry> = []
+    for one in bargain.builders { if validator_core.builder_entry(one, [8; 48], 9, auths) is .Some(entry) { entries.push(entry.clone()) } }
+    let answer = try { Nodes.ask(0, validator_core.send_builder_preferences(s, entries), 20_000)? } catch { Silence { why } => { std.test.fail_msg(why); return } }
+    assert answer.status == 400 && validator_core.read_failures(answer.body) == .Some(([1], "the builder is away"))
+    assert sent(heard, validator_core.send_builder_preferences(s, entries[..1])) == ["for a builder ${mark(s, one)}" for one in [entries[0].clone(), entries[1].clone(), entries[0].clone()]]
+}
+
 /// What went wrong, if anything.
 priv fn compare(s: spec.Spec, heard: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Option<str> needs { Nodes, std.test.Asserts } {
     try {
         compare_network(s)?
+        if s.fork == .Fulu { change_settings(asked(validator_core.ask_settings())) }
         compare_duties(s)?
         compare_signed(s, heard)?
         compare_block(s, heard)?
+        compare_builders(s, heard)?
         .None
     } catch {
         validator_core.BadAnswer { why } => .Some(why.clone()),

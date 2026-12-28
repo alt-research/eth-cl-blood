@@ -1,0 +1,343 @@
+/// `validator make-key`: makes a validator's post-quantum key, for Izar.
+///
+/// A whole key has 2^32 one-time keys, and its tree of secrets for RANDAO as many slots. To make both
+/// takes a processor core about a hundred hours, so they are made in pieces on all of them, and the
+/// pieces that are done are on disk. Stopped at any moment, the command goes on where it was when it
+/// runs again. Learned from our Rattle client, whose files have the same names.
+///
+/// The seeds come first, in a keystore that isn't finished yet and under a password of its own. Once
+/// all pieces are there, the key is counted in the record's folder, as one that never signed. Only
+/// then does the keystore appear, so no key is ever there without its count.
+namespace validator
+
+/// How many pieces are written at once. A core takes some twenty seconds for so many.
+priv const PIECES: u64 = 256
+priv const MAKERS: u64 = 64
+/// After the pieces of each write, the beginning of a hash.
+priv const PIECES_CHECK: u64 = 8
+/// How often it says how far it is, in milliseconds.
+priv const NEWS: u64 = 60_000
+/// The files of a key that isn't done: its seeds, and its pieces.
+priv const UNFINISHED: str = "unfinished"
+priv const MADE: str = "parts"
+/// What the unfinished keystore says of itself, before its height.
+priv const NOT_FINISHED: str = "not finished: a key with the leaves below 2^"
+/// The height of a whole key and of a whole tree.
+priv const WHOLE: u32 = 32
+/// How many levels a piece of the tree of secrets has.
+priv const TREE_PIECE: u32 = 16
+
+/// What is to be made.
+priv struct Wish {
+    name: str
+    keys: str
+    passwords: str
+    /// It gets the leaves below 2^height. Anything but 32 is only for test networks.
+    height: Option<u32>
+    /// Its tree has secrets for 2^depth slots. Anything but 32 is only for tests of this program.
+    depth: u32
+    /// What it costs to try a password.
+    work: keystore.Work
+    pieces: u64
+}
+
+/// All pieces of a key, and then those of its tree of secrets.
+priv linear struct Making {
+    secrets: keystore.PqSecrets
+    height: u32
+    depth: u32
+    keys: u64
+    trees: u64
+    /// Of the keystore, so that pieces of another key are never taken for this one's.
+    id: [u8; 32]
+}
+
+/// How many bytes the pieces from `first` to `end` are.
+priv fn Making.length(making: Making, first: u64, end: u64) -> u64 {
+    std.num.min(end, making.keys).saturating_sub(first) * 20 + end.saturating_sub(std.num.max(first, making.keys)) * 40
+}
+
+/// Makes the pieces from `first` to `end`.
+priv fn Making.make(making: Making, first: u64, end: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Ending } {
+    let made = std.tasks.for_n_bounded(end - first, MAKERS) { i =>
+        let number = first + i
+        if number < making.keys {
+            let node = xmss.piece(making.secrets.key_seed, making.height, number) ?? return []
+            return node[..].to_vec()
+        }
+        let node = vrf.piece(making.secrets.vrf_seed, making.depth, number - making.keys) ?? return []
+        node[..].to_vec()
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(making.length(first, end) + PIECES_CHECK)
+    for node in made { bytes.push_bytes(node) }
+    if bytes.len() != making.length(first, end) { fail Ending { why: "a piece of the key can't be made" } }
+    bytes
+}
+
+priv fn Making.check(making: Making, first: u64, bytes: [u8]) -> [u8; 32] {
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(making.id)
+    let place: [u8; 8] = [0; 8]
+    let _ = std.bytes.store_u64_le_slice(mut place, 0, first)
+    hasher.update(place)
+    hasher.update(bytes)
+    hasher.finish()
+}
+
+/// What a file has of the pieces, up to the first write that isn't whole: how many, the pieces, and how
+/// many bytes of the file they are.
+priv fn Making.read(making: Making, file: [u8], step: u64) -> (u64, Vec<u8>, u64) {
+    let made: Vec<u8> = []
+    let (first, at): (u64, u64) = (0, 0)
+    while first < making.keys + making.trees {
+        let end = std.num.min(first + step, making.keys + making.trees)
+        let length = making.length(first, end)
+        if file.len() - at < length + PIECES_CHECK { break }
+        let bytes = file[at..at + length]
+        if !std.slice.eq(file[at + length..at + length + PIECES_CHECK], making.check(first, bytes)[..PIECES_CHECK]) { break }
+        made.push_bytes(bytes)
+        first = end
+        at += length + PIECES_CHECK
+    }
+    (first, made, at)
+}
+
+/// How long something takes, in words.
+priv fn time_text(ms: u64) -> str {
+    let minutes = ms / 60_000
+    if minutes < 90 { "${minutes + 1} minutes" } else { "${(minutes + 30) / 60} hours" }
+}
+
+/// Makes all pieces that the file doesn't have yet, and gives all of them.
+priv fn make_all(making: Making, path: str, step: u64) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Clock, Diary, std.tasks.Tasks } fails { Ending, std.sys.IoError } {
+    let file = if std.sys.Fs.exists(path)? { std.sys.Fs.read(path)? } else { [] }
+    let (start, made, whole) = making.read(file, step)
+    // Without what a crash left behind.
+    if whole != file.len() || file.is_empty() { write_private(path, file[..whole])? }
+    let total = making.keys + making.trees
+    if start > 0 { Diary.write("$start of $total pieces are there") }
+    let out = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move out)
+    let (first, begin, told) = (start, now_ms(), now_ms())
+    while first < total {
+        let end = std.num.min(first + step, total)
+        let bytes = making.make(first, end)?
+        let check = making.check(first, bytes)
+        made.push_bytes(bytes)
+        bytes.push_bytes(check[..PIECES_CHECK])
+        std.sys.Fs.write_all(out, bytes)?
+        std.sys.Fs.sync(out, .Stable)?
+        first = end
+        let now = now_ms()
+        if now.saturating_sub(told) >= NEWS && first < total {
+            told = now
+            Diary.write("$first of $total pieces are done, about ${time_text(now.saturating_sub(begin) / (first - start) * (total - first))} are left")
+        }
+    }
+    made
+}
+
+/// The key and the tree of all pieces.
+priv fn Making.join(making: Making, made: [u8]) -> (Option<xmss.Key>, Option<vrf.Tree>) {
+    let keys: Vec<[u8; 20]> = Vec.with_capacity(making.keys)
+    for i in 0..making.keys {
+        let node: [u8; 20] = [0; 20]
+        let _ = std.slice.copy_bytes(mut node, made[i * 20..i * 20 + 20])
+        keys.push(node)
+    }
+    // A key for a test network has no secrets for the later slots.
+    let trees: Vec<[u8; 40]> = Vec.filled(vrf.pieces(making.depth), [0u8; 40])
+    for i in 0..making.trees {
+        let at = making.keys * 20 + i * 40
+        let _ = std.slice.copy_bytes(mut trees[i], made[at..at + 40])
+    }
+    let key = xmss.Key.from_pieces(making.secrets.key_seed, making.height, 10, keys)
+    let tree = vrf.Tree.from_pieces(making.secrets.vrf_seed, making.depth, trees)
+    (move key, move tree)
+}
+
+/// A seed that nobody has had.
+priv fn new_seed() -> std.crypto.Secret<[u8; 32]> needs { std.sys.Random } fails { std.os.Errno } {
+    let drawn = std.crypto.Secret.new<Vec<u8>>(std.sys.Random.bytes(32)?)
+    defer drawn.wipe()
+    std.crypto.Secret.init_with<[u8; 32]>([0; 32]) { mut seed =>
+        let _ = std.slice.copy_bytes(mut seed, drawn.expose_bytes())
+    }
+}
+
+/// Puts secrets into a keystore with a password from a file.
+priv fn sealed_text(secrets: keystore.PqSecrets, password: std.crypto.Secret<Vec<u8>>, work: keystore.Work, about: str) -> str
+    needs { std.sys.Random } fails { Ending } {
+    let text = try { std.bytes.to_str(password.expose_bytes())? } catch { _ => fail Ending { why: "the password isn't UTF-8" } }
+    defer std.text.zeroize(mut text)
+    let store = try { keystore.Keystore.seal_pq(secrets, text, work)? } catch {
+        std.os.Errno { .. } => fail Ending { why: "the system gives no random bytes" },
+        why => fail Ending { why: "the keystore can't be made: $why" },
+    }
+    if about != "" { store.description = .Some(about.clone()) }
+    store.write()
+}
+
+/// New seeds in a keystore that isn't finished, under a password that is new too unless there is one.
+priv fn begin_key(wish: Wish, path: str) needs { std.sys.Fs, std.sys.Random } fails { Ending, BadKeys, std.sys.IoError, std.os.Errno } {
+    let at = password_file(wish.passwords, wish.name)
+    if !std.sys.Fs.exists(at)? {
+        let drawn = std.crypto.Secret.new<Vec<u8>>(std.sys.Random.bytes(32)?)
+        defer drawn.wipe()
+        let text = std.enc.hex_str(drawn.expose_bytes())
+        let word = std.crypto.Secret.new<Vec<u8>>(std.bytes.of_str(text))
+        defer word.wipe()
+        std.text.zeroize(mut text)
+        write_private("${wish.passwords}/${wish.name}", word.expose_bytes())?
+    }
+    let password = read_password(password_file(wish.passwords, wish.name), wish.name)?
+    defer password.wipe()
+    let secrets = keystore.PqSecrets.new(new_seed()?, new_seed()?, [0; 40], [0; 40])
+    defer secrets.wipe()
+    let text = sealed_text(secrets, password, wish.work, "$NOT_FINISHED${wish.height ?? WHOLE}")?
+    write_private(path, std.bytes.of_str(text))?
+}
+
+/// The height that an unfinished keystore says.
+priv fn height_in(store: keystore.Keystore) -> Option<u32> {
+    let .Some(about) = store.description else { return .None }
+    let digits = about.strip_prefix(NOT_FINISHED) ?? return .None
+    let height = validator_core.number_of(digits) ?? return .None
+    if height > WHOLE.to_u64() { .None } else { .Some(height.to_u32()) }
+}
+
+/// Counts a new key in the record's folder.
+priv fn count_key(options: Options, chain: validator_core.Chain, key: [u8; 40], leaves: u64) needs { std.sys.Fs } fails { Ending } {
+    let guard = try { move open_record(options, chain)? } catch { Ending { why } =>
+        fail Ending { why: "$why. The key is made, but it can't be used before it's counted in ${options.data}. Stop `validator run`, and give this command again: now it takes only seconds" }
+    }
+    defer validator_core.Guard.close(move guard)
+    // It may have been counted right before a crash.
+    try { let _ = guard.count_new_key(key, leaves)? } catch { trouble => fail Ending { why: "the count of its leaves can't be written: $trouble" } }
+}
+
+/// Makes a key, or goes on with it. For one that is there but has lost its caches, it makes them again.
+/// Gives its public key.
+priv fn make_key(options: Options, chain: validator_core.Chain, wish: Wish) -> [u8; 40]
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, Diary, std.tasks.Tasks } fails { Ending } {
+    try { make_with(options, chain, wish)? } catch {
+        Ending { why } => fail Ending { why: why.clone() },
+        BadKeys { why } => fail Ending { why: why.clone() },
+        std.os.Errno { .. } => fail Ending { why: "the system gives no random bytes" },
+        error => fail Ending { why: "the files of the key can't be written: $error" },
+    }
+}
+
+priv fn make_with(options: Options, chain: validator_core.Chain, wish: Wish) -> [u8; 40]
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, Diary, std.tasks.Tasks } fails { Ending, BadKeys, std.sys.IoError, std.os.Errno } {
+    let name: view str = wish.name
+    if name == "" || name.starts_with(".") || name.contains("/") { fail Ending { why: "$name can't be the name of a key" } }
+    for folder in [wish.keys.clone(), wish.passwords.clone()] { make_private_folder(folder)? }
+    let file = "${wish.keys}/$name"
+    let is_new = !std.sys.Fs.exists("$file.json")?
+    if !is_new && std.sys.Fs.exists("$file.$KEY_CACHE")? && std.sys.Fs.exists("$file.$SECRETS_CACHE")? {
+        delete_file("$file.$MADE")?
+        delete_file("$file.$UNFINISHED")?
+        fail Ending { why: "$file.json is there already" }
+    }
+    let source = if is_new { "$file.$UNFINISHED" } else { "$file.json" }
+    if is_new && !std.sys.Fs.exists(source)? { begin_key(wish, source)? }
+    let .Some(lock) = move std.sys.Fs.try_lock_path(source)? else { fail Ending { why: "$source is being made by another program" } }
+    defer lock.release()
+
+    let text = std.sys.Fs.read_regular_bounded(source, LONGEST_KEYSTORE)?
+    let store = try { keystore.Keystore.read(text.view_of())? } catch { why => fail Ending { why: "$source can't be used: $why" } }
+    if !store.is_pq() { fail Ending { why: "$source has a BLS key" } }
+    let height = height_in(store) ?? wish.height ?? WHOLE
+    if wish.height is .Some(wanted) && wanted != height { fail Ending { why: "$source was begun with --height $height" } }
+    if height < WHOLE { Diary.write("this key has fewer leaves and slots than it should: it's only for a test network") }
+    let password = read_password(password_file(wish.passwords, name), name)?
+    defer password.wipe()
+    let making = Making {
+        secrets: move unlock_pq(store, password)?
+        height
+        keys: xmss.pieces(height)
+        depth: wish.depth
+        trees: vrf.pieces(std.num.min<u32>(std.num.max<u32>(height, TREE_PIECE), wish.depth))
+        id: std.crypto.sha256(text.view_of())
+    }
+    defer { let Making { secrets, .. } = move making; secrets.wipe() }
+    let made = make_all(making, "$file.$MADE", wish.pieces)?
+    let (key, tree) = move making.join(made)
+    let .Some(key) = move key else {
+        if move tree is .Some(tree) { tree.wipe() }
+        fail Ending { why: "the pieces of $name don't fit together" }
+    }
+    defer key.wipe()
+    let .Some(tree) = move tree else { fail Ending { why: "the pieces of $name don't fit together" } }
+    defer tree.wipe()
+
+    let public_key = key.public_key()
+    if is_new {
+        count_key(options, chain, public_key, key.leaves())?
+    } else if store.pubkey != .Some(keystore.pq_name(public_key)) {
+        fail Ending { why: "$source has a key with another --height" }
+    }
+    write_private("$file.$KEY_CACHE", key.cache())?
+    write_private("$file.$SECRETS_CACHE", tree.cache())?
+    if is_new {
+        let whole = keystore.PqSecrets.new(copy_seed(making.secrets.key_seed), copy_seed(making.secrets.vrf_seed), public_key, tree.root())
+        defer whole.wipe()
+        let text = sealed_text(whole, password, wish.work, "")?
+        write_private("$file.json", std.bytes.of_str(text))?
+        delete_file("$file.$UNFINISHED")?
+    }
+    delete_file("$file.$MADE")?
+    public_key
+}
+
+priv fn copy_seed(seed: std.crypto.Secret<[u8; 32]>) -> std.crypto.Secret<[u8; 32]> {
+    std.crypto.Secret.init_with<[u8; 32]>([0; 32]) { mut copy => let _ = std.slice.copy_bytes(mut copy, seed.expose_bytes()) }
+}
+
+/// What registers a post-quantum key for a validator (EIP-8483). The contract wants to see that whoever
+/// registers a key has it, so the key signs, and that takes one of its leaves, like any other signature.
+priv fn make_registration(options: Options, guard: std.sync.Mutex<validator_core.Guard>, name: str, validator: [u8; 48]) -> Vec<u8>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Ending } {
+    let path = "${options.keys}/$name.json"
+    let file = KeyFile { name: name.clone(), path: path.clone() }
+    let .Some(named) = named_key(file) else { fail Ending { why: "$path can't be read, or it has no key: `make-key` makes it" } }
+    if validator_core.kind_of(named) != .PostQuantum { fail Ending { why: "$path has a BLS key" } }
+    let key = validator_core.pq_key_of(named)
+    let keys = try { move open_pq_keys([(file, named)], guard, options.passwords)? } catch { BadKeys { why } => fail Ending { why } }
+    defer validator_core.PqKeys.close(move keys)
+    let taken = move try { guard.with { mut guard => guard.take_leaves([key])? } } catch { trouble => fail Ending { why: "the count of its leaves can't be written: $trouble" } }
+    let leaves = Vec.new_linear<validator_core.Leaf>()
+    let missing = ""
+    taken.drain_with { move one =>
+        match move one { .Ok(leaf) => leaves.push_linear(move leaf), .Err(why) => { missing = why_no_leaf(why) } }
+    }
+    let vrf_root = keys.vrf_root(named) ?? [0; 40]
+    let permit = validator_core.registration_of_key(options.chain_id, validator, key)
+    let signatures = keys.sign_all([permit.clone()], move leaves)
+    if missing != "" { fail Ending { why: "$path: $missing" } }
+    let .Some(signature) = signatures[0].clone() else { fail Ending { why: "$path can't sign" } }
+    // The contract takes its fee, and then refuses a wrong one.
+    if !validator_core.is_signed_at_leaf(permit, signature) { fail Ending { why: "$path gave a wrong signature" } }
+    validator_core.registration_bytes(validator, key, vrf_root, options.sweep_threshold, signature)
+}
+
+/// Does the commands `make-key` and `make-registration`. The node says of which network they are.
+pub fn prepare_for_izar(options: Options)
+    needs { Nodes, Diary, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Ending } {
+    let network = find_network(options.nodes.len())?
+    let chain = validator_core.Chain { spec: network.spec.clone(), genesis_validators_root: network.genesis.validators_root }
+    if options.command is .MakeKey { name } {
+        check_record(options, chain)?
+        let wish = Wish { name: name.clone(), keys: options.keys.clone(), passwords: options.passwords.clone(), height: options.height, depth: WHOLE, work: keystore.Work.usual(), pieces: PIECES }
+        let key = make_key(options, chain, wish)?
+        try { std.sys.Stdio.write_out(std.bytes.of_str("${options.keys}/$name.json has the key 0x${std.enc.hex_str(key)}. `validator make-registration` makes what registers it for a validator\n"))? } catch { _ => fail Ending { why: "nothing can be printed" } }
+    }
+    if options.command is .MakeRegistration { name, validator } {
+        let guard = std.sync.Mutex.new(move open_record(options, chain)?)
+        defer validator_core.Guard.close(std.sync.Mutex.into_inner(move guard))
+        let text = std.enc.hex_str(make_registration(options, guard, name, validator)?)
+        try { std.sys.Stdio.write_out(std.bytes.of_str("The withdrawal address of 0x${std.enc.hex_str(validator)} sends this to the contract of EIP-8483 for validators on the chain ${options.chain_id}, with the contract's fee:\n0x$text\n"))? } catch { _ => fail Ending { why: "nothing can be printed" } }
+    }
+}
