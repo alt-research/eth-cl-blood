@@ -1,0 +1,491 @@
+/// What the official tests leave out: they only have updates that are right.
+namespace light
+
+/// A made up chain, of which only the parts exist that light clients look at.
+struct World {
+    s: spec.Spec
+    /// The sync committees of the first periods, and the first secret key of each.
+    committees: Vec<types.SyncCommittee>
+}
+
+const MEMBERS: u64 = 32
+
+priv fn secret_of(period: u64, member: u64) -> [u8; 32] {
+    let bytes: [u8; 32] = [0; 32]
+    bytes[30] = (period + 1).to_u8()
+    bytes[31] = (member + 1).to_u8()
+    bytes
+}
+
+priv fn World.of(fork: spec.Fork) -> World needs { bls.Blst } fails { std.NotFound } {
+    let s = spec.Spec.minimal(fork)
+    for i in 0..fork.index() + 1 { s.epochs[i] = 0 }
+    let committees: Vec<types.SyncCommittee> = []
+    for period in 0..4 {
+        let committee = ssz.Ssz.zero<types.SyncCommittee>(s)
+        let keys: Vec<bls.PublicKey> = []
+        for member in 0..MEMBERS {
+            match move bls.SecretKey.read(secret_of(period, member)) {
+                .Some(secret) => {
+                    keys.push(secret.public_key())
+                    secret.wipe()
+                }
+                .None => fail std.NotFound {},
+            }
+            committee.pubkeys.items[member] = keys[member].write()
+        }
+        let .Some(sum) = bls.PublicKey.sum(keys) else { fail std.NotFound {} }
+        committee.aggregate_pubkey = sum.write()
+        committees.push(committee)
+    }
+    World { s, committees }
+}
+
+/// The hash tree of the state at a slot, with this root as the last final one.
+priv fn World.state(w: World, slot: u64, finalized: [u8; 32]) -> ssz.Tree {
+    let chunks: Vec<[u8; 32]> = []
+    for i in 0..24 { chunks.push(ssz.number_chunk(slot * 100 + i)) }
+    let period = period_of(w.s, slot)
+    chunks[FINALIZED_CHECKPOINT] = ssz.hash_pair(ssz.number_chunk(7), finalized)
+    chunks[CURRENT_COMMITTEE] = ssz.Ssz.root(w.committees[period], w.s)
+    chunks[NEXT_COMMITTEE] = ssz.Ssz.root(w.committees[period + 1], w.s)
+    if w.s.has(.Gloas) { return ssz.Tree { chunks, form: .Progressive, word: .Some(ssz.number_chunk(1)) } }
+    ssz.Tree { chunks, form: .Full(if w.s.has(.Electra) { 64 } else { 32 }), word: .None }
+}
+
+priv fn World.header(w: World, slot: u64, finalized: [u8; 32]) -> types.LightClientHeader {
+    let block = ssz.Ssz.zero<types.BeaconBlock>(w.s)
+    block.slot = slot
+    block.state_root = w.state(slot, finalized).root()
+    block.body.execution_payload.block_hash = ssz.number_chunk(slot + 1)
+    block.body.signed_execution_payload_bid.message.parent_block_hash = ssz.number_chunk(slot + 1)
+    header_of(w.s, block)
+}
+
+priv fn World.start(w: World, slot: u64) -> Client fails { Refusal, ssz.NoNode } {
+    let header = w.header(slot, ssz.ZERO_ROOT)
+    let bootstrap = types.LightClientBootstrap {
+        header: header.clone(),
+        current_sync_committee: w.committees[period_of(w.s, slot)].clone(),
+        current_sync_committee_branch: ssz.Seq { items: w.state(slot, ssz.ZERO_ROOT).branch(CURRENT_COMMITTEE)? },
+    }
+    Client.start(w.s, [9; 32], ssz.Ssz.root(header.beacon, w.s), bootstrap)?
+}
+
+/// An update about the block at `attested`, in whose state the block at `finalized` is final, with
+/// the signatures of the first members in the slot after.
+priv fn World.update(w: World, attested: u64, finalized: u64, signers: u64) -> types.LightClientUpdate
+    needs { bls.Blst } fails { ssz.NoNode } {
+    let update = ssz.Ssz.zero<types.LightClientUpdate>(w.s)
+    update.finalized_header = w.header(finalized, ssz.ZERO_ROOT)
+    let root = ssz.Ssz.root(update.finalized_header.beacon, w.s)
+    update.attested_header = w.header(attested, root)
+    let state = w.state(attested, root)
+    update.finality_branch.items = [ssz.number_chunk(7)]
+    for sibling in state.branch(FINALIZED_CHECKPOINT)? { update.finality_branch.items.push(sibling) }
+    update.next_sync_committee = w.committees[period_of(w.s, attested) + 1].clone()
+    update.next_sync_committee_branch.items = state.branch(NEXT_COMMITTEE)?
+    w.sign(mut update, attested + 1, signers)
+    update
+}
+
+priv fn World.sign(w: World, mut update: types.LightClientUpdate, slot: u64, signers: u64) needs { bls.Blst } {
+    update.signature_slot = slot
+    let version = w.s.version_of(w.s.fork_at(epoch_of(w.s, slot - 1)))
+    let domain = sync_domain(w.s, version, [9; 32])
+    let message = ssz.hash_pair(ssz.Ssz.root(update.attested_header.beacon, w.s), domain)
+    let bits = ssz.Ssz.zero<types.SyncAggregate>(w.s).sync_committee_bits
+    let signatures: Vec<bls.Signature> = []
+    for member in 0..signers {
+        bits.bytes[member / 8] = bits.bytes[member / 8] | (1u8 << (member % 8).to_u8())
+        if move bls.SecretKey.read(secret_of(period_of(w.s, slot), member)) is .Some(secret) {
+            signatures.push(secret.sign(message))
+            secret.wipe()
+        }
+    }
+    update.sync_aggregate.sync_committee_bits = bits
+    update.sync_aggregate.sync_committee_signature = bls.Signature.sum(signatures).write()
+}
+
+/// Why no client starts from a bootstrap, if none does.
+priv fn refusal(w: World, trusted: [u8; 32], bootstrap: types.LightClientBootstrap) -> Option<Refusal> {
+    try {
+        let _ = Client.start(w.s, [9; 32], trusted, bootstrap)?
+        .None
+    } catch {
+        reason => .Some(reason),
+    }
+}
+
+/// Why a client refuses an update, if it does.
+priv fn answer(mut client: Client, update: types.LightClientUpdate, slot: u64) -> Option<Refusal> needs { bls.Blst } {
+    try {
+        client.on_update(update, slot)?
+        .None
+    } catch {
+        reason => .Some(reason),
+    }
+}
+
+// In the minimal preset, a period of a committee has 64 slots.
+
+test "clients of all kinds of forks follow three committees" {
+    provide { bls.Blst } {
+        for fork in [spec.Fork.Altair, .Capella, .Deneb, .Electra, .Gloas] {
+            let w = World.of(fork)?
+            let client = w.start(8)?
+            assert answer(mut client, w.update(20, 12, 32)?, 21) == .None
+            assert client.finalized_header.beacon.slot == 12 && client.optimistic_header.beacon.slot == 20
+            assert answer(mut client, w.update(80, 72, 22)?, 81) == .None
+            assert client.finalized_header.beacon.slot == 72 && client.optimistic_header.beacon.slot == 80
+            assert answer(mut client, w.update(140, 132, 30)?, 200) == .None
+            assert client.finalized_header.beacon.slot == 132
+            let hash = ssz.number_chunk(133)
+            assert !w.s.has(.Gloas) || execution_root(w.s, client.finalized_header) == hash
+        }
+    }
+}
+
+test "a bootstrap has to be for the trusted block, with its committee" {
+    provide { bls.Blst } {
+        let w = World.of(.Capella)?
+        let header = w.header(8, ssz.ZERO_ROOT)
+        let trusted = ssz.Ssz.root(header.beacon, w.s)
+        let right = types.LightClientBootstrap {
+            header: header.clone(),
+            current_sync_committee: w.committees[0].clone(),
+            current_sync_committee_branch: ssz.Seq { items: w.state(8, ssz.ZERO_ROOT).branch(CURRENT_COMMITTEE)? },
+        }
+        assert refusal(w, trusted, right) == .None
+        assert refusal(w, [1; 32], right) == .Some(.OtherBlock)
+        let wrong = right.clone()
+        wrong.current_sync_committee = w.committees[1].clone()
+        assert refusal(w, trusted, wrong) == .Some(.WrongCommittee)
+        wrong = right.clone()
+        wrong.header.execution.gas_limit = 1
+        assert refusal(w, trusted, wrong) == .Some(.WrongPayload)
+    }
+}
+
+test "wrong updates are refused and change nothing" {
+    provide { bls.Blst } {
+        for fork in [spec.Fork.Altair, .Capella, .Gloas] {
+            let w = World.of(fork)?
+            let right = w.update(20, 12, 32)?
+            let client = w.start(8)?
+
+            let wrong = right.clone()
+            w.sign(mut wrong, 21, 0)
+            assert answer(mut client, wrong, 21) == .Some(.TooFewSigners)
+
+            // Slots: signed in the future, before the block, or for a block older than the final one.
+            assert answer(mut client, right, 20) == .Some(.WrongSlots)
+            wrong = right.clone()
+            w.sign(mut wrong, 20, 32)
+            assert answer(mut client, wrong, 21) == .Some(.WrongSlots)
+            assert answer(mut client, w.update(20, 21, 32)?, 21) == .Some(.WrongSlots)
+
+            // The next committee can't sign as long as it isn't known, and the one after never.
+            assert answer(mut client, w.update(80, 72, 32)?, 81) == .Some(.UnknownCommittee)
+            assert answer(mut client, w.update(140, 132, 32)?, 141) == .Some(.UnknownCommittee)
+
+            // What is final.
+            wrong = right.clone()
+            wrong.finalized_header = w.header(13, ssz.ZERO_ROOT)
+            assert answer(mut client, wrong, 21) == .Some(.WrongFinality)
+            wrong = right.clone()
+            wrong.finality_branch.items[2] = [1; 32]
+            assert answer(mut client, wrong, 21) == .Some(.WrongFinality)
+            wrong = right.clone()
+            wrong.finality_branch = ssz.Ssz.zero<types.LightClientUpdate>(w.s).finality_branch
+            assert answer(mut client, wrong, 21) == .Some(.WrongFinality)
+
+            // Who comes next.
+            wrong = right.clone()
+            wrong.next_sync_committee = w.committees[2].clone()
+            assert answer(mut client, wrong, 21) == .Some(.WrongCommittee)
+            wrong = right.clone()
+            wrong.next_sync_committee_branch.items[0] = [1; 32]
+            assert answer(mut client, wrong, 21) == .Some(.WrongCommittee)
+            wrong = right.clone()
+            wrong.next_sync_committee_branch = ssz.Ssz.zero<types.LightClientUpdate>(w.s).next_sync_committee_branch
+            assert answer(mut client, wrong, 21) == .Some(.WrongCommittee)
+
+            // The signature: one signer more, another message, another network.
+            wrong = right.clone()
+            w.sign(mut wrong, 21, 31)
+            wrong.sync_aggregate.sync_committee_bits = right.sync_aggregate.sync_committee_bits.clone()
+            assert answer(mut client, wrong, 21) == .Some(.WrongSignature)
+            wrong = right.clone()
+            wrong.sync_aggregate.sync_committee_signature = w.update(19, 12, 32)?.sync_aggregate.sync_committee_signature
+            assert answer(mut client, wrong, 21) == .Some(.WrongSignature)
+            let other = w.start(8)?
+            other.genesis_validators_root = [8; 32]
+            assert answer(mut other, right, 21) == .Some(.WrongSignature)
+
+            assert client.finalized_header.beacon.slot == 8 && client.optimistic_header.beacon.slot == 8
+            assert client.best.is_none() && client.next.is_none() && client.current_most == 0
+            assert answer(mut client, right, 21) == .None
+            assert answer(mut client, w.update(12, 10, 32)?, 21) == .Some(.NothingNew)
+            // Two periods ahead there is still nobody to trust.
+            assert answer(mut client, w.update(140, 132, 32)?, 141) == .Some(.UnknownCommittee)
+        }
+    }
+}
+
+test "a known next committee can't be replaced by another one" {
+    provide { bls.Blst } {
+        let w = World.of(.Altair)?
+        let client = w.start(8)?
+        assert answer(mut client, w.update(20, 12, 32)?, 21) == .None
+        // The same members sign a state with another next committee.
+        let other = World { s: w.s.clone(), committees: w.committees.clone() }
+        other.committees[1] = w.committees[2].clone()
+        assert answer(mut client, other.update(30, 28, 32)?, 31) == .Some(.WrongCommittee)
+        assert answer(mut client, w.update(30, 28, 32)?, 31) == .None
+    }
+}
+
+test "headers can't name another payload than their block" {
+    provide { bls.Blst } {
+        for fork in [spec.Fork.Capella, .Deneb, .Gloas] {
+            let w = World.of(fork)?
+            let right = w.header(20, ssz.ZERO_ROOT)
+            assert is_valid_header(w.s, right)
+            let wrong = right.clone()
+            wrong.execution.gas_used = 1
+            wrong.execution_block_hash[0] = 77
+            assert !is_valid_header(w.s, wrong)
+            wrong = right.clone()
+            wrong.execution_branch.items[1] = [1; 32]
+            assert !is_valid_header(w.s, wrong)
+            wrong = right.clone()
+            wrong.beacon.body_root = [1; 32]
+            assert !is_valid_header(w.s, wrong)
+
+            let client = w.start(8)?
+            let update = w.update(20, 12, 32)?
+            update.attested_header = wrong
+            assert answer(mut client, update, 21) == .Some(.WrongPayload)
+            update = w.update(20, 12, 32)?
+            update.finalized_header.execution_branch.items[1] = [1; 32]
+            assert answer(mut client, update, 21) == .Some(.WrongPayload)
+        }
+    }
+}
+
+test "old headers can't claim what their fork didn't have" {
+    provide { bls.Blst } {
+        let w = World.of(.Capella)?
+        let old = w.header(8, ssz.ZERO_ROOT)
+        // Deneb starts later than this block, whose root can't say anything about blobs.
+        let deneb = w.s.at(.Deneb)
+        deneb.epochs[spec.Fork.Deneb.index()] = 2
+        assert is_valid_header(deneb, old)
+        old.execution.excess_blob_gas = 1
+        assert !is_valid_header(deneb, old)
+        old.execution.excess_blob_gas = 0
+        old.execution.blob_gas_used = 1
+        assert !is_valid_header(deneb, old)
+        // Before Capella there is no payload at all.
+        let later = w.s.clone()
+        later.epochs[spec.Fork.Capella.index()] = 2
+        assert !is_valid_header(later, w.header(8, ssz.ZERO_ROOT))
+        let empty = ssz.Ssz.zero<types.LightClientHeader>(later)
+        empty.beacon.slot = 8
+        assert is_valid_header(later, empty)
+    }
+}
+
+test "without two thirds, only the optimistic header moves" {
+    provide { bls.Blst } {
+        let w = World.of(.Altair)?
+        let client = w.start(8)?
+        assert answer(mut client, w.update(20, 12, 21)?, 21) == .None
+        assert client.finalized_header.beacon.slot == 8 && client.optimistic_header.beacon.slot == 20
+        // Half of the most signers so far isn't enough for the newest header.
+        assert answer(mut client, w.update(22, 12, 10)?, 23) == .None
+        assert client.optimistic_header.beacon.slot == 20
+        assert answer(mut client, w.update(24, 12, 11)?, 25) == .None
+        assert client.optimistic_header.beacon.slot == 24
+        // The best one has the most signers, and only counts after a whole period.
+        client.on_timeout(8 + 64)?
+        assert client.finalized_header.beacon.slot == 8
+        client.on_timeout(8 + 65)?
+        assert client.finalized_header.beacon.slot == 12 && client.next.is_some() && client.best.is_none()
+        client.on_timeout(1000)?
+        assert client.finalized_header.beacon.slot == 12
+    }
+}
+
+test "if nothing gets final, the signed header counts" {
+    provide { bls.Blst } {
+        let w = World.of(.Altair)?
+        let client = w.start(8)?
+        assert answer(mut client, w.update(20, 8, 32)?, 21) == .None
+        assert client.finalized_header.beacon.slot == 8 && client.next.is_some()
+        assert answer(mut client, w.update(80, 8, 20)?, 81) == .None
+        client.on_timeout(81)?
+        assert client.finalized_header.beacon.slot == 80
+        // The most signers of the last period still count in this one.
+        assert client.previous_most == 32 && client.current_most == 0
+        assert answer(mut client, w.update(90, 8, 16)?, 91) == .None
+        assert client.optimistic_header.beacon.slot == 80
+        assert answer(mut client, w.update(92, 8, 17)?, 93) == .None
+        assert client.optimistic_header.beacon.slot == 92
+    }
+}
+
+test "a committee without a key has signed nothing" {
+    provide { bls.Blst } {
+        let w = World.of(.Altair)?
+        let client = w.start(8)?
+        client.current.pubkeys.items[31] = [0; 48]
+        assert answer(mut client, w.update(20, 12, 30)?, 21) == .Some(.WrongSignature)
+        assert client.current_keys.is_empty()
+    }
+}
+
+test "indices are those of the specs" {
+    // finalized_root, current_sync_committee and next_sync_committee, as the specs number them.
+    let known: Vec<(spec.Fork, u64, u64, u64)> = [
+        (spec.Fork.Altair, 105, 54, 55), (.Bellatrix, 105, 54, 55), (.Capella, 105, 54, 55), (.Deneb, 105, 54, 55),
+        (.Electra, 169, 86, 87), (.Fulu, 169, 86, 87), (.Gloas, 735, 2945, 2946), (.Heze, 735, 2945, 2946),
+    ]
+    for (fork, finalized, current, next) in known {
+        assert finalized_index(fork) == finalized
+        assert state_index(fork, CURRENT_COMMITTEE) == current
+        assert state_index(fork, NEXT_COMMITTEE) == next
+    }
+    assert body_index(spec.Spec.mainnet(.Capella), payload_path()) == 25
+    assert body_index(spec.Spec.mainnet(.Capella), hash_path(.Capella)) == 412
+    assert body_index(spec.Spec.mainnet(.Fulu), hash_path(.Fulu)) == 812
+    assert body_index(spec.Spec.mainnet(.Gloas), hash_path(.Gloas)) == 2856
+    assert body_index(spec.Spec.mainnet(.Altair), payload_path()) == 0
+}
+
+/// An update that only has what the ranking looks at.
+priv fn ranked(w: World, signers: u64, attested: u64, signed: u64, finalized: u64, parts: u8) -> types.LightClientUpdate {
+    let update = ssz.Ssz.zero<types.LightClientUpdate>(w.s)
+    for member in 0..signers {
+        let byte = member / 8
+        let bits = update.sync_aggregate.sync_committee_bits.bytes
+        update.sync_aggregate.sync_committee_bits.bytes[byte] = bits[byte] | (1u8 << (member % 8).to_u8())
+    }
+    update.attested_header.beacon.slot = attested
+    update.signature_slot = signed
+    update.finalized_header.beacon.slot = finalized
+    if parts & 1 != 0 { update.next_sync_committee_branch.items[4] = [1; 32] }
+    if parts & 2 != 0 { update.finality_branch.items[5] = [1; 32] }
+    update
+}
+
+test "each rule of the ranking decides if those before it don't" {
+    provide { bls.Blst } {
+        let w = World.of(.Altair)?
+        // Best first. Bit 0 of the last number: with the next committee. Bit 1: with a final block.
+        let updates = [
+            ranked(w, 23, 70, 71, 66, 3),
+            ranked(w, 22, 70, 71, 66, 3),
+            ranked(w, 22, 70, 72, 66, 3),
+            ranked(w, 22, 71, 72, 66, 3),
+            ranked(w, 32, 70, 71, 60, 3),
+            ranked(w, 32, 70, 71, 66, 1),
+            ranked(w, 32, 70, 71, 66, 2),
+            // A committee that the one of the next period signs for doesn't help.
+            ranked(w, 31, 127, 128, 66, 3),
+            ranked(w, 21, 70, 71, 66, 0),
+            ranked(w, 20, 70, 71, 66, 3),
+            ranked(w, 20, 70, 71, 66, 0),
+        ]
+        for i in 0..updates.len() {
+            for k in i + 1..updates.len() {
+                assert is_better(w.s, updates[i], updates[k]) && !is_better(w.s, updates[k], updates[i])
+            }
+            assert !is_better(w.s, updates[i], updates[i])
+        }
+    }
+}
+
+test "digests name the fork, the network and the number of blobs" {
+    let s = spec.Spec.mainnet(.Fulu)
+    let root: Vec<u8> = []
+    let _ = root.push_hex_decoded("4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95")?
+    let mainnet: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut mainnet, root)
+    // The digests that mainnet's nodes use.
+    assert fork_digest(s, 0, mainnet) == [0xb5, 0x30, 0x3f, 0x2a]
+    assert fork_digest(s, s.start_of(.Altair), mainnet) == [0xaf, 0xca, 0xab, 0xa0]
+    assert fork_digest(s, s.start_of(.Deneb), mainnet) == [0x6a, 0x95, 0xa1, 0xa9]
+    assert fork_digest(s, s.start_of(.Electra), mainnet) == [0xad, 0x53, 0x2c, 0xeb]
+    let fulu = s.start_of(.Fulu)
+    assert fork_digest(s, fulu, mainnet) != fork_digest(s, fulu - 1, mainnet)
+    assert fork_digest(s, fulu, mainnet) != fork_digest(s, fulu, [1; 32])
+    let other = s.clone()
+    other.blob_schedule = [(fulu + 5, 20)]
+    assert fork_digest(other, fulu + 4, mainnet) == fork_digest(s, fulu, mainnet)
+    assert fork_digest(other, fulu + 5, mainnet) != fork_digest(s, fulu, mainnet)
+}
+
+test "after an upgrade, a client says the same and goes on" {
+    provide { bls.Blst } {
+        // The forks that change what light clients see, each in the third epoch.
+        for (from, to) in [
+            (spec.Fork.Altair, spec.Fork.Capella), (.Capella, .Deneb), (.Deneb, .Electra), (.Capella, .Electra),
+            (.Electra, .Gloas), (.Capella, .Gloas), (.Altair, .Gloas),
+        ] {
+            let old = World.of(from)?
+            for i in from.index() + 1..to.index() + 1 { old.s.epochs[i] = 3 }
+            let new = World { s: old.s.at(to), committees: old.committees.clone() }
+            let client = old.start(8)?
+            assert answer(mut client, old.update(20, 12, 20)?, 21) == .None
+            let said = execution_root(client.s, client.optimistic_header)
+            assert (said == ssz.ZERO_ROOT) == (from < .Capella)
+            client.upgrade(to)
+            assert client.optimistic_header.beacon.slot == 20 && client.s.fork == to
+            assert execution_root(client.s, client.optimistic_header) == said
+            assert is_valid_header(client.s, client.optimistic_header)
+            assert is_valid_header(client.s, client.finalized_header)
+
+            // An update from before the fork, in the new form, counts as before.
+            let update = update_to(old.s, new.s, old.update(22, 14, 32)?)
+            assert answer(mut client, update, 23) == .None
+            assert client.finalized_header.beacon.slot == 14 && client.next.is_some()
+            // And so do those from after it.
+            assert answer(mut client, new.update(40, 30, 32)?, 41) == .None
+            assert client.finalized_header.beacon.slot == 30 && client.optimistic_header.beacon.slot == 40
+            assert answer(mut client, new.update(80, 72, 32)?, 81) == .None
+            assert client.finalized_header.beacon.slot == 72
+        }
+    }
+}
+
+/// How many hashes a container keeps for a branch.
+priv fn room<S: ssz.Shape>(s: spec.Spec) -> u64 { if ssz.Shape.of<S>(s) is .Vector(count) { count } else { 0 } }
+
+test "a state proves its parts in every fork" {
+    for fork in [spec.Fork.Altair, .Bellatrix, .Capella, .Deneb, .Electra, .Fulu, .Gloas, .Heze] {
+        let s = spec.Spec.minimal(fork)
+        let state = ssz.Live.zero<types.BeaconState>(s)
+        state.slot = 12345
+        state.finalized_checkpoint = types.Checkpoint { epoch: 7, root: [9; 32] }
+        let committee = ssz.Ssz.zero<types.SyncCommittee>(s)
+        committee.aggregate_pubkey = [3; 48]
+        let next_root = ssz.Ssz.root(committee, s)
+        state.next_sync_committee.set(move committee)
+        let parts = parts_of(mut state, s)
+        let root = ssz.Live.root(mut state, s)
+        ssz.Live.release(move state)
+
+        assert parts.finalized.epoch == 7 && parts.next_committee_root == next_root
+        assert parts.current_committee_root != next_root
+        assert ssz.is_valid_branch([9; 32], parts.finality_branch, finalized_index(fork), root)
+        assert ssz.is_valid_branch(next_root, parts.next_committee_branch, state_index(fork, NEXT_COMMITTEE), root)
+        let index = state_index(fork, CURRENT_COMMITTEE)
+        assert ssz.is_valid_branch(parts.current_committee_root, parts.current_committee_branch, index, root)
+        // Bootstraps and updates have room for just these branches.
+        assert room<types.shape.SyncCommitteeBranch>(s) == parts.next_committee_branch.len()
+        assert room<types.shape.SyncCommitteeBranch>(s) == parts.current_committee_branch.len()
+        assert room<types.shape.FinalityBranch>(s) == parts.finality_branch.len()
+    }
+}

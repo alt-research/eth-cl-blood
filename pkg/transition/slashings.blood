@@ -1,0 +1,101 @@
+/// Proofs that a validator broke the rules, and other messages by or about one validator: exits
+/// and changes of credentials.
+///
+/// Each `check_…` only looks at the state, so gossip can use it too.
+namespace transition
+
+/// Checks the proof that a validator proposed two blocks in one slot. Gives its index.
+pub fn check_proposer_slashing(state: types.BeaconState, s: spec.Spec, mut c: Context, slashing: types.ProposerSlashing) -> u64 fails { Invalid } {
+    let first = slashing.signed_header_1.message
+    let second = slashing.signed_header_2.message
+    check(first.slot == second.slot, "two headers are for different slots")?
+    check(first.proposer_index == second.proposer_index, "two headers have different proposers")?
+    let is_same = first.parent_root == second.parent_root && first.state_root == second.state_root && first.body_root == second.body_root
+    check(!is_same, "two headers are the same")?
+    let index = first.proposer_index
+    let validator = get_validator(state, index)?
+    check(is_slashable_validator(validator, get_current_epoch(state, s)), "a proposer can't be slashed")?
+    let domain = get_domain(state, s, DOMAIN_BEACON_PROPOSER, compute_epoch_at_slot(first.slot, s))
+    expect_header_signature(state, s, mut c, slashing.signed_header_1, domain)?
+    expect_header_signature(state, s, mut c, slashing.signed_header_2, domain)?
+    index
+}
+
+priv fn expect_header_signature(state: types.BeaconState, s: spec.Spec, mut c: Context, signed: types.SignedBeaconBlockHeader, domain: [u8; 32]) fails { Invalid } {
+    let message = compute_signing_root(signed.message, domain, s)
+    c.expect_validator(state, s, signed.message.proposer_index, message, signed.signature, signed.pq_signature.items)?
+}
+
+pub fn process_proposer_slashing(mut state: types.BeaconState, s: spec.Spec, mut c: Context, slashing: types.ProposerSlashing) fails { Invalid } {
+    let index = check_proposer_slashing(state, s, mut c, slashing)?
+    slash_validator(mut state, s, mut c, index)?
+}
+
+/// Checks the proof that validators signed two attestations that exclude each other. Gives those
+/// who can be slashed.
+pub fn check_attester_slashing(state: types.BeaconState, s: spec.Spec, mut c: Context, slashing: types.AttesterSlashing) -> Vec<u64> fails { Invalid } {
+    let is_right = is_slashable_attestation_data(slashing.attestation_1.data, slashing.attestation_2.data)
+    check(is_right, "two attestations don't exclude each other")?
+    is_valid_indexed_attestation(state, s, mut c, slashing.attestation_1)?
+    is_valid_indexed_attestation(state, s, mut c, slashing.attestation_2)?
+    let epoch = get_current_epoch(state, s)
+    let slashable: Vec<u64> = []
+    // Both lists are in order.
+    for index in slashing.attestation_1.attesting_indices.items {
+        if has_number(slashing.attestation_2.attesting_indices.items, index) {
+            if is_slashable_validator(get_validator(state, index)?, epoch) { slashable.push(index) }
+        }
+    }
+    check(!slashable.is_empty(), "nobody can be slashed")?
+    slashable
+}
+
+pub fn process_attester_slashing(mut state: types.BeaconState, s: spec.Spec, mut c: Context, slashing: types.AttesterSlashing) fails { Invalid } {
+    let slashable = check_attester_slashing(state, s, mut c, slashing)?
+    for index in slashable { slash_validator(mut state, s, mut c, index)? }
+}
+
+/// Checks a validator's wish to leave.
+pub fn check_voluntary_exit(state: types.BeaconState, s: spec.Spec, mut c: Context, signed: types.SignedVoluntaryExit) fails { Invalid } {
+    let exit = signed.message
+    let epoch = get_current_epoch(state, s)
+    let validator = get_validator(state, exit.validator_index)?
+    check(epoch >= exit.epoch, "an exit isn't valid yet")?
+    check(is_active_validator(validator, epoch), "an inactive validator can't leave")?
+    check(validator.exit_epoch == spec.FAR_FUTURE, "a validator is leaving already")?
+    let served = add(validator.activation_epoch, s.shard_committee_period)?
+    check(epoch >= served, "a validator hasn't been active for long enough")?
+    if s.has(.Electra) {
+        check(get_pending_balance_to_withdraw(state, exit.validator_index)? == 0, "a validator still waits for withdrawals")?
+    }
+    let domain = if s.has(.Deneb) {
+        // EIP-7044 keeps signed exits valid on all later forks.
+        compute_domain(DOMAIN_VOLUNTARY_EXIT, s.version_of(.Capella), state.genesis_validators_root, s)
+    } else {
+        get_domain(state, s, DOMAIN_VOLUNTARY_EXIT, exit.epoch)
+    }
+    c.expect(s, Signers.Keys { pubkeys: [validator.pubkey] }, compute_signing_root(exit, domain, s), signed.signature)
+}
+
+pub fn process_voluntary_exit(mut state: types.BeaconState, s: spec.Spec, mut c: Context, signed: types.SignedVoluntaryExit) fails { Invalid } {
+    check_voluntary_exit(state, s, mut c, signed)?
+    initiate_validator_exit(mut state, s, mut c, signed.message.validator_index)?
+}
+
+/// Checks a validator's wish to set its withdrawal address.
+pub fn check_bls_to_execution_change(state: types.BeaconState, s: spec.Spec, mut c: Context, signed: types.SignedBlsToExecutionChange) fails { Invalid } {
+    let change = signed.message
+    let credentials = get_validator(state, change.validator_index)?.withdrawal_credentials
+    check(credentials[0] == BLS_WITHDRAWAL_PREFIX, "a validator has a withdrawal address already")?
+    let hash = std.crypto.sha256(change.from_bls_pubkey)
+    hash[0] = BLS_WITHDRAWAL_PREFIX
+    check(credentials == hash, "a key doesn't belong to a validator's credentials")?
+    let domain = compute_domain(DOMAIN_BLS_TO_EXECUTION_CHANGE, s.version_of(.Phase0), state.genesis_validators_root, s)
+    c.expect(s, Signers.Keys { pubkeys: [change.from_bls_pubkey] }, compute_signing_root(change, domain, s), signed.signature)
+}
+
+pub fn process_bls_to_execution_change(mut state: types.BeaconState, s: spec.Spec, mut c: Context, signed: types.SignedBlsToExecutionChange) fails { Invalid } {
+    check_bls_to_execution_change(state, s, mut c, signed)?
+    let credentials = credentials_for(ETH1_WITHDRAWAL_PREFIX, signed.message.to_execution_address)
+    state.validators.edit(signed.message.validator_index) { mut validator => validator.withdrawal_credentials = credentials }
+}
