@@ -1,0 +1,324 @@
+/// Finds out what our validators have to do, before it's due, and tells the nodes what they need to
+/// know for it.
+namespace validator
+
+/// How long one question about duties may take, in milliseconds.
+priv const LONG: u64 = 3_000
+
+/// When the next question has to be answered.
+priv fn soon(end: u64) -> u64 needs { std.sys.Clock } { std.num.min(now_ms() + LONG, end) }
+
+/// What was planned already.
+pub struct Planned {
+    /// For which epoch our validators were looked up.
+    pub looked_up: Option<u64> = .None
+    /// For which epoch the nodes know who gets the fees, and what we will do.
+    pub told: Option<u64> = .None
+    /// Whether duties are new since the nodes were told.
+    pub is_new: bool = false
+    /// The slots, and the blocks that they hang on, whose preferences the nodes have.
+    pub preferred: Vec<(u64, [u8; 32])> = []
+}
+
+/// Whether a validator with this status has duties, now or soon.
+priv fn has_duties(status: str) -> bool {
+    status == "active_ongoing" || status == "active_exiting" || status.starts_with("pending")
+}
+
+/// Asks which of our keys the chain knows, and under which number.
+priv fn look_up(desk: Desk, slot: u64, until: u64) -> bool needs { Nodes, Diary, std.sys.Clock, std.tasks.Tasks } {
+    let pubkeys: Vec<[u8; 48]> = desk.plan.pubkeys.clone()
+    let .Some(request) = validator_core.ask_validators(pubkeys) else { return false }
+    let answer = ask_any<Vec<validator_core.Known>>(desk, request, PATIENCE, until) { answer =>
+        try { .Ok(validator_core.read_validators(answer.body)?) } catch { validator_core.BadAnswer { why } => .Err(why) }
+    }
+    let known = match answer {
+        .Ok(known) => known,
+        .Err(why) => { Diary.write("slot $slot: nobody says who our validators are: $why"); return false }
+    }
+    let ours: Vec<validator_core.Ours> = []
+    for one in known {
+        if !pubkeys.contains(one.pubkey) { continue }
+        if has_duties(one.status) { ours.push(validator_core.Ours { index: one.index, pubkey: one.pubkey }) }
+    }
+    let was = desk.book.with { mut book =>
+        let was = book.ours.len()
+        book.ours = ours.clone()
+        was
+    }
+    if was != ours.len() { Diary.write("slot $slot: ${ours.len()} of our ${pubkeys.len()} keys belong to validators that have duties") }
+    true
+}
+
+priv fn indices_of(desk: Desk) -> Vec<u64> {
+    desk.book.with { book =>
+        let indices: Vec<u64> = []
+        for one in book.ours { indices.push(one.index) }
+        indices
+    }
+}
+
+/// Asks for the votes of an epoch, and finds out who adds them up.
+priv fn plan_votes(desk: Desk, slot: u64, epoch: u64, until: u64) -> bool
+    needs { Nodes, validator_core.Signer, Diary, std.sys.Clock, std.tasks.Tasks } {
+    let indices = indices_of(desk)
+    let count = indices.len()
+    if desk.book.with({ book => book.duties.has_votes(epoch, count) }) { return false }
+    let answer = ask_any<([u8; 32], Vec<validator_core.VoteDuty>)>(desk, validator_core.ask_vote_duties(epoch, indices), PATIENCE, until) { answer =>
+        try { .Ok(validator_core.read_vote_duties(answer.body)?) } catch { validator_core.BadAnswer { why } => .Err(why) }
+    }
+    let (root, duties) = match answer {
+        .Ok(found) => found,
+        .Err(why) => { Diary.write("slot $slot: nobody says who votes when in epoch $epoch: $why"); return false }
+    }
+    desk.book.with { book => duties.retain { duty => book.is_ours(duty.pubkey, duty.validator_index) } }
+    let clock = desk.plan.clock
+    let why = desk.book.with { mut book =>
+        try { book.duties.put_votes(clock, epoch, root, count, duties.clone())?; "" } catch { validator_core.BadDuties { why } => why.clone() }
+    }
+    if why != "" { Diary.write("slot $slot: the votes of epoch $epoch aren't taken: $why"); return false }
+    choose_aggregators(desk, epoch, duties)
+    true
+}
+
+/// Signs each vote's slot, which says whether that validator also adds up its committee's votes.
+priv fn choose_aggregators(desk: Desk, epoch: u64, duties: [validator_core.VoteDuty]) needs { validator_core.Signer } {
+    let chain: view validator_core.Chain = desk.plan.chain
+    let asked: Vec<([u8; 48], validator_core.Harmless)> = []
+    if chain.key_kind(epoch) == .Bls {
+        for duty in duties { asked.push((duty.pubkey, chain.selection(duty.slot))) }
+    }
+    let proofs = sign_harmless(desk, asked)
+    let chosen: Vec<Aggregator> = []
+    for i in 0..asked.len() {
+        let .Some(proof) = proofs[i] else { continue }
+        if validator_core.is_aggregator(duties[i].committee_length, proof) { chosen.push(Aggregator { duty: duties[i], proof }) }
+    }
+    let clock = desk.plan.clock
+    desk.book.with { mut book =>
+        book.aggregators.retain { old => clock.epoch_of(old.duty.slot) != epoch && clock.epoch_of(old.duty.slot) + 1 >= epoch }
+        for one in chosen { book.aggregators.push(one) }
+    }
+}
+
+/// Asks for the blocks of an epoch. Only ours are kept.
+priv fn plan_blocks(desk: Desk, slot: u64, epoch: u64, until: u64) -> bool
+    needs { Nodes, Diary, std.sys.Clock, std.tasks.Tasks } {
+    let count = desk.book.with { book => book.ours.len() }
+    if desk.book.with({ book => book.duties.has_blocks(epoch, count) }) { return false }
+    let request = validator_core.ask_block_duties(desk.plan.chain.spec, epoch)
+    let answer = ask_any<([u8; 32], Vec<validator_core.BlockDuty>)>(desk, request, PATIENCE, until) { answer =>
+        try { .Ok(validator_core.read_block_duties(answer.body)?) } catch { validator_core.BadAnswer { why } => .Err(why) }
+    }
+    let (root, duties) = match answer {
+        .Ok(found) => found,
+        .Err(why) => { Diary.write("slot $slot: nobody says who proposes in epoch $epoch: $why"); return false }
+    }
+    let clock = desk.plan.clock
+    let why = desk.book.with { mut book =>
+        duties.retain { duty => book.is_ours(duty.pubkey, duty.validator_index) }
+        try { book.duties.put_blocks(clock, epoch, root, count, duties.clone())?; "" } catch { validator_core.BadDuties { why } => why.clone() }
+    }
+    if why != "" { Diary.write("slot $slot: the blocks of epoch $epoch aren't taken: $why"); return false }
+    for duty in duties {
+        if duty.slot >= slot { Diary.write("slot $slot: validator ${duty.validator_index} proposes in slot ${duty.slot}") }
+    }
+    true
+}
+
+/// Asks who is in the payload committees of an epoch.
+priv fn plan_payloads(desk: Desk, slot: u64, epoch: u64, until: u64)
+    needs { Nodes, Diary, std.sys.Clock, std.tasks.Tasks } {
+    let indices = indices_of(desk)
+    let count = indices.len()
+    if desk.book.with({ book => book.duties.has_payloads(epoch, count) }) { return }
+    let answer = ask_any<([u8; 32], Vec<validator_core.PayloadDuty>)>(desk, validator_core.ask_payload_duties(epoch, indices), PATIENCE, until) { answer =>
+        try { .Ok(validator_core.read_payload_duties(answer.body)?) } catch { validator_core.BadAnswer { why } => .Err(why) }
+    }
+    let (root, duties) = match answer {
+        .Ok(found) => found,
+        .Err(why) => { Diary.write("slot $slot: nobody says who judges payloads in epoch $epoch: $why"); return }
+    }
+    let clock = desk.plan.clock
+    let why = desk.book.with { mut book =>
+        duties.retain { duty => book.is_ours(duty.pubkey, duty.validator_index) }
+        try { book.duties.put_payloads(clock, epoch, root, count, duties)?; "" } catch { validator_core.BadDuties { why } => why.clone() }
+    }
+    if why != "" { Diary.write("slot $slot: the payload committees of epoch $epoch aren't taken: $why") }
+}
+
+/// Asks who is in the sync committee during the period of an epoch.
+priv fn plan_sync(desk: Desk, slot: u64, epoch: u64, until: u64) -> bool
+    needs { Nodes, Diary, std.sys.Clock, std.tasks.Tasks } {
+    let s: view spec.Spec = desk.plan.chain.spec
+    let period = epoch / s.epochs_per_sync_committee_period
+    let indices = indices_of(desk)
+    let count = indices.len()
+    if desk.book.with({ book => book.duties.has_sync(period, count) }) { return false }
+    let answer = ask_any<Vec<validator_core.SyncDuty>>(desk, validator_core.ask_sync_duties(epoch, indices), PATIENCE, until) { answer =>
+        try { .Ok(validator_core.read_sync_duties(answer.body)?) } catch { validator_core.BadAnswer { why } => .Err(why) }
+    }
+    let duties = match answer {
+        .Ok(found) => found,
+        .Err(why) => { Diary.write("slot $slot: nobody says who is in the sync committee of period $period: $why"); return false }
+    }
+    let why = desk.book.with { mut book =>
+        duties.retain { duty => book.is_ours(duty.pubkey, duty.validator_index) }
+        try { book.duties.put_sync(s, period, count, duties.clone())?; "" } catch { validator_core.BadDuties { why } => why.clone() }
+    }
+    if why != "" { Diary.write("slot $slot: the sync committee of period $period isn't taken: $why"); return false }
+    if !duties.is_empty() { Diary.write("slot $slot: ${duties.len()} of our validators are in the sync committee of period $period") }
+    !duties.is_empty()
+}
+
+/// Tells the nodes which subnets we need, and who gets the fees of our blocks. They forget it, and
+/// one may be new, so it's said again in each epoch.
+priv fn tell_nodes(desk: Desk, slot: u64, epoch: u64, until: u64) -> bool needs { Nodes, Diary, std.sys.Clock, std.tasks.Tasks } {
+    let s: view spec.Spec = desk.plan.chain.spec
+    let requests: Vec<validator_core.Request> = []
+    let (committees, recipients) = desk.book.with { book =>
+        let committees: Vec<(validator_core.VoteDuty, bool)> = []
+        for at in [epoch, epoch + 1] {
+            for duty in book.duties.votes_of(at) {
+                let adds_up = false
+                for one in book.aggregators { if one.duty == duty { adds_up = true } }
+                if duty.slot > slot { committees.push((duty, adds_up)) }
+            }
+        }
+        let recipients: Vec<(u64, [u8; 20])> = []
+        for one in book.ours { recipients.push((one.index, desk.plan.fee_recipient)) }
+        (committees, recipients)
+    }
+    if !committees.is_empty() { requests.push(validator_core.send_committees(committees)) }
+    let length = s.epochs_per_sync_committee_period
+    for period in [epoch / length, (epoch + 1) / length] {
+        let duties = desk.book.with { book => book.duties.sync_of(period) }
+        if !duties.is_empty() && (period == epoch / length || (epoch + 1) % length == 0) {
+            requests.push(validator_core.send_sync_places(duties, (period + 1) * length))
+        }
+    }
+    if s.fork_at(epoch) < spec.Fork.Gloas && !recipients.is_empty() { requests.push(validator_core.send_recipients(recipients)) }
+    let all_took = true
+    for request in requests {
+        let told = tell_all(desk, request, until)
+        if told.count == 0 { all_took = false }
+        if told.why != "" { Diary.write("slot $slot: a node doesn't know what we will do: ${told.why}") }
+    }
+    all_took
+}
+
+/// Tells the nodes what our proposers want of builders' bids, from Gloas on: with that they also
+/// learn who gets the fees.
+priv fn prefer(desk: Desk, mut planned: Planned, slot: u64, epoch: u64, until: u64)
+    needs { Nodes, validator_core.Signer, Diary, std.sys.Clock, std.tasks.Tasks } {
+    let chain: view validator_core.Chain = desk.plan.chain
+    let messages: Vec<types.ProposerPreferences> = []
+    let asked: Vec<([u8; 48], validator_core.Harmless)> = []
+    let fork = chain.spec.fork_at(epoch)
+    for at in [epoch, epoch + 1] {
+        // Izar draws the proposers of its first epoch anew, so nobody knows them before.
+        if chain.spec.fork_at(at) < spec.Fork.Gloas || chain.key_kind(at) != .Bls { continue }
+        let (duties, root) = desk.book.with { book => book.duties.blocks_of(at) }
+        for duty in duties {
+            if duty.slot <= slot || planned.preferred.contains((duty.slot, root)) { continue }
+            if desk.book.with({ book => !book.lookout.may_sign(duty.pubkey) }) { continue }
+            let message = types.ProposerPreferences {
+                dependent_root: root, proposal_slot: duty.slot, validator_index: duty.validator_index
+                fee_recipient: desk.plan.fee_recipient, target_gas_limit: desk.plan.gas_limit
+            }
+            asked.push((duty.pubkey, chain.preferences(message)))
+            messages.push(message)
+        }
+    }
+    if messages.is_empty() { return }
+    let signatures = sign_harmless(desk, asked)
+    let signed: Vec<types.SignedProposerPreferences> = []
+    for i in 0..messages.len() {
+        if signatures[i] is .Some(signature) { signed.push(types.SignedProposerPreferences { message: messages[i], signature, pq_signature: ssz.Seq { items: [] } }) }
+    }
+    let told = tell_all(desk, validator_core.send_preferences(fork, signed), until)
+    if told.count == 0 {
+        Diary.write("slot $slot: no node took what our proposers want: ${told.why}")
+        return
+    }
+    planned.preferred.retain { old => old.0 >= slot }
+    for message in messages { planned.preferred.push((message.proposal_slot, message.dependent_root)) }
+}
+
+/// Asks whether the network hears of keys of ours that don't sign yet. If it does, someone else has
+/// them, and the program ends at once.
+priv fn look_out(desk: Desk, slot: u64, until: u64) needs { Nodes, Diary, std.sys.Clock, std.tasks.Tasks } {
+    let clock = desk.plan.clock
+    let waiting = desk.book.with { book => book.lookout.waiting() }
+    for (epoch, pubkeys) in desk.book.with({ book => book.lookout.questions(clock, slot) }) {
+        let asked: Vec<([u8; 48], u64)> = []
+        desk.book.with { book =>
+            for one in book.ours { if pubkeys.contains(one.pubkey) { asked.push((one.pubkey, one.index)) } }
+        }
+        if asked.is_empty() { continue }
+        let indices: Vec<u64> = []
+        for (_, index) in asked { indices.push(index) }
+        let answer = ask_any<Vec<(u64, bool)>>(desk, validator_core.ask_liveness(epoch, indices), PATIENCE, until) { answer =>
+            try { .Ok(validator_core.read_liveness(answer.body)?) } catch { validator_core.BadAnswer { why } => .Err(why) }
+        }
+        let seen = match answer {
+            .Ok(seen) => seen,
+            .Err(why) => { Diary.write("slot $slot: nobody says whether others sign with our keys, so these keep waiting: $why"); continue }
+        }
+        let answers: Vec<([u8; 48], bool)> = []
+        for (index, is_live) in seen {
+            for (pubkey, of) in asked { if of == index { answers.push((pubkey, is_live)) } }
+        }
+        let now = clock.epoch_of(slot)
+        let sighting = desk.book.with { mut book => book.lookout.take(epoch, now, answers) }
+        if sighting is .Seen { pubkey, epoch } {
+            desk.stop("someone else signs with the key ${short(pubkey)}: the network heard of it in epoch $epoch. Find out who before you start again, or it gets slashed")
+            return
+        }
+    }
+    let left = desk.book.with { book => book.lookout.waiting() }
+    if left < waiting { Diary.write("slot $slot: nobody else signs with ${waiting - left} of our keys, so they begin") }
+}
+
+/// Learns everything that is needed for this epoch and the next one, as far as it isn't known.
+pub fn plan_in(desk: Desk, mut planned: Planned, slot: u64)
+    needs { Nodes, validator_core.Signer, Diary, std.sys.Clock, std.tasks.Tasks } {
+    let clock = desk.plan.clock
+    let s: view spec.Spec = desk.plan.chain.spec
+    let epoch = clock.epoch_of(slot)
+    let next = epoch + 1
+    let end = clock.end_of(slot)
+    if planned.looked_up != .Some(epoch) && look_up(desk, slot, end) {
+        planned.looked_up = .Some(epoch)
+        // Izar draws the duties of its first epoch again from the state at its start.
+        if epoch > 0 && s.fork_at(epoch) == spec.Fork.Izar && s.fork_at(epoch - 1) != spec.Fork.Izar {
+            desk.book.with { mut book => book.duties.mark_epoch(epoch) }
+        }
+    }
+    if desk.book.with({ book => book.ours.is_empty() }) { return }
+
+    let fork = s.fork_at(epoch)
+    if plan_votes(desk, slot, epoch, soon(end)) { planned.is_new = true }
+    let _ = plan_blocks(desk, slot, epoch, soon(end))
+    if fork >= spec.Fork.Gloas { plan_payloads(desk, slot, epoch, soon(end)) }
+    if fork >= spec.Fork.Altair && fork < spec.Fork.Izar {
+        for at in [epoch, next] {
+            if plan_sync(desk, slot, at, soon(end)) { planned.is_new = true }
+        }
+    }
+    if plan_votes(desk, slot, next, soon(end)) { planned.is_new = true }
+    // From Fulu on, the proposers of the next epoch are fixed.
+    if s.fork_at(next) >= spec.Fork.Fulu { let _ = plan_blocks(desk, slot, next, soon(end)) }
+    if s.fork_at(next) >= spec.Fork.Gloas { plan_payloads(desk, slot, next, soon(end)) }
+
+    if planned.is_new || planned.told != .Some(epoch) {
+        if tell_nodes(desk, slot, epoch, soon(end)) {
+            planned.is_new = false
+            planned.told = .Some(epoch)
+        }
+    }
+    prefer(desk, mut planned, slot, epoch, soon(end))
+    look_out(desk, slot, soon(end))
+    let period = epoch / s.epochs_per_sync_committee_period
+    desk.book.with { mut book => book.duties.forget_before(epoch, period) }
+}
