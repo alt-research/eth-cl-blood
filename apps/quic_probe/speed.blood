@@ -1,0 +1,394 @@
+/// Times of QUIC, and of TCP with Noise and yamux for the same work.
+namespace quic_probe
+
+priv const ECHO: str = "/echo"
+priv const SIZE: u64 = 32_000_000
+
+/// The time of the fastest of five runs in nanoseconds. Each run says how long it took.
+priv fn best(run: () -> u64) -> u64 {
+    let best = std.u64.MAX
+    for _ in 0..5 { best = std.num.min<u64>(best, run()) }
+    best
+}
+
+priv fn noise(size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let count: u64 = 0
+    while out.len() < size {
+        out.push_bytes(std.crypto.sha256("noise $count"))
+        count += 1
+    }
+    out.truncate(size)
+    out
+}
+
+priv fn print_time(name: str, time: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$name: ${time / 1000} µs, ${1_000_000_000 / std.num.max<u64>(time, 1)} in a second\n")?
+}
+
+priv fn print_rate(name: str, bytes: u64, time: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$name: ${bytes * 1000 / std.num.max<u64>(time, 1)} MB/s\n")?
+}
+
+priv fn secret_of(number: u8) -> secp256k1.SecretKey needs { secp256k1.Native } {
+    match move secp256k1.SecretKey.read([number; 32]) {
+        .Some(secret) => move secret,
+        .None => { assert false },
+    }
+}
+
+// In memory, both sides in one thread.
+
+priv const HERE: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_bits(0x0a000001), port: 1 }
+priv const THERE: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_bits(0x0a000002), port: 1 }
+
+priv fn endpoint_of(number: u8) -> libp2p.quic.Endpoint needs { libp2p.quic.Native, secp256k1.Native } {
+    let secret = secret_of(number)
+    // All handshakes come from one address here, and none of them waits.
+    let limits = libp2p.quic.Limits { most: 1000, most_unready: 1000, most_from_one: 1000, proof_from: 1000, proof_from_one: 1000 }
+    let made = libp2p.quic.Endpoint.new(secret, [number; 32], limits, 1_767_225_600)
+    secret.wipe()
+    match move made {
+        .Some(endpoint) => move endpoint,
+        .None => { assert false },
+    }
+}
+
+/// Gives what one side has to the other, whose connection it may be.
+priv fn pass(
+    mut from: libp2p.quic.Endpoint, mut to: libp2p.quic.Endpoint, at: std.sys.SocketAddr,
+    mut list: Vec<libp2p.quic.Connection>, now: u64,
+) -> bool needs { libp2p.quic.Native, secp256k1.Native } {
+    let packets = from.take_packets()
+    for packet in packets {
+        if to.receive(at, packet.bytes, now) is .Some(number) { list.push(to.accept(number, [ECHO], now)) }
+    }
+    packets.len() > 0
+}
+
+/// Lets a side do what it has to, and gives how many bytes came.
+priv fn serve(mut e: libp2p.quic.Endpoint, mut list: Vec<libp2p.quic.Connection>, now: u64) -> u64
+    needs { libp2p.quic.Native } {
+    let came: u64 = 0
+    let events: Vec<libp2p.Event> = []
+    for number in e.take_touched() {
+        for c in mut list {
+            if c.number != number { continue }
+            let _ = try e.advance(mut c, mut events)
+            for event in events {
+                if event is .Data { stream, bytes } {
+                    came += bytes.len()
+                    c.consumed(stream, bytes.len())
+                }
+            }
+            events.clear()
+            e.fill(mut c, now)
+        }
+    }
+    came
+}
+
+/// Nanoseconds for a connection from the first packet until streams can be opened, on both sides.
+priv fn quic_handshake(count: u64) -> u64 needs { libp2p.quic.Native, secp256k1.Native } {
+    let a = endpoint_of(1)
+    let b = endpoint_of(2)
+    let start = std.perf.now_ns()
+    for _ in 0..count {
+        let first: Vec<libp2p.quic.Connection> = []
+        let second: Vec<libp2p.quic.Connection> = []
+        let now = std.perf.now_ns()
+        if a.dial(THERE, .None, [ECHO], now) is .Some(c) { first.push(c) }
+        let is_more = true
+        while is_more {
+            let now = std.perf.now_ns()
+            let _ = serve(mut a, mut first, now)
+            let _ = serve(mut b, mut second, now)
+            is_more = pass(mut a, mut b, HERE, mut second, now)
+            if pass(mut b, mut a, THERE, mut first, now) { is_more = true }
+        }
+        assert first[0].is_ready() && second[0].is_ready()
+        let now = std.perf.now_ns()
+        a.drop(mut first[0], now)
+        b.drop(mut second[0], now)
+        let _ = a.take_packets()
+        let _ = b.take_packets()
+    }
+    let time = (std.perf.now_ns() - start) / count
+    a.close()
+    b.close()
+    time
+}
+
+/// Nanoseconds for the bytes of one stream, encrypted and decrypted by the same thread.
+priv fn quic_stream(text: [u8]) -> u64 needs { libp2p.quic.Native, secp256k1.Native } {
+    let a = endpoint_of(1)
+    let b = endpoint_of(2)
+    let first: Vec<libp2p.quic.Connection> = []
+    let second: Vec<libp2p.quic.Connection> = []
+    let now = std.perf.now_ns()
+    if a.dial(THERE, .None, [ECHO], now) is .Some(c) { first.push(c) }
+    let got: u64 = 0
+    let start: u64 = 0
+    while got < text.len() {
+        now = std.perf.now_ns()
+        if start == 0 && first[0].is_ready() {
+            if first[0].open([ECHO], 0) is .Some(stream) {
+                start = now
+                let _ = first[0].send(stream, text)
+                a.fill(mut first[0], now)
+            }
+        }
+        if a.due() <= now { a.wake(now) }
+        if b.due() <= now { b.wake(now) }
+        let _ = serve(mut a, mut first, now)
+        let _ = pass(mut a, mut b, HERE, mut second, now)
+        got += serve(mut b, mut second, now)
+        let _ = pass(mut b, mut a, THERE, mut first, now)
+    }
+    let time = std.perf.now_ns() - start
+    a.close()
+    b.close()
+    time
+}
+
+priv struct Pair { first: libp2p.Connection, second: libp2p.Connection, one: libp2p.NoiseKeys, two: libp2p.NoiseKeys }
+
+priv fn keys_of(number: u8) -> libp2p.NoiseKeys needs { secp256k1.Native } {
+    let secret = secret_of(number)
+    let keys = libp2p.NoiseKeys.new(secret, [number + 100; 32])
+    secret.wipe()
+    keys
+}
+
+priv fn hand_over(mut from: libp2p.Connection, mut to: libp2p.Connection, keys: libp2p.NoiseKeys, mut events: Vec<libp2p.Event>) -> u64
+    needs { secp256k1.Native } {
+    from.fill()
+    let size = from.output.len()
+    let _ = try to.receive(keys, from.output.view_of(), mut events)
+    from.output.drop(size)
+    size
+}
+
+priv fn tcp_pair() -> Pair needs { secp256k1.Native } {
+    let one = keys_of(1)
+    let two = keys_of(2)
+    let names: Vec<str> = [ECHO]
+    let p = Pair {
+        first: libp2p.Connection.dial(one, [10; 32], .None, names, libp2p.Limits {}, 0),
+        second: libp2p.Connection.listen(two, [20; 32], names, libp2p.Limits {}, 0), one, two,
+    }
+    let events: Vec<libp2p.Event> = []
+    while hand_over(mut p.first, mut p.second, p.two, mut events) + hand_over(mut p.second, mut p.first, p.one, mut events) > 0 {}
+    p
+}
+
+priv fn tcp_handshake(count: u64) -> u64 needs { secp256k1.Native } {
+    let start = std.perf.now_ns()
+    for _ in 0..count { let _ = tcp_pair().first.is_ready().black_box() }
+    (std.perf.now_ns() - start) / count
+}
+
+priv fn tcp_stream(text: [u8]) -> u64 needs { secp256k1.Native } {
+    let p = tcp_pair()
+    let stream = p.first.open([ECHO], 262_144) ?? 0
+    let events: Vec<libp2p.Event> = []
+    let start = std.perf.now_ns()
+    let _ = p.first.send(stream, text)
+    let got: u64 = 0
+    while got < text.len() {
+        let _ = hand_over(mut p.first, mut p.second, p.two, mut events)
+        for event in events {
+            if event is .Data { stream: from, bytes } {
+                got += bytes.len()
+                p.second.consumed(from, bytes.len())
+            }
+        }
+        events.clear()
+        let _ = hand_over(mut p.second, mut p.first, p.one, mut events)
+        events.clear()
+    }
+    std.perf.now_ns() - start
+}
+
+// Over loopback, each side in a thread of its own.
+
+/// Waits for one stream with so many bytes, and gives how long they took from the first one on.
+priv fn take_all(mut s: Station, size: u64) -> u64
+    needs { std.sys.Poll, std.sys.Clock, libp2p.quic.Native, secp256k1.Native } fails { std.sys.IoError } {
+    let got: u64 = 0
+    let start: u64 = 0
+    let end = std.sys.Clock.now() + 60_000_000_000
+    while got < size && std.sys.Clock.now() < end {
+        s.turn(end)?
+        for i in 0..s.links.len() {
+            for event in std.mem.take(mut s.links[i].events) {
+                if event is .Data { stream, bytes } {
+                    if start == 0 { start = std.sys.Clock.now() }
+                    got += bytes.len()
+                    s.links[i].connection.consumed(stream, bytes.len())
+                }
+            }
+            s.fill(i)
+        }
+    }
+    let time = std.sys.Clock.now() - start
+    for i in 0..s.links.len() { s.leave(i) }
+    if got < size { fail std.sys.io(std.sys.IoKind.Invalid, "not all came") }
+    time
+}
+
+priv fn give_all(to: std.sys.SocketAddr, bytes: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, libp2p.quic.Native, secp256k1.Native } fails { std.sys.IoError } {
+    let s = move station_of(1)?
+    defer s.close()
+    let _ = s.dial(to, .None)
+    let is_open = false
+    let end = std.sys.Clock.now() + 60_000_000_000
+    while s.links[0].ending.is_none() && std.sys.Clock.now() < end {
+        s.turn(end)?
+        if !is_open && s.links[0].connection.is_ready() {
+            if s.links[0].connection.open([ECHO], 0) is .Some(stream) {
+                is_open = true
+                let _ = s.links[0].connection.send(stream, bytes)
+                s.fill(0)
+            }
+        }
+        s.links[0].events.clear()
+    }
+}
+
+priv fn station_of(number: u8) -> Station
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, libp2p.quic.Native, secp256k1.Native } fails { std.sys.IoError } {
+    let s = move Station.open([number; 32], [number; 32], libp2p.quic.Limits {}, std.sys.SocketAddr.localhost(0))?
+    s.names = [ECHO]
+    s
+}
+
+priv fn quic_loopback(text: [u8]) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, libp2p.quic.Native, secp256k1.Native, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let b = move station_of(2)?
+    defer b.close()
+    let to = std.sys.SocketAddr.localhost(b.port.number() ?? 0)
+    scope {
+        let one = fork { give_all(to, text)? }
+        let time = try take_all(mut b, text.len())
+        let _ = b.port.send(mut b.endpoint)
+        let _ = one.join()
+        match time {
+            .Ok(time) => time,
+            .Err(why) => fail why,
+        }
+    }
+}
+
+// The same over TCP, in the way of `libp2p.node`.
+
+priv const READ_SIZE: u64 = 131_072
+
+/// One side of a connection: sends a text on a stream, if there is one, or takes so many bytes, and
+/// gives how long that took from the first ones on. It ends when the other side is gone.
+priv fn tcp_side(fd: std.os.Fd, mut c: libp2p.Connection, keys: libp2p.NoiseKeys, text: [u8], size: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secp256k1.Native } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let raw = fd.borrow().raw_fd()
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register(mut poller, raw, TOKEN, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let events: Vec<libp2p.Event> = []
+    let was_full = false
+    let got: u64 = 0
+    let start: u64 = 0
+    loop {
+        let is_full = false
+        loop {
+            c.fill()
+            if c.output.len() == 0 { break }
+            match try std.sys.Net.send_vectored2(fd, c.output.view_of(), []) {
+                .Ok(count) => c.output.drop(count),
+                .Err(why) => {
+                    if !(why.kind is .WouldBlock) { fail why.clone() }
+                    is_full = true
+                    break
+                }
+            }
+        }
+        if size > 0 && got >= size { return std.sys.Clock.now() - start }
+        if is_full != was_full {
+            was_full = is_full
+            let interest = std.sys.Interest.of(.Readable)
+            if is_full { interest = interest.with(.Writable) }
+            std.sys.Poll.modify(mut poller, raw, TOKEN, interest)?
+        }
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(60_000_000_000))?
+        match try std.sys.Net.recv_upto(fd, mut c.input.bytes, READ_SIZE) {
+            .Ok(0) => return 0,
+            .Ok(_) => {}
+            .Err(why) => if !(why.kind is .WouldBlock) { fail why.clone() },
+        }
+        if (try c.advance(keys, mut events)).is_err() { fail std.sys.io(std.sys.IoKind.Invalid, "peer") }
+        for event in std.mem.take(mut events) {
+            match event {
+                .Ready => if text.len() > 0 {
+                    if c.open([ECHO], 262_144) is .Some(stream) { let _ = c.send(stream, text) }
+                },
+                .Data { stream, bytes } => {
+                    if start == 0 { start = std.sys.Clock.now() }
+                    got += bytes.len()
+                    c.consumed(stream, bytes.len())
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn tcp_loopback(text: [u8]) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secp256k1.Native, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(listener)
+    let to = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+    let names: Vec<str> = [ECHO]
+    scope {
+        let one = fork {
+            let fd = std.sys.Net.connect(to, .None)?
+            defer std.sys.Net.close_quiet(fd)
+            let keys = keys_of(1)
+            let c = libp2p.Connection.dial(keys, [10; 32], .None, names, libp2p.Limits {}, 0)
+            tcp_side(fd, mut c, keys, text, 0)?
+        }
+        let time = try take_over_tcp(listener, names, text.len())
+        let _ = one.join()
+        match time {
+            .Ok(time) => time,
+            .Err(why) => fail why,
+        }
+    }
+}
+
+priv fn take_over_tcp(listener: std.os.Fd, names: Vec<str>, size: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secp256k1.Native } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(fd)
+    let keys = keys_of(2)
+    let c = libp2p.Connection.listen(keys, [20; 32], names, libp2p.Limits {}, 0)
+    tcp_side(fd, mut c, keys, [], size)?
+}
+
+pub fn report()
+    needs {
+        std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, libp2p.quic.Native, secp256k1.Native, std.tasks.Tasks,
+    } fails { std.sys.IoError } {
+    print_time("QUIC, both sides of a new connection", best({ => quic_handshake(50) }))?
+    print_time("TCP, the same", best({ => tcp_handshake(50) }))?
+    let text = noise(SIZE)
+    print_rate("QUIC, a stream in memory, both sides in one thread", SIZE, best({ => quic_stream(text) }))?
+    print_rate("TCP, the same", SIZE, best({ => tcp_stream(text) }))?
+    let best = std.u64.MAX
+    for _ in 0..5 { best = std.num.min<u64>(best, quic_loopback(text)?) }
+    print_rate("QUIC, a stream over loopback, a thread for each side", SIZE, best)?
+    best = std.u64.MAX
+    for _ in 0..5 { best = std.num.min<u64>(best, tcp_loopback(text)?) }
+    print_rate("TCP, the same", SIZE, best)?
+}

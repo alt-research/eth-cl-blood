@@ -1,0 +1,195 @@
+/// The tree of a validator's secrets, as the validator guide of Izar makes it.
+///
+/// A validator registers the tree's root with its deposit. When it proposes a block, it reveals the
+/// secret of the block's slot, with the leaf's path to the root: that is its proof. Everything is
+/// made with SHAKE256 from a seed.
+namespace vrf
+
+/// How many levels the tree has above its leaves, `VRF_TREE_DEPTH`: one leaf for each slot.
+pub const DEPTH: u32 = 32
+/// The lowest level that a tree keeps. What is below that is made again for each proof.
+priv const PART: u32 = 16
+/// The bytes of a secret, a leaf or a node.
+priv const NODE: u64 = 40
+/// How many secrets one SHAKE256 gives, `VRF_SECRET_BATCH_SIZE`.
+priv const BATCH: u64 = 1024
+
+priv fn put(mut to: [u8], at: u64, bytes: [u8]) { let _ = std.slice.copy_bytes(mut to[at..at + bytes.len()], bytes) }
+
+priv fn little(number: u64) -> [u8; 8] {
+    let bytes: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut bytes, 0, number)
+    bytes
+}
+
+/// The secrets of a batch, one after another, up to the length of `out`.
+priv fn secrets_of(seed: [u8], batch: u64, mut out: [u8]) {
+    let hasher = std.crypto.Shake256.new()
+    hasher.update(b"VRF_SECRET")
+    hasher.update(seed)
+    hasher.update(little(batch))
+    hasher.finish_into_wipe(mut out)
+}
+
+/// The leaf that stands for the secret of a slot, `compute_vrf_leaf`.
+priv fn leaf_of(secret: [u8], slot: u64) -> [u8; 40] {
+    let leaf: [u8; 40] = [0; 40]
+    let hasher = std.crypto.Shake256.new()
+    hasher.update(b"VRF_LEAF")
+    hasher.update(secret)
+    hasher.update(little(slot))
+    hasher.finish_into_wipe(mut leaf)
+    leaf
+}
+
+/// The level above some nodes.
+priv fn above(nodes: [[u8; 40]]) -> Vec<[u8; 40]> {
+    let out: Vec<[u8; 40]> = Vec.with_capacity(nodes.len() / 2)
+    let both: [u8; 80] = [0; 80]
+    for i in 0..nodes.len() / 2 {
+        put(mut both, 0, nodes[2 * i])
+        put(mut both, NODE, nodes[2 * i + 1])
+        let node: [u8; 40] = [0; 40]
+        std.crypto.shake256_into(both, mut node)
+        out.push(node)
+    }
+    out
+}
+
+/// The levels of a subtree from its leaves up, those of the slots from `first` on.
+priv fn subtree(seed: [u8], first: u64, height: u32) -> Vec<Vec<[u8; 40]>> {
+    let count = 1u64 << height
+    let leaves: Vec<[u8; 40]> = Vec.with_capacity(count)
+    let secrets: Vec<u8> = Vec.zeroed_u8(BATCH * NODE)
+    defer std.crypto.Wipe.wipe_in_place(mut secrets)
+    for slot in first..first + count {
+        let at = slot % BATCH * NODE
+        if slot == first || at == 0 { secrets_of(seed, slot / BATCH, mut secrets) }
+        leaves.push(leaf_of(secrets[at..at + NODE], slot))
+    }
+    let levels: Vec<Vec<[u8; 40]>> = [leaves]
+    for i in 0..height.to_u64() {
+        let next = above(levels[i])
+        levels.push(next)
+    }
+    levels
+}
+
+/// The secret of a slot, `compute_vrf_secret`. Whoever has it early knows what the validator will
+/// add to RANDAO.
+pub fn secret_of(seed: std.crypto.Secret<[u8; 32]>, slot: u64) -> [u8; 40] {
+    let place = slot % BATCH
+    let secrets: Vec<u8> = Vec.zeroed_u8((place + 1) * NODE)
+    defer std.crypto.Wipe.wipe_in_place(mut secrets)
+    secrets_of(seed.expose_bytes(), slot / BATCH, mut secrets)
+    let secret: [u8; 40] = [0; 40]
+    put(mut secret, 0, secrets[place * NODE..])
+    secret
+}
+
+/// The node at `index` of those `height` levels above the leaves, `compute_vrf_node`. It takes
+/// `2^height` leaves. Nothing if there is no such node.
+pub fn node(seed: std.crypto.Secret<[u8; 32]>, height: u32, index: u64) -> Option<[u8; 40]> {
+    if height > DEPTH || index >= 1u64 << (DEPTH - height) { return .None }
+    .Some(subtree(seed.expose_bytes(), index << height, height)[height.to_u64()][0])
+}
+
+/// How many pieces a tree is made of, which don't depend on each other.
+pub fn pieces(depth: u32) -> u64 { 1u64 << depth.saturating_sub(PART) }
+
+/// One piece of a tree, of `pieces(depth)`.
+pub fn piece(seed: std.crypto.Secret<[u8; 32]>, depth: u32, index: u64) -> Option<[u8; 40]> {
+    if depth > DEPTH || index >= pieces(depth) { return .None }
+    node(seed, std.num.min<u32>(depth, PART), index)
+}
+
+/// A seed's tree, from level 16 up. Its depth is 32, or less in tests: then it is the subtree of
+/// the first slots. A whole one takes 5 MB.
+pub linear struct Tree {
+    priv seed: std.crypto.Secret<[u8; 32]>
+    priv depth: u32
+    /// From the lowest that is kept up to the root.
+    priv levels: Vec<Vec<[u8; 40]>>
+}
+
+pub fn Tree.generate(seed: std.crypto.Secret<[u8; 32]>, depth: u32) -> Option<Tree> {
+    if depth > DEPTH { return .None }
+    let all: Vec<[u8; 40]> = Vec.with_capacity(pieces(depth))
+    for i in 0..pieces(depth) {
+        let .Some(node) = piece(seed, depth, i) else { return .None }
+        all.push(node)
+    }
+    Tree.from_pieces(seed, depth, all)
+}
+
+/// A tree from all of its pieces in their order. Nothing if they are too few or too many.
+pub fn Tree.from_pieces(seed: std.crypto.Secret<[u8; 32]>, depth: u32, move all: Vec<[u8; 40]>) -> Option<Tree> {
+    if depth > DEPTH || all.len() != pieces(depth) { return .None }
+    let levels: Vec<Vec<[u8; 40]>> = [all]
+    for i in 0..depth.saturating_sub(PART).to_u64() {
+        let next = above(levels[i])
+        levels.push(next)
+    }
+    let copy = std.crypto.Secret.init_with<[u8; 32]>([0; 32]) { mut to => put(mut to, 0, seed.expose_bytes()) }
+    .Some(Tree { seed: move copy, depth, levels })
+}
+
+pub fn Tree.root(tree: Tree) -> [u8; 40] { tree.levels[tree.levels.len() - 1][0] }
+
+/// How many slots it has secrets for.
+pub fn Tree.slots(tree: Tree) -> u64 { 1u64 << tree.depth }
+
+pub fn Tree.wipe(move tree: Tree) {
+    let Tree { seed, .. } = tree
+    seed.wipe()
+}
+
+/// The proof of a slot, `compute_vrf_proof`: its secret, and then its leaf's path to the root.
+/// Nothing if the tree has no such slot. What it shows is as secret as the seed until the block of
+/// the slot is out.
+pub fn Tree.proof(tree: Tree, slot: u64) -> Option<Vec<[u8; 40]>> {
+    if slot >= tree.slots() { return .None }
+    let low = std.num.min<u32>(tree.depth, PART)
+    let first = slot >> low << low
+    let lower = subtree(tree.seed.expose_bytes(), first, low)
+    let proof: Vec<[u8; 40]> = Vec.with_capacity(tree.depth.to_u64() + 1)
+    proof.push(secret_of(tree.seed, slot))
+    for height in 0..tree.depth {
+        let other = (slot >> height) ^ 1
+        proof.push(if height < low {
+            lower[height.to_u64()][other - (first >> height)]
+        } else {
+            tree.levels[(height - low).to_u64()][other]
+        })
+    }
+    .Some(proof)
+}
+
+/// What can be kept beside a tree, so that it needn't be made again: its first slot and its last,
+/// and its lowest nodes. Nothing in it is secret. For a whole tree, this is py-lean-pq's cache.
+pub fn Tree.cache(tree: Tree) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8 + tree.levels[0].len() * NODE)
+    out.push_u32_le(0)
+    out.push_u32_le((tree.slots() - 1).to_u32())
+    for node in tree.levels[0] { out.push_bytes(node) }
+    out
+}
+
+/// A tree from its cache. Anybody may have written that, so it has to lead to the tree's root.
+pub fn Tree.from_cache(seed: std.crypto.Secret<[u8; 32]>, root: [u8; 40], cache: [u8]) -> Option<Tree> {
+    if cache.len() < 8 || (cache.len() - 8) % NODE != 0 || std.bytes.load_u32_le(cache, 0) != 0 { return .None }
+    let slots = std.bytes.load_u32_le(cache, 4).to_u64() + 1
+    if slots & (slots - 1) != 0 { return .None }
+    let nodes: Vec<[u8; 40]> = Vec.with_capacity((cache.len() - 8) / NODE)
+    for i in 0..(cache.len() - 8) / NODE {
+        let node: [u8; 40] = [0; 40]
+        put(mut node, 0, cache[8 + i * NODE..8 + (i + 1) * NODE])
+        nodes.push(node)
+    }
+    let .Some(tree) = Tree.from_pieces(seed, slots.trailing_zeros().to_u32(), nodes) else { return .None }
+    if tree.root() != root {
+        tree.wipe()
+        return .None
+    }
+    .Some(tree)
+}

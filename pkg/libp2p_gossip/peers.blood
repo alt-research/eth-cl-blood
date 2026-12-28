@@ -1,0 +1,166 @@
+/// What this side knows of a peer, and what waits for it.
+namespace libp2p.gossip
+
+/// A connected peer. It is somebody else after the peer has left and come back.
+@derive(Copy, Eq, Show)
+pub struct Peer { priv place: u32, priv turn: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum Version { V10, V11, V12 }
+
+/// The protocols, the newest first, and the version that each stands for.
+pub const PROTOCOLS: [str; 3] = ["/meshsub/1.2.0", "/meshsub/1.1.0", "/meshsub/1.0.0"]
+
+pub fn Version.from_place(place: u64) -> Version {
+    match place {
+        0 => .V12,
+        1 => .V11,
+        _ => .V10,
+    }
+}
+
+/// What a peer did on a topic.
+@derive(Copy)
+pub struct Counters {
+    topic: u64
+    /// Since when it is in the mesh.
+    meshed: Option<u64> = .None
+    first: f64 = 0.0
+    invalid: f64 = 0.0
+    lateness: Lateness = Lateness {}
+}
+
+pub fn Counters.score(c: Counters, config: TopicConfig, now: u64) -> f64 {
+    let score: f64 = c.first * config.first_weight + c.invalid * c.invalid * config.invalid_weight
+    if c.meshed is .Some(since) {
+        let units = passed(now, since).to_f64() / config.mesh_quantum
+        score += std.f64.min(units, config.mesh_cap) * config.mesh_weight
+    }
+    score * config.weight
+}
+
+/// The square of what is above a threshold.
+priv fn surplus(value: f64, threshold: f64) -> f64 {
+    if value > threshold { (value - threshold) * (value - threshold) } else { 0.0 }
+}
+
+/// A message that waits for a peer, by its place in the list of messages.
+@derive(Copy)
+priv struct Waiting { message: u64, since: u64, is_own: bool }
+
+pub struct PeerState {
+    turn: u32
+    is_here: bool
+    id: libp2p.PeerId
+    version: Version
+    is_dialed: bool
+    /// Peers of the same group come from the same address, and so perhaps from the same person.
+    group: Vec<u8>
+    /// How many peers there are of this group.
+    same: u64
+    /// The topics that it follows: a bit for the place of each.
+    follows: [u64; 16]
+    counters: Vec<Counters>
+    behaviour: f64
+    application: f64
+    /// The score as it was at the last heartbeat, or when a counter changed after it.
+    score: f64
+    /// What it has announced since the last heartbeat, and how many messages were asked for.
+    ihaves: u64
+    asked: u64
+    /// Messages that it doesn't want, and at which heartbeat it said so.
+    refused: std.SecureMap<MessageId, u64>
+    /// Parts of the next RPC: subscriptions, and what is in the field for control.
+    subscriptions: Vec<u8>
+    control: Vec<u8>
+    messages: std.VecDeque<Waiting>
+    queued_bytes: u64
+    /// Whether it is on the list of those that have something to get.
+    is_listed: bool
+    /// It doesn't take what has to be said.
+    is_stuck: bool
+}
+
+/// As much of what may be left out waits for a peer, and of what may not.
+const MOST_SPARE_CONTROL: u64 = 262_144
+const MOST_CONTROL: u64 = 1_048_576
+
+pub fn PeerState.has_topic(p: PeerState, topic: u64) -> bool { p.follows[topic / 64] >> topic % 64 & 1 == 1 }
+
+pub fn PeerState.set_topic(mut p: PeerState, topic: u64, follows: bool) {
+    let bit: u64 = 1 << topic % 64
+    p.follows[topic / 64] = if follows { p.follows[topic / 64] | bit } else { p.follows[topic / 64] & ~bit }
+}
+
+/// The place of the peer's counters for a topic, which are added if there are none.
+pub fn PeerState.counters_of(mut p: PeerState, topic: u64) -> u64 {
+    for i in 0..p.counters.len() {
+        if p.counters[i].topic == topic { return i }
+    }
+    p.counters.push(Counters { topic })
+    p.counters.len() - 1
+}
+
+/// How late the peer has a topic's messages, if enough of them are known.
+pub fn PeerState.lateness_on(p: PeerState, topic: u64) -> Option<f64> {
+    for counters in p.counters {
+        if counters.topic == topic { return counters.lateness.value() }
+    }
+    .None
+}
+
+/// Parts of the field for control, by their numbers.
+const IHAVE: u64 = 1
+const IWANT: u64 = 2
+const GRAFT: u64 = 3
+const PRUNE: u64 = 4
+const IDONTWANT: u64 = 5
+
+/// Adds a part that has to be said.
+pub fn PeerState.put_control(mut p: PeerState, field: u64, body: [u8]) {
+    if p.control.len() + body.len() > MOST_CONTROL { p.is_stuck = true } else { push_field(mut p.control, field, body) }
+}
+
+/// Adds a part that may be left out if the peer doesn't take what is there already.
+pub fn PeerState.put_spare(mut p: PeerState, field: u64, body: [u8]) {
+    if p.control.len() + body.len() <= MOST_SPARE_CONTROL { push_field(mut p.control, field, body) }
+}
+
+priv fn push_field(mut out: Vec<u8>, field: u64, bytes: [u8]) { libp2p.push_bytes_field(mut out, field, bytes) }
+
+/// A subscription, or its end.
+pub fn PeerState.put_subscription(mut p: PeerState, name: str, follows: bool) {
+    let body: Vec<u8> = []
+    libp2p.push_number_field(mut body, 1, if follows { 1 } else { 0 })
+    push_field(mut body, 2, name)
+    if p.subscriptions.len() > MOST_CONTROL { p.is_stuck = true } else { push_field(mut p.subscriptions, 1, body) }
+}
+
+pub fn PeerState.put_graft(mut p: PeerState, name: str) {
+    let body: Vec<u8> = []
+    push_field(mut body, 1, name)
+    p.put_control(GRAFT, body)
+}
+
+pub fn PeerState.put_prune(mut p: PeerState, name: str, backoff: u64) {
+    let body: Vec<u8> = []
+    push_field(mut body, 1, name)
+    if p.version != .V10 { libp2p.push_number_field(mut body, 3, backoff / 1000) }
+    p.put_control(PRUNE, body)
+}
+
+/// Ids one after the other, as they are in every part that has some.
+priv fn write_ids(mut out: Vec<u8>, field: u64, ids: [MessageId]) {
+    for id in ids { push_field(mut out, field, id.bytes) }
+}
+
+/// What is left of a peer that has gone with a bad score, or still has to stay away.
+priv struct Gone {
+    left: u64
+    behaviour: f64
+    application: f64
+    counters: Vec<Counters>
+}
+
+/// A small number that no other peer has at the same time.
+pub fn Peer.number(peer: Peer) -> u64 { peer.place.to_u64() }

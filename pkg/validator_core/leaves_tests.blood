@@ -1,0 +1,146 @@
+/// Tests of the leaves of post-quantum keys. A simulated disk is stopped at every step, and no leaf
+/// may be handed out twice, whatever it has forgotten.
+namespace validator_core
+
+/// Takes the indexes of some leaves, and gives the leaves up.
+priv fn indexes(move answers: Vec<Result<Leaf, NoLeaf>>) -> Vec<Option<u32>> {
+    let found: Vec<Option<u32>> = []
+    answers.drain_with { move answer =>
+        match move answer {
+            .Ok(leaf) => {
+                found.push(.Some(leaf.index))
+                leaf.lose()
+            }
+            .Err(_) => found.push(.None)
+        }
+    }
+    found
+}
+
+priv const LEAFY: [u8; 40] = [1; 40]
+priv const SHORT: [u8; 40] = [2; 40]
+
+/// Two keys, new ones, that take leaves in turns. Notes each one that was handed out.
+priv fn leaf_work(chain: Chain, mut used: Vec<u32>) needs { std.sys.Fs } fails { slashing_protection.Trouble } {
+    let guard = Guard.open("/data", chain, .OldOrNew)?
+    defer Guard.close(move guard)
+    let _ = guard.count_new_key(LEAFY, KEY_LEAVES)?
+    let _ = guard.count_new_key(SHORT, 1024)?
+    for _ in 0..4 {
+        for one in indexes(guard.take_leaves([LEAFY; 30])?) { if one is .Some(index) { used.push(index) } }
+        let _ = indexes(guard.take_leaves([SHORT, SHORT])?)
+    }
+}
+
+test "no leaf is handed out twice, wherever a crash comes" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let chain = chain_of_all_forks()
+        let crashes: u64 = 0
+        for at in 0..70 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let _ = std.sim.Disk.run(.Cut { at, before })?
+                let used: Vec<u32> = []
+                try { leaf_work(chain, mut used)? } catch { _ => crashes += 1 }
+                let _ = std.sim.Disk.run(.CutCrash { seed: at })?
+                let guard = Guard.open("/data", chain, .OldOrNew)?
+                defer Guard.close(move guard)
+                let newest: u32 = 0
+                for i in 0..used.len() {
+                    assert used[i] == i.to_u32()
+                    newest = used[i] + 1
+                }
+                if newest == 0 { continue }
+                let next = indexes(guard.take_leaves([LEAFY])?)[0] ?? 0
+                if next < newest { std.test.fail_msg("leaf $next again, of $newest, after a crash at $at") }
+                // No crash costs more than what one write reserves.
+                assert next.to_u64() <= newest.to_u64() + 2 * AHEAD
+            }
+        }
+        assert crashes > 30
+    }
+}
+
+test "leaves come one after another, with few writes, until none is left" {
+    provide { std.sys.MemFs } {
+        let chain = chain_of_all_forks()
+        let guard = Guard.open("/data", chain, .OldOrNew)?
+        defer Guard.close(move guard)
+        // Nobody knows what a key has signed that isn't counted.
+        assert indexes(guard.take_leaves([LEAFY])?) == [.None] && guard.next_leaf(LEAFY) is .None
+        assert guard.count_new_key(LEAFY, 100)? is .None && guard.count_new_key(LEAFY, 100)? is .Some(.Known)
+        assert guard.count_new_key(SHORT, 0)? is .Some(.Size) && guard.count_new_key(SHORT, KEY_LEAVES + 1)? is .Some(.Size)
+        assert guard.count_new_key(SHORT, 3)? is .None
+
+        assert indexes(guard.take_leaves([LEAFY, SHORT, LEAFY, [9; 40]])?) == [.Some(0), .Some(0), .Some(1), .None]
+        let file = std.sys.Fs.read("/data/leaves")?
+        for i in 2..60u32 { assert indexes(guard.take_leaves([LEAFY])?) == [.Some(i)] }
+        // What the first write reserved does for all of these.
+        assert std.sys.Fs.read("/data/leaves")? == file
+        assert indexes(guard.take_leaves([SHORT; 4])?) == [.Some(1), .Some(2), .None, .None]
+        for i in 60..100u32 { assert indexes(guard.take_leaves([LEAFY])?) == [.Some(i)] }
+        assert indexes(guard.take_leaves([LEAFY])?) == [.None]
+    }
+}
+
+test "a start with damaged leaves is refused, and so are those of another network" {
+    provide { std.sys.MemFs } {
+        let chain = chain_of_all_forks()
+        {
+            let guard = Guard.open("/data", chain, .OldOrNew)?
+            defer Guard.close(move guard)
+            let _ = guard.count_new_key(LEAFY, KEY_LEAVES)?
+            let _ = indexes(guard.take_leaves([LEAFY])?)
+        }
+        let whole = std.sys.Fs.read("/data/leaves")?
+        for at in 0..whole.len() {
+            let changed = whole.clone()
+            changed[at] ^= 1
+            std.sys.Fs.write("/data/leaves", changed)?
+            assert cant_open(chain)
+            std.sys.Fs.write("/data/leaves", whole[..at].to_vec())?
+            assert cant_open(chain)
+        }
+        std.sys.Fs.write("/data/leaves", whole)?
+        assert !cant_open(chain)
+    }
+}
+
+priv fn cant_open(chain: Chain) -> bool needs { std.sys.Fs } {
+    try { Guard.close(Guard.open("/data", chain, .Old)?); false } catch { _ => true }
+}
+
+test "another program goes on after the leaves that were used" {
+    provide { std.sys.MemFs } {
+        let chain = chain_of_all_forks()
+        let guard = Guard.open("/data/one", chain, .OldOrNew)?
+        defer Guard.close(move guard)
+        let _ = guard.count_new_key(LEAFY, KEY_LEAVES)?
+        let _ = indexes(guard.take_leaves([LEAFY; 5])?)
+        let text = guard.export_leaves()
+
+        let other = Guard.open("/data/two", chain, .OldOrNew)?
+        defer Guard.close(move other)
+        let _ = other.count_new_key(SHORT, 8)?
+        let _ = indexes(other.take_leaves([SHORT])?)
+        other.import_leaves(std.bytes.of_str(text))?
+        // The first one may have used what it had reserved.
+        assert other.next_leaf(LEAFY) == .Some(1 + AHEAD) && other.next_leaf(SHORT) == .Some(1)
+        // It never goes back.
+        let _ = indexes(other.take_leaves([LEAFY; 200])?)
+        other.import_leaves(std.bytes.of_str(text))?
+        assert other.next_leaf(LEAFY) == .Some(201 + AHEAD)
+
+        let root = std.enc.hex_str(chain.genesis_validators_root)
+        let key = std.enc.hex_str(LEAFY)
+        for bad in [
+            "", "{}", text.replace(root, std.enc.hex_str([9u8; 32])), text.replace("leaves-1", "leaves-2"),
+            text.replace("\"4294967296\"", "\"4294967295\""), text.replace("\"4294967296\"", "\"4294967297\""),
+            text.replace("\"65\"", "\"x\""), text.replace(key, "00"),
+        ] {
+            let is_refused = try { other.import_leaves(std.bytes.of_str(bad))?; false } catch { _ => true }
+            if !is_refused { std.test.fail_msg("taken over: $bad") }
+        }
+        assert other.next_leaf(LEAFY) == .Some(201 + AHEAD)
+    }
+}

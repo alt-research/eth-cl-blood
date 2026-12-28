@@ -1,0 +1,177 @@
+/// How long requests and responses can be, so that nobody waits for more, or for less, and how
+/// many chunks a request can have as its response.
+namespace libp2p.reqresp
+
+/// The offset of a value without a fixed size.
+const OFFSET: u64 = 4
+
+/// `MAX_REQUEST_LIGHT_CLIENT_UPDATES`.
+const MOST_LIGHT_UPDATES: u64 = 128
+
+/// The length of a value with nothing in its lists, which is the shortest.
+priv fn shortest<T: ssz.Ssz>(s: spec.Spec) -> u64 {
+    match ssz.Ssz.fixed_size<T>(s) {
+        .Some(size) => size,
+        .None => ssz.encode(ssz.Ssz.zero<T>(s), s).len(),
+    }
+}
+
+priv fn fixed<T: ssz.Ssz>(s: spec.Spec) -> Limits { Limits.exactly(shortest<T>(s)) }
+
+/// A list with up to `count` items of a size.
+priv fn list(count: u64, size: u64) -> Limits { Limits { least: 0, most: count * size } }
+
+priv fn capped(s: spec.Spec, limits: Limits) -> Limits {
+    Limits { least: limits.least, most: std.num.min<u64>(limits.most, s.max_payload_size) }
+}
+
+/// The limits of a request. `s` has the fork whose rules apply now.
+pub fn request_limits(s: spec.Spec, protocol: Protocol) -> Limits {
+    let limits = match protocol {
+        .StatusV1 => fixed<StatusV1>(s),
+        .StatusV2 => fixed<StatusV2>(s),
+        .Goodbye | .Ping => Limits.exactly(8),
+        .MetaDataV2 | .MetaDataV3 | .MetaDataV4 | .LightFinality | .LightOptimistic => Limits.exactly(0),
+        .LightBootstrap => Limits.exactly(32),
+        .LightUpdates => fixed<LightUpdatesByRange>(s),
+        .BlocksByRange => fixed<BlocksByRange>(s),
+        .BlocksByHead => fixed<BlocksByHead>(s),
+        .BlobsByRange | .PayloadsByRange => fixed<SlotRange>(s),
+        .BlocksByRoot => list(most_blocks(s), 32),
+        .PayloadsByRoot => list(s.max_request_payloads, 32),
+        .BlobsByRoot => list(s.max_request_blocks_deneb * blobs_per_block(s), shortest<types.BlobIdentifier>(s)),
+        .ColumnsByRange => {
+            let least = shortest<ColumnsByRange>(s)
+            Limits { least, most: least + s.number_of_columns * 8 }
+        }
+        .ColumnsByRoot => list(
+            s.max_request_blocks_deneb,
+            OFFSET + shortest<types.DataColumnsByRootIdentifier>(s) + s.number_of_columns * 8,
+        ),
+    }
+    capped(s, limits)
+}
+
+/// The limits of one chunk from the fork that `s` has, or nothing if that fork has no such data.
+pub fn chunk_limits(s: spec.Spec, protocol: Protocol) -> Option<Limits> {
+    let limits = match protocol {
+        .StatusV1 => fixed<StatusV1>(s),
+        .StatusV2 => fixed<StatusV2>(s),
+        .Goodbye | .Ping => Limits.exactly(8),
+        .MetaDataV2 => fixed<MetaDataV2>(s),
+        .MetaDataV3 => fixed<MetaDataV3>(s),
+        .MetaDataV4 => fixed<MetaDataV4>(s),
+        .BlocksByRange | .BlocksByRoot | .BlocksByHead => {
+            Limits { least: shortest<types.SignedBeaconBlock>(s), most: longest_block(s) }
+        }
+        .BlobsByRange | .BlobsByRoot => {
+            if s.fork != .Deneb && s.fork != .Electra { return .None }
+            fixed<types.BlobSidecar>(s)
+        }
+        .ColumnsByRange | .ColumnsByRoot => {
+            if !s.has(.Fulu) { return .None }
+            columns(s)
+        }
+        .PayloadsByRange | .PayloadsByRoot => {
+            if !s.has(.Gloas) { return .None }
+            Limits { least: shortest<types.SignedExecutionPayloadEnvelope>(s), most: s.max_payload_size }
+        }
+        .LightBootstrap => light<types.LightClientBootstrap>(s) ?? return .None,
+        .LightUpdates => light<types.LightClientUpdate>(s) ?? return .None,
+        .LightFinality => light<types.LightClientFinalityUpdate>(s) ?? return .None,
+        .LightOptimistic => light<types.LightClientOptimisticUpdate>(s) ?? return .None,
+    }
+    .Some(capped(s, limits))
+}
+
+/// The rules for a `ResponseReader`, from the digests that the network has had so far and the
+/// fork that each is of. The last one is the current.
+pub fn response_rules(s: spec.Spec, protocol: Protocol, digests: [([u8; 4], spec.Fork)]) -> Vec<Rule> {
+    let rules: Vec<Rule> = []
+    let first = if protocol.has_context() || digests.len() == 0 { 0 } else { digests.len() - 1 }
+    for (digest, fork) in digests[first..] {
+        if chunk_limits(s.at(fork), protocol) is .Some(limits) { rules.push(Rule { digest, limits }) }
+    }
+    rules
+}
+
+/// What light clients get. Its headers have the extra data of a payload, which can be as long as
+/// the Engine API lets it be, from Capella on until Gloas.
+priv fn light<T: ssz.Ssz>(s: spec.Spec) -> Option<Limits> {
+    if !s.has(.Altair) || s.has(.Izar) { return .None }
+    let least = shortest<T>(s)
+    let extra = if s.has(.Capella) && !s.has(.Gloas) { 2 * s.max_extra_data_bytes } else { 0 }
+    .Some(Limits { least, most: least + extra })
+}
+
+/// A block with full lists. From Bellatrix on it can hold any payload.
+priv fn longest_block(s: spec.Spec) -> u64 {
+    if s.has(.Bellatrix) { return s.max_payload_size }
+    let signers = s.max_validators_per_committee
+    // Each attestation has a bit for each signer, and one more to end the list.
+    let attestation = shortest<types.Attestation>(s) - 1 + signers / 8 + 1 + OFFSET
+    let slashing = shortest<types.AttesterSlashing>(s) + signers * 16 + OFFSET
+    shortest<types.SignedBeaconBlock>(s) + shortest<types.ProposerSlashing>(s) * s.max_proposer_slashings
+        + slashing * s.max_attester_slashings + attestation * s.max_attestations
+        + shortest<types.Deposit>(s) * s.max_deposits + shortest<types.SignedVoluntaryExit>(s) * s.max_voluntary_exits
+}
+
+/// A column has a cell, a proof and, until Gloas, a commitment for each blob.
+priv fn columns(s: spec.Spec) -> Limits {
+    let blobs = s.max_blobs_per_block_electra
+    for (_, most) in s.blob_schedule { blobs = std.num.max<u64>(blobs, most) }
+    let least = shortest<types.DataColumnSidecar>(s)
+    let cell = shortest<ssz.Seq<u8, types.shape.Cell>>(s)
+    let points: u64 = if s.has(.Gloas) { 48 } else { 96 }
+    Limits { least, most: least + blobs * (cell + points) }
+}
+
+/// The most chunks that may answer a request with some SSZ. Whoever asks for more than is allowed
+/// gets as much as is allowed. It fails if the SSZ isn't a request.
+pub fn most_chunks(s: spec.Spec, protocol: Protocol, bytes: [u8]) -> u64 fails { ssz.Fault } {
+    match protocol {
+        .BlocksByRange => {
+            let range: BlocksByRange = ssz.Ssz.read(s, bytes)?
+            std.num.min<u64>(range.count, if range.step == 1 { most_blocks(s) } else { 1 })
+        }
+        .BlocksByRoot => {
+            let roots: ssz.Seq<[u8; 32], RequestedBlocks> = ssz.Ssz.read(s, bytes)?
+            roots.items.len()
+        }
+        .BlocksByHead => {
+            let head: BlocksByHead = ssz.Ssz.read(s, bytes)?
+            std.num.min<u64>(head.count, s.max_request_blocks_deneb)
+        }
+        .BlobsByRange => {
+            let range: SlotRange = ssz.Ssz.read(s, bytes)?
+            std.num.min<u64>(range.count, s.max_request_blocks_deneb) * blobs_per_block(s)
+        }
+        .BlobsByRoot => {
+            let ids: ssz.Seq<types.BlobIdentifier, RequestedBlobs> = ssz.Ssz.read(s, bytes)?
+            ids.items.len()
+        }
+        .ColumnsByRange => {
+            let range: ColumnsByRange = ssz.Ssz.read(s, bytes)?
+            std.num.min<u64>(range.count, s.max_request_blocks_deneb) * range.columns.items.len()
+        }
+        .ColumnsByRoot => {
+            let ids: ssz.Seq<types.DataColumnsByRootIdentifier, RequestedColumns> = ssz.Ssz.read(s, bytes)?
+            let count: u64 = 0
+            for id in ids.items { count += id.columns.items.len() }
+            count
+        }
+        .PayloadsByRange => {
+            let range: SlotRange = ssz.Ssz.read(s, bytes)?
+            std.num.min<u64>(range.count, s.max_request_payloads)
+        }
+        .PayloadsByRoot => {
+            let roots: ssz.Seq<[u8; 32], RequestedPayloads> = ssz.Ssz.read(s, bytes)?
+            roots.items.len()
+        }
+        .LightUpdates => {
+            let range: LightUpdatesByRange = ssz.Ssz.read(s, bytes)?
+            std.num.min<u64>(range.count, MOST_LIGHT_UPDATES)
+        }
+        _ => 1,
+    }
+}
