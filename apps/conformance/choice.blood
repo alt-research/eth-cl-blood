@@ -14,8 +14,21 @@ priv struct Chain {
     /// All blocks that were accepted. After pruning, the store may have forgotten some, and would
     /// refuse them if they came again.
     accepted: Vec<[u8; 32]>
+    /// They themselves, if states have to be made again from them.
+    blocks: Vec<types.SignedBeaconBlock>
     /// Which block can no longer be replaced. Only the cases of `fast_confirmation` ask for it.
     rule: fast_confirmation.FastConfirmation
+}
+
+/// What the store may forget after each block, which must not change any answer.
+@derive(Copy, Eq)
+priv enum Forgets {
+    Nothing
+    /// What is final.
+    Final
+    /// All states but those of the newest eight blocks and few others. They are made again when something
+    /// needs them.
+    States
 }
 
 priv const CHAIN_SECRET: [u8; 32] = [7; 32]
@@ -72,8 +85,25 @@ priv fn has_right_finality(store: fork_choice.Store, place: u64) -> bool fails {
     finality.current_justified == store.blocks[place].unrealized_justified
 }
 
+/// Makes the states that a store waits for from the case's own blocks. Gives their number, and an error if
+/// one can't be made.
+priv fn revive_states(chain: Chain, mut store: fork_choice.Store) -> u64 needs { bls.Blst } fails { BadInput } {
+    let count: u64 = 0
+    while true {
+        let .Some(work) = move store.next_revival() else { return count }
+        work.run() { root =>
+            for i in 0..chain.accepted.len() { if chain.accepted[i] == root { return .Some(chain.blocks[i].clone()) } }
+            .None
+        }
+        let why = store.finish_revival(move work)
+        if why != "" { fail BadInput { what: "way to make a state again: $why" } }
+        count += 1
+    }
+    count
+}
+
 /// Runs a step. The result says why the store refused it, and an error what is wrong with the case.
-priv fn run_step(mut chain: Chain, mut store: fork_choice.Store, setup: kzg.Setup, doc: yaml.Doc, step: yaml.NodeId, prunes: bool) -> Option<str>
+priv fn run_step(mut chain: Chain, mut store: fork_choice.Store, setup: kzg.Setup, doc: yaml.Doc, step: yaml.NodeId, forgets: Forgets) -> Option<str>
     needs { std.sys.Fs, bls.Blst, kzg.Ckzg }
     fails { std.sys.IoError, snappy.Error, ssz.Fault, BadInput, Unknown } {
     if text_at(doc, step, "tick") is .Some(_) {
@@ -92,8 +122,10 @@ priv fn run_step(mut chain: Chain, mut store: fork_choice.Store, setup: kzg.Setu
                     let verdict: fork_choice.Verdict = if own.request is .Some(request) { verdict_of(chain, request.execution_payload.block_hash) } else { .Valid }
                     store.finish_block(signed, move own, verdict)?
                     chain.accepted.push(root)
+                    if forgets == .States { chain.blocks.push(signed.clone()) }
                     if store.find(root) is .Some(at) && !has_right_finality(store, at)? { return .Some("another unrealized justification") }
-                    if prunes { store.prune() }
+                    if forgets == .Final { store.prune() }
+                    if forgets == .States { store.rest(store.head()?, 8) }
                 }
                 .None => (),
             }
@@ -244,13 +276,19 @@ priv fn check_payload_votes(store: fork_choice.Store, doc: yaml.Doc, map: yaml.N
 }
 
 /// Runs all steps, and stops at the first that goes wrong.
-priv fn run_steps(mut chain: Chain, mut store: fork_choice.Store, setup: kzg.Setup, doc: yaml.Doc, top: yaml.NodeId, prunes: bool) -> Option<str>
+priv fn run_steps(mut chain: Chain, mut store: fork_choice.Store, setup: kzg.Setup, doc: yaml.Doc, top: yaml.NodeId, forgets: Forgets) -> Option<str>
     needs { std.sys.Fs, bls.Blst, kzg.Ckzg }
     fails { std.sys.IoError, snappy.Error, ssz.Fault, BadInput, Unknown } {
     for i in 0..doc.child_count(top) {
         let .Some(step) = doc.at(top, i) else { fail BadInput { what: "step $i" } }
         if doc.get(step, "checks") is .Some(checks) {
-            if confirm_slot(mut chain, mut store, doc, checks) is .Some(why) { return .Some("step $i: $why") }
+            let rule = chain.rule.clone()
+            let refused = confirm_slot(mut chain, mut store, doc, checks)
+            while refused is .Some(why) && why.ends_with(fork_choice.RESTING) && revive_states(chain, mut store)? > 0 {
+                chain.rule = rule.clone()
+                refused = confirm_slot(mut chain, mut store, doc, checks)
+            }
+            if refused is .Some(why) { return .Some("step $i: $why") }
             for k in 0..doc.pair_count(checks) {
                 let .Some(key) = doc.at(checks, 2 * k) else { fail BadInput { what: "check $k" } }
                 let name = doc.as_str(key) ?? ""
@@ -258,25 +296,32 @@ priv fn run_steps(mut chain: Chain, mut store: fork_choice.Store, setup: kzg.Set
                     if known is .Some(why) { return .Some("step $i: $why") }
                     continue
                 }
-                let wrong = try { check_one(mut store, doc, checks, name)? } catch {
-                    transition.Invalid { why } => .Some("$name: $why"),
-                    _ => ?
+                let wrong: Option<str> = .Some(fork_choice.RESTING.clone())
+                let is_first = true
+                while wrong == .Some(fork_choice.RESTING.clone()) && (is_first || revive_states(chain, mut store)? > 0) {
+                    is_first = false
+                    wrong = try { check_one(mut store, doc, checks, name)? } catch {
+                        transition.Invalid { why } => .Some(if why == fork_choice.RESTING { why } else { "$name: $why" }),
+                        _ => ?
+                    }
                 }
                 if wrong is .Some(why) { return .Some("step $i: $why") }
             }
             continue
         }
         let is_valid = (text_at(doc, step, "valid") ?? "true") == "true"
-        let refusal = run_step(mut chain, mut store, setup, doc, step, prunes)?
+        let refusal = run_step(mut chain, mut store, setup, doc, step, forgets)?
+        while refusal == .Some(fork_choice.RESTING.clone()) && revive_states(chain, mut store)? > 0 {
+            refusal = run_step(mut chain, mut store, setup, doc, step, forgets)?
+        }
         if refusal is .Some(why) && is_valid { return .Some("step $i: refused: $why") }
         if refusal is .None && !is_valid { return .Some("step $i: accepted, but it's invalid") }
     }
     .None
 }
 
-/// Runs a case. If `prunes`, forgets what is final after each block, which must not change any
-/// answer. `None` if there is something in the case that this program doesn't know.
-priv fn run_chain(s: spec.Spec, place: str, setup: kzg.Setup, prunes: bool) -> Option<Option<str>>
+/// Runs a case. `None` if there is something in it that this program doesn't know.
+priv fn run_chain(s: spec.Spec, place: str, setup: kzg.Setup, forgets: Forgets) -> Option<Option<str>>
     needs { std.sys.Fs, bls.Blst, kzg.Ckzg }
     fails { std.sys.IoError, snappy.Error, yaml.Error, ssz.Fault, BadInput } {
     let own = read_network(s, place)?
@@ -286,9 +331,9 @@ priv fn run_chain(s: spec.Spec, place: str, setup: kzg.Setup, prunes: bool) -> O
     match (try fork_choice.Store.new(own, move state, block, CHAIN_SECRET)) {
         .Err(transition.Invalid { why }) => .Some(.Some("can't start: $why")),
         .Ok(store) => {
-            let chain = Chain { s: own, place: place.clone(), verdicts: [], accepted: [], rule: fast_confirmation.FastConfirmation.new(store) }
+            let chain = Chain { s: own, place: place.clone(), verdicts: [], accepted: [], blocks: [], rule: fast_confirmation.FastConfirmation.new(store) }
             let outcome: Option<Option<str>> = try {
-                .Some(run_steps(mut chain, mut store, setup, doc, top, prunes)?)
+                .Some(run_steps(mut chain, mut store, setup, doc, top, forgets)?)
             } catch {
                 Unknown { .. } => .None,
                 std.sys.IoError { .. } => .Some(.Some("a file of a step doesn't read")),
@@ -302,13 +347,15 @@ priv fn run_chain(s: spec.Spec, place: str, setup: kzg.Setup, prunes: bool) -> O
     }
 }
 
-/// Runs a case in both ways.
+/// Runs a case in all ways.
 priv fn check_chain(s: spec.Spec, place: str, setup: kzg.Setup) -> Option<Option<str>> needs { std.sys.Fs, bls.Blst, kzg.Ckzg } {
     try {
-        let first = run_chain(s, place, setup, false)?
+        let first = run_chain(s, place, setup, .Nothing)?
         if first != .Some(.None) { return first }
-        let again = run_chain(s, place, setup, true)?
-        if again is .Some(.Some(why)) { .Some(.Some("with pruning: $why")) } else { again }
+        let again = run_chain(s, place, setup, .Final)?
+        if again != .Some(.None) { return if again is .Some(.Some(why)) { .Some(.Some("with pruning: $why")) } else { again } }
+        let last = run_chain(s, place, setup, .States)?
+        if last is .Some(.Some(why)) { .Some(.Some("with few states: $why")) } else { last }
     } catch {
         std.sys.IoError { .. } => .Some(.Some("one of its files doesn't read")),
         ssz.Fault { at } => .Some(.Some("doesn't read at $at")),
