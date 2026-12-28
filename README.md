@@ -100,6 +100,7 @@ tools/get_discv5_vectors.sh
 ./conformance validators PATH/TO/TESTS minimal
 ./conformance keys PATH/TO/ETH-CL-RATTLE/crates
 ./conformance storage PATH/TO/TESTS NEW-FOLDER
+./conformance numbers PATH/TO/TESTS minimal
 ./conformance api PATH/TO/TESTS minimal
 ./conformance api-speed PATH/TO/NETWORK STATE.ssz
 blood build beacon.main -o beacon
