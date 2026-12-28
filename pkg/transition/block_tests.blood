@@ -1,0 +1,370 @@
+/// Tests of blocks for what the official ones don't notice. Those with a wrong signature, for
+/// example, have a wrong state root as well.
+namespace transition
+
+/// The rules of a network that started with a fork.
+priv fn started_with(fork: spec.Fork) -> spec.Spec {
+    let s = spec.Spec.minimal(fork)
+    for other in spec.FORKS { if s.has(other) { s.epochs[other.index()] = 0 } }
+    s
+}
+
+/// Signs with the secret key of validator `index`, which is the next number.
+priv fn signed_by(index: u64, message: [u8; 32]) -> [u8; 96] needs { bls.Blst } {
+    let secret: [u8; 32] = [0; 32]
+    secret[31] = (index + 1).to_u8()
+    let signature: [u8; 96] = [0; 96]
+    if move bls.SecretKey.read(secret) is .Some(key) {
+        signature = key.sign(message).write()
+        bls.SecretKey.wipe(move key)
+    }
+    signature
+}
+
+/// A state whose validators have keys that sign, and all that a block looks at.
+priv fn signing_state(s: spec.Spec) -> types.BeaconState needs { bls.Blst } {
+    let state = example_state(s, 64)
+    let keys = some_keys(64)
+    for i in 0..64 {
+        state.validators.edit(i) { mut validator => validator.pubkey = keys[i] }
+        state.previous_epoch_participation.push(0)
+        state.current_epoch_participation.push(0)
+        state.inactivity_scores.push(0)
+    }
+    let committee = ssz.Ssz.zero<types.SyncCommittee>(s)
+    committee.pubkeys.items = keys[..s.sync_committee_size].to_vec()
+    state.current_sync_committee.set(move committee)
+    // The last block's payload didn't come.
+    state.latest_execution_payload_bid.block_hash = [1; 32]
+    state.latest_block_hash = [2; 32]
+    state
+}
+
+/// An empty block for the next slot. The proposer signs it, or others do if asked for.
+priv fn next_block(state: types.BeaconState, s: spec.Spec, proposer_off: u64, randao_off: u64) -> types.SignedBeaconBlock
+    needs { bls.Blst } fails { Invalid } {
+    let after = ssz.Live.share(state)
+    try {
+        let c = example_context()
+        let rules = s.clone()
+        process_slots(mut after, mut rules, mut c, state.slot + 1)?
+        let block = ssz.Ssz.zero<types.BeaconBlock>(s)
+        let epoch = get_current_epoch(after, s)
+        block.slot = after.slot
+        block.proposer_index = c.proposer(after, s)?
+        block.parent_root = ssz.Ssz.root(after.latest_block_header, s)
+        let domain = get_domain(after, s, DOMAIN_RANDAO, epoch)
+        block.body.randao_reveal = signed_by(block.proposer_index + randao_off, compute_signing_root(epoch, domain, s))
+        block.body.sync_aggregate.sync_committee_signature = INFINITY_SIGNATURE
+        if s.has(.Gloas) {
+            block.body.signed_execution_payload_bid = own_bid(after, s)?
+        } else {
+            block.body.execution_payload.block_hash = [3; 32]
+            block.body.execution_payload.prev_randao = get_randao_mix(after, s, epoch)
+            block.body.execution_payload.timestamp = compute_time_at_slot(after.genesis_time, after.slot, s)?
+        }
+        process_block(mut after, s, mut c, block)?
+        block.state_root = ssz.Live.root(mut after, s)
+        let message = compute_signing_root(block, get_domain(after, s, DOMAIN_BEACON_PROPOSER, epoch), s)
+        let signature = signed_by(block.proposer_index + proposer_off, message)
+        ssz.Live.release(move after)
+        types.SignedBeaconBlock { message: block, signature, pq_signature: ssz.Seq { items: [] } }
+    } catch {
+        Invalid { why } => {
+            ssz.Live.release(move after)
+            fail Invalid { why }
+        }
+    }
+}
+
+/// The bid of a proposer who builds the payload, for a state in the block's slot.
+priv fn own_bid(state: types.BeaconState, s: spec.Spec) -> types.SignedExecutionPayloadBid fails { Invalid } {
+    let signed = ssz.Ssz.zero<types.SignedExecutionPayloadBid>(s)
+    signed.signature = INFINITY_SIGNATURE
+    signed.message.builder_index = BUILDER_INDEX_SELF_BUILD
+    signed.message.slot = state.slot
+    signed.message.parent_block_hash = state.latest_block_hash
+    signed.message.block_hash = [3; 32]
+    signed.message.parent_block_root = get_block_root_at_slot(state, s, state.slot - 1)?
+    signed.message.prev_randao = get_randao_mix(state, s, get_current_epoch(state, s))
+    signed
+}
+
+/// Applies a block, and says why it is refused if it is.
+priv fn outcome_of_block(state: types.BeaconState, s: spec.Spec, signed: types.SignedBeaconBlock) -> str needs { bls.Blst } {
+    let after = ssz.Live.share(state)
+    let c = example_context()
+    let rules = s.clone()
+    let why = try {
+        state_transition(mut after, mut rules, mut c, signed)?
+        c.verify_claims(after, [7; 32])?
+        ""
+    } catch { Invalid { why } => why }
+    ssz.Live.release(move after)
+    why
+}
+
+test "a block needs the signatures of its proposer" {
+    provide { bls.Blst } {
+        for fork in [spec.Fork.Phase0, .Altair, .Bellatrix, .Capella, .Deneb, .Electra, .Fulu, .Gloas, .Heze] {
+            let s = spec.Spec.minimal(fork)
+            let state = signing_state(s)
+            try {
+                assert outcome_of_block(state, s, next_block(state, s, 0, 0)?) == ""
+                assert outcome_of_block(state, s, next_block(state, s, 1, 0)?) == "a signature is wrong"
+                assert outcome_of_block(state, s, next_block(state, s, 0, 1)?) == "a signature is wrong"
+            } catch { Invalid { why } => assert why == "" }
+            ssz.Live.release(move state)
+        }
+    }
+}
+
+test "from Izar on, a block's signature is a post-quantum one" {
+    let s = spec.Spec.minimal(.Izar)
+    let state = example_state(s, 64)
+    let signed = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+    signed.message.proposer_index = 5
+    signed.pq_signature.items = [1, 2, 3]
+    let c = example_context()
+    try {
+        verify_block_signature(state, s, mut c, signed)?
+        assert c.claims.is_empty() && c.pq_claims.len() == 1
+        assert c.pq_claims[0].key == [5; 40] && c.pq_claims[0].signature == [1, 2, 3]
+        let domain = get_domain(state, s, DOMAIN_BEACON_PROPOSER, 5)
+        assert c.pq_claims[0].message == compute_signing_root(signed.message, domain, s)
+    } catch { Invalid { why } => assert why == "" }
+    provide { bls.Blst } {
+        let why = try {
+            c.verify_claims(state, [7; 32])?
+            ""
+        } catch { Invalid { why } => why }
+        assert why == "a signature is wrong"
+        assert c.pq_claims.is_empty()
+    }
+    ssz.Live.release(move state)
+}
+
+test "time only goes on" {
+    provide { bls.Blst } {
+        let s = spec.Spec.minimal(.Phase0)
+        let state = example_state(s, 64)
+        let c = example_context()
+        let slot = state.slot
+        for wanted in [slot - 1, slot] {
+            let why = try {
+                process_slots(mut state, mut s, mut c, wanted)?
+                ""
+            } catch { Invalid { why } => why }
+            assert why == "a state can't go back in time" && state.slot == slot
+        }
+        ssz.Live.release(move state)
+    }
+}
+
+test "how many deposits a block has to have" {
+    let cases: Vec<(spec.Fork, u64, u64, u64, str)> = [
+        // The fork, the deposits so far, those that count from the first request on, and those done.
+        (.Phase0, 20, 0, 5, "15"),
+        (.Phase0, 40, 0, 5, "16"),
+        (.Phase0, 5, 0, 6, "a number gets negative"),
+        (.Electra, 20, 8, 5, "3"),
+        (.Electra, 20, 5, 5, "0"),
+        (.Electra, 20, 4, 5, "0"),
+        (.Electra, 20, UNSET_DEPOSIT_REQUESTS_START_INDEX, 5, "15"),
+        (.Fulu, 20, UNSET_DEPOSIT_REQUESTS_START_INDEX, 5, "0"),
+    ]
+    for (fork, count, start, done, answer) in cases {
+        let s = spec.Spec.minimal(fork)
+        let state = example_state(s, 1)
+        state.eth1_data.deposit_count = count
+        state.deposit_requests_start_index = start
+        state.eth1_deposit_index = done
+        let found = try { "${expected_deposits(state, s)?}" } catch { Invalid { why } => why }
+        assert found == answer
+        ssz.Live.release(move state)
+    }
+}
+
+test "the first deposit request matters until Fulu" {
+    for (fork, start) in [(spec.Fork.Electra, 77u64), (.Fulu, UNSET_DEPOSIT_REQUESTS_START_INDEX)] {
+        let s = spec.Spec.minimal(fork)
+        let state = example_state(s, 1)
+        state.deposit_requests_start_index = UNSET_DEPOSIT_REQUESTS_START_INDEX
+        let request = ssz.Ssz.zero<types.DepositRequest>(s)
+        request.index = 77
+        process_deposit_request(mut state, s, request)
+        request.index = 78
+        process_deposit_request(mut state, s, request)
+        assert state.deposit_requests_start_index == start && state.pending_deposits.len() == 2
+        ssz.Live.release(move state)
+    }
+}
+
+test "a payload before Gloas has as many blobs as its epoch allows" {
+    let s = started_with(.Deneb)
+    let state = example_state(s, 4)
+    let body = ssz.Ssz.zero<types.BeaconBlockBody>(s)
+    try {
+        let epoch = get_current_epoch(state, s)
+        body.execution_payload.prev_randao = get_randao_mix(state, s, epoch)
+        body.execution_payload.timestamp = compute_time_at_slot(state.genesis_time, state.slot, s)?
+        for more in 0..2 {
+            body.blob_kzg_commitments.items = Vec.filled(s.max_blobs(epoch) + more, [4u8; 48])
+            let why = try {
+                process_execution_payload(mut state, s, body)?
+                ""
+            } catch { Invalid { why } => why }
+            assert why == (if more == 0 { "" } else { "a block has too many blobs" })
+        }
+    } catch { Invalid { why } => assert why == "" }
+    ssz.Live.release(move state)
+}
+
+test "what the execution layer checks before Gloas" {
+    for (fork, hashes, has_parent) in [(spec.Fork.Capella, 0u64, false), (.Deneb, 2, true), (.Fulu, 2, true)] {
+        let s = spec.Spec.minimal(fork)
+        let block = ssz.Ssz.zero<types.BeaconBlock>(s)
+        block.parent_root = [6; 32]
+        block.body.blob_kzg_commitments.items = [[4; 48], [5; 48]]
+        block.body.execution_requests.deposits.items = [ssz.Ssz.zero<types.DepositRequest>(s)]
+        assert make_payload_request(block, s) is .None
+        block.body.execution_payload.block_hash = [3; 32]
+        let .Some(request) = make_payload_request(block, s) else {
+            assert false
+            return
+        }
+        assert request.execution_payload.block_hash == [3; 32] && request.versioned_hashes.items.len() == hashes
+        assert request.parent_beacon_block_root == (if has_parent { [6u8; 32] } else { [0u8; 32] })
+        assert request.execution_requests.deposits.items.len() == 1
+        if hashes == 2 {
+            let hash = std.crypto.sha256([5u8; 48])
+            assert request.versioned_hashes.items[1][0] == 1
+            assert std.slice.eq<u8>(request.versioned_hashes.items[1][1..], hash[1..])
+        }
+    }
+}
+
+/// The rewards of a sync aggregate as the specification has them, one balance after the other.
+priv fn reward_by_steps(mut state: types.BeaconState, s: spec.Spec, proposer: u64, aggregate: types.SyncAggregate) fails { Invalid } {
+    let (reward, proposer_reward) = get_sync_rewards(state, s, mut example_context())?
+    for i in 0..s.sync_committee_size {
+        // The committee's members are the first validators.
+        if aggregate.sync_committee_bits.get(i) {
+            increase_balance(mut state, i, reward)?
+            increase_balance(mut state, proposer, proposer_reward)?
+        } else {
+            decrease_balance(mut state, i, reward)?
+        }
+    }
+}
+
+/// Both ways of rewarding, on two states that start the same.
+priv fn have_same_balances(mut ours: types.BeaconState, mut theirs: types.BeaconState, s: spec.Spec, proposer: u64, aggregate: types.SyncAggregate) -> bool
+    fails { Invalid } {
+    process_sync_aggregate(mut ours, s, mut example_context(), aggregate)?
+    reward_by_steps(mut theirs, s, proposer, aggregate)?
+    ours.balances.to_vec() == theirs.balances.to_vec()
+}
+
+test "a proposer without balance gets its rewards one at a time" {
+    provide { bls.Blst } {
+        let s = spec.Spec.minimal(.Fulu)
+        let state = signing_state(s)
+        let seed: u64 = 1
+        for round in 0..60u64 {
+            let numbers: Vec<u64> = []
+            for _ in 0..100 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                numbers.push(seed >> 40)
+            }
+            let proposer = numbers[0] % 40
+            state.proposer_lookahead.items[state.slot % s.slots_per_epoch] = proposer
+            for i in 0..40 { state.balances.set(i, numbers[i + 1] % 4 * 5000) }
+            let aggregate = ssz.Ssz.zero<types.SyncAggregate>(s)
+            // In the first round, nobody signs.
+            if round == 0 { aggregate.sync_committee_signature = INFINITY_SIGNATURE }
+            for i in 0..s.sync_committee_size { set_bit(mut aggregate.sync_committee_bits, i, round > 0 && numbers[i + 50] & 1 == 1) }
+            let ours = ssz.Live.share(state)
+            let theirs = ssz.Live.share(state)
+            assert try { have_same_balances(mut ours, mut theirs, s, proposer, aggregate)? } catch { Invalid { .. } => false }
+            ssz.Live.release(move ours)
+            ssz.Live.release(move theirs)
+        }
+        ssz.Live.release(move state)
+    }
+}
+
+/// A whole committee votes for the block of the last slot. Gives the weight that this adds to the
+/// block's payment, and the committee's size.
+priv fn weight_of_vote(mut state: types.BeaconState, s: spec.Spec, place: u64) -> (u64, u64) fails { Invalid } {
+    let slot = state.slot - 1
+    let attestation = ssz.Ssz.zero<types.Attestation>(s)
+    attestation.data.slot = slot
+    attestation.data.target = types.Checkpoint { epoch: 5, root: state.block_roots.at(39) }
+    attestation.data.beacon_block_root = state.block_roots.at(slot)
+    let committee = get_beacon_committee(state, s, slot, 0)?
+    attestation.aggregation_bits.bytes = [255]
+    attestation.aggregation_bits.len = committee.len()
+    set_bit(mut attestation.committee_bits, 0, true)
+    process_attestation(mut state, s, mut example_context(), attestation, slot)?
+    check(state.current_epoch_participation.at(committee[0]) != 0, "the vote doesn't count")?
+    (state.builder_pending_payments.at(place).weight, committee.len())
+}
+
+test "only votes for a block in its own slot decide about its payment" {
+    let s = spec.Spec.minimal(.Gloas)
+    for has_new_block in [true, false] {
+        let state = example_state(s, 64)
+        for _ in 0..64 {
+            state.previous_epoch_participation.push(0)
+            state.current_epoch_participation.push(0)
+            state.inactivity_scores.push(0)
+        }
+        let slot = state.slot - 1
+        let place = s.slots_per_epoch + slot % s.slots_per_epoch
+        let payment = ssz.Ssz.zero<types.BuilderPendingPayment>(s)
+        payment.withdrawal.amount = 5
+        state.builder_pending_payments.set(place, payment)
+        // Without a block in the slot, it has the root of the one before.
+        if !has_new_block { state.block_roots.set(slot, state.block_roots.at(slot - 1)) }
+        try {
+            let (weight, count) = weight_of_vote(mut state, s, place)?
+            assert weight == (if has_new_block { count * s.max_effective_balance } else { 0 })
+        } catch { Invalid { why } => assert why == "" }
+        ssz.Live.release(move state)
+    }
+}
+
+test "new validators are found after others looked for them" {
+    let s = spec.Spec.minimal(.Electra)
+    let state = example_state(s, 10)
+    let c = example_context()
+    let validator = state.validators.at(0)
+    for i in 10..14u64 {
+        // All four are missing, and stay so until they come in.
+        c.look_for(state, s, [[10; 48], [11; 48], [12; 48], [13; 48]])
+        for j in 10..14u64 {
+            assert c.find_validator(state, s, [j.to_u8(); 48]) == (if j < i { Option.Some(j) } else { .None })
+        }
+        validator.pubkey = [i.to_u8(); 48]
+        add_validator_to_registry(mut state, s, validator, 5)
+        assert c.find_validator(state, s, [i.to_u8(); 48]) == .Some(i)
+        // A key that nobody asked for before is looked for in the whole registry.
+        assert c.find_validator(state, s, [(i - 10).to_u8(); 48]) == .Some(i - 10)
+    }
+    // Another branch has other validators in these places.
+    state.validators.edit(12) { mut other => other.pubkey = [77; 48] }
+    c.start()
+    assert c.find_validator(state, s, [12; 48]) is .None
+    assert c.find_validator(state, s, [77; 48]) == .Some(12)
+    ssz.Live.release(move state)
+}
+
+test "a proof of randomness has one hash for each level" {
+    let proof: Vec<[u8; 40]> = Vec.filled(33, [1u8; 40])
+    let short = proof[..32].to_vec()
+    // Roots of what the proofs lead to, which the slot is part of.
+    assert !is_valid_vrf_proof([0; 40], 5, short)
+    assert !is_valid_vrf_proof([0; 40], 5, [])
+    assert !is_valid_vrf_proof([0; 40], 5, proof)
+}

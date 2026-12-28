@@ -1,0 +1,231 @@
+/// The start of Izar: post-quantum keys for everyone who registered one (EIP-8530), and nobody
+/// else stays. What waits in queues is settled, since much of it names the old keys.
+namespace transition
+
+/// `quorum` is how much balance had to attest to a builder's block before it has to pay.
+priv fn upgrade_to_izar(mut state: types.BeaconState, s: spec.Spec, mut c: Context, quorum: u64) fails { Invalid } {
+    let epoch = get_current_epoch(state, s)
+    let old = s.at(.Heze)
+    // Only registrations that are final count, so that all branches agree on the keys.
+    let final_slot = compute_start_slot_at_epoch(state.finalized_checkpoint.epoch, s)?
+    let registrations = state.validator_pq_registrations.to_vec()
+    registrations.retain { it => it.slot <= final_slot }
+
+    let deposits = state.pending_deposits.to_vec()
+    let keys: Vec<[u8; 48]> = []
+    for deposit in deposits { keys.push(deposit.pubkey) }
+    c.look_for(state, old, keys)
+    let depositors: Vec<Option<u64>> = []
+    for key in keys { depositors.push(c.find_validator(state, old, key)) }
+
+    renew_builders(mut state, s, epoch, quorum)?
+    let validators = state.validators.to_vec()
+    let balances = state.balances.to_vec()
+    for i in 0..validators.len() { validators[i] = with_new_form(validators[i], old) }
+    let has_key = give_keys(mut validators, registrations, s)?
+    consolidate_at_once(state, s, registrations, has_key, validators, mut balances)?
+
+    // Deposits name the new keys of their validators. Those for nobody yet keep their old ones.
+    let kept: Vec<types.PendingDeposit> = []
+    for i in 0..deposits.len() {
+        let deposit = deposits[i]
+        if depositors[i] is .Some(index) {
+            deposit.pubkey = name_of_pq(validators[index].pq_pubkey)
+        } else if pq_key_in(deposit.pubkey) is .Some(_) {
+            // It named a new kind of key too early.
+            continue
+        }
+        kept.push(deposit)
+    }
+    state.pending_deposits.replace(kept)
+    let withdrawals = state.pending_partial_withdrawals.to_vec()
+    withdrawals.retain { it => it.validator_index < has_key.len() && has_key[it.validator_index] }
+    state.pending_partial_withdrawals.replace(withdrawals)
+
+    dismiss(mut validators, has_key, epoch, add(epoch, s.unregistered_validator_withdrawability_delay)?)
+    state.validators.replace(validators)
+    state.balances.replace(balances)
+    process_effective_balance_updates(mut state, s)?
+
+    state.current_sync_committee.set(ssz.Ssz.zero<types.SyncCommittee>(s))
+    state.next_sync_committee.set(ssz.Ssz.zero<types.SyncCommittee>(s))
+    state.pending_consolidations.replace([])
+    state.validator_pq_registrations.replace([])
+    state.builder_pq_registrations.replace([])
+    state.core_entry_balance = 0
+    start_attesting_sets(mut state, s)?
+
+    // The duties are drawn again, without those who left. The committees of the epoch before only
+    // get smaller.
+    let seats = s.ptc_seats()
+    let past: Vec<ssz.Seq<u64, types.shape.PtcSize>> = []
+    state.ptc_window.each_in(0, std.num.min<u64>(s.slots_per_epoch, state.ptc_window.len())) { _, ptc =>
+        let members = ptc.items.clone()
+        members.truncate(seats)
+        past.push(ssz.Seq { items: members })
+    }
+    state.ptc_window.replace(past)
+    start_ptc_window(mut state, s)?
+    state.proposer_lookahead.items = known_proposers(state, s)?
+}
+
+/// Gives builders their new keys. Those without one leave, and pay now what the votes so far make
+/// them pay.
+priv fn renew_builders(mut state: types.BeaconState, s: spec.Spec, epoch: u64, quorum: u64) fails { Invalid } {
+    // By their old keys, and the last one of each key behind the others.
+    let registrations = state.builder_pq_registrations.to_vec()
+    registrations.sort_by { a, b => std.slice.cmp(a.builder_pubkey, b.builder_pubkey) }
+    let builders = state.builders.to_vec()
+    let has_key: Vec<bool> = []
+    for i in 0..builders.len() {
+        let builder = builders[i]
+        let end = std.slice.partition_point(registrations) { it =>
+            std.slice.cmp(it.builder_pubkey, builder.pubkey) != .Greater
+        }
+        let is_registered = end > 0 && registrations[end - 1].builder_pubkey == builder.pubkey
+        let stays = is_registered && builder.withdrawable_epoch == spec.FAR_FUTURE
+        if stays {
+            builder.pq_pubkey = registrations[end - 1].pq_data
+        } else {
+            builder.pq_pubkey = compute_legacy_xmss_pubkey(builder.pubkey)
+            builder.withdrawable_epoch = std.num.min<u64>(builder.withdrawable_epoch, epoch)
+        }
+        builder.pubkey = [0; 48]
+        builders[i] = builder
+        has_key.push(stays)
+    }
+    state.builders.replace(builders)
+
+    let payments = state.builder_pending_payments.to_vec()
+    for i in 0..payments.len() {
+        let payment = payments[i]
+        if payment.withdrawal.amount == 0 { continue }
+        check(payment.withdrawal.builder_index < has_key.len(), "there is no such builder")?
+        if has_key[payment.withdrawal.builder_index] { continue }
+        if payment.weight >= quorum { state.builder_pending_withdrawals.push(payment.withdrawal) }
+        payments[i] = ssz.Ssz.zero<types.BuilderPendingPayment>(s)
+    }
+    state.builder_pending_payments.replace(payments)
+}
+
+/// A validator as Izar has it, with keys that nobody can use. `old` has the rules before.
+priv fn with_new_form(v: types.Validator, old: spec.Spec) -> types.Validator {
+    let new = v
+    new.version = 0
+    new.pq_pubkey = compute_legacy_xmss_pubkey(v.pubkey)
+    new.vrf_root = compute_legacy_vrf_root(v.pubkey)
+    new.execution_address = if has_execution_withdrawal_credential(v, old) {
+        address_of(v.withdrawal_credentials)
+    } else {
+        [0; 20]
+    }
+    new.max_effective_balance = get_max_effective_balance(v, old)
+    new.pubkey = [0; 48]
+    new.withdrawal_credentials = [0; 32]
+    new
+}
+
+/// Gives validators the keys that they registered. The last registration of each counts. Says which
+/// ones have a key now.
+priv fn give_keys(mut validators: Vec<types.Validator>, registrations: Vec<types.ValidatorPqRegistration>, s: spec.Spec) -> Vec<bool> fails { Invalid } {
+    let has_key = Vec.filled(validators.len(), false)
+    for it in registrations {
+        let index = it.validator_index
+        // One that names another validator asks for a consolidation.
+        if it.target_index != index { continue }
+        check(index < validators.len(), "there is no such validator")?
+        let v = validators[index]
+        let key: [u8; 40] = [0; 40]
+        let _ = std.slice.copy_bytes(mut key, it.pq_data[..40])
+        has_key[index] = key != v.pq_pubkey
+        v.pq_pubkey = key
+        let _ = std.slice.copy_bytes(mut v.vrf_root, it.pq_data[40..])
+        let limit = multiply(it.sweep_threshold.to_u64(), s.effective_balance_increment)?
+        if limit >= s.min_activation_balance && limit <= s.max_effective_balance_izar { v.max_effective_balance = limit }
+        v.max_effective_balance = std.num.max<u64>(v.max_effective_balance, v.effective_balance)
+        validators[index] = v
+    }
+    has_key
+}
+
+/// Does all consolidations that wait, and those that were registered instead of a key, as far as
+/// the targets have room.
+priv fn consolidate_at_once(
+    state: types.BeaconState,
+    s: spec.Spec,
+    registrations: Vec<types.ValidatorPqRegistration>,
+    has_key: Vec<bool>,
+    validators: Vec<types.Validator>,
+    mut balances: Vec<u64>,
+) fails { Invalid } {
+    let count = validators.len()
+    let epoch = get_current_epoch(state, s)
+    let pairs: Vec<(u64, u64)> = []
+    state.pending_consolidations.each { _, it => pairs.push((it.source_index, it.target_index)) }
+    for it in registrations {
+        if it.target_index == it.validator_index { continue }
+        check(it.validator_index < count, "there is no such validator")?
+        if validators[it.validator_index].exit_epoch == spec.FAR_FUTURE { pairs.push((it.validator_index, it.target_index)) }
+    }
+    // What validators asked to withdraw stays with them.
+    let locked = Vec.filled(count, 0u64)
+    for it in state.pending_partial_withdrawals.to_vec() {
+        check(it.validator_index < count, "there is no such validator")?
+        locked[it.validator_index] = add(locked[it.validator_index], it.amount)?
+    }
+    for (source, target) in pairs {
+        check(source < count && target < count, "there is no such validator")?
+        let giver = validators[source]
+        let taker = validators[target]
+        if giver.activation_epoch > epoch || giver.slashed { continue }
+        if taker.exit_epoch != spec.FAR_FUTURE || !has_key[target] { continue }
+        let room = taker.max_effective_balance.saturating_sub(balances[target])
+        let amount = std.num.min<u64>(room, balances[source].saturating_sub(locked[source]))
+        balances[source] -= amount
+        balances[target] = add(balances[target], amount)?
+    }
+}
+
+/// Makes validators without a key leave at once. They get their balance a while later.
+priv fn dismiss(mut validators: Vec<types.Validator>, has_key: Vec<bool>, epoch: u64, withdrawable_epoch: u64) {
+    for i in 0..validators.len() {
+        let v = validators[i]
+        // Those who were slashed are still to be punished, on time.
+        if has_key[i] || v.slashed || v.withdrawable_epoch < epoch { continue }
+        if v.exit_epoch == spec.FAR_FUTURE {
+            v.exit_epoch = epoch
+            v.withdrawable_epoch = withdrawable_epoch
+        } else {
+            v.exit_epoch = std.num.min<u64>(v.exit_epoch, epoch)
+            v.withdrawable_epoch = std.num.max<u64>(v.withdrawable_epoch, withdrawable_epoch)
+        }
+        validators[i] = v
+    }
+}
+
+/// Fixes who attests in this epoch and the next (EIP-8558). Nobody attests in the epoch before any
+/// more.
+priv fn start_attesting_sets(mut state: types.BeaconState, s: spec.Spec) fails { Invalid } {
+    let epoch = get_current_epoch(state, s)
+    let nobody = ssz.Ssz.zero<types.AttestingSet>(s)
+    state.attesting_sets.replace(Vec.filled(s.attesting_set_epochs, nobody.clone()))
+    if epoch > 0 {
+        nobody.epoch = epoch - 1
+        state.attesting_sets.set((epoch - 1) % s.attesting_set_epochs, nobody)
+    }
+    let count = state.validators.len()
+    let effective: Vec<u64> = Vec.with_capacity(count)
+    let entrants: Vec<u32> = []
+    state.validators.each { i, v =>
+        effective.push(v.effective_balance)
+        if is_candidate(v, epoch) && v.exit_epoch == spec.FAR_FUTURE { entrants.push(i.to_u32()) }
+    }
+    // Any balance can enter now.
+    let first = next_core([], entrants, effective, get_seed(state, s, epoch, DOMAIN_ORBIT), u64.MAX, s)?
+    for of in epoch..epoch + 2 {
+        let candidates: Vec<u32> = []
+        for index in get_attesting_candidates(state, of) { candidates.push(index.to_u32()) }
+        let set = with_orbit(of, first.core, candidates, count, get_seed(state, s, of, DOMAIN_ORBIT), s)
+        state.attesting_sets.set(of % s.attesting_set_epochs, move set)
+    }
+}
