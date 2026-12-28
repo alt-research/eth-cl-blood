@@ -7,6 +7,12 @@ namespace validator
 priv const OPENED_AT_ONCE: u64 = 2
 priv const LONGEST_KEYSTORE: u64 = 1_048_576
 priv const LONGEST_PASSWORD: u64 = 65_536
+/// The caches of a post-quantum key: the upper half of its tree, up to 84 MB, and that of its tree of
+/// secrets, 5 MB.
+pub const KEY_CACHE: str = "xmss-cache"
+pub const SECRETS_CACHE: str = "vrf-cache"
+priv const LONGEST_KEY_CACHE: u64 = 134_217_728
+priv const LONGEST_SECRETS_CACHE: u64 = 16_777_216
 
 @derive(Eq, Show)
 pub struct BadKeys { pub why: str }
@@ -114,6 +120,16 @@ pub fn find_named(folder: str, wanted: [str]) -> Vec<KeyFile> needs { std.sys.Fs
     found
 }
 
+/// The keystores of BLS keys, and those of post-quantum ones with their keys.
+pub fn sort_kinds(files: [KeyFile]) -> (Vec<KeyFile>, Vec<(KeyFile, [u8; 48])>) needs { std.sys.Fs } {
+    let old: Vec<KeyFile> = []
+    let new: Vec<(KeyFile, [u8; 48])> = []
+    for file in files {
+        if named_key(file) is .Some(name) && validator_core.kind_of(name) == .PostQuantum { new.push((file.clone(), name)) } else { old.push(file.clone()) }
+    }
+    (old, new)
+}
+
 /// Opens keystores and adds their keys. If one can't be opened, none should be used: it's better to
 /// notice than to miss a validator.
 pub fn open_keys(keys: validator_core.Keys, files: [KeyFile], passwords: str) -> Vec<Held>
@@ -124,4 +140,78 @@ pub fn open_keys(keys: validator_core.Keys, files: [KeyFile], passwords: str) ->
         match one { .Ok(some) => held.push(some.clone()), .Err(BadKeys { why }) => fail BadKeys { why: why.clone() } }
     }
     held
+}
+
+/// Where the caches of a post-quantum key are, beside its keystore. They take hours to make again, but
+/// they are no secret.
+pub fn cache_path(keystore: str, kind: str) -> str {
+    let name: view str = if keystore.ends_with(".json") { keystore[..keystore.len() - 5] } else { keystore }
+    "$name.$kind"
+}
+
+/// Opens a post-quantum key. `next` is the leaf where it signs next.
+priv fn load_pq_key(file: KeyFile, passwords: str, next: u64) -> validator_core.PqKey needs { std.sys.Fs } fails { BadKeys } {
+    let name: view str = file.name
+    let bytes = try { std.sys.Fs.read_regular_bounded(file.path, LONGEST_KEYSTORE)? } catch {
+        error => fail BadKeys { why: "the keystore $name can't be read: $error" }
+    }
+    let store = try { keystore.Keystore.read(bytes.view_of())? } catch { why => fail BadKeys { why: "the keystore $name can't be used: $why" } }
+    let password = read_password(password_file(passwords, name), name)?
+    defer password.wipe()
+    let secrets = try { move unlock_pq(store, password)? } catch { BadKeys { why } => fail BadKeys { why: "the keystore $name can't be opened: $why" } }
+    defer secrets.wipe()
+    let key_cache = read_cache(cache_path(file.path, KEY_CACHE), LONGEST_KEY_CACHE)?
+    let secrets_cache = read_cache(cache_path(file.path, SECRETS_CACHE), LONGEST_SECRETS_CACHE)?
+    try { move validator_core.PqKey.open(secrets, key_cache.view_of(), secrets_cache.view_of(), next)? } catch {
+        validator_core.WrongCache.Key => fail BadKeys { why: "${cache_path(file.path, KEY_CACHE)} isn't of the key in $name" },
+        validator_core.WrongCache.Secrets => fail BadKeys { why: "${cache_path(file.path, SECRETS_CACHE)} isn't of the key in $name" },
+    }
+}
+
+priv fn read_cache(path: str, longest: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { BadKeys } {
+    try { std.sys.Fs.read_regular_bounded(path, longest)? } catch {
+        error => fail BadKeys { why: "$path can't be read: $error. `validator make-key` makes it again" }
+    }
+}
+
+/// Opens a post-quantum key's keystore. Neither the password nor a seed is in an error.
+pub fn unlock_pq(store: keystore.Keystore, password: std.crypto.Secret<Vec<u8>>) -> keystore.PqSecrets fails { BadKeys } {
+    let text = try { std.bytes.to_str(password.expose_bytes())? } catch { _ => fail BadKeys { why: "the password isn't UTF-8" } }
+    defer std.text.zeroize(mut text)
+    try { move store.open_pq(text)? } catch {
+        keystore.BadKeystore.WrongPassword => fail BadKeys { why: "the password is wrong" },
+        why => fail BadKeys { why: "$why" },
+    }
+}
+
+/// Opens post-quantum keys. Each has to be counted in the record's folder: of another one nobody knows
+/// which leaves are used, and to sign twice at one gives the key away.
+pub fn open_pq_keys(files: [(KeyFile, [u8; 48])], guard: std.sync.Mutex<validator_core.Guard>, passwords: str) -> validator_core.PqKeys
+    needs { std.sys.Fs, std.tasks.Tasks } fails { BadKeys } {
+    for (file, name) in files {
+        if guard.with({ guard => guard.next_leaf(validator_core.pq_key_of(name)) }) == .None {
+            fail BadKeys { why: "nobody knows which leaves of the post-quantum key in ${file.name} are used. Import that first, from where it signed before" }
+        }
+    }
+    let keys = std.sync.Mutex.new(validator_core.PqKeys.new())
+    let opened = std.tasks.for_n_bounded(files.len(), OPENED_AT_ONCE) { i =>
+        let (file, name) = files[i].clone()
+        let next = guard.with { guard => guard.next_leaf(validator_core.pq_key_of(name)) } ?? validator_core.KEY_LEAVES
+        try {
+            let hand = Option<validator_core.PqKey>.Some(move load_pq_key(file, passwords, next)?)
+            let is_new = keys.with { mut keys =>
+                let .Some(key) = move std.mem.replace(mut hand, .None) else { return false }
+                keys.add(move key)
+            }
+            if move hand is .Some(left) { left.wipe() }
+            if is_new { "" } else { "the key in ${file.name} is in another keystore as well" }
+        } catch { BadKeys { why } => why.clone() }
+    }
+    let all = move std.sync.Mutex.into_inner(move keys)
+    for why in opened {
+        if why == "" { continue }
+        validator_core.PqKeys.close(move all)
+        fail BadKeys { why: why.clone() }
+    }
+    move all
 }

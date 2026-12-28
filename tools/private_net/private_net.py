@@ -22,7 +22,7 @@ import programs
 from check import Watch
 from network import Network, Trouble
 
-FORKS = ("electra", "fulu", "gloas", "heze")
+FORKS = ("electra", "fulu", "gloas", "heze", "izar")
 
 
 def read_line():
@@ -40,11 +40,12 @@ def read_line():
     parser.add_argument("--validators", default="32,32", metavar="N,N", help="how many each node has (default: %(default)s)")
     parser.add_argument("--slot-ms", type=int, default=2000, help="how long a slot is, at least 1000 (default: %(default)s)")
     parser.add_argument("--preset", choices=["minimal", "mainnet"], default="minimal")
-    for fork, default in zip(FORKS, ("0", "0", "never", "never")):
+    for fork, default in zip(FORKS, ("0", "0", "never", "never", "never")):
         parser.add_argument(f"--{fork}", default=default, metavar="EPOCH", help="(default: %(default)s)")
     parser.add_argument("--lead", type=int, default=20, help="seconds until the chain starts (default: %(default)s)")
     parser.add_argument("--epochs", type=int, default=6, help="how many epochs are counted, from the next one on (default: %(default)s)")
     parser.add_argument("--away", metavar="FIRST-LAST", help="run: node 2 is stopped in these epochs")
+    parser.add_argument("--crash", metavar="FIRST-LAST", help="run: in these epochs, node 2's validator client is killed in every second slot and started again")
     return parser.parse_args()
 
 
@@ -100,12 +101,16 @@ def verdict(bad):
     return 1 if bad else 0
 
 
-def watch(net, first, count, away=None):
+def watch(net, first, count, away=None, crash=None):
     watch = Watch(net)
     if watch.slot() >= first * watch.per_epoch:
         raise Trouble("the programs took longer to start than the time until the chain's start: use a larger --lead")
     apart = set()
     begin = max(watch.slot(), 1)
+    if crash:
+        watch.crashes = set(range(crash[0] * watch.per_epoch, (crash[1] + 1) * watch.per_epoch, 2))
+        # What it can't do meanwhile isn't counted, but that it does nothing twice is.
+        apart = set(range(crash[0], crash[1] + 2))
     if away:
         node, (gone, back) = net.nodes[1], away
         watch.looks(begin, gone * watch.per_epoch - 1)
@@ -161,12 +166,14 @@ def main():
     options = read_line()
     sys.stdout.reconfigure(line_buffering=True)
     if options.command == "run":
-        away = tuple(int(epoch) for epoch in options.away.split("-")) if options.away else None
+        away, crash = ((tuple(int(epoch) for epoch in part.split("-")) if part else None) for part in (options.away, options.crash))
         if away and not 2 <= away[0] <= away[1] < options.epochs - 2:
             raise Trouble("--away has to begin with epoch 2 or later, and end three epochs before the last one of --epochs")
+        if crash and (away or not 1 <= crash[0] <= crash[1] < options.epochs - 1):
+            raise Trouble("--crash has to end two epochs before the last one of --epochs, and doesn't go with --away")
         net = make(options)
         try:
-            return watch(net, 1, options.epochs, away)
+            return watch(net, 1, options.epochs, away, crash)
         finally:
             net.stop()
     if options.command == "start" and not os.path.exists(options.folder):
