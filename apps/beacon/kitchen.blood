@@ -1,0 +1,376 @@
+/// Makes the blocks of the validators that use this node.
+///
+/// Some time before a slot in which one of them has its turn, a task moves the state of the head on to
+/// that slot and asks the execution client to build a payload. When the validator asks for its block, only the
+/// signatures of others have to be chosen and the payload has to be fetched. If the head has changed
+/// since, all of it is done again, which costs some of the time that the client has to build.
+namespace beacon
+
+/// How many blocks are remembered until their proposers have signed them, with payloads and blobs.
+priv const MOST_DRAFTS: u64 = 4
+/// How often the task looks at the clock and at the head, in milliseconds.
+priv const LOOK_AGAIN_MS: u64 = 50
+/// How long the client gets at least to build, unless slots are short: then it is one part in so many of a slot.
+priv const LEAST_BUILD_MS: u64 = 500
+priv const LEAST_BUILD_PART: u64 = 20
+/// How long to wait after a failure, first and at most, in milliseconds.
+priv const FIRST_PAUSE_MS: u64 = 25
+priv const LONGEST_PAUSE_MS: u64 = 200
+/// How often the client is asked what program it is until it says so, in milliseconds.
+priv const VERSION_MS: u64 = 10_000
+/// The gas limit if nobody has said one and the chain doesn't tell.
+priv const PLAIN_GAS_LIMIT: u64 = 60_000_000
+
+/// What the execution client was asked to build.
+priv struct Commission {
+    recipient: [u8; 20]
+    gas_limit: u64
+    id: [u8; 8]
+    /// When, by the chain's clock.
+    at_ms: u64
+}
+
+/// The state for a block of a slot, with all that goes with it.
+priv linear struct Ready {
+    slot: u64
+    base: Base
+    s: spec.Spec
+    /// That of the parent, moved on to the slot.
+    state: types.BeaconState
+    proposer: u64
+    order: Option<Commission>
+}
+
+pub linear struct Kitchen {
+    c: transition.Context
+    /// At most one.
+    ready: Vec<Ready>
+}
+
+/// What becomes of the wish for a payload.
+priv enum Wanted {
+    /// The client builds it already.
+    Running { id: [u8; 8], at_ms: u64 }
+    New { gas_limit: u64, attributes: engine.PayloadAttributes }
+    Impossible(str)
+}
+
+/// What has to be kept of a block until it is signed.
+pub struct Draft {
+    pub slot: u64
+    pub root: [u8; 32]
+    pub envelope: Option<types.ExecutionPayloadEnvelope>
+    pub blobs: engine.BlobsBundle
+}
+
+pub fn Kitchen.new(key: [u8; 16]) -> Kitchen { Kitchen { c: transition.Context.new(std.crypto.SipKey.from_bytes(key)), ready: Vec.new_linear() } }
+
+pub fn Kitchen.release(move kitchen: Kitchen) {
+    let Kitchen { ready, .. } = move kitchen
+    std.Vec.drain_with(move ready) { move one => drop_ready(move one) }
+}
+
+priv fn drop_ready(move one: Ready) {
+    let Ready { state, .. } = move one
+    ssz.Live.release(move state)
+}
+
+priv fn failed(move why: str) -> web.Refusal { web.Refusal { status: 500, why } }
+
+priv fn wrong(move why: str) -> web.Refusal { web.Refusal { status: 400, why } }
+
+/// When a slot starts, in milliseconds since 1970. Only for slots that are near.
+pub fn Station.start_ms(station: Station, slot: u64) -> u64 { station.genesis_ms + slot * station.network.slot_duration_ms }
+
+// ── Before the block ──
+
+/// Moves the parent's state on to a slot, unless that is done. Gives who makes the block.
+priv fn make_ready(chain: Chain, hall: Hall, slot: u64, base: Base) -> u64 needs { bls.Blst, std.tasks.Tasks } fails { web.Refusal } {
+    Shared.with_mutex(hall.kitchen) { mut k =>
+        if k.ready.len_linear() > 0 && k.ready[0].slot == slot && k.ready[0].base.root == base.root && k.ready[0].base.payload == base.payload { return k.ready[0].proposer }
+        let network = hall.station.network
+        let .Some(one) = move Moved.find(hall.moved, chain.board, network, base.root, slot) else { fail failed("the head has changed") }
+        let StateOf { state, .. } = move one
+        let s = network.at(network.fork_at(slot / network.slots_per_epoch))
+        k.c.start()
+        let found: Result<u64, transition.Invalid> = try k.c.proposer(state, s)
+        let .Ok(proposer) = found else {
+            ssz.Live.release(move state)
+            fail failed("nobody can make a block for this slot")
+        }
+        let whole = if s.has(.Gloas) { base.clone() } else { Base { requests: .None, ..base.clone() } }
+        if k.ready.len_linear() == 0 {
+            k.ready.push_linear(Ready { slot, base: whole, s, state: move state, proposer, order: .None })
+        } else { drop_ready(move std.mem.replace(mut k.ready[0], Ready { slot, base: whole, s, state: move state, proposer, order: .None })) }
+        proposer
+    }
+}
+
+/// Whether what is ready is still for this slot and this parent.
+priv fn Kitchen.is_for(k: Kitchen, slot: u64, base: Base) -> bool {
+    k.ready.len_linear() > 0 && k.ready[0].slot == slot && k.ready[0].base.root == base.root && k.ready[0].base.payload == base.payload
+}
+
+/// Who makes the block, if what is ready is still for this slot and this parent.
+pub fn Kitchen.turn_of(k: Kitchen, slot: u64, base: Base) -> Option<u64> { if k.is_for(slot, base) { .Some(k.ready[0].proposer) } else { .None } }
+
+/// Finds out what the client has to be asked, if it hasn't been.
+priv fn Kitchen.look_up(mut k: Kitchen, slot: u64, base: Base, recipient: [u8; 20], wanted: Option<u64>, is_anew: bool) -> Wanted needs { bls.Blst } {
+    if !k.is_for(slot, base) { return .Impossible("the head has changed") }
+    let s = k.ready[0].s.clone()
+    let gas_limit = wanted ?? s.scheduled_gas_limit(slot / s.slots_per_epoch) ?? parent_gas_limit(k.ready[0].state, s)
+    if !is_anew && k.ready[0].order is .Some(order) && order.recipient == recipient && order.gas_limit == gas_limit { return .Running { id: order.id, at_ms: order.at_ms } }
+    k.c.start()
+    let found: Result<engine.PayloadAttributes, transition.Invalid> = try produce.payload_attributes(k.ready[0].state, s, mut k.c, k.ready[0].base.requests, recipient, gas_limit)
+    match found {
+        .Ok(attributes) => .New { gas_limit, attributes: attributes.clone() },
+        .Err(transition.Invalid { why }) => .Impossible("nothing can be built on the head: $why"),
+    }
+}
+
+/// Lets the execution client build a payload for what is ready, unless it does. Gives its name for it, and
+/// when it was asked.
+priv fn order_payload(chain: Chain, hall: Hall, slot: u64, base: Base, is_anew: bool) -> ([u8; 8], u64)
+    needs { Execution, bls.Blst, std.sys.Clock } fails { web.Refusal } {
+    let proposer = Shared.with_mutex(hall.kitchen) { mut k => k.turn_of(slot, base) } ?? fail failed("the head has changed")
+    let (recipient, wanted) = Shared.with_mutex(hall.wishes) { mut wishes => wishes.of_proposer(slot, proposer) }
+    let .Some(fees_to) = recipient else { fail wrong("nobody has said who gets the fees of validator $proposer") }
+    let asked = Shared.with_mutex(hall.kitchen) { mut k => k.look_up(slot, base, fees_to, wanted, is_anew) }
+    let (gas_limit, attributes) = match asked {
+        .Running { id, at_ms } => return (id, at_ms),
+        .New { gas_limit, attributes } => (gas_limit, attributes.clone()),
+        .Impossible(why) => fail failed(why.clone()),
+    }
+    let s = hall.station.rules_of(hall.station.era_at_slot(slot).fork)
+    let at_ms = chain.now_ms()
+    let answer: Result<engine.ForkchoiceAnswer, engine.Error> = try Execution.order(s, base.forkchoice, attributes)
+    let id: [u8; 8] = match answer {
+        .Ok(found) => match found.payload_id {
+            .Some(name) => name,
+            .None => fail failed("the execution client builds nothing on the head: ${found.head.status}"),
+        },
+        .Err(error) => fail failed("the execution client builds nothing: ${words_of(error)}"),
+    }
+    Shared.with_mutex(hall.kitchen) { mut k => if k.is_for(slot, base) { k.ready[0].order = .Some(Commission { recipient: fees_to, gas_limit, id, at_ms }) } }
+    (id, at_ms)
+}
+
+/// The gas limit of the payload before, for a proposer who hasn't said what it wants.
+priv fn parent_gas_limit(state: types.BeaconState, s: spec.Spec) -> u64 {
+    let last = if s.has(.Gloas) { state.latest_execution_payload_bid.gas_limit } else { state.latest_execution_payload_header.gas_limit }
+    if last == 0 { PLAIN_GAS_LIMIT } else { last }
+}
+
+/// The task that makes things ready for blocks of the next slot.
+priv fn run_kitchen(chain: Chain, hall: Hall) needs { Execution, bls.Blst, kzg.Ckzg, std.sys.Clock, std.tasks.Tasks } {
+    if !hall.has_execution { return }
+    let .Some(counter) = chain.replies.open() else { return }
+    defer chain.replies.close(counter)
+    if hall.station.network.start_of(.Fulu) != std.u64.MAX { let _ = try cells_of(hall, []) }
+    let done: Option<(u64, [u8; 32], [u8; 32])> = .None
+    let asked_at: Option<u64> = .None
+    let duration = hall.station.network.slot_duration_ms
+    while !hall.is_over.load(.Acquire) {
+        if std.tasks.scope_cancelled() { return }
+        if (try std.tasks.sleep(std.time.millis(LOOK_AGAIN_MS.to_i64()))) is .Err(_) { return }
+        let now = chain.now_ms()
+        let view = chain.board.view()
+        if view.is_execution_there && (asked_at is .None || now >= (asked_at ?? 0) + VERSION_MS) {
+            asked_at = .Some(now)
+            learn_version(hall)
+        }
+        let slot = hall.station.slot_at(now) + 1
+        if now + duration / 3 < hall.station.start_ms(slot) || view.head_slot + hall.station.network.slots_per_epoch < slot { continue }
+        if !Shared.with_mutex(hall.wishes, { mut wishes => wishes.has_recipients() }) { continue }
+        let .Some(base) = chain.base(counter, slot) else { continue }
+        if done == .Some((slot, base.root, base.payload)) { continue }
+        let turn: Result<u64, web.Refusal> = try make_ready(chain, hall, slot, base)
+        let .Ok(proposer) = turn else { continue }
+        // The others know whose turn it is only from now on.
+        if Shared.with_mutex(hall.wishes, { mut wishes => wishes.is_own(proposer) }) {
+            // Whatever goes wrong is tried again until the validator asks, and it hears why.
+            if (try order_payload(chain, hall, slot, base, false)) is .Err(_) { continue }
+        }
+        done = .Some((slot, base.root, base.payload))
+    }
+}
+
+priv fn learn_version(hall: Hall) needs { Execution } {
+    if Shared.with_mutex(hall.client, { mut client => client.is_some() }) { return }
+    let said: Result<engine.ClientVersion, engine.Error> = try Execution.version()
+    if said is .Ok(version) { Shared.with_mutex(hall.client) { mut client => client = .Some(version.clone()) } }
+}
+
+// ── The block ──
+
+/// Refuses what only a node that is up to date can say.
+priv fn expect_ready(chain: Chain, hall: Hall) needs { std.sys.Clock } fails { web.Refusal } {
+    let syncing = syncing_of(chain, hall)
+    if syncing.is_syncing || syncing.is_optimistic { fail beacon_api.is_behind() }
+}
+
+/// Fetches the payload for what is ready, and lets the client begin again if it has forgotten it.
+priv fn fetch_payload(chain: Chain, hall: Hall, slot: u64, base: Base) -> engine.BuiltPayload
+    needs { Execution, bls.Blst, std.sys.Clock, std.tasks.Tasks } fails { web.Refusal } {
+    let duration = hall.station.network.slot_duration_ms
+    let s = hall.station.rules_of(hall.station.era_at_slot(slot).fork)
+    let end = std.num.max<u64>(hall.station.start_ms(slot), chain.now_ms()) + duration / 6
+    let least = std.num.min<u64>(LEAST_BUILD_MS, duration / LEAST_BUILD_PART)
+    let pause = FIRST_PAUSE_MS
+    let is_anew = false
+    let why = ""
+    loop {
+        match (try order_payload(chain, hall, slot, base, is_anew)) {
+            .Ok((id, at_ms)) => {
+                let now = chain.now_ms()
+                if now < at_ms + least { nap_for(at_ms + least - now) }
+                let answer: Result<engine.BuiltPayload, engine.Error> = try Execution.fetch(s, id)
+                match answer {
+                    .Ok(built) => return built.clone(),
+                    .Err(error) => {
+                        // A second failure isn't only a slow answer.
+                        is_anew = why != "" || error is .Refused { .. }
+                        why = words_of(error)
+                    }
+                }
+            }
+            .Err(refusal) => {
+                // It doesn't help to ask again if the user has to do something.
+                if refusal.status == 400 { fail refusal.clone() }
+                why = refusal.why.clone()
+            }
+        }
+        if chain.now_ms() >= end { fail failed("there is no payload for the block: $why") }
+        nap_for(pause)
+        pause = std.num.min<u64>(2 * pause, LONGEST_PAUSE_MS)
+    }
+}
+
+priv fn nap_for(time_ms: u64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.Duration { ns: time_ms.to_i64() * 1_000_000 }) }
+
+/// All that a block is made from, in one's own hands: what is ready may be for the next slot soon.
+priv linear struct Dish {
+    s: spec.Spec
+    state: types.BeaconState
+    wish: produce.Wish
+}
+
+priv fn drop_dish(move dish: Dish) {
+    let Dish { state, .. } = move dish
+    ssz.Live.release(move state)
+}
+
+/// Makes a block for a validator to sign.
+priv fn cook(chain: Chain, hall: Hall, slot: u64, move reveal: beacon_api.Reveal, graffiti: [u8; 32], move wishes: beacon_api.Wishes) -> beacon_api.NewBlock
+    needs { Execution, bls.Blst, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { web.Refusal } {
+    if !hall.has_execution { fail failed("without an execution client there are no payloads for blocks") }
+    let now = chain.now_ms()
+    let current = hall.station.slot_at(now)
+    if slot > current + 1 { fail wrong("it isn't time for the block of this slot") }
+    if slot < current || slot == 0 { fail wrong("the slot is over") }
+    let network = hall.station.network
+    let early = std.num.min<u64>(network.maximum_gossip_clock_disparity, network.slot_duration_ms / 2)
+    if now + early < hall.station.start_ms(slot) { fail wrong("it isn't time for the block of this slot") }
+    expect_ready(chain, hall)?
+    let .Some(counter) = chain.replies.open() else { fail beacon_api.is_behind() }
+    let answer = chain.base(counter, slot)
+    chain.replies.close(counter)
+    let .Some(base) = answer else { fail failed("there is no head to build on") }
+    let _ = make_ready(chain, hall, slot, base)?
+    let dish = move serve(hall, slot, base, move reveal, graffiti)?
+    defer drop_dish(move dish)
+    // The client builds meanwhile.
+    let contents = choose(hall, dish)?
+    let built = fetch_payload(chain, hall, slot, base)?
+    if !dish.s.has(.Fulu) && !built.blobs.blobs.is_empty() { fail failed("this node can't hand on blobs before Fulu") }
+    let bid = best_bid(hall, slot, base, dish.s, wishes, built)
+    let made = if bid is .Some(signed) {
+        let with_bid: Result<produce.Made, web.Refusal> = try put_together(hall, dish, contents, .Bid { signed: signed.clone() })
+        if with_bid is .Ok(one) { one.clone() } else { put_together(hall, dish, contents, .Own { built: built.clone() })? }
+    } else { put_together(hall, dish, contents, .Own { built: built.clone() })? }
+    let is_own = made.envelope is .Some(_) || !dish.s.has(.Gloas)
+    // Nobody can sign a block without the proposer's reveal.
+    if dish.s.has(.Izar) || dish.wish.randao_reveal != transition.INFINITY_SIGNATURE {
+        let blobs = if is_own { built.blobs.clone() } else { engine.BlobsBundle { commitments: [], proofs: [], blobs: [] } }
+        Shared.with_mutex(hall.drafts) { mut drafts =>
+            if drafts.len() >= MOST_DRAFTS { let _ = drafts.try_remove(0) }
+            drafts.push(Draft { slot, root: made.root, envelope: made.envelope.clone(), blobs })
+        }
+    }
+    let value = if !is_own && bid is .Some(signed) { produce.wei_of(signed.message.value) } else { built.value }
+    let blobs = if is_own { api_blobs(built.blobs) } else { beacon_api.Blobs.none() }
+    beacon_api.NewBlock { block: .Whole { block: made.block, blobs, envelope: made.envelope }, payload_value: value, reward: 0, builder_url: .None }
+}
+
+priv fn api_blobs(bundle: engine.BlobsBundle) -> beacon_api.Blobs {
+    let blobs: Vec<ssz.Seq<u8, types.shape.Blob>> = []
+    for blob in bundle.blobs { blobs.push(ssz.Seq { items: blob.clone() }) }
+    beacon_api.Blobs { proofs: bundle.proofs.clone(), blobs }
+}
+
+/// Takes what is ready, and checks the proposer's reveal, so that a wrong one is known at once.
+priv fn serve(hall: Hall, slot: u64, base: Base, move reveal: beacon_api.Reveal, graffiti: [u8; 32]) -> Dish needs { bls.Blst } fails { web.Refusal } {
+    Shared.with_mutex(hall.kitchen) { mut k =>
+        if !k.is_for(slot, base) { fail failed("the head has changed") }
+        let s = k.ready[0].s.clone()
+        let wish = produce.Wish { graffiti, parent_requests: k.ready[0].base.requests.clone(), ..produce.Wish.new() }
+        match reveal {
+            .Signature(signature) => wish.randao_reveal = signature,
+            .Secret(path) => wish.vrf_reveal = path.clone(),
+        }
+        k.c.start()
+        if (try produce.check_reveal(k.ready[0].state, s, mut k.c, wish)) is .Err(transition.Invalid { why }) { fail wrong(why.clone()) }
+        Dish { s, state: share_state(k.ready[0].state), wish }
+    }
+}
+
+priv fn choose(hall: Hall, dish: Dish) -> pools.Contents needs { bls.Blst } fails { web.Refusal } {
+    let chosen: Result<pools.Contents, transition.Invalid> = Shared.with_mutex(hall.kitchen) { mut k =>
+        Shared.with_mutex(hall.pools) { mut waiting => try produce.choose_contents(dish.state, dish.s, mut k.c, mut waiting, dish.wish.parent_requests) }
+    }
+    match chosen {
+        .Ok(contents) => contents.clone(),
+        .Err(transition.Invalid { why }) => fail failed("nothing can be chosen for the block: $why"),
+    }
+}
+
+/// A builder's bid that is worth more than the own payload, from Gloas on, as the validator counts it.
+priv fn best_bid(hall: Hall, slot: u64, base: Base, s: spec.Spec, wishes: beacon_api.Wishes, built: engine.BuiltPayload) -> Option<types.SignedExecutionPayloadBid> {
+    if !s.has(.Gloas) || wishes.boost_factor == 0 || built.should_override_builder { return .None }
+    let all = Shared.with_mutex(hall.pools) { mut waiting => waiting.bids.list(slot, base.payload, base.root) }
+    let best: Option<types.SignedExecutionPayloadBid> = .None
+    for signed in all { if best is .None || best is .Some(other) && signed.message.value > other.message.value { best = .Some(signed.clone()) } }
+    let .Some(signed) = best else { return .None }
+    if signed.message.value < wishes.min_bid || !produce.prefers_builder(built.value, produce.wei_of(signed.message.value), wishes.boost_factor) { return .None }
+    .Some(signed)
+}
+
+priv fn put_together(hall: Hall, dish: Dish, contents: pools.Contents, move source: produce.Source) -> produce.Made needs { bls.Blst, std.sys.Random } fails { web.Refusal } {
+    let seed: [u8; 32] = try { new_seed()? } catch { _ => fail failed("there is no randomness") }
+    let state = move share_state(dish.state)
+    let made: Result<produce.Made, transition.Invalid> = Shared.with_mutex(hall.kitchen) { mut k =>
+        k.c.start()
+        try produce.make_block(mut state, dish.s, mut k.c, dish.wish, contents, source, seed)
+    }
+    ssz.Live.release(move state)
+    match made {
+        .Ok(one) => one.clone(),
+        .Err(transition.Invalid { why }) => fail failed("the block can't be made: $why"),
+    }
+}
+
+/// The cells of some blobs. The first call loads the numbers for that, which takes a second or two.
+priv fn cells_of(hall: Hall, blobs: Vec<ssz.Seq<u8, types.shape.Blob>>) -> Vec<kzg.Cells> needs { kzg.Ckzg } fails { web.Refusal } {
+    Shared.with_mutex(hall.setups) { mut all =>
+        if all.len_linear() == 0 {
+            let loaded: Result<kzg.Setup, kzg.Error> = move try kzg.Setup.load(0)
+            match move loaded {
+                .Ok(setup) => all.push_linear(move setup),
+                .Err(_) => fail failed("the numbers for blobs can't be loaded"),
+            }
+        }
+        let cells: Vec<kzg.Cells> = []
+        for blob in blobs { cells.push(try { kzg.compute_cells(all[0], blob.items)? } catch { _ => fail wrong("a blob isn't one") }) }
+        cells
+    }
+}
