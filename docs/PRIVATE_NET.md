@@ -38,13 +38,14 @@ This takes about four minutes with slots of 2 s and epochs of 8 slots: 20 s unti
 | `--epochs 6` | How many epochs are counted |
 | `--away 3-4` | Node 2 is stopped in these epochs and then comes back |
 
-A few that were run with two nodes of eth-cl-rattle v0.5.2, all with 100 % of the blocks and votes:
+A few that were run with nodes of eth-cl-rattle v0.5.2, all with 100 % of the blocks and votes:
 
 ```sh
 private_net.py run NEW-FOLDER --epochs 9 --fulu 2 --gloas 4 --heze 7                 # all forks from Electra on
 private_net.py run NEW-FOLDER --epochs 10 --away 3-4                                 # finality stops meanwhile
 private_net.py run NEW-FOLDER --epochs 9 --validators 48,16 --gloas 4 --away 3-4     # and here it goes on
-private_net.py run NEW-FOLDER --nodes rattle/rattle/eth-rattle,rattle/blood/eth-rattle
+private_net.py run NEW-FOLDER --preset mainnet --gloas 2 --epochs 4 --validators 64,64    # seven minutes
+private_net.py run NEW-FOLDER --nodes rattle/rattle/eth-rattle,rattle/blood/eth-blood    # the validators and an execution client in Blood
 ```
 
 ## What it checks
@@ -84,10 +85,10 @@ In between, an execution client has to start with `genesis.json`, and `BLOCK.jso
 
 ## Limits
 
-- A slot has whole seconds in the execution client, so it can't be shorter than one.
-- eth-cl-rattle gives an execution client half a second for a payload that wasn't ordered before the slot, and gives up after a sixth of the slot. So with slots of 3 s or less such a block is always missed. It orders all blocks early whose validators it knows.
+- Times of blocks are whole seconds in the execution client, so a slot can't be shorter than one. With eth-cl-rattle, it has to be longer than that: a payload has half a second, from a third of a slot before the block until a sixth of a slot after its start. Slots of 1.5 s worked, and with 1 s there was no block at all.
+- If eth-cl-rattle has ordered no payload before the slot, it does so then. That is too late if half a second is more than a sixth of the slot, so with slots of 3 s or less such a block is always missed. It orders all blocks early whose validators it knows.
 - eth-cl-rattle v0.5.2 forgets validators of `apps/validator` some epochs after Gloas, and then orders nothing early. With slots of 2 s, blocks are missed and the check says so.
 - Both nodes are on one machine, with no delay between them.
 - The chain has no transactions and no blobs, and nobody deposits, exits or is slashed.
-- With 32 validators each, finality needs both nodes.
-- There is no Izar.
+- With 32 validators each, finality needs both nodes. eth-cl-rattle makes no blocks without another node.
+- There is no Izar, and eth-blood runs no Amsterdam yet, so it can't be used from Gloas on.
