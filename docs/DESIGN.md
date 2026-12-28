@@ -731,6 +731,8 @@ Peers and checkpoint servers can send any number, and in Blood a sum that wraps 
 
 The tests play networks with honest, slow, silent, lying and withholding peers, invalid blocks, branches, empty slots, blocks of megabytes and restarts at any point. Each run has to end with the whole chain and without a good peer lost, and may never go over a limit.
 
+Rare faults only show in many of them. Of 1.76 million networks with random seeds, one stood still for two minutes: a branch left in the middle of a batch, and the peers that gave the batch were doubted for a payload that only the branch had. That is corrected and has a test. Earlier rounds found others, each of which has a test too.
+
 | Benchmark, on one thread of an AMD EPYC 7B12 | Time | For each block |
 |---|---|---|
 | 4,095 blocks | 1.0 ms | 0.24 µs |
@@ -739,7 +741,7 @@ The tests play networks with honest, slow, silent, lying and withholding peers, 
 | 4,095 older blocks with 8 columns each | 2.5 ms | 0.62 µs |
 | A vote for a known block | | 0.04 µs |
 
-This includes making the answers, which takes 0.6 ms with 8 columns. All 128 columns are 528,000 messages, so one takes 35 ns. To check a signature takes 1.19 ms, more than a thousand times what this part needs for a block.
+The machine was quiet for this table. When it was measured again next to a later version, in turns and with other work on the machine, both took the same but for the noise. This includes making the answers, which takes 0.6 ms with 8 columns. All 128 columns are 528,000 messages, so one takes 35 ns. To check a signature takes 1.19 ms, more than a thousand times what this part needs for a block.
 
 ### What could be better
 
