@@ -8,6 +8,8 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 
 ## What works
 
+All 97,952 published cases that eth-cl-rattle is tested with pass here too.
+
 | Part | Published tests (Ethereum's own are v1.7.3, minimal and mainnet) |
 |---|---|
 | Encoding, decoding and hash tree roots of all containers, Phase 0 to Izar | 66,312 of 66,312 cases of `ssz_static` |
