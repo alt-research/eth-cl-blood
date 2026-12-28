@@ -1,0 +1,296 @@
+/// Blocks that are right in all of their parts, and then wrong in one.
+namespace fork_choice
+
+/// The next block after some other, as its proposer would make it, with whatever `change` puts in.
+priv fn block_after(mut store: Store, parent: u64, slot: u64, change: |mut types.BeaconBlock|) -> types.SignedBeaconBlock
+    needs { bls.Blst } fails { transition.Invalid } {
+    let s = store.rules[store.blocks[parent].fork.index()].clone()
+    let state = ssz.Live.share(store.states[parent])
+    let made: Result<types.SignedBeaconBlock, transition.Invalid> = try {
+        transition.process_slots(mut state, mut s, mut store.c, slot)?
+        let block = ssz.Ssz.zero<types.BeaconBlock>(s)
+        block.slot = slot
+        block.proposer_index = transition.get_beacon_proposer_index(state, s)?
+        block.parent_root = store.blocks[parent].root
+        let epoch = store.epoch_of(slot)
+        let randao = transition.compute_signing_root(epoch, transition.get_domain(state, s, transition.DOMAIN_RANDAO, epoch), s)
+        block.body.randao_reveal = sign_as(block.proposer_index, randao).write()
+        block.body.sync_aggregate.sync_committee_signature = transition.INFINITY_SIGNATURE
+        block.body.execution_payload.parent_hash = state.latest_execution_payload_header.block_hash
+        block.body.execution_payload.prev_randao = transition.get_randao_mix(state, s, epoch)
+        block.body.execution_payload.timestamp = transition.compute_time_at_slot(state.genesis_time, slot, s)?
+        block.body.execution_payload.block_hash = [slot.to_u8(); 32]
+        change(mut block)
+        let signed = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+        signed.message = block
+        // What the block does decides the state that it has to name.
+        transition.process_block(mut state, s, mut store.c, signed.message)?
+        signed.message.state_root = ssz.Live.root(mut state, s)
+        let domain = transition.get_domain(state, s, transition.DOMAIN_BEACON_PROPOSER, epoch)
+        signed.signature = sign_as(signed.message.proposer_index, transition.compute_signing_root(signed.message, domain, s)).write()
+        .Ok(signed)
+    } catch {
+        e => .Err(e),
+    }
+    store.c.drop_claims()
+    ssz.Live.release(move state)
+    made?
+}
+
+/// Whether a block is added.
+priv fn is_added(mut store: Store, signed: types.SignedBeaconBlock, verdict: Verdict) -> bool needs { bls.Blst } {
+    match (try store.begin_block(signed, true)) {
+        .Ok(.Some(begun)) => (try store.finish_block(signed, move begun, verdict)) is .Ok(_),
+        .Ok(.None) => false,
+        .Err(_) => false,
+    }
+}
+
+/// What is wrong with how a block's signatures are looked at.
+priv fn try_signatures(mut store: Store) -> Option<str> needs { bls.Blst } fails { transition.Invalid } {
+    store.on_tick(2 * 6000)
+    let right = block_after(mut store, 0, 1) { mut _b => () }?
+    let forged = right.clone()
+    forged.signature = sign_as(right.message.proposer_index, [1; 32]).write()
+    if is_added(mut store, forged, .Valid) { return .Some("a block that nobody signed is added") }
+    let guessed = block_after(mut store, 0, 1) { mut b => b.body.randao_reveal = sign_as(b.proposer_index, [1; 32]).write() }?
+    if is_added(mut store, guessed, .Valid) { return .Some("a block with a wrong secret is added") }
+    if store.blocks.len() != 1 { return .Some("a refused block is there") }
+    if !is_added(mut store, right, .Valid) { return .Some("the right block isn't added") }
+    if store.head()?.place != 1 { return .Some("the new block isn't the head") }
+    .None
+}
+
+test "a block needs the signatures of its proposer" {
+    provide { bls.Blst } {
+        let store = signed_start(.Deneb, 0)?
+        let wrong = try { try_signatures(mut store)? } catch { transition.Invalid { why } => .Some(why) }
+        store.release()
+        assert wrong == .None
+    }
+}
+
+/// What is wrong with what follows from verdicts on the payloads of new blocks.
+priv fn try_verdicts(mut store: Store) -> Option<str> needs { bls.Blst } fails { transition.Invalid } {
+    store.on_tick(6 * 6000)
+    let hollow = block_after(mut store, 0, 1) { mut b => b.body.execution_payload.transactions.items = [ssz.Seq { items: [] }] }?
+    if is_added(mut store, hollow, .Unknown) { return .Some("a payload with an empty transaction is added") }
+    for slot in 1..4 {
+        let next = block_after(mut store, slot - 1, slot) { mut _b => () }?
+        if !is_added(mut store, next, .Unknown) { return .Some("block $slot isn't added") }
+    }
+    let alone = block_after(mut store, 3, 4) { mut _b => () }?
+    if is_added(mut store, alone, .Invalid(.None)) { return .Some("a block with an invalid payload is added") }
+    if store.blocks.len() != 4 || store.blocks[3].is_invalid { return .Some("an invalid payload says something about its parent") }
+    let valid = block_after(mut store, 1, 4) { mut _b => () }?
+    if !is_added(mut store, valid, .Valid) { return .Some("a block with a valid payload isn't added") }
+    if store.blocks[1].payload != .Valid || store.blocks[4].payload != .Valid || store.blocks[2].payload != .Optimistic {
+        return .Some("a valid payload doesn't say that the one before it is")
+    }
+    // The payload of the second block was the last right one.
+    if is_added(mut store, alone, .Invalid(.Some(store.blocks[2].block_hash))) { return .Some("a block after an invalid payload is added") }
+    if store.blocks[2].is_invalid || !store.blocks[3].is_invalid { return .Some("the last valid hash isn't heard") }
+    .None
+}
+
+test "the verdict on a payload counts for its block and those before it" {
+    provide { bls.Blst } {
+        let store = signed_start(.Deneb, 0)?
+        let wrong = try { try_verdicts(mut store)? } catch { transition.Invalid { why } => .Some(why) }
+        store.release()
+        assert wrong == .None
+    }
+}
+
+/// A proof that someone proposed two blocks for a slot.
+priv fn double_proposal(store: Store, proposer: u64, slot: u64) -> types.ProposerSlashing needs { bls.Blst } {
+    let s = store.rules[store.blocks[0].fork.index()]
+    let domain = transition.get_domain(store.states[0], s, transition.DOMAIN_BEACON_PROPOSER, 0)
+    let slashing = ssz.Ssz.zero<types.ProposerSlashing>(s)
+    slashing.signed_header_1.message.slot = slot
+    slashing.signed_header_1.message.proposer_index = proposer
+    slashing.signed_header_2.message = slashing.signed_header_1.message
+    slashing.signed_header_2.message.state_root = [1; 32]
+    slashing.signed_header_1.signature = sign_as(proposer, transition.compute_signing_root(slashing.signed_header_1.message, domain, s)).write()
+    slashing.signed_header_2.signature = sign_as(proposer, transition.compute_signing_root(slashing.signed_header_2.message, domain, s)).write()
+    slashing
+}
+
+/// What is wrong with the sums of votes after blocks, one of which slashes someone who had voted.
+priv fn try_sums(mut store: Store) -> Option<str> needs { bls.Blst } fails { transition.Invalid } {
+    store.on_tick(4 * 6000)
+    let proof = double_proposal(store, 40, 1)
+    for slot in 1..4 {
+        let next = block_after(mut store, slot - 1, slot) { mut b => if slot == 2 { b.body.proposer_slashings.items.push(proof.clone()) } }?
+        if !is_added(mut store, next, .Valid) { return .Some("block $slot isn't added") }
+        let all = targets_of(store.states[slot], store.rules[store.blocks[slot].fork.index()])?
+        if store.blocks[slot].targets != .Some(all) { return .Some("the sums after block $slot are wrong") }
+        if all.current != (if slot < 2 { 64 } else { 63 }) * GWEI_32 { return .Some("the test slashes nobody") }
+    }
+    .None
+}
+
+test "who is slashed in a block no longer counts after it" {
+    provide { bls.Blst } {
+        let store = signed_start(.Deneb, 2)?
+        let wrong = try { try_sums(mut store)? } catch { transition.Invalid { why } => .Some(why) }
+        store.release()
+        assert wrong == .None
+    }
+}
+
+/// What is wrong with when a block takes the place of the last one, which came late. In a slot, 256
+/// ETH can vote. A new block is for slot 4, unless all is moved to later slots.
+priv fn try_late_head(mut store: Store) -> Option<str> needs { bls.Blst } fails { transition.Invalid } {
+    let root = store.blocks[0].root
+    let head = pending(3)
+    let parent = pending(2)
+    let voters: Vec<u64> = []
+    for i in 0..12 { voters.push(i) }
+    store.on_tick(4 * 6000)
+    count_votes(mut store, about(2, store.blocks[2].root, 0, root), 2, voters)
+    // 160 percent have to be for the parent, which 13 validators are.
+    if store.proposer_head(head, 4)? != head { return .Some("too few votes are for the parent") }
+    count_votes(mut store, about(2, store.blocks[2].root, 0, root), 2, [12])
+    if store.proposer_head(head, 4)? != parent { return .Some("a late head stays") }
+    if store.proposer_head(head, 5)? != head { return .Some("a head is replaced two slots later") }
+
+    store.blocks[3].is_timely = true
+    if store.proposer_head(head, 4)? != head { return .Some("a head that was in time is replaced") }
+    // The same proposer made another block for the slot.
+    let dice = Dice { state: 9 }
+    let twin = grow(mut store, mut dice, 2)
+    store.blocks[twin].slot = 3
+    store.blocks[twin].proposer_index = store.blocks[3].proposer_index
+    if store.proposer_head(head, 4)? != parent { return .Some("a head with a twin stays") }
+    store.blocks[twin].proposer_index = store.blocks[3].proposer_index + 1
+    store.blocks[3].is_timely = false
+
+    store.on_tick(4 * 6000 + 1000)
+    if store.proposer_head(head, 4)? != parent { return .Some("a late head stays though there is time") }
+    store.on_tick(4 * 6000 + 1001)
+    if store.proposer_head(head, 4)? != head { return .Some("a head is replaced too late in the slot") }
+    store.time_ms = 4 * 6000
+
+    store.blocks[3].unrealized_justified = types.Checkpoint { epoch: 1, root }
+    if store.proposer_head(head, 4)? != head { return .Some("a head that justifies more is replaced") }
+    store.blocks[3].unrealized_justified = store.blocks[2].unrealized_justified
+    store.blocks[2].slot = 1
+    if store.proposer_head(head, 4)? != head { return .Some("a head is replaced whose parent isn't of the slot before") }
+
+    // After too long without finality, no head is replaced.
+    for (moved, expected) in [(16u64, parent), (24, head)] {
+        store.blocks[2].slot = moved + 2
+        store.blocks[3].slot = moved + 3
+        store.time_ms = (moved + 4) * 6000
+        if store.proposer_head(head, moved + 4)? != expected { return .Some("$moved slots later, the wrong block is the head") }
+    }
+    store.boosted = .Some(3)
+    if (try store.proposer_head(head, 28)) is .Ok(_) { return .Some("the head counts for more") }
+    .None
+}
+
+test "only a late head with few votes is replaced" {
+    provide { bls.Blst } {
+        let store = signed_chain(.Fulu, 3)?
+        store.blocks[3].is_timely = false
+        let wrong = try { try_late_head(mut store)? } catch { transition.Invalid { why } => .Some(why) }
+        store.release()
+        assert wrong == .None
+    }
+}
+
+/// What is wrong with how much validators count.
+priv fn try_balances(mut store: Store) -> Option<str> needs { bls.Blst } fails { transition.Invalid } {
+    store.on_tick(20 * 6000)
+    weigh_validators(mut store)?
+    if store.balances != Vec.filled(64, GWEI_32) { return .Some("not all validators count the same") }
+    // Three others don't count in the state of what is justified next.
+    store.states[8].validators.edit(3) { mut v => v.slashed = true }
+    store.states[8].validators.edit(4) { mut v => v.activation_epoch = 2 }
+    store.states[8].validators.edit(5) { mut v => v.exit_epoch = 1 }
+    store.states[8].validators.edit(6) { mut v => v.effective_balance = 20_000_000_000 }
+    store.states[8].balances.set(6, 20_000_000_000)
+    store.justified = types.Checkpoint { epoch: 1, root: store.blocks[8].root }
+    weigh_validators(mut store)?
+    for i in 0..64 {
+        let right = if i >= 3 && i < 6 { 0 } else if i == 6 { 20_000_000_000 } else { GWEI_32 }
+        if store.balances[i] != right { return .Some("validator $i counts ${store.balances[i]}") }
+    }
+    .None
+}
+
+test "active validators who aren't slashed count at the justified checkpoint" {
+    provide { bls.Blst } {
+        let store = signed_chain(.Fulu, 10)?
+        let wrong = try { try_balances(mut store)? } catch { transition.Invalid { why } => .Some(why) }
+        store.release()
+        assert wrong == .None
+    }
+}
+
+test "older checkpoints count in Izar as if nothing had happened until it started" {
+    let store = chain(.Izar, 17)?
+    let old = types.Checkpoint { epoch: 1, root: store.blocks[8].root }
+    store.newest_slot = 17
+    store.on_tick(15 * 6000)
+    assert counted(store, old) == old
+    store.on_tick(16 * 6000)
+    assert counted(store, old) == types.Checkpoint { epoch: 2, root: old.root }
+    let new = types.Checkpoint { epoch: 3, root: old.root }
+    assert counted(store, new) == new
+    // A node that is far behind counts as the chain did then.
+    store.rules[0].epochs[spec.Fork.Izar.index()] = 5
+    store.on_tick(40 * 6000)
+    assert counted(store, old) == old
+    store.release()
+}
+
+test "a chain is optimistic as long as one of its payloads is" {
+    let store = chain(.Gloas, 3)?
+    for status in [Status.Empty, .Pending] { assert store.is_optimistic(Node { place: 3, status }) }
+    store.on_payload_info(store.blocks[2].block_hash, .Valid)
+    for status in [Status.Empty, .Pending] { assert !store.is_optimistic(Node { place: 3, status }) }
+    assert store.is_optimistic(Node { place: 3, status: .Full })
+    store.release()
+}
+
+test "a block that builds on nothing of an invalid payload stays" {
+    let store = chain(.Gloas, 3)?
+    let dice = Dice { state: 21 }
+    let empty = grow(mut store, mut dice, 2)
+    store.blocks[empty].parent_status = .Empty
+    store.blocks[empty].is_invalid = false
+    store.on_payload_info(store.blocks[2].block_hash, .Invalid(.None))
+    assert store.blocks[3].is_invalid
+    assert !store.blocks[empty].is_invalid
+    // The same payload doesn't become valid when it comes again.
+    let begun = BegunPayload { root: store.blocks[2].root, request: ssz.Ssz.zero<types.NewPayloadRequest>(store.rules[0]) }
+    assert (try store.finish_payload(begun, .Valid)) is .Err(_)
+    assert store.blocks[2].payload == .Invalid
+    store.release()
+}
+
+test "the last block before the epoch before decides who proposes" {
+    let store = chain(.Fulu, 20)?
+    for (epoch, place) in [(0u64, 0u64), (1, 0), (2, 7), (3, 15), (4, 20)] { assert store.dependent_block(20, epoch) == .Some(place) }
+    store.release()
+}
+
+test "after pruning, an older vote can't take the place of one for a block that is gone" {
+    let store = chain(.Fulu, 12)?
+    let dice = Dice { state: 78 }
+    let gone = grow(mut store, mut dice, 5)
+    let root = store.blocks[8].root
+    count_votes(mut store, about(9, store.blocks[gone].root, 1, root), gone, [3])
+    store.finalized = types.Checkpoint { epoch: 1, root }
+    store.justified = store.finalized
+    store.prune()
+    assert store.messages[3].place == GONE
+    count_votes(mut store, about(7, root, 0, root), 0, [3, 4])
+    assert store.messages[3].place == GONE
+    assert store.messages[4].place == 0
+    count_votes(mut store, about(16, root, 2, root), 0, [3])
+    assert store.messages[3].place == 0
+    store.release()
+}
