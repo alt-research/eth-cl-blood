@@ -243,3 +243,128 @@ test "what the execution layer checks before Gloas" {
         }
     }
 }
+
+/// The rewards of a sync aggregate as the specification has them, one balance after the other.
+priv fn reward_by_steps(mut state: types.BeaconState, s: spec.Spec, proposer: u64, aggregate: types.SyncAggregate) fails { Invalid } {
+    let (reward, proposer_reward) = get_sync_rewards(state, s, mut example_context())?
+    for i in 0..s.sync_committee_size {
+        // The committee's members are the first validators.
+        if aggregate.sync_committee_bits.get(i) {
+            increase_balance(mut state, i, reward)?
+            increase_balance(mut state, proposer, proposer_reward)?
+        } else {
+            decrease_balance(mut state, i, reward)?
+        }
+    }
+}
+
+/// Both ways of rewarding, on two states that start the same.
+priv fn have_same_balances(mut ours: types.BeaconState, mut theirs: types.BeaconState, s: spec.Spec, proposer: u64, aggregate: types.SyncAggregate) -> bool
+    fails { Invalid } {
+    process_sync_aggregate(mut ours, s, mut example_context(), aggregate)?
+    reward_by_steps(mut theirs, s, proposer, aggregate)?
+    ours.balances.to_vec() == theirs.balances.to_vec()
+}
+
+test "a proposer without balance gets its rewards one at a time" {
+    provide { bls.Blst } {
+        let s = spec.Spec.minimal(.Fulu)
+        let state = signing_state(s)
+        let seed: u64 = 1
+        for round in 0..60u64 {
+            let numbers: Vec<u64> = []
+            for _ in 0..100 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                numbers.push(seed >> 40)
+            }
+            let proposer = numbers[0] % 40
+            state.proposer_lookahead.items[state.slot % s.slots_per_epoch] = proposer
+            for i in 0..40 { state.balances.set(i, numbers[i + 1] % 4 * 5000) }
+            let aggregate = ssz.Ssz.zero<types.SyncAggregate>(s)
+            // In the first round, nobody signs.
+            if round == 0 { aggregate.sync_committee_signature = INFINITY_SIGNATURE }
+            for i in 0..s.sync_committee_size { set_bit(mut aggregate.sync_committee_bits, i, round > 0 && numbers[i + 50] & 1 == 1) }
+            let ours = ssz.Live.share(state)
+            let theirs = ssz.Live.share(state)
+            assert try { have_same_balances(mut ours, mut theirs, s, proposer, aggregate)? } catch { Invalid { .. } => false }
+            ssz.Live.release(move ours)
+            ssz.Live.release(move theirs)
+        }
+        ssz.Live.release(move state)
+    }
+}
+
+/// A whole committee votes for the block of the last slot. Gives the weight that this adds to the
+/// block's payment, and the committee's size.
+priv fn weight_of_vote(mut state: types.BeaconState, s: spec.Spec, place: u64) -> (u64, u64) fails { Invalid } {
+    let slot = state.slot - 1
+    let attestation = ssz.Ssz.zero<types.Attestation>(s)
+    attestation.data.slot = slot
+    attestation.data.target = types.Checkpoint { epoch: 5, root: state.block_roots.at(39) }
+    attestation.data.beacon_block_root = state.block_roots.at(slot)
+    let committee = get_beacon_committee(state, s, slot, 0)?
+    attestation.aggregation_bits.bytes = [255]
+    attestation.aggregation_bits.len = committee.len()
+    set_bit(mut attestation.committee_bits, 0, true)
+    process_attestation(mut state, s, mut example_context(), attestation, slot)?
+    check(state.current_epoch_participation.at(committee[0]) != 0, "the vote doesn't count")?
+    (state.builder_pending_payments.at(place).weight, committee.len())
+}
+
+test "only votes for a block in its own slot decide about its payment" {
+    let s = spec.Spec.minimal(.Gloas)
+    for has_new_block in [true, false] {
+        let state = example_state(s, 64)
+        for _ in 0..64 {
+            state.previous_epoch_participation.push(0)
+            state.current_epoch_participation.push(0)
+            state.inactivity_scores.push(0)
+        }
+        let slot = state.slot - 1
+        let place = s.slots_per_epoch + slot % s.slots_per_epoch
+        let payment = ssz.Ssz.zero<types.BuilderPendingPayment>(s)
+        payment.withdrawal.amount = 5
+        state.builder_pending_payments.set(place, payment)
+        // Without a block in the slot, it has the root of the one before.
+        if !has_new_block { state.block_roots.set(slot, state.block_roots.at(slot - 1)) }
+        try {
+            let (weight, count) = weight_of_vote(mut state, s, place)?
+            assert weight == (if has_new_block { count * s.max_effective_balance } else { 0 })
+        } catch { Invalid { why } => assert why == "" }
+        ssz.Live.release(move state)
+    }
+}
+
+test "new validators are found after others looked for them" {
+    let s = spec.Spec.minimal(.Electra)
+    let state = example_state(s, 10)
+    let c = example_context()
+    let validator = state.validators.at(0)
+    for i in 10..14u64 {
+        // All four are missing, and stay so until they come in.
+        c.look_for(state, s, [[10; 48], [11; 48], [12; 48], [13; 48]])
+        for j in 10..14u64 {
+            assert c.find_validator(state, s, [j.to_u8(); 48]) == (if j < i { Option.Some(j) } else { .None })
+        }
+        validator.pubkey = [i.to_u8(); 48]
+        add_validator_to_registry(mut state, s, validator, 5)
+        assert c.find_validator(state, s, [i.to_u8(); 48]) == .Some(i)
+        // A key that nobody asked for before is looked for in the whole registry.
+        assert c.find_validator(state, s, [(i - 10).to_u8(); 48]) == .Some(i - 10)
+    }
+    // Another branch has other validators in these places.
+    state.validators.edit(12) { mut other => other.pubkey = [77; 48] }
+    c.start()
+    assert c.find_validator(state, s, [12; 48]) is .None
+    assert c.find_validator(state, s, [77; 48]) == .Some(12)
+    ssz.Live.release(move state)
+}
+
+test "a proof of randomness has one hash for each level" {
+    let proof: Vec<[u8; 40]> = Vec.filled(33, [1u8; 40])
+    let short = proof[..32].to_vec()
+    // Roots of what the proofs lead to, which the slot is part of.
+    assert !is_valid_vrf_proof([0; 40], 5, short)
+    assert !is_valid_vrf_proof([0; 40], 5, [])
+    assert !is_valid_vrf_proof([0; 40], 5, proof)
+}
