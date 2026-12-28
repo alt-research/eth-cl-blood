@@ -1,0 +1,450 @@
+/// A small network for tests: validators that vote and sign, an execution client that makes up
+/// payloads, and builders. The secret key of validator `i` is `i + 1`, so a sum of signatures costs
+/// as much as one: it is that of the sum of the keys.
+namespace produce
+
+priv const VALIDATORS: u64 = 96
+
+/// How many keys are known. Some are of deposits that come later.
+priv const KEYS: u64 = 160
+
+/// What the network knows besides the state, which is linear and therefore apart.
+priv struct World {
+    s: spec.Spec
+    c: transition.Context
+    /// The context of whoever judges the blocks.
+    judge: transition.Context
+    waiting: pools.Pools
+    seed: u64
+    keys: Vec<[u8; 48]>
+    head: [u8; 32]
+    head_slot: u64
+    deposits: DepositTree
+    deposit_data: Vec<types.DepositData>
+    /// What the last payload asked for, and whether it came.
+    requests: types.ExecutionRequests
+    has_payload: bool
+    /// Votes that come a slot later.
+    late: Vec<(types.AttestationData, pools.Duty, ssz.Bits<types.shape.AggregationBits>, bls.Signature)>
+    /// How many of each kind were in blocks, how many bids, and how often a wrong signature got in.
+    seen: [u64; 13]
+}
+
+/// A number below `limit` that looks random.
+priv fn roll(mut w: World, limit: u64) -> u64 {
+    w.seed = w.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (w.seed >> 33) % limit
+}
+
+priv fn some_bytes(mut w: World) -> [u8; 32] { std.crypto.sha256(ssz.number_chunk(roll(mut w, 1 << 30))) }
+
+/// The signature of those whose secret keys have this sum.
+priv fn sign_with(sum: u64, message: [u8; 32]) -> bls.Signature needs { bls.Blst } {
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..8u64 { bytes[31 - i] = (sum >> (8 * i) & 255).to_u8() }
+    let .Some(key) = bls.SecretKey.read(bytes) else { return bls.Signature.sum([]) }
+    let signature = key.sign(message)
+    key.wipe()
+    signature
+}
+
+priv fn key_of(sum: u64) -> [u8; 48] needs { bls.Blst } {
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..8u64 { bytes[31 - i] = (sum >> (8 * i) & 255).to_u8() }
+    let .Some(key) = bls.SecretKey.read(bytes) else { return [0; 48] }
+    let public = key.public_key().write()
+    key.wipe()
+    public
+}
+
+/// The secret of a public key.
+priv fn secret_of(w: World, key: [u8; 48]) -> u64 {
+    for i in 0..w.keys.len() { if w.keys[i] == key { return i + 1 } }
+    1
+}
+
+/// What stands for a post-quantum signature: only who knows this function can check it.
+priv fn made_up_signature(key: [u8; 40], message: [u8; 32]) -> Vec<u8> {
+    let bytes: [u8; 72] = [0; 72]
+    let _ = std.slice.copy_bytes(mut bytes[..40], key)
+    let _ = std.slice.copy_bytes(mut bytes[40..], message)
+    let hash = std.crypto.sha256(bytes)
+    let signature: Vec<u8> = Vec.with_capacity(2_264)
+    for i in 0..2_264u64 { signature.push(hash[i % 32]) }
+    signature
+}
+
+/// The secret of a slot from 128 to 255 with its path, and the root that it belongs to. The tree has
+/// made-up nodes everywhere else.
+priv fn made_up_reveal(slot: u64) -> (Vec<[u8; 40]>, [u8; 40]) {
+    let nodes: Vec<[u8; 40]> = []
+    for i in 0..128u64 {
+        let leaf: [u8; 56] = [0; 56]
+        let _ = std.slice.copy_bytes(mut leaf[..8], b"VRF_LEAF")
+        let _ = std.slice.copy_bytes(mut leaf[8..48], [i.to_u8(); 40])
+        std.bytes.store_u64_le_slice(mut leaf, 48, 128 + i)
+        let node: [u8; 40] = [0; 40]
+        std.crypto.shake256_into(leaf, mut node)
+        nodes.push(node)
+    }
+    let proof: Vec<[u8; 40]> = [[(slot - 128).to_u8(); 40]]
+    let at = slot - 128
+    for height in 0..32u8 {
+        if nodes.len() == 1 {
+            let other: [u8; 40] = [height; 40]
+            proof.push(other)
+            // Of the whole tree, these slots are the right half of the first 256.
+            nodes[0] = if height == 7 { join_nodes(other, nodes[0]) } else { join_nodes(nodes[0], other) }
+            continue
+        }
+        proof.push(nodes[at ^ 1])
+        let above: Vec<[u8; 40]> = []
+        for i in 0..nodes.len() / 2 { above.push(join_nodes(nodes[2 * i], nodes[2 * i + 1])) }
+        nodes = move above
+        at = at / 2
+    }
+    (proof, nodes[0])
+}
+
+priv fn join_nodes(left: [u8; 40], right: [u8; 40]) -> [u8; 40] {
+    let pair: [u8; 80] = [0; 80]
+    let _ = std.slice.copy_bytes(mut pair[..40], left)
+    let _ = std.slice.copy_bytes(mut pair[40..], right)
+    let node: [u8; 40] = [0; 40]
+    std.crypto.shake256_into(pair, mut node)
+    node
+}
+
+/// Changes to a state that would take a real network long: a builder when Gloas starts, and
+/// post-quantum keys for everyone in Heze. Says whether it changed something.
+priv fn prepare(w: World, mut state: types.BeaconState) -> bool {
+    if w.s.fork == .Gloas && state.builders.len() == 0 {
+        let builder = ssz.Ssz.zero<types.Builder>(w.s)
+        builder.pubkey = w.keys[KEYS - 1]
+        builder.execution_address = [77; 20]
+        builder.balance = 100_000_000_000
+        builder.withdrawable_epoch = spec.FAR_FUTURE
+        state.builders.push(builder)
+        return true
+    }
+    if w.s.fork != .Heze || state.validator_pq_registrations.len() > 0 { return false }
+    let (_, root) = made_up_reveal(128)
+    for i in 0..state.validators.len() {
+        let data: [u8; 80] = [0; 80]
+        let _ = std.slice.copy_bytes(mut data[..32], ssz.number_chunk(i + 1))
+        let _ = std.slice.copy_bytes(mut data[40..], root)
+        state.validator_pq_registrations.push(types.ValidatorPqRegistration { validator_index: i, pq_data: data, target_index: i, sweep_threshold: 0, slot: 0 })
+    }
+    state.builder_pq_registrations.push(types.BuilderPqRegistration { builder_pubkey: w.keys[KEYS - 1], pq_data: [66; 40], slot: 0 })
+    true
+}
+
+priv fn deposit_of(w: World, key: u64, amount: u64, is_signed: bool) -> types.DepositData needs { bls.Blst } {
+    let credentials: [u8; 32] = [0; 32]
+    credentials[0] = 1
+    credentials[31] = key.to_u8()
+    let message = types.DepositMessage { pubkey: w.keys[key - 1], withdrawal_credentials: credentials, amount }
+    let domain = transition.compute_domain(transition.DOMAIN_DEPOSIT, w.s.version_of(.Phase0), ssz.ZERO_ROOT, w.s)
+    let signature = sign_with(if is_signed { key } else { key + 1 }, transition.compute_signing_root(message, domain, w.s)).write()
+    types.DepositData { pubkey: message.pubkey, withdrawal_credentials: credentials, amount, signature }
+}
+
+/// The first state of the network. Its forks follow each other every two epochs.
+priv fn genesis() -> (World, types.BeaconState) needs { bls.Blst } {
+    let s = spec.Spec.minimal(.Phase0)
+    for fork in spec.FORKS { s.epochs[fork.index()] = 2 * fork.index() }
+    s.shard_committee_period = 1
+    s.attester_slashings_disabled_epoch = spec.FAR_FUTURE
+    let keys: Vec<[u8; 48]> = []
+    for i in 0..KEYS { keys.push(key_of(i + 1)) }
+    let w = World {
+        s
+        c: transition.Context.new(std.crypto.SipKey.from_bytes([3; 16]))
+        judge: transition.Context.new(std.crypto.SipKey.from_bytes([4; 16]))
+        waiting: pools.Pools.new()
+        seed: 99
+        keys
+        head: [0; 32]
+        head_slot: 0
+        deposits: DepositTree.new()
+        deposit_data: []
+        requests: ssz.Ssz.zero<types.ExecutionRequests>(spec.Spec.minimal(.Phase0))
+        has_payload: true
+        late: []
+        seen: [0; 13]
+    }
+    let state = ssz.Live.zero<types.BeaconState>(w.s)
+    state.genesis_time = 1_000_000
+    state.genesis_validators_root = [9; 32]
+    let version = w.s.version_of(.Phase0)
+    state.fork = types.Fork { previous_version: version, current_version: version, epoch: 0 }
+    state.latest_block_header.body_root = ssz.Ssz.root(ssz.Ssz.zero<types.BeaconBlockBody>(w.s), w.s)
+    for i in 0..w.s.epochs_per_historical_vector { state.randao_mixes.set(i, [42; 32]) }
+    let validator = ssz.Ssz.zero<types.Validator>(w.s)
+    validator.effective_balance = w.s.max_effective_balance
+    validator.exit_epoch = spec.FAR_FUTURE
+    validator.withdrawable_epoch = spec.FAR_FUTURE
+    for i in 0..VALIDATORS {
+        validator.pubkey = w.keys[i]
+        validator.withdrawal_credentials = [0; 32]
+        if i % 3 == 0 {
+            // The key of its withdrawals is that of the next one.
+            validator.withdrawal_credentials = std.crypto.sha256(w.keys[i + 1])
+            validator.withdrawal_credentials[0] = 0
+        } else {
+            validator.withdrawal_credentials[0] = 1
+            validator.withdrawal_credentials[31] = (i + 1).to_u8()
+        }
+        state.validators.push(validator)
+        state.balances.push(w.s.max_effective_balance + 1_000 * i)
+        let _ = try { w.deposits.push(ssz.number_chunk(i))?; true } catch { BadDeposits { .. } => false }
+    }
+    state.eth1_data.deposit_count = VALIDATORS
+    state.eth1_data.deposit_root = w.deposits.root(VALIDATORS) ?? [0; 32]
+    state.eth1_deposit_index = VALIDATORS
+    // More deposits wait, some of them wrong.
+    for i in 0..20u64 {
+        let data = deposit_of(w, VALIDATORS + 1 + i, w.s.max_effective_balance, i % 5 != 0)
+        let _ = try { w.deposits.push(ssz.Ssz.root(data, w.s))?; true } catch { BadDeposits { .. } => false }
+        w.deposit_data.push(data)
+    }
+    (w, state)
+}
+
+/// The signing root of something in an epoch, as a state sees it.
+priv fn message_for<T: ssz.Ssz>(state: types.BeaconState, s: spec.Spec, x: T, purpose: [u8; 4], epoch: u64) -> [u8; 32] {
+    transition.compute_signing_root(x, transition.get_domain(state, s, purpose, epoch), s)
+}
+
+/// The votes for the state's slot, once its block is there or didn't come.
+priv fn vote(mut w: World, state: types.BeaconState) needs { bls.Blst } fails { transition.Invalid } {
+    let slot = state.slot
+    let epoch = transition.compute_epoch_at_slot(slot, w.s)
+    let start = transition.compute_start_slot_at_epoch(epoch, w.s)?
+    let target = if w.head_slot <= start { w.head } else { transition.get_block_root_at_slot(state, w.s, start)? }
+    let data = types.AttestationData {
+        slot, index: 0, beacon_block_root: w.head, source: state.current_justified_checkpoint, target: types.Checkpoint { epoch, root: target }
+    }
+    if w.s.has(.Gloas) && w.head_slot < slot && w.has_payload { data.index = 1 }
+    let decision = transition.decision_root(state, w.s, epoch) ?? [0; 32]
+    let place = w.c.find_committees(state, w.s, epoch)?
+    for committee in 0..w.c.committees_per_slot(place) {
+        let members: Vec<u64> = []
+        w.c.add_committee(place, slot, committee, w.s, mut members)
+        if !w.s.has(.Electra) { data.index = committee }
+        let message = message_for(state, w.s, data, transition.DOMAIN_BEACON_ATTESTER, epoch)
+        let duty = pools.Duty { decision, committee, length: members.len() }
+        if w.s.has(.Izar) {
+            for at in 0..members.len() {
+                if roll(mut w, 8) == 0 { continue }
+                let key = state.validators.at(members[at]).pq_pubkey
+                let single = ssz.Ssz.zero<types.SingleAttestation>(w.s)
+                single.committee_index = committee
+                single.attester_index = members[at]
+                single.data = data
+                single.pq_signature.items = made_up_signature(key, message)
+                let _ = w.waiting.votes.add(single, duty, at, key)
+            }
+            continue
+        }
+        for _ in 0..3 {
+            let bits: ssz.Bits<types.shape.AggregationBits> = ssz.Bits { bytes: Vec.zeroed_u8((members.len() + 7) / 8), len: members.len() }
+            let sum: u64 = 0
+            for at in 0..members.len() {
+                if roll(mut w, 3) == 0 { continue }
+                transition.set_bit(mut bits, at, true)
+                sum += secret_of(w, state.validators.at(members[at]).pubkey)
+            }
+            if sum == 0 { continue }
+            if roll(mut w, 4) == 0 { w.late.push((data, duty, bits, sign_with(sum, message))) } else {
+                let _ = w.waiting.attestations.add_sum(data, duty, bits, sign_with(sum, message))
+            }
+        }
+        for at in 0..members.len() {
+            if roll(mut w, 2) == 0 { continue }
+            let _ = w.waiting.attestations.add_single(data, duty, at, sign_with(secret_of(w, state.validators.at(members[at]).pubkey), message))
+        }
+    }
+}
+
+/// What the sync committee signs for a block of the state's slot, and what the payload committee of
+/// the slot before said.
+priv fn sign_for_next(mut w: World, state: types.BeaconState) needs { bls.Blst } fails { transition.Invalid } {
+    let s = w.s.clone()
+    if !s.has(.Altair) || s.has(.Izar) { return }
+    let last = state.slot - 1
+    let domain = transition.get_domain(state, s, transition.DOMAIN_SYNC_COMMITTEE, transition.compute_epoch_at_slot(last, s))
+    let message = transition.signing_root_of(w.head, domain)
+    let committee = state.current_sync_committee.with { it => it.pubkeys.items.clone() }
+    let size = s.sync_committee_size / 4
+    let contribution = ssz.Ssz.zero<types.SyncCommitteeContribution>(s)
+    contribution.slot = last
+    contribution.beacon_block_root = w.head
+    let sum: u64 = 0
+    for i in 0..size {
+        if roll(mut w, 5) == 0 { continue }
+        transition.set_bit(mut contribution.aggregation_bits, i, true)
+        sum += secret_of(w, committee[i])
+    }
+    if sum > 0 { assert w.waiting.sync.add_contribution(s, contribution, sign_with(sum, message)) == .New }
+    for i in 0..committee.len() {
+        let is_first = true
+        let places: Vec<u64> = []
+        for k in 0..committee.len() {
+            if committee[k] != committee[i] { continue }
+            is_first = is_first && k >= i
+            places.push(k)
+        }
+        if !is_first || roll(mut w, 4) == 0 { continue }
+        let note = types.SyncCommitteeMessage { slot: last, beacon_block_root: w.head, validator_index: 0, signature: [0; 96] }
+        let _ = w.waiting.sync.add_message(s, note, places, sign_with(secret_of(w, committee[i]), message))
+    }
+    let had_committees = s.has(.Gloas) && transition.compute_epoch_at_slot(last, s) >= s.start_of(.Gloas)
+    if !had_committees || w.head_slot != last { return }
+    let ptc = transition.get_ptc(state, s, last)?
+    for i in 0..ptc.len() {
+        let seats: Vec<u64> = []
+        for k in 0..ptc.len() { if ptc[k] == ptc[i] { seats.push(k) } }
+        if seats[0] != i || roll(mut w, 5) == 0 { continue }
+        let data = types.PayloadAttestationData { beacon_block_root: w.head, slot: last, payload_present: w.has_payload, blob_data_available: roll(mut w, 4) != 0 }
+        let own = message_for(state, s, data, transition.DOMAIN_PTC_ATTESTER, transition.compute_epoch_at_slot(last, s))
+        assert w.waiting.payloads.add(s, data, seats, sign_with(secret_of(w, state.validators.at(ptc[i]).pubkey), own)) == .New
+    }
+}
+
+/// Now and then someone leaves, sets an address, or breaks the rules.
+priv fn add_operations(mut w: World, state: types.BeaconState) needs { bls.Blst } {
+    let s = w.s.clone()
+    let epoch = transition.get_current_epoch(state, s)
+    let someone = roll(mut w, VALIDATORS)
+    let validator = state.validators.at(someone)
+    let secret = secret_of(w, validator.pubkey)
+    if roll(mut w, 6) == 0 && !s.has(.Izar) {
+        let exit = types.VoluntaryExit { epoch, validator_index: someone }
+        let domain = if s.has(.Deneb) {
+            transition.compute_domain(transition.DOMAIN_VOLUNTARY_EXIT, s.version_of(.Capella), state.genesis_validators_root, s)
+        } else { transition.get_domain(state, s, transition.DOMAIN_VOLUNTARY_EXIT, epoch) }
+        let _ = w.waiting.operations.add_exit(types.SignedVoluntaryExit { message: exit, signature: sign_with(secret, transition.compute_signing_root(exit, domain, s)).write() })
+    }
+    if roll(mut w, 3) == 0 && someone % 3 == 0 && !s.has(.Izar) {
+        let change = types.BlsToExecutionChange { validator_index: someone, from_bls_pubkey: w.keys[someone + 1], to_execution_address: [(someone + 1).to_u8(); 20] }
+        let domain = transition.compute_domain(transition.DOMAIN_BLS_TO_EXECUTION_CHANGE, s.version_of(.Phase0), state.genesis_validators_root, s)
+        let _ = w.waiting.operations.add_change(types.SignedBlsToExecutionChange { message: change, signature: sign_with(someone + 2, transition.compute_signing_root(change, domain, s)).write() })
+    }
+    if roll(mut w, 16) == 0 {
+        let slashing = ssz.Ssz.zero<types.ProposerSlashing>(s)
+        for is_second in [false, true] {
+            let header = types.BeaconBlockHeader { slot: state.slot, proposer_index: someone, parent_root: [if is_second { 1 } else { 0 }; 32], state_root: [0; 32], body_root: [0; 32] }
+            let message = message_for(state, s, header, transition.DOMAIN_BEACON_PROPOSER, epoch)
+            let signed = ssz.Ssz.zero<types.SignedBeaconBlockHeader>(s)
+            signed.message = header
+            if s.has(.Izar) { signed.pq_signature.items = made_up_signature(validator.pq_pubkey, message) } else { signed.signature = sign_with(secret, message).write() }
+            if is_second { slashing.signed_header_2 = signed } else { slashing.signed_header_1 = signed }
+        }
+        let _ = w.waiting.operations.add_proposer_slashing(slashing)
+    }
+    if roll(mut w, 16) == 0 {
+        let slashing = ssz.Ssz.zero<types.AttesterSlashing>(s)
+        for is_second in [false, true] {
+            let indexed = ssz.Ssz.zero<types.IndexedAttestation>(s)
+            indexed.data.beacon_block_root = [if is_second { 1 } else { 0 }; 32]
+            indexed.data.target.epoch = epoch
+            let message = message_for(state, s, indexed.data, transition.DOMAIN_BEACON_ATTESTER, epoch)
+            let sum: u64 = 0
+            for index in [someone, someone + 1] {
+                if index >= VALIDATORS { continue }
+                let signer = state.validators.at(index)
+                indexed.attesting_indices.items.push(index)
+                sum += secret_of(w, signer.pubkey)
+                if s.has(.Izar) { indexed.pq_signatures.items.push(ssz.Seq { items: made_up_signature(signer.pq_pubkey, message) }) }
+            }
+            if !s.has(.Izar) { indexed.signature = sign_with(sum, message).write() }
+            if is_second { slashing.attestation_2 = indexed } else { slashing.attestation_1 = indexed }
+        }
+        let _ = w.waiting.operations.add_attester_slashing(slashing)
+    }
+}
+
+/// A payload with some transactions, blobs and requests.
+priv fn build_payload(mut w: World, state: types.BeaconState, parent: [u8; 32], order: engine.PayloadAttributes) -> engine.BuiltPayload needs { bls.Blst } {
+    let s = w.s.clone()
+    let payload = ssz.Ssz.zero<types.ExecutionPayload>(s)
+    payload.parent_hash = parent
+    payload.fee_recipient = order.suggested_fee_recipient
+    payload.prev_randao = order.prev_randao
+    payload.block_number = order.slot_number
+    payload.gas_limit = order.target_gas_limit
+    payload.timestamp = order.timestamp
+    payload.base_fee_per_gas[0] = 7
+    payload.block_hash = some_bytes(mut w)
+    payload.withdrawals.items = order.withdrawals.clone()
+    payload.slot_number = order.slot_number
+    for _ in 0..roll(mut w, 4) { payload.transactions.items.push(ssz.Seq { items: some_bytes(mut w).to_vec() }) }
+    let commitments: Vec<[u8; 48]> = []
+    for i in 0..roll(mut w, s.max_blobs(transition.get_current_epoch(state, s)) + 1) { commitments.push([i.to_u8(); 48]) }
+    let requests = ssz.Ssz.zero<types.ExecutionRequests>(s)
+    if s.has(.Electra) {
+        if roll(mut w, 3) == 0 {
+            // A new validator, or more for an old one.
+            let data = deposit_of(w, 1 + roll(mut w, KEYS), 3_000_000_000, true)
+            requests.deposits.items.push(types.DepositRequest {
+                pubkey: data.pubkey, withdrawal_credentials: data.withdrawal_credentials, amount: data.amount, signature: data.signature, index: order.slot_number
+            })
+        }
+        let someone = roll(mut w, VALIDATORS)
+        let other = roll(mut w, VALIDATORS)
+        let address = transition.address_of(state.validators.at(someone).withdrawal_credentials)
+        if roll(mut w, 4) == 0 { requests.withdrawals.items.push(types.WithdrawalRequest { source_address: address, validator_pubkey: w.keys[someone], amount: roll(mut w, 2) * 1_000_000 }) }
+        if roll(mut w, 5) == 0 {
+            requests.consolidations.items.push(types.ConsolidationRequest { source_address: address, source_pubkey: w.keys[someone], target_pubkey: w.keys[if roll(mut w, 2) == 0 { someone } else { other }] })
+        }
+    }
+    engine.BuiltPayload {
+        payload
+        value: [1; 32]
+        blobs: engine.BlobsBundle { commitments, proofs: [], blobs: [] }
+        requests
+        should_override_builder: false
+    }
+}
+
+/// A builder's bid for the payload, with its signature.
+priv fn bid_for(w: World, state: types.BeaconState, built: engine.BuiltPayload, value: u64) -> types.SignedExecutionPayloadBid needs { bls.Blst } {
+    let s = w.s.clone()
+    let signed = own_bid(s, state.slot, ssz.Ssz.root(state.latest_block_header, s), built)
+    signed.message.builder_index = 0
+    signed.message.value = value
+    let message = message_for(state, s, signed.message, transition.DOMAIN_BEACON_BUILDER, transition.get_current_epoch(state, s))
+    if s.has(.Izar) { signed.pq_signature.items = made_up_signature([66; 40], message) } else { signed.signature = sign_with(KEYS, message).write() }
+    signed
+}
+
+priv fn reveal_of(w: World, state: types.BeaconState, proposer: u64, mut wish: Wish) needs { bls.Blst } {
+    if w.s.has(.Izar) {
+        let (proof, _) = made_up_reveal(state.slot)
+        wish.vrf_reveal = proof
+        return
+    }
+    let epoch = transition.get_current_epoch(state, w.s)
+    wish.randao_reveal = sign_with(secret_of(w, state.validators.at(proposer).pubkey), message_for(state, w.s, epoch, transition.DOMAIN_RANDAO, epoch)).write()
+}
+
+/// The block with its proposer's signature.
+priv fn sign_block(w: World, state: types.BeaconState, made: Made) -> types.SignedBeaconBlock needs { bls.Blst } {
+    let s = w.s.clone()
+    let signed = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+    signed.message = made.block.clone()
+    let proposer = state.validators.at(made.block.proposer_index)
+    let message = transition.signing_root_of(made.root, transition.get_domain(state, s, transition.DOMAIN_BEACON_PROPOSER, transition.get_current_epoch(state, s)))
+    if s.has(.Izar) { signed.pq_signature.items = made_up_signature(proposer.pq_pubkey, message) } else { signed.signature = sign_with(secret_of(w, proposer.pubkey), message).write() }
+    signed
+}
+
+/// Whether all signatures that a context waits for are right. Those after quantum computers are
+/// made up here, and compared.
+priv fn are_signed(mut c: transition.Context, state: types.BeaconState) -> bool needs { bls.Blst } {
+    let is_right = true
+    for claim in c.pq_claims { is_right = is_right && claim.signature == made_up_signature(claim.key, claim.message) }
+    c.pq_claims.clear()
+    is_right && try { c.verify_claims(state, [7; 32])?; true } catch { transition.Invalid { .. } => false }
+}

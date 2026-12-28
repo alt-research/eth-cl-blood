@@ -1,0 +1,183 @@
+/// The deposit contract's tree of all deposits (EIP-4881), for blocks that have to bring deposits
+/// with their proofs. That was so until deposits came from the execution layer.
+namespace produce
+
+/// How many levels the tree has above its leaves.
+priv const DEPTH: u64 = 32
+
+/// What is left of the tree up to its last final deposit: a new tree can go on from there.
+@derive(Eq)
+pub struct DepositSnapshot {
+    /// The roots of the largest whole subtrees, from the left.
+    pub finalized: Vec<[u8; 32]>
+    pub deposit_root: [u8; 32]
+    pub deposit_count: u64
+    pub execution_block_hash: [u8; 32]
+    pub execution_block_height: u64
+}
+
+/// Why a deposit tree can't do something.
+pub struct BadDeposits { pub why: str }
+
+pub struct DepositTree {
+    /// By their height, the roots of all whole subtrees but those that no proof needs any more.
+    priv levels: Vec<Vec<[u8; 32]>>
+    pub count: u64
+    /// For how many deposits nobody will ask for a proof again.
+    pub finalized_count: u64
+    priv block_hash: [u8; 32]
+    priv block_height: u64
+}
+
+/// The first subtree of a height that is kept. One on the left is needed as long as the one on its
+/// right can change.
+priv fn first_kept(finalized: u64, height: u64) -> u64 { (finalized >> height) & ~1 }
+
+pub fn DepositTree.new() -> DepositTree {
+    DepositTree { levels: Vec.from_fn(DEPTH + 1) { _ => [] }, count: 0, finalized_count: 0, block_hash: [0; 32], block_height: 0 }
+}
+
+/// Adds the next deposit by the root of its data.
+pub fn DepositTree.push(mut tree: DepositTree, leaf: [u8; 32]) fails { BadDeposits } {
+    if tree.count >> DEPTH != 0 { fail BadDeposits { why: "the deposit tree is full" } }
+    tree.levels[0].push(leaf)
+    tree.count += 1
+    let height: u64 = 0
+    while height < DEPTH && (tree.count >> height) & 1 == 0 {
+        let last = tree.levels[height].len()
+        tree.levels[height + 1].push(ssz.hash_pair(tree.levels[height][last - 2], tree.levels[height][last - 1]))
+        height += 1
+    }
+}
+
+/// The root of a subtree when there were `count` deposits.
+priv fn node(tree: DepositTree, height: u64, i: u64, count: u64) -> [u8; 32] {
+    if (i + 1) << height <= count { return tree.levels[height][i - first_kept(tree.finalized_count, height)] }
+    if i << height >= count { return empty_root(height) }
+    ssz.hash_pair(node(tree, height - 1, 2 * i, count), node(tree, height - 1, 2 * i + 1, count))
+}
+
+/// The root of a subtree without deposits.
+priv fn empty_root(height: u64) -> [u8; 32] {
+    let root = ssz.ZERO_ROOT
+    for _ in 0..height { root = ssz.hash_pair(root, root) }
+    root
+}
+
+priv fn check_count(tree: DepositTree, count: u64) fails { BadDeposits } {
+    if count > tree.count { fail BadDeposits { why: "there aren't so many deposits yet" } }
+    if count < tree.finalized_count { fail BadDeposits { why: "the tree has forgotten how it was then" } }
+}
+
+/// The contract's root when there were `count` deposits.
+pub fn DepositTree.root(tree: DepositTree, count: u64) -> [u8; 32] fails { BadDeposits } {
+    check_count(tree, count)?
+    ssz.mix_in_length(node(tree, DEPTH, 0, count), count)
+}
+
+/// The proof that a deposit is in the tree as it was with `count` deposits.
+pub fn DepositTree.branch(tree: DepositTree, index: u64, count: u64) -> Vec<[u8; 32]> fails { BadDeposits } {
+    check_count(tree, count)?
+    if index >= count { fail BadDeposits { why: "there is no such deposit" } }
+    if index < tree.finalized_count { fail BadDeposits { why: "the tree has forgotten a deposit" } }
+    let branch: Vec<[u8; 32]> = Vec.with_capacity(DEPTH + 1)
+    for height in 0..DEPTH { branch.push(node(tree, height, (index >> height) ^ 1, count)) }
+    branch.push(ssz.number_chunk(count))
+    branch
+}
+
+/// Forgets what only proofs of the first `count` deposits need. The final state has these, and the
+/// block is the execution layer's last one that it knows.
+pub fn DepositTree.finalize(mut tree: DepositTree, count: u64, block_hash: [u8; 32], block_height: u64) fails { BadDeposits } {
+    check_count(tree, count)?
+    for height in 0..DEPTH + 1 {
+        let old = first_kept(tree.finalized_count, height)
+        let new = first_kept(count, height)
+        // The last whole subtree of a height can be the only one there.
+        tree.levels[height].drop_front(std.num.min<u64>(new - old, tree.levels[height].len()))
+    }
+    tree.finalized_count = count
+    tree.block_hash = block_hash
+    tree.block_height = block_height
+}
+
+pub fn DepositTree.snapshot(tree: DepositTree) -> DepositSnapshot fails { BadDeposits } {
+    let count = tree.finalized_count
+    let finalized: Vec<[u8; 32]> = []
+    for i in 0..DEPTH + 1 {
+        let height = DEPTH - i
+        if (count >> height) & 1 == 1 { finalized.push(node(tree, height, (count >> height) - 1, count)) }
+    }
+    DepositSnapshot { finalized, deposit_root: tree.root(count)?, deposit_count: count, execution_block_hash: tree.block_hash, execution_block_height: tree.block_height }
+}
+
+/// A tree that goes on after a snapshot, if that is right.
+pub fn DepositTree.from_snapshot(snapshot: DepositSnapshot) -> DepositTree fails { BadDeposits } {
+    let count = snapshot.deposit_count
+    if count > 1u64 << DEPTH || snapshot.finalized.len() != count.popcount() { fail BadDeposits { why: "a snapshot has the wrong number of roots" } }
+    let tree = DepositTree.new()
+    tree.count = count
+    tree.finalized_count = count
+    tree.block_hash = snapshot.execution_block_hash
+    tree.block_height = snapshot.execution_block_height
+    let next: u64 = 0
+    for i in 0..DEPTH + 1 {
+        if (count >> (DEPTH - i)) & 1 == 1 {
+            tree.levels[DEPTH - i].push(snapshot.finalized[next])
+            next += 1
+        }
+    }
+    if tree.root(count)? != snapshot.deposit_root { fail BadDeposits { why: "a snapshot has the wrong root" } }
+    tree
+}
+
+/// The deposits that a block for the state's slot has to have. `vote` is the block's vote on the
+/// contract, which can be the one that decides. `all` has the data of deposits from number `first`
+/// on.
+pub fn missing_deposits(
+    state: types.BeaconState,
+    s: spec.Spec,
+    vote: types.Eth1Data,
+    tree: DepositTree,
+    first: u64,
+    all: Vec<types.DepositData>,
+) -> Vec<types.Deposit> fails { transition.Invalid, BadDeposits } {
+    if s.has(.Fulu) { return [] }
+    let after = ssz.Live.share(state)
+    transition.process_eth1_data(mut after, s, vote)
+    let count = after.eth1_data.deposit_count
+    let from = after.eth1_deposit_index
+    let wanted = try { Option<u64>.Some(transition.expected_deposits(after, s)?) } catch { transition.Invalid { .. } => .None }
+    ssz.Live.release(move after)
+    let .Some(number) = wanted else { fail transition.Invalid { why: "the deposit contract has fewer deposits than the state" } }
+    let found: Vec<types.Deposit> = []
+    for index in from..from + number {
+        if index < first || index - first >= all.len() { fail BadDeposits { why: "a deposit isn't known" } }
+        found.push(types.Deposit { proof: ssz.Seq { items: tree.branch(index, count)? }, data: all[index - first] })
+    }
+    found
+}
+
+/// The vote on the contract's state, by the validator's specification: what most of this period's
+/// blocks voted for among what is possible, else the newest that is. `possible` has the contract's
+/// states at the execution blocks that are old enough and still recent, the oldest first. Without
+/// any, the state's own one stays.
+pub fn choose_eth1_vote(state: types.BeaconState, possible: Vec<types.Eth1Data>) -> types.Eth1Data {
+    let best: u64 = 0
+    let chosen = state.eth1_data
+    for i in 0..possible.len() { if possible[i].deposit_count >= state.eth1_data.deposit_count { chosen = possible[i] } }
+    let votes = state.eth1_data_votes.to_vec()
+    for i in 0..votes.len() {
+        let is_possible = false
+        for it in possible { is_possible = is_possible || (it == votes[i] && it.deposit_count >= state.eth1_data.deposit_count) }
+        if !is_possible { continue }
+        let count: u64 = 0
+        for other in votes { if other == votes[i] { count += 1 } }
+        // Of the same number, what was voted for first.
+        if count > best {
+            best = count
+            chosen = votes[i]
+        }
+    }
+    chosen
+}

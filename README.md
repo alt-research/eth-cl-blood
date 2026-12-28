@@ -30,6 +30,9 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | What a validator must not sign (EIP-3076), with a record on disk | 38 of 38 cases |
 | Blocks, payloads, blobs, columns and states on disk, which survive a stop at any write | The blocks, states and sidecars of 1,888 of these tests come back as they were |
 | Keystores and keys from seeds (EIP-2333, 2334, 2335 and BIP-39) | the examples in these EIPs |
+| The deposit contract's tree, with its snapshots (EIP-4881) | 512 of 512 cases |
+| Votes, operations and bids that wait for a block, and blocks of all forks made from them | None are published. In the tests, each block of a chain through all forks passes the whole transition with its signatures |
+| Networks' files: `config.yaml`, the first state, nodes to start from | The files of mainnet, Sepolia and Hoodi say the same as what is built in |
 | Everything else | Not there yet |
 
 ## Try it
@@ -59,6 +62,8 @@ tools/get_discv5_vectors.sh
 blood build beacon.main -o beacon
 ./beacon apply CONFIG.yaml STATE.ssz PATH/TO/BLOCKS
 ./beacon root CONFIG.yaml STATE.ssz
+./conformance deposits PATH/TO/EIP-4881-TESTS
+./conformance networks PATH/TO/NETWORKS
 ```
 
 The program names each case that fails, and counts those that it can't run yet.
@@ -82,6 +87,9 @@ The program names each case that fails, and counts those that it can't run yet.
 | `pkg/discv5_udp` | The socket and the clock for it |
 | `pkg/fork_choice` | Blocks, votes and payloads as a node learns of them, and the head that follows |
 | `pkg/gossip_rules` | Which messages from other nodes are right and new, so that a node passes them on |
+| `pkg/pools` | What waits for a block: votes, sync committees, slashings, exits, payload votes and bids |
+| `pkg/produce` | Blocks and blinded blocks, their sidecars, and the deposits that they need |
+| `pkg/network_config` | Reads the files that describe a network, and knows mainnet, Sepolia and Hoodi without |
 | `pkg/sidecars` | Which columns a node keeps, and whether blobs and columns are those of their block |
 | `pkg/slashing_protection` | What a validator has signed, on disk before it signs again |
 | `pkg/storage` | What a node keeps on disk |
