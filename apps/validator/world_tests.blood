@@ -1,0 +1,530 @@
+/// A made-up network for the tests: its nodes, a signer without the curve, and the program running
+/// in it, all in virtual time.
+///
+/// Its slots have six seconds and its epochs four slots. Validator `i` has the public key of 48
+/// bytes `i + 1`, votes in slot `i % 4` of an epoch, and proposes every slot whose number leaves `i`
+/// when divided by the number of validators.
+namespace validator
+
+/// When the made-up network began, in seconds.
+priv const GENESIS: u64 = 1_000
+priv const SECONDS: u64 = 6
+priv const EPOCH: u64 = 4
+priv const RECIPIENT: [u8; 20] = [5; 20]
+
+/// Some slots, or epochs: the last one isn't among them.
+@derive(Copy)
+struct Slots { pub from: u64 = 0, pub to: u64 = 0 }
+
+/// When the chain becomes another one, and since which slot it is.
+@derive(Copy)
+struct Split {
+    pub from: u64 = std.u64.MAX
+    pub at: u64 = std.u64.MAX
+    /// By how many slots each votes later in an epoch whose duties have changed.
+    pub by: u64 = 1
+}
+
+/// How a node behaves.
+struct Manner {
+    /// How long each answer takes.
+    pub delay: u64 = 20
+    /// The slots in which it can't be reached.
+    pub away: Slots = Slots {}
+    /// The slots in which it takes what it is sent, but passes on nothing and never answers.
+    pub swallows: Slots = Slots {}
+    pub is_optimistic: bool = false
+    pub distance: u64 = 0
+    /// Its blocks have other roots than those of other nodes.
+    pub branch: u8 = 0
+    /// How long after a slot's start its block comes.
+    pub head_at: u64 = 1_000
+    /// The slots without a block.
+    pub empty: Slots = Slots {}
+    /// What it says wrong.
+    pub lie: str = ""
+}
+
+/// Something signed that a node was sent, and took.
+@derive(Copy, Eq)
+struct Sent {
+    pub time: u64
+    pub node: u64
+    pub kind: Kind
+    pub slot: u64
+    /// Whose it is.
+    pub who: u64
+    /// The block that it is about, or for a block its parent.
+    pub about: [u8; 32]
+    pub signature: [u8; 96]
+}
+
+/// What the signature is of, if the stand-in signer made it: that puts it in there.
+fn Sent.root(one: Sent) -> [u8; 32] { root_of_bytes(one.signature, 48) }
+
+@derive(Copy, Eq, Show)
+enum Kind { Block, Payload, Vote, Sum, SyncMessage, SyncSum, PayloadVote, Preferences }
+
+struct World {
+    pub spec: spec.Spec
+    pub validators: u64
+    /// In seconds.
+    pub genesis: u64 = GENESIS
+    /// The keys of the validators, if they are real ones.
+    pub pubkeys: Vec<[u8; 48]> = []
+    pub nodes: Vec<Manner>
+    pub sent: Vec<Sent> = []
+    /// How many questions each node was asked.
+    pub asked: Vec<u64>
+    pub lines: Vec<str> = []
+    /// What the nodes gave to vote for. They have sums of these votes only.
+    pub votes: Vec<types.AttestationData> = []
+    /// What was signed, whether or not it was sent.
+    pub signed: Vec<[u8; 32]> = []
+    /// In slot `at`, all blocks since slot `from` are replaced by others, and with them the duties that
+    /// hang on them.
+    pub split: Split = Split {}
+    /// The epochs in which someone else signs with the key of validator 0.
+    pub others: Slots = Slots {}
+    /// What the program would say when it is started once more.
+    pub ending: str = ""
+}
+
+fn is_in(range: Slots, slot: u64) -> bool { slot >= range.from && slot < range.to }
+
+fn new_world(s: spec.Spec, validators: u64, nodes: [Manner]) -> World {
+    World { spec: s.clone(), validators, nodes: nodes.to_vec(), asked: Vec.filled(nodes.len(), 0u64) }
+}
+
+/// The settings of the made-up network: `changes` says from which epoch on it has which fork.
+fn small_spec(changes: [(spec.Fork, u64)]) -> spec.Spec {
+    let s = spec.Spec.minimal(.Phase0)
+    s.slot_duration_ms = SECONDS * 1000
+    s.slots_per_epoch = EPOCH
+    s.epochs = [spec.FAR_FUTURE; 10]
+    for (fork, epoch) in changes {
+        for i in 0..fork.index() + 1 { if s.epochs[i] == spec.FAR_FUTURE { s.epochs[i] = epoch } }
+    }
+    s
+}
+
+fn chain_of(s: spec.Spec) -> validator_core.Chain { validator_core.Chain { spec: s.clone(), genesis_validators_root: [9; 32] } }
+fn World.start_of(w: World, slot: u64) -> u64 { w.genesis * 1000 + slot * w.spec.slot_duration_ms }
+fn World.slot_at(w: World, now: u64) -> u64 { now.saturating_sub(w.genesis * 1000) / w.spec.slot_duration_ms }
+fn World.key(w: World, i: u64) -> [u8; 48] { if i < w.pubkeys.len() { w.pubkeys[i] } else { [(i + 1).to_u8(); 48] } }
+
+/// The root of a slot's block.
+fn root_in(slot: u64, branch: u8, split: Split, now_slot: u64) -> [u8; 32] {
+    let root: [u8; 32] = [branch; 32]
+    let _ = std.bytes.store_u64_le_slice(mut root, 0, slot + 1)
+    if slot >= split.from && now_slot >= split.at { root[31] = 77 }
+    root
+}
+
+/// A node's answer in JSON.
+fn say(text: str) -> Answer { Answer { status: 200, body: std.bytes.of_str(text) } }
+
+fn hexed(bytes: [u8]) -> str { "\"0x${std.enc.hex_str(bytes)}\"" }
+
+fn numbers_of(body: [u8]) -> Vec<u64> {
+    let numbers: Vec<u64> = []
+    let at = std.json.Cursor.new(body)
+    while (at.next_elem() ?? .None) is .Some(item) { numbers.push(std.num.parse_u64(item.as_str() ?? "") ?? 0) }
+    numbers
+}
+
+/// What follows `start` in a path, up to a `?`.
+fn number_after(path: str, start: str) -> Option<u64> {
+    if !path.starts_with(start) { return .None }
+    let end = path.find("?") ?? path.len()
+    try { .Some(std.num.parse_u64(path[start.len()..end])?) } catch { _ => .None }
+}
+
+/// The value of a name in a path's query.
+fn asked_for(path: str, name: str) -> str {
+    let from = path.find("$name=") ?? return ""
+    let rest = path[from + name.len() + 1..].clone()
+    let end = rest.find("&") ?? rest.len()
+    rest[..end].clone()
+}
+
+/// The slot whose block decides who votes when in an epoch.
+fn decided_in(epoch: u64) -> u64 { (epoch * EPOCH).saturating_sub(EPOCH + 1) }
+
+/// Which slot of an epoch a validator votes in.
+fn vote_slot(w: World, i: u64, epoch: u64, now_slot: u64) -> u64 {
+    let shift: u64 = if now_slot >= w.split.at && decided_in(epoch) >= w.split.from { w.split.by } else { 0 }
+    epoch * EPOCH + (i + shift) % EPOCH
+}
+
+/// The newest block that a node has. In a slot whose block is late or missing, it's an older one.
+fn head_at(w: World, node: Manner, slot: u64, now: u64) -> u64 {
+    let head = slot
+    while head > 0 && (is_in(node.empty, head) || now < w.start_of(head) + node.head_at) { head -= 1 }
+    head
+}
+
+fn vote_of(w: World, node: Manner, slot: u64, now: u64) -> types.AttestationData {
+    let now_slot = w.slot_at(now)
+    let epoch = slot / EPOCH
+    let source = epoch.saturating_sub(1)
+    let head = head_at(w, node, slot, now)
+    types.AttestationData {
+        slot: if node.lie == "another slot" { slot + 1 } else { slot }
+        index: 0
+        beacon_block_root: root_in(head, node.branch, w.split, now_slot)
+        source: types.Checkpoint { epoch: source, root: root_in(source * EPOCH, node.branch, w.split, now_slot) }
+        target: types.Checkpoint { epoch: if node.lie == "far target" { 1_000_000 } else { epoch }, root: root_in(std.num.min(head, epoch * EPOCH), node.branch, w.split, now_slot) }
+    }
+}
+
+fn vote_text(data: types.AttestationData) -> str {
+    let (head, source, target) = (hexed(data.beacon_block_root), hexed(data.source.root), hexed(data.target.root))
+    "{\"slot\":\"${data.slot}\",\"index\":\"${data.index}\",\"beacon_block_root\":$head,\"source\":{\"epoch\":\"${data.source.epoch}\",\"root\":$source},\"target\":{\"epoch\":\"${data.target.epoch}\",\"root\":$target}}"
+}
+
+/// Parts in SSZ, each of which has its place in front.
+fn in_parts(parts: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let place = 4 * parts.len()
+    for part in parts {
+        out.push_u32_le(place.to_u32())
+        place += part.len()
+    }
+    for part in parts { out.push_bytes(part) }
+    out
+}
+
+/// A block that a node makes for a slot.
+fn block_of(w: World, node: Manner, slot: u64, reveal: [u8; 96], now_slot: u64) -> Answer {
+    let s = chain_of(w.spec).spec_at(slot)
+    let block = ssz.Ssz.zero<types.BeaconBlock>(s)
+    block.slot = if node.lie == "another slot" { slot + 1 } else { slot }
+    block.proposer_index = slot % w.validators
+    block.parent_root = root_in(slot.saturating_sub(1), node.branch, w.split, now_slot)
+    block.body.randao_reveal = reveal
+    block.body.graffiti = [node.branch; 32]
+    let parts: Vec<Vec<u8>> = []
+    if s.has(.Gloas) {
+        let envelope = ssz.Ssz.zero<types.ExecutionPayloadEnvelope>(s)
+        envelope.payload.slot_number = slot
+        envelope.payload.fee_recipient = RECIPIENT
+        envelope.builder_index = std.u64.MAX
+        envelope.parent_beacon_block_root = block.parent_root
+        block.body.signed_execution_payload_bid.message.builder_index = std.u64.MAX
+        block.body.signed_execution_payload_bid.message.slot = slot
+        block.body.signed_execution_payload_bid.message.parent_block_root = block.parent_root
+        block.body.signed_execution_payload_bid.message.execution_requests_root = ssz.Ssz.root(envelope.execution_requests, s)
+        envelope.beacon_block_root = ssz.Ssz.root(block, s)
+        parts.push(ssz.encode(block, s))
+        parts.push(ssz.encode(envelope, s))
+    } else {
+        block.body.execution_payload.fee_recipient = if node.lie == "another recipient" { [6; 20] } else { RECIPIENT }
+        parts.push(ssz.encode(block, s))
+    }
+    parts.push([])
+    parts.push([])
+    Answer { status: 200, body: in_parts(parts), fork: .Some(s.fork) }
+}
+
+/// The vote with this root, if a node gave it.
+fn known_vote(w: World, root: str) -> Option<types.AttestationData> {
+    for data in w.votes {
+        if "0x${std.enc.hex_str(ssz.Ssz.root(data, w.spec))}" == root { return .Some(data) }
+    }
+    .None
+}
+
+/// What a node answers now.
+fn answer_of(mut w: World, node: Manner, now: u64, request: validator_core.Request) -> Answer {
+    let path = request.path.clone()
+    let now_slot = w.slot_at(now)
+    let s: view spec.Spec = w.spec
+    if path == "/eth/v1/beacon/genesis" {
+        let root: [u8; 32] = if node.lie == "another network" { [8; 32] } else { [9; 32] }
+        return say("{\"data\":{\"genesis_time\":\"${w.genesis}\",\"genesis_validators_root\":${hexed(root)}}}")
+    }
+    if path == "/eth/v1/config/spec" {
+        let text = "{\"data\":{\"PRESET_BASE\":\"minimal\",\"SLOTS_PER_EPOCH\":\"$EPOCH\",\"SLOT_DURATION_MS\":\"${s.slot_duration_ms}\""
+        for fork in spec.FORKS {
+            let name = if fork == .Phase0 { "GENESIS" } else { std.text.ascii_upper_str(fork.name()) }
+            text.push(",\"${name}_FORK_VERSION\":${hexed(s.versions[fork.index()])}")
+            if fork != .Phase0 && s.epochs[fork.index()] != spec.FAR_FUTURE { text.push(",\"${name}_FORK_EPOCH\":\"${s.epochs[fork.index()]}\"") }
+        }
+        text.push("}}")
+        return say(text)
+    }
+    if path == "/eth/v1/node/syncing" {
+        return say("{\"data\":{\"head_slot\":\"$now_slot\",\"sync_distance\":\"${node.distance}\",\"is_syncing\":${node.distance > 0},\"is_optimistic\":${node.is_optimistic},\"el_offline\":false}}")
+    }
+    if path == "/eth/v1/beacon/blocks/head/root" {
+        let root = root_in(head_at(w, node, now_slot, now), node.branch, w.split, now_slot)
+        return say("{\"execution_optimistic\":${node.is_optimistic},\"data\":{\"root\":${hexed(root)}}}")
+    }
+    let items: Vec<str> = []
+    if path == "/eth/v1/beacon/states/head/validators" {
+        for i in 0..w.validators {
+            items.push("{\"index\":\"$i\",\"status\":\"active_ongoing\",\"validator\":{\"pubkey\":${hexed(w.key(i))}}}")
+        }
+        return say("{\"data\":[${std.text.join(items, ",")}]}")
+    }
+    if number_after(path, "/eth/v1/validator/duties/attester/") is .Some(epoch) {
+        for i in numbers_of(request.body) {
+            let slot = vote_slot(w, i, epoch, now_slot)
+            items.push("{\"pubkey\":${hexed(w.key(i))},\"validator_index\":\"$i\",\"committee_index\":\"0\",\"committee_length\":\"8\",\"committees_at_slot\":\"1\",\"validator_committee_index\":\"${i / EPOCH}\",\"slot\":\"$slot\"}")
+        }
+        let decided = root_in(decided_in(epoch), 0, w.split, now_slot)
+        return say("{\"dependent_root\":${hexed(decided)},\"data\":[${std.text.join(items, ",")}]}")
+    }
+    for start in ["/eth/v1/validator/duties/proposer/", "/eth/v2/validator/duties/proposer/", "/eth/v1/validator/duties/ptc/"] {
+        let .Some(epoch) = number_after(path, start) else { continue }
+        for slot in epoch * EPOCH..(epoch + 1) * EPOCH {
+            let i = slot % w.validators
+            items.push("{\"pubkey\":${hexed(w.key(i))},\"validator_index\":\"$i\",\"slot\":\"$slot\"}")
+        }
+        let decided = root_in(decided_in(epoch), 0, w.split, now_slot)
+        return say("{\"dependent_root\":${hexed(decided)},\"data\":[${std.text.join(items, ",")}]}")
+    }
+    if path.starts_with("/eth/v1/validator/duties/sync/") {
+        return say("{\"data\":[{\"pubkey\":${hexed(w.key(0))},\"validator_index\":\"0\",\"validator_sync_committee_indices\":[\"1\",\"9\"]}]}")
+    }
+    if number_after(path, "/eth/v1/validator/liveness/") is .Some(epoch) {
+        for i in numbers_of(request.body) { items.push("{\"index\":\"$i\",\"is_live\":${i == 0 && is_in(w.others, epoch)}}") }
+        return say("{\"data\":[${std.text.join(items, ",")}]}")
+    }
+    let slot = std.num.parse_u64(asked_for(path, "slot")) ?? 0
+    if path.starts_with("/eth/v1/validator/attestation_data") {
+        let data = vote_of(w, node, slot, now)
+        w.votes.push(data)
+        return say("{\"data\":${vote_text(data)}}")
+    }
+    if path.starts_with("/eth/v2/validator/aggregate_attestation") {
+        let .Some(data) = known_vote(w, asked_for(path, "attestation_data_root")) else { return Answer { status: 404 } }
+        let signature: [u8; 96] = [3; 96]
+        return say("{\"data\":{\"aggregation_bits\":\"0xff01\",\"data\":${vote_text(data)},\"signature\":${hexed(signature)},\"committee_bits\":\"0x01\"}}")
+    }
+    if path.starts_with("/eth/v1/validator/sync_committee_contribution") {
+        let signature: [u8; 96] = [3; 96]
+        return say("{\"data\":{\"slot\":\"$slot\",\"beacon_block_root\":\"${asked_for(path, "beacon_block_root")}\",\"subcommittee_index\":\"${asked_for(path, "subcommittee_index")}\",\"aggregation_bits\":\"0xff\",\"signature\":${hexed(signature)}}}")
+    }
+    if path.starts_with("/eth/v1/validator/payload_attestation_data") {
+        if head_at(w, node, slot, now) != slot { return Answer { status: 204 } }
+        let root = root_in(slot, node.branch, w.split, now_slot)
+        return say("{\"data\":{\"beacon_block_root\":${hexed(root)},\"slot\":\"$slot\",\"payload_present\":true,\"blob_data_available\":true}}")
+    }
+    for start in ["/eth/v3/validator/blocks/", "/eth/v4/validator/blocks/"] {
+        let .Some(slot) = number_after(path, start) else { continue }
+        let reveal: [u8; 96] = [0; 96]
+        let _ = std.enc.hex_decode(asked_for(path, "randao_reveal")[2..], mut reveal) ?? 0
+        return block_of(w, node, slot, reveal, now_slot)
+    }
+    if request.method == "POST" { Answer { status: 200 } } else { Answer { status: 404 } }
+}
+
+priv fn number_in(at: std.json.Cursor, name: str) -> u64 { try { std.num.parse_u64(at.field(name)?.as_str()?)? } catch { _ => 999_999 } }
+
+priv fn bytes_in(at: std.json.Cursor, name: str) -> Vec<u8> {
+    let text = try { at.field(name)?.as_str()? } catch { _ => return [] }
+    std.enc.hex_decode_vec(text[2..]) ?? []
+}
+
+priv fn root_of_bytes(bytes: [u8], from: u64) -> [u8; 32] {
+    let root: [u8; 32] = [0; 32]
+    if bytes.len() >= from + 32 { let _ = std.slice.copy_bytes(mut root, bytes[from..from + 32]) }
+    root
+}
+
+/// Reads what was signed out of a request, so that it doesn't have to be kept as a whole.
+fn signed_in(w: World, node: u64, time: u64, request: validator_core.Request) -> Vec<Sent> {
+    let found: Vec<Sent> = []
+    let path = request.path.clone()
+    if path == "/eth/v2/beacon/blocks" || path == "/eth/v1/beacon/execution_payload_envelopes" {
+        // The place, the signature and then the message, after the places of the blobs if they are here.
+        let bytes: Vec<u8> = request.body.clone()
+        let first = std.bytes.load_u32_le(bytes, 0).to_u64()
+        let start: u64 = if first == 12 { 12 } else { 0 }
+        let signature: [u8; 96] = [0; 96]
+        let _ = std.slice.copy_bytes(mut signature, bytes[start + 4..start + 100])
+        let at = start + 100
+        if path == "/eth/v2/beacon/blocks" {
+            let slot = std.bytes.load_u64_le(bytes, at)
+            found.push(Sent { time, node, kind: .Block, slot, who: std.bytes.load_u64_le(bytes, at + 8), about: root_of_bytes(bytes, at + 16), signature })
+        } else {
+            found.push(Sent { time, node, kind: .Payload, slot: w.slot_at(time), who: bytes[start + 4].to_u64() - 1, about: [0; 32], signature })
+        }
+        return found
+    }
+    let kind: Kind = match path {
+        "/eth/v2/beacon/pool/attestations" => .Vote,
+        "/eth/v2/validator/aggregate_and_proofs" => .Sum,
+        "/eth/v1/beacon/pool/sync_committees" => .SyncMessage,
+        "/eth/v1/validator/contribution_and_proofs" => .SyncSum,
+        "/eth/v1/beacon/pool/payload_attestations" => .PayloadVote,
+        "/eth/v1/validator/proposer_preferences" => .Preferences,
+        _ => return found,
+    }
+    let list = std.json.Cursor.new(request.body)
+    while (list.next_elem() ?? .None) is .Some(item) {
+        let signature: [u8; 96] = [0; 96]
+        let _ = std.slice.copy_bytes(mut signature, bytes_in(item, "signature"))
+        let message = item.field("message") ?? item
+        let data = match kind {
+            .Vote | .PayloadVote => item.field("data") ?? item,
+            .Sum => try { message.field("aggregate")?.field("data")? } catch { _ => item },
+            .SyncSum => message.field("contribution") ?? item,
+            _ => message,
+        }
+        let who = match kind {
+            .Vote => number_in(item, "attester_index"),
+            .Sum | .SyncSum => number_in(message, "aggregator_index"),
+            _ => number_in(message, "validator_index"),
+        }
+        let slot = number_in(data, if kind == .Preferences { "proposal_slot" } else { "slot" })
+        let about = root_of_bytes(bytes_in(data, if kind == .Preferences { "dependent_root" } else { "beacon_block_root" }), 0)
+        found.push(Sent { time, node, kind, slot, who, about, signature })
+    }
+    found
+}
+
+/// What a node tells of a slot when its block comes.
+fn news_of(w: World, node: Manner, slot: u64) -> Vec<(str, str)> {
+    if is_in(node.empty, slot) { return [] }
+    let first = slot / EPOCH * EPOCH
+    let root = hexed(root_in(slot, node.branch, w.split, slot))
+    let previous = hexed(root_in(first.saturating_sub(EPOCH + 1), 0, w.split, slot))
+    let current = hexed(root_in(first.saturating_sub(1), 0, w.split, slot))
+    let news = [("head", "{\"slot\":\"$slot\",\"block\":$root,\"previous_duty_dependent_root\":$previous,\"current_duty_dependent_root\":$current,\"execution_optimistic\":${node.is_optimistic}}")].to_vec()
+    if w.spec.fork_at(slot / EPOCH) >= spec.Fork.Gloas { news.push(("execution_payload_available", "{\"slot\":\"$slot\",\"block_root\":$root}")) }
+    news
+}
+
+layer Nodes.StandIn(world: std.sync.Shared<std.sync.Mutex<World>>): Nodes needs { std.tasks.Tasks, std.sys.Clock } {
+    fn ask(node: u64, request: validator_core.Request, time: u64) -> Answer fails { Silence } {
+        let now = now_ms()
+        let (manner, slot) = std.sync.Shared.with_mutex(world) { mut w =>
+            w.asked[node] += 1
+            (w.nodes[node].clone(), w.slot_at(now))
+        }
+        if is_in(manner.away, slot) {
+            let _ = pause(5)
+            fail Silence { why: "it can't be reached" }
+        }
+        if manner.delay >= time || (request.method == "POST" && is_in(manner.swallows, slot) && request.path.contains("pool")) {
+            let _ = pause(time)
+            fail Silence { why: "it took too long" }
+        }
+        if !pause(manner.delay) { fail Silence { why: "nobody waits any more" } }
+        std.sync.Shared.with_mutex(world) { mut w =>
+            for one in signed_in(w, node, now_ms(), request) { w.sent.push(one) }
+            answer_of(mut w, manner, now_ms(), request)
+        }
+    }
+
+    fn listen(node: u64, path: str, patience: u64, hear: |view str, view str| -> ()) fails { Silence } {
+        let slot = std.sync.Shared.with_mutex(world) { w => w.slot_at(now_ms()) } + 1
+        while true {
+            let manner = std.sync.Shared.with_mutex(world) { w => w.nodes[node].clone() }
+            let at = std.sync.Shared.with_mutex(world) { w => w.start_of(slot) } + manner.head_at
+            let now = now_ms()
+            if at > now && !pause(at - now) { fail Silence { why: "nobody listens any more" } }
+            if is_in(manner.away, slot) { fail Silence { why: "it hung up" } }
+            let news = std.sync.Shared.with_mutex(world) { w => news_of(w, manner, slot) }
+            for (name, text) in news { hear(name, text) }
+            slot += 1
+        }
+    }
+}
+
+/// Signs without the curve: a signature is the public key and the root, so a test can read it.
+layer validator_core.Signer.StandIn(world: std.sync.Shared<std.sync.Mutex<World>>): validator_core.Signer needs { std.sys.Clock } {
+    fn sign(keys: validator_core.Keys, permits: [validator_core.Permit]) -> Vec<Option<[u8; 96]>> {
+        let signatures: Vec<Option<[u8; 96]>> = []
+        for permit in permits {
+            let signature: [u8; 96] = [0; 96]
+            let (pubkey, root) = (permit.pubkey(), permit.root())
+            for i in 0..48 { signature[i] = pubkey[i] }
+            for i in 0..32 { signature[48 + i] = root[i] }
+            std.sync.Shared.with_mutex(world) { mut w => w.signed.push(root) }
+            signatures.push(.Some(signature))
+        }
+        signatures
+    }
+}
+
+layer Diary.Kept(world: std.sync.Shared<std.sync.Mutex<World>>): Diary {
+    fn write(line: str) { std.sync.Shared.with_mutex(world) { mut w => w.lines.push(line.clone()) } }
+}
+
+fn world_options() -> Options {
+    Options { command: .Run, nodes: ["http://127.0.0.1:1"], data: "/data", keys: "/keys", passwords: "/passwords", fee_recipient: RECIPIENT }
+}
+
+/// What a run does: everything, each duty of its first slot twice, or a question in a hurry.
+@derive(Copy, Eq)
+enum How { All, Twice, Hurried }
+
+/// Asks something with less time than the second node waits for the first one.
+priv fn hurry(desk: Desk) needs { Nodes, Diary, std.sys.Clock, std.tasks.Tasks } {
+    std.tasks.for_n_unordered(3, 3) { i =>
+        if i > 0 { watch_node(desk, i - 1); return }
+        let _ = pause(7_000)
+        let until = now_ms() + 95
+        let answer = ask_any<str>(desk, validator_core.ask_genesis(), PATIENCE, until) { _ => .Ok("an answer") }
+        desk.stop(match answer { .Ok(text) => text, .Err(why) => "$why, ${now_ms() - until} ms after its time" })
+    }
+}
+
+/// Does each duty of the first slot, and then once more, as if something had gone wrong.
+priv fn do_twice(desk: Desk) needs { Nodes, validator_core.Signer, Diary, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let slot = desk.plan.first_slot
+    std.tasks.for_n_unordered(2, 2) { i =>
+        if i == 0 { watch_node(desk, 0); return }
+        let planned = Planned {}
+        plan_in(desk, mut planned, slot - 1)
+        if !wait_until(desk, desk.plan.clock.start_of(slot)) { return }
+        for _ in 0..2 { propose_in(desk, slot) }
+        for _ in 0..2 { vote_in(desk, slot) }
+        for _ in 0..2 { sync_in(desk, slot) }
+        for _ in 0..2 { aggregate_in(desk, slot) }
+        for _ in 0..2 { contribute_in(desk, slot) }
+        for _ in 0..2 { judge_in(desk, slot) }
+        desk.stop("all was done twice")
+    }
+}
+
+/// Runs the program from one time to another, both in milliseconds after the genesis. It's stopped
+/// then as if someone had pulled the plug, except that its record is closed. Gives why it ended.
+fn run_between(world: std.sync.Shared<std.sync.Mutex<World>>, options: Options, how: How, from: u64, to: u64) -> str
+    needs { Nodes, validator_core.Signer, Diary, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let w = std.sync.Shared.with_mutex(world) { w => w.clone() }
+    let begin = w.start_of(0) + from
+    if begin > now_ms() { let _ = pause(begin - now_ms()) }
+    let s: view spec.Spec = w.spec
+    let chain = chain_of(s)
+    let clock = validator_core.Clock.new(s, w.genesis)
+    let opened = try { move open_record(options, chain)? } catch { Ending { why } => return why.clone() }
+    let was_cut = opened.was_cut()
+    let guard = std.sync.Mutex.new(move opened)
+    defer validator_core.Guard.close(std.sync.Mutex.into_inner(move guard))
+    let keys = validator_core.Keys.new()
+    defer validator_core.Keys.close(move keys)
+    let pubkeys = [w.key(i) for i in 0..w.validators]
+    let now = clock.slot_at(now_ms())
+    let plan = make_plan(options, chain, clock, pubkeys, now, was_cut)
+    let lookout = validator_core.Lookout.new(options.looks_out)
+    lookout.add(pubkeys, if now is .Some(slot) { .Some(clock.epoch_of(slot)) } else { .None })
+    let book = std.sync.Mutex.new(Book.new(w.nodes.len(), move lookout))
+    defer { let _ = std.sync.Mutex.into_inner(move book) }
+    let desk = Desk { plan, book, guard, keys }
+    let end = w.start_of(0) + to
+    let ended = std.tasks.race_n_ok(2, 2) { i =>
+        if i == 1 {
+            if how == .Twice { do_twice(desk) }
+            if how == .Hurried { hurry(desk) }
+            return Result<str, str>.Ok(run(desk))
+        }
+        let _ = pause(end - now_ms())
+        .Ok("the plug was pulled")
+    }
+    match ended { .Ok(why) => why, .Err(why) => why }
+}

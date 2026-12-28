@@ -1,0 +1,72 @@
+/// The payload committee, from Gloas on: it says whether a slot's payload and its blobs have come.
+namespace validator
+
+/// Waits until a node has the slot's payload with its blobs. True if one has before `until`.
+priv fn wait_for_payload(desk: Desk, slot: u64, until: u64) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    while !desk.is_over() {
+        if desk.has_payload(slot) { return true }
+        let now = now_ms()
+        if now >= until || !pause(std.num.min(until - now, LOOK)) { return false }
+    }
+    false
+}
+
+/// What to say about a slot's payload. Nothing if no block has come, since then nobody votes.
+priv fn judge(desk: Desk, slot: u64, until: u64) -> Result<Option<types.PayloadAttestationData>, str>
+    needs { Nodes, std.sys.Clock, std.tasks.Tasks } {
+    let heads = desk.book.with { book => book.heads.clone() }
+    ask_any<Option<types.PayloadAttestationData>>(desk, validator_core.ask_payload_vote(slot), PATIENCE, until) { answer =>
+        if answer.status == 204 { return .Ok(.None) }
+        try {
+            let data = validator_core.read_payload_vote(answer.body)?
+            validator_core.check_payload_vote(data, slot, heads)?
+            .Ok(.Some(data))
+        } catch {
+            validator_core.BadAnswer { why } => .Err(why),
+            validator_core.Unfit { why } => .Err(why),
+        }
+    }
+}
+
+/// Says in a slot what has come of its payload.
+pub fn judge_in(desk: Desk, slot: u64) needs { Nodes, validator_core.Signer, Diary, std.sys.Clock, std.tasks.Tasks } {
+    let chain: view validator_core.Chain = desk.plan.chain
+    let clock = desk.plan.clock
+    if chain.fork_of(slot) < spec.Fork.Gloas || chain.key_kind(chain.epoch_of(slot)) != .Bls { return }
+    let due = clock.due(chain.spec, slot, .PayloadVote)
+    let end = clock.end_of(slot)
+    let duties = desk.book.with { book =>
+        let duties = book.duties.payloads_at(slot)
+        duties.retain { duty => book.lookout.may_sign(duty.pubkey) }
+        duties
+    }
+    if duties.is_empty() { return }
+
+    // If all has come, that can be said at once. What is missing may still come until it's due.
+    let data: Option<types.PayloadAttestationData> = .None
+    if wait_for_payload(desk, slot, due) {
+        if judge(desk, slot, due) is .Ok(.Some(early)) && early.payload_present && early.blob_data_available { data = .Some(early) }
+    }
+    if data is .None {
+        if !wait_until(desk, due) { return }
+        match judge(desk, slot, end) {
+            .Ok(late) => { data = late }
+            .Err(why) => { Diary.write("slot $slot: nothing is said of its payload: $why"); return }
+        }
+    }
+    let .Some(data) = data else { return }
+    desk.book.with { mut book => duties.retain { duty => book.done.first(.PayloadVote, slot, duty.validator_index) } }
+    let asked: Vec<([u8; 48], validator_core.Harmless)> = []
+    for duty in duties { asked.push((duty.pubkey, chain.payload_vote(data))) }
+    let signatures = sign_harmless(desk, asked)
+    let votes: Vec<types.PayloadAttestationMessage> = []
+    for i in 0..duties.len() {
+        if signatures[i] is .Some(signature) {
+            votes.push(types.PayloadAttestationMessage { validator_index: duties[i].validator_index, data, signature, pq_signature: ssz.Seq { items: [] } })
+        }
+    }
+    if votes.is_empty() { return }
+    let told = tell_all(desk, validator_core.send_payload_votes(chain.fork_of(slot), votes), end)
+    let what = if data.payload_present { "that the payload is there" } else { "that the payload is missing" }
+    say_told(desk, slot, "${votes.len()} votes $what", told)
+}

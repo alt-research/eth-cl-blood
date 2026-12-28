@@ -1,0 +1,407 @@
+/// The certificate with which each side of a connection shows who it is. It is made and signed by
+/// a key that is used for nothing else. An extension has the peer's own key, and the signature of
+/// that key over the certificate's.
+namespace libp2p.quic
+
+/// Why the certificate of a peer is refused.
+@derive(Copy, Eq, Show)
+pub enum CertificateError {
+    /// There isn't exactly one.
+    Count
+    /// It is longer than any that makes sense, or can't be read, or has what it may not have.
+    Malformed
+    NotYetValid
+    Expired
+    /// Its key or its signature is of a kind that isn't known, or too weak.
+    Algorithm
+    /// It isn't signed by its own key.
+    SelfSignature
+    /// It has to be read with an extension that isn't known.
+    Critical
+    /// It doesn't say who the peer is.
+    NoPeer
+    /// What says who the peer is can't be read.
+    BadPeer
+    /// The peer's key hasn't signed the key of the certificate.
+    PeerSignature
+}
+
+/// Who has shown a certificate.
+@derive(Eq, Show)
+pub struct Identity {
+    pub id: libp2p.PeerId
+    /// Nothing if the peer has a key of another kind than those of Ethereum.
+    pub key: Option<libp2p.PublicKey>
+}
+
+/// The largest that is read. One with two keys of RSA with 8192 bits and their signatures fits.
+priv const LARGEST_CERTIFICATE: u64 = 8192
+
+/// Names of what is in certificates.
+priv const PEER: [u8; 10] = [0x2b, 6, 1, 4, 1, 0x83, 0xa2, 0x5a, 1, 1]
+priv const ED25519: [u8; 3] = [0x2b, 0x65, 0x70]
+priv const EC: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1]
+priv const P256: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7]
+priv const P384: [u8; 5] = [0x2b, 0x81, 4, 0, 0x22]
+priv const P521: [u8; 5] = [0x2b, 0x81, 4, 0, 0x23]
+/// The last number is 2 for SHA-256, 3 for SHA-384, and 4 for SHA-512.
+priv const ECDSA: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3]
+/// The last number is 1 for the key, 8 for the mask of PSS, 10 for PSS, and 11, 12 and 13 for the
+/// older padding with each hash.
+priv const RSA: [u8; 8] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1]
+/// The last number is 1 for SHA-256, 2 for SHA-384, and 3 for SHA-512.
+priv const SHA2: [u8; 8] = [0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2]
+
+/// Kinds of signatures, as `shim.c` has them.
+priv const BY_EC: u32 = 1
+priv const BY_ED25519: u32 = 2
+priv const BY_RSA: u32 = 3
+priv const BY_PSS: u32 = 4
+
+/// Kinds of the keys of peers.
+priv const RSA_KEY: u64 = 0
+priv const ED25519_KEY: u64 = 1
+priv const ECDSA_KEY: u64 = 3
+
+/// What the peer's key signs is this text and then the key of the certificate.
+priv const PREFIX: str = "libp2p-tls-handshake:"
+
+/// An algorithm of a signature: its kind and its hash.
+@derive(Copy, Eq)
+priv struct Algorithm {
+    kind: u32
+    hash: u32
+}
+
+priv fn starts_with(name: [u8], start: [u8]) -> bool {
+    name.len() == start.len() + 1 && name[..start.len()].eq(start)
+}
+
+/// How a certificate says what PSS works with. The hash is 1, 2 or 3 for 256, 384 and 512 bits.
+priv fn pss_details(hash: u8, with_null: bool) -> Vec<u8> {
+    let name: Vec<u8> = []
+    name.push_bytes(SHA2)
+    name.push(hash)
+    let digest: Vec<u8> = []
+    push_value(mut digest, OBJECT, name)
+    if with_null { digest.push_bytes([5, 0]) }
+    let whole: Vec<u8> = []
+    push_value(mut whole, SEQUENCE, digest)
+    let out: Vec<u8> = []
+    push_value(mut out, 0xa0, whole)
+    let mask_name: Vec<u8> = []
+    mask_name.push_bytes(RSA)
+    mask_name.push(8)
+    let mask: Vec<u8> = []
+    push_value(mut mask, OBJECT, mask_name)
+    mask.push_bytes(whole)
+    let whole_mask: Vec<u8> = []
+    push_value(mut whole_mask, SEQUENCE, mask)
+    push_value(mut out, 0xa1, whole_mask)
+    push_value(mut out, 0xa2, [INTEGER, 1, 16 + 16 * hash])
+    let details: Vec<u8> = []
+    push_value(mut details, SEQUENCE, out)
+    details
+}
+
+/// The algorithm that a certificate says it's signed with.
+priv fn read_algorithm(contents: [u8]) -> Option<Algorithm> {
+    let at: u64 = 0
+    let .Some(name) = read_value(contents, mut at, OBJECT) else { return .None }
+    let details = contents[at..]
+    if name.eq(ED25519) { return if details.len() == 0 { .Some(Algorithm { kind: BY_ED25519, hash: 0 }) } else { .None } }
+    if name.len() == 0 { return .None }
+    let last = name[name.len() - 1]
+    if starts_with(name, ECDSA) && last >= 2 && last <= 4 && details.len() == 0 {
+        return .Some(Algorithm { kind: BY_EC, hash: hash_of(last - 1) })
+    }
+    if starts_with(name, RSA) && last >= 11 && last <= 13 && details.eq([5, 0]) {
+        return .Some(Algorithm { kind: BY_RSA, hash: hash_of(last - 10) })
+    }
+    if starts_with(name, RSA) && last == 10 {
+        for hash in 1..4 {
+            if details.eq(pss_details(hash.to_u8(), true)) || details.eq(pss_details(hash.to_u8(), false)) {
+                return .Some(Algorithm { kind: BY_PSS, hash: hash_of(hash.to_u8()) })
+            }
+        }
+    }
+    .None
+}
+
+priv fn hash_of(number: u8) -> u32 {
+    match number {
+        1 => 256,
+        2 => 384,
+        _ => 512,
+    }
+}
+
+/// Whether this key can make signatures of this kind. Keys of curves have to name one that TLS
+/// 1.3 knows, which goes with one hash only.
+priv fn fits(key: [u8], algorithm: Algorithm) -> bool {
+    let at: u64 = 0
+    let .Some(inner) = read_value(key, mut at, SEQUENCE) else { return false }
+    at = 0
+    let .Some(about) = read_value(inner, mut at, SEQUENCE) else { return false }
+    let .Some(bits) = read_value(inner, mut at, BIT_STRING) else { return false }
+    if at != inner.len() || bits.len() < 2 || bits[0] != 0 { return false }
+    at = 0
+    let .Some(name) = read_value(about, mut at, OBJECT) else { return false }
+    let details = about[at..]
+    match algorithm.kind {
+        BY_ED25519 => name.eq(ED25519) && details.len() == 0,
+        BY_EC => {
+            at = 0
+            let .Some(curve) = read_value(details, mut at, OBJECT) else { return false }
+            let right: [u8] = match algorithm.hash {
+                256 => P256,
+                384 => P384,
+                _ => P521,
+            }
+            name.eq(EC) && at == details.len() && curve.eq(right)
+        }
+        _ => starts_with(name, RSA) && name[8] == 1 && details.eq([5, 0]),
+    }
+}
+
+/// The next value, or the failure that the certificate can't be read.
+priv fn expect(bytes: [u8], mut at: u64, tag: u8) -> [u8] from { bytes } fails { CertificateError } {
+    match read_value(bytes, mut at, tag) {
+        .Some(contents) => contents,
+        .None => fail .Malformed,
+    }
+}
+
+/// Reads the certificate of a peer, and gives who the peer is. `now` is in seconds since 1970.
+pub fn read_certificate(bytes: [u8], now: u64) -> Identity
+    needs { Native, secp256k1.Native } fails { CertificateError } {
+    if bytes.len() > LARGEST_CERTIFICATE { fail .Malformed }
+    let at: u64 = 0
+    let whole = expect(bytes, mut at, SEQUENCE)?
+    if at != bytes.len() { fail .Malformed }
+    at = 0
+    let body = expect(whole, mut at, SEQUENCE)?
+    let signed = whole[..at]
+    let about = expect(whole, mut at, SEQUENCE)?
+    let signature = expect(whole, mut at, BIT_STRING)?
+    if at != whole.len() || signature.len() < 2 || signature[0] != 0 { fail .Malformed }
+
+    at = 0
+    // Version 3, which is written as 2, is the only one with extensions.
+    if !expect(body, mut at, 0xa0)?.eq([INTEGER, 1, 2]) { fail .Malformed }
+    if !is_integer(expect(body, mut at, INTEGER)?) { fail .Malformed }
+    if !expect(body, mut at, SEQUENCE)?.eq(about) { fail .Malformed }
+    // The names of who made it and whose it is say nothing here.
+    let _ = expect(body, mut at, SEQUENCE)?
+    let times = expect(body, mut at, SEQUENCE)?
+    let _ = expect(body, mut at, SEQUENCE)?
+    let start = at
+    let _ = expect(body, mut at, SEQUENCE)?
+    let key = body[start..at]
+    // Two more fields were once possible here. libp2p has them left out.
+    let more = if at == body.len() { body[at..] } else { expect(body, mut at, 0xa3)? }
+    if at != body.len() { fail .Malformed }
+
+    at = 0
+    let .Some(from) = read_time(times, mut at) else { fail .Malformed }
+    let .Some(until) = read_time(times, mut at) else { fail .Malformed }
+    if at != times.len() { fail .Malformed }
+    if now.to_i64() < from { fail .NotYetValid }
+    if now.to_i64() > until { fail .Expired }
+
+    let peer = find_peer(more)?
+    let .Some(algorithm) = read_algorithm(about) else { fail .Algorithm }
+    if !fits(key, algorithm) { fail .Algorithm }
+    if Native.verify(algorithm.kind, algorithm.hash, key, signed, signature[1..]) != 1 { fail .SelfSignature }
+    read_peer(peer, key)?
+}
+
+/// Goes through the extensions, and gives what the one of libp2p has.
+priv fn find_peer(bytes: [u8]) -> [u8] from { bytes } fails { CertificateError } {
+    if bytes.len() == 0 { fail .NoPeer }
+    let at: u64 = 0
+    let list = expect(bytes, mut at, SEQUENCE)?
+    if at != bytes.len() { fail .Malformed }
+    let found: Option<[u8]> = .None
+    at = 0
+    while at < list.len() {
+        let one = expect(list, mut at, SEQUENCE)?
+        let inside: u64 = 0
+        let name = expect(one, mut inside, OBJECT)?
+        let is_critical = is_next(one, inside, BOOLEAN)
+        // Whoever leaves it out means no, so the only value that can be there is yes.
+        if is_critical && !expect(one, mut inside, BOOLEAN)?.eq([0xff]) { fail .Malformed }
+        let value = expect(one, mut inside, OCTET_STRING)?
+        if inside != one.len() { fail .Malformed }
+        if name.eq(PEER) {
+            if found.is_some() { fail .Malformed }
+            found = .Some(value)
+        } else if is_critical {
+            fail .Critical
+        }
+    }
+    match found {
+        .Some(value) => value,
+        .None => fail .NoPeer,
+    }
+}
+
+/// Reads the key of the peer and its signature over the key of the certificate.
+priv fn read_peer(bytes: [u8], key: [u8]) -> Identity needs { Native, secp256k1.Native } fails { CertificateError } {
+    let at: u64 = 0
+    let .Some(pair) = read_value(bytes, mut at, SEQUENCE) else { fail .BadPeer }
+    if at != bytes.len() { fail .BadPeer }
+    at = 0
+    let .Some(message) = read_value(pair, mut at, OCTET_STRING) else { fail .BadPeer }
+    let .Some(signature) = read_value(pair, mut at, OCTET_STRING) else { fail .BadPeer }
+    if at != pair.len() { fail .BadPeer }
+    let text: Vec<u8> = Vec.with_capacity_u8(PREFIX.len() + key.len())
+    text.push_str(PREFIX)
+    text.push_bytes(key)
+    let id = libp2p.PeerId.from_key(message)
+    if libp2p.PublicKey.read(message) is .Some(known) {
+        if !known.verifies(text, signature) { fail .PeerSignature }
+        return Identity { id, key: .Some(known) }
+    }
+    let .Some((kind, data)) = read_key(message) else { fail .BadPeer }
+    let is_good = match kind {
+        ED25519_KEY => {
+            if data.len() != 32 { fail .BadPeer }
+            let about: Vec<u8> = []
+            push_value(mut about, OBJECT, ED25519)
+            let bits: Vec<u8> = [0]
+            bits.push_bytes(data)
+            let inner: Vec<u8> = []
+            push_value(mut inner, SEQUENCE, about)
+            push_value(mut inner, BIT_STRING, bits)
+            let own: Vec<u8> = []
+            push_value(mut own, SEQUENCE, inner)
+            Native.verify(BY_ED25519, 0, own, text, signature) == 1
+        }
+        ECDSA_KEY => {
+            let is_known = fits(data, Algorithm { kind: BY_EC, hash: 256 })
+                || fits(data, Algorithm { kind: BY_EC, hash: 384 }) || fits(data, Algorithm { kind: BY_EC, hash: 512 })
+            if !is_known { fail .BadPeer }
+            Native.verify(BY_EC, 256, data, text, signature) == 1
+        }
+        RSA_KEY => {
+            if !fits(data, Algorithm { kind: BY_RSA, hash: 256 }) { fail .BadPeer }
+            Native.verify(BY_RSA, 256, data, text, signature) == 1
+        }
+        _ => fail .BadPeer,
+    }
+    if !is_good { fail .PeerSignature }
+    Identity { id, key: .None }
+}
+
+/// The kind and the bytes of a peer's key. The name of the peer is made from this message, so
+/// only its one right form is taken.
+priv fn read_key(message: [u8]) -> Option<(u64, [u8])> from { message } {
+    let at: u64 = 0
+    let .Number { field: 1, value: kind } = libp2p.next_field(message, mut at) else { return .None }
+    let .Bytes { field: 2, from, to } = libp2p.next_field(message, mut at) else { return .None }
+    let data = message[from..to]
+    let again: Vec<u8> = Vec.with_capacity_u8(message.len())
+    libp2p.push_number_field(mut again, 1, kind)
+    libp2p.push_bytes_field(mut again, 2, data)
+    if again.view_of().eq(message) { .Some((kind, data)) } else { .None }
+}
+
+/// What this side's extension has: the peer's key, and its signature over the certificate's.
+priv fn write_peer(secret: secp256k1.SecretKey, key: [u8]) -> Vec<u8> needs { secp256k1.Native } {
+    let text: Vec<u8> = Vec.with_capacity_u8(PREFIX.len() + key.len())
+    text.push_str(PREFIX)
+    text.push_bytes(key)
+    let pair: Vec<u8> = []
+    push_value(mut pair, OCTET_STRING, libp2p.PublicKey.from_secret(secret).write())
+    push_value(mut pair, OCTET_STRING, libp2p.sign_text(secret, text))
+    let out: Vec<u8> = []
+    push_value(mut out, SEQUENCE, pair)
+    out
+}
+
+/// What a certificate that this side makes may differ in. Only the tests need that.
+priv struct Draft {
+    /// 1975 to 4096, as those of other libraries.
+    from: str = "750101000000Z"
+    until: str = "40960101000000Z"
+    /// Something between the key and the extensions.
+    extra: Vec<u8> = []
+    extensions: Vec<u8>
+}
+
+priv fn push_extension(mut out: Vec<u8>, name: [u8], is_critical: bool, contents: [u8]) {
+    let one: Vec<u8> = []
+    push_value(mut one, OBJECT, name)
+    if is_critical { push_value(mut one, BOOLEAN, [0xff]) }
+    push_value(mut one, OCTET_STRING, contents)
+    push_value(mut out, SEQUENCE, one)
+}
+
+/// Empty if OpenSSL fails, which no certificate can be made with.
+priv fn public_key(key: Key) -> Vec<u8> needs { Native } {
+    let out: Vec<u8> = Vec.filled(128, 0u8)
+    let size = Native.key_public(key, mut out).to_u64()
+    out.truncate(size)
+    out
+}
+
+/// The algorithm of this side's certificates: ECDSA with SHA-256.
+priv fn own_algorithm() -> Vec<u8> {
+    let name: Vec<u8> = []
+    name.push_bytes(ECDSA)
+    name.push(2)
+    let about: Vec<u8> = []
+    push_value(mut about, OBJECT, name)
+    about
+}
+
+/// The part of a certificate that is signed.
+priv fn write_body(own: [u8], draft: Draft) -> Vec<u8> {
+    // Any positive number does.
+    let serial = std.crypto.sha256(own)
+    serial[0] = serial[0] & 0x3f | 0x40
+    let times: Vec<u8> = []
+    push_value(mut times, if draft.from.len() == 13 { UTC_TIME } else { TIME }, draft.from)
+    push_value(mut times, if draft.until.len() == 13 { UTC_TIME } else { TIME }, draft.until)
+    let body: Vec<u8> = []
+    push_value(mut body, 0xa0, [INTEGER, 1, 2])
+    push_value(mut body, INTEGER, serial[..8])
+    push_value(mut body, SEQUENCE, own_algorithm())
+    // Neither who made it nor whose it is has a name.
+    push_value(mut body, SEQUENCE, [])
+    push_value(mut body, SEQUENCE, times)
+    push_value(mut body, SEQUENCE, [])
+    body.push_bytes(own)
+    body.push_bytes(draft.extra)
+    let list: Vec<u8> = []
+    push_value(mut list, SEQUENCE, draft.extensions)
+    push_value(mut body, 0xa3, list)
+    body
+}
+
+/// A whole certificate with this for its algorithm. Nothing if OpenSSL fails.
+priv fn sign_as(key: Key, body: [u8], algorithm: [u8]) -> Option<Vec<u8>> needs { Native } {
+    let whole: Vec<u8> = []
+    push_value(mut whole, SEQUENCE, body)
+    let signature: Vec<u8> = Vec.filled(80, 0u8)
+    let size = Native.key_sign(key, whole, mut signature).to_u64()
+    if size == 0 { return .None }
+    let bits: Vec<u8> = Vec.filled(1, 0u8)
+    bits.push_bytes(signature[..size])
+    push_value(mut whole, SEQUENCE, algorithm)
+    push_value(mut whole, BIT_STRING, bits)
+    let out: Vec<u8> = []
+    push_value(mut out, SEQUENCE, whole)
+    .Some(out)
+}
+
+priv fn sign_body(key: Key, body: [u8]) -> Option<Vec<u8>> needs { Native } { sign_as(key, body, own_algorithm()) }
+
+/// The certificate of a peer for this key.
+priv fn certificate_for(key: Key, secret: secp256k1.SecretKey) -> Option<Vec<u8>> needs { Native, secp256k1.Native } {
+    let own = public_key(key)
+    let extensions: Vec<u8> = []
+    push_extension(mut extensions, PEER, true, write_peer(secret, own))
+    sign_body(key, write_body(own, Draft { extensions }))
+}

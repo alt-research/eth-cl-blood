@@ -1,0 +1,417 @@
+/// One connection from its first byte to its streams: agreeing on Noise, the handshake, agreeing
+/// on yamux, and agreeing on a protocol for each stream. Bytes go in and out, and events tell
+/// what became of them. The network and the clock are somebody else's.
+namespace libp2p
+
+const NOISE: str = "/noise"
+const YAMUX: str = "/yamux/1.0.0"
+
+/// What may be needed for the handshake, and for agreeing on the protocol of a stream.
+const LONGEST_OPENING: u64 = 10_000
+
+/// About as much is encrypted ahead of the network. The rest waits in its stream, so that
+/// something short on another one doesn't have to wait for all of it.
+pub const AHEAD: u64 = 131_072
+
+@derive(Copy, Eq, Show)
+pub enum ConnectionError {
+    /// It has ended before.
+    Closed
+    /// The other side doesn't keep to a protocol, or goes beyond a limit.
+    Protocol
+    Noise(NoiseError)
+    /// It takes too long to get started.
+    TooSlow
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    /// The connection is secret, and this is who is on the other side.
+    Secured(PublicKey)
+    /// Streams can be opened.
+    Ready
+    /// Both sides agreed on the protocol of a stream. It is the one at this place of the names
+    /// that it was opened with, or of those that this side takes.
+    Agreed { stream: u32, place: u64, is_ours: bool }
+    /// The other side speaks none of the protocols that this side named. The stream is gone.
+    Refused(u32)
+    /// Each byte has to be reported with `consumed` once it is used.
+    Data { stream: u32, bytes: Vec<u8> }
+    /// The other side sends nothing more on it.
+    Finished(u32)
+    /// The stream is gone, in both directions.
+    Reset(u32)
+    /// The other side takes no new streams.
+    GoAway(u32)
+}
+
+/// One side of a negotiation.
+priv struct Side {
+    is_asking: bool
+    proposer: Proposer
+    chooser: Chooser
+}
+
+priv fn asks(move names: Vec<str>, mut out: Vec<u8>) -> Side {
+    Side { is_asking: true, proposer: Proposer.new(move names, mut out), chooser: Chooser {} }
+}
+
+priv fn answers() -> Side {
+    Side { is_asking: false, proposer: Proposer.new([], mut []), chooser: Chooser {} }
+}
+
+/// A stream whose protocol isn't agreed on yet.
+priv struct Talk {
+    stream: u32
+    side: Side
+    input: Vec<u8>
+    since: u64
+}
+
+@derive(Copy, Eq)
+priv enum Phase { ChoosingNoise, Securing, ChoosingYamux, Ready, Closed }
+
+pub struct Connection {
+    priv is_dialer: bool
+    priv phase: Phase
+    /// The negotiation of the phase that is on.
+    priv side: Side
+    /// The names of the protocols that this side takes on streams.
+    priv names: Vec<str>
+    /// Bytes from the network that are not used yet.
+    pub input: Queue
+    /// Bytes for the network. `fill` adds more.
+    pub output: Queue
+    priv opening: Opening
+    priv session: Session
+    /// What was decrypted while yamux is not agreed on yet.
+    priv text: Vec<u8>
+    priv mux: Yamux
+    priv talks: Vec<Talk>
+    /// The time in milliseconds, as the last `tick` said, and that of the start.
+    priv now: u64
+    priv start: u64
+}
+
+priv fn yamux_name() -> Vec<str> { [YAMUX] }
+
+priv fn Connection.new(
+    is_dialer: bool, move side: Side, move opening: Opening, names: Vec<str>, limits: Limits, now: u64,
+) -> Connection {
+    Connection {
+        is_dialer, phase: .ChoosingNoise, side, names: names.clone(), input: Queue.new(), output: Queue.new(), opening,
+        session: no_session(), text: [], mux: Yamux.new(is_dialer, limits), talks: [], now, start: now,
+    }
+}
+
+/// The side that dialed. `ephemeral` has to be random and new for each connection, `names` are
+/// the protocols that this side takes on streams, and `now` is any clock in milliseconds.
+pub fn Connection.dial(
+    keys: NoiseKeys, ephemeral: [u8; 32], expected: Option<PeerId>, names: Vec<str>, limits: Limits, now: u64,
+) -> Connection {
+    let out: Vec<u8> = []
+    // Everybody speaks Noise, so it starts without waiting for the answer.
+    let side = asks([NOISE], mut out)
+    let start = std.bytes.Bytes.from_vec(move out)
+    let opening = Opening.dial(keys, ephemeral, expected, mut start)
+    let c = Connection.new(true, move side, move opening, names, limits, now)
+    c.output.push(start)
+    c
+}
+
+pub fn Connection.listen(keys: NoiseKeys, ephemeral: [u8; 32], names: Vec<str>, limits: Limits, now: u64) -> Connection {
+    Connection.new(false, answers(), Opening.listen(keys, ephemeral), names, limits, now)
+}
+
+pub fn Connection.is_ready(c: Connection) -> bool { c.phase == .Ready }
+
+pub fn Connection.is_closed(c: Connection) -> bool { c.phase == .Closed }
+
+/// Ends the connection on this side, and wipes its keys.
+pub fn Connection.close(mut c: Connection) {
+    c.phase = .Closed
+    c.opening.wipe()
+    c.session.wipe()
+    c.input = Queue.new()
+    c.text = []
+    c.talks = []
+    c.mux = Yamux.new(c.is_dialer, Limits {})
+}
+
+/// Takes bytes from the network and does all that can be done with them.
+pub fn Connection.receive(mut c: Connection, keys: NoiseKeys, bytes: [u8], mut events: Vec<Event>)
+    needs { secp256k1.Native } fails { ConnectionError } {
+    c.input.push(bytes)
+    c.advance(keys, mut events)?
+}
+
+/// Does all that can be done with the bytes that were added to `input`. After a failure the
+/// connection is closed, and what is in `output` may still be sent.
+pub fn Connection.advance(mut c: Connection, keys: NoiseKeys, mut events: Vec<Event>)
+    needs { secp256k1.Native } fails { ConnectionError } {
+    if c.phase == .Closed { fail .Closed }
+    try {
+        c.run(keys, mut events)?
+    } catch {
+        e => {
+            c.close()
+            fail e
+        }
+    }
+}
+
+priv fn Connection.run(mut c: Connection, keys: NoiseKeys, mut events: Vec<Event>)
+    needs { secp256k1.Native } fails { ConnectionError } {
+    if c.phase == .ChoosingNoise && !c.choose_noise()? { return }
+    if c.phase == .Securing && !c.secure(keys, mut events)? { return }
+    let text = std.bytes.Bytes.new()
+    let mux_events: Vec<StreamEvent> = []
+    loop {
+        let at: u64 = 0
+        text.clear()
+        match c.session.open(c.input.view_of(), mut at, mut text) {
+            .One => c.input.drop(at),
+            .Part => return,
+            .Bad => fail .Noise(.Message),
+        }
+        if c.phase == .Ready {
+            if !c.mux.receive(text, mut mux_events) { c.break_off()? }
+        } else {
+            c.choose_yamux(text, mut events)?
+            if c.phase != .Ready { continue }
+            let rest = std.mem.take(mut c.text)
+            if !c.mux.receive(rest, mut mux_events) { c.break_off()? }
+        }
+        for event in move std.mem.take(mut mux_events) { c.pass(move event, mut events) }
+    }
+}
+
+/// Tells the other side that it broke the rules, and gives up.
+priv fn Connection.break_off(mut c: Connection) fails { ConnectionError } {
+    c.mux.go_away(1)
+    c.fill()
+    fail .Protocol
+}
+
+/// True once both sides agreed on Noise.
+priv fn Connection.choose_noise(mut c: Connection) -> bool fails { ConnectionError } {
+    let input: Vec<u8> = []
+    input.push_bytes(c.input.view_of())
+    let size = c.input.len()
+    let out: Vec<u8> = []
+    let names: Vec<str> = [NOISE]
+    let choice = c.side.receive(names, mut input, mut out)
+    c.output.push(out)
+    match choice {
+        .Waiting => {
+            c.input.drop(size - input.len())
+            false
+        }
+        .Agreed { rest, .. } => {
+            c.input.drop(size - input.len() + rest)
+            c.phase = .Securing
+            true
+        }
+        .Failed => fail .Protocol,
+    }
+}
+
+/// True once the handshake is done.
+priv fn Connection.secure(mut c: Connection, keys: NoiseKeys, mut events: Vec<Event>) -> bool
+    needs { secp256k1.Native } fails { ConnectionError } {
+    let at: u64 = 0
+    let found: Option<Secured> = .None
+    try {
+        found = c.opening.receive(keys, c.input.view_of(), mut at, mut c.output.bytes)?
+    } catch {
+        e => fail .Noise(e),
+    }
+    c.input.drop(at)
+    let .Some(secured) = found else {
+        if c.input.len() > LONGEST_OPENING { fail .Protocol }
+        return false
+    }
+    let Secured { session, peer } = secured
+    c.session = session
+    events.push(.Secured(peer))
+    if c.is_dialer {
+        let out: Vec<u8> = []
+        c.side = asks(yamux_name(), mut out)
+        c.seal(out)?
+    } else {
+        c.side = answers()
+    }
+    c.phase = .ChoosingYamux
+    true
+}
+
+priv fn Connection.seal(mut c: Connection, text: [u8]) fails { ConnectionError } {
+    if text.len() == 0 { return }
+    if !c.session.seal(text, mut c.output.bytes) { fail .Closed }
+}
+
+/// Goes on with agreeing on yamux. What comes after that stays in `text`.
+priv fn Connection.choose_yamux(mut c: Connection, bytes: [u8], mut events: Vec<Event>) fails { ConnectionError } {
+    c.text.push_bytes(bytes)
+    let out: Vec<u8> = []
+    let choice = c.side.receive(yamux_name(), mut c.text, mut out)
+    c.seal(out)?
+    match choice {
+        .Waiting => {}
+        .Failed => fail .Protocol,
+        .Agreed { rest, .. } => {
+            c.text.drop_front(rest)
+            c.phase = .Ready
+            events.push(.Ready)
+        }
+    }
+}
+
+priv fn Side.receive(mut side: Side, names: Vec<str>, mut input: Vec<u8>, mut out: Vec<u8>) -> Choice {
+    if side.is_asking { side.proposer.receive(mut input, mut out) } else { side.chooser.receive(names, mut input, mut out) }
+}
+
+priv fn Connection.find_talk(c: Connection, stream: u32) -> Option<u64> {
+    c.talks.find_index({ talk => talk.stream == stream })
+}
+
+/// Turns an event of a stream into one for the outside, or goes on with agreeing on its protocol.
+priv fn Connection.pass(mut c: Connection, move event: StreamEvent, mut events: Vec<Event>) {
+    match move event {
+        .Opened(stream) => c.talks.push(Talk { stream, side: answers(), input: [], since: c.now }),
+        .Data { stream, bytes } => match c.find_talk(stream) {
+            .Some(place) => c.go_on(place, bytes, mut events),
+            .None => events.push(.Data { stream, bytes }),
+        },
+        .Finished(stream) => match c.find_talk(stream) {
+            // It won't say any more which protocol it wants, or takes.
+            .Some(place) => c.give_up(place, mut events),
+            .None => events.push(.Finished(stream)),
+        },
+        .Reset(stream) => match c.find_talk(stream) {
+            .Some(place) => c.give_up(place, mut events),
+            .None => events.push(.Reset(stream)),
+        },
+        .GoAway(code) => events.push(.GoAway(code)),
+    }
+}
+
+/// Ends a stream whose protocol was not agreed on.
+priv fn Connection.give_up(mut c: Connection, place: u64, mut events: Vec<Event>) {
+    let stream = c.talks[place].stream
+    if c.talks[place].side.is_asking { events.push(.Refused(stream)) }
+    let _ = c.talks.try_remove(place)
+    c.mux.reset(stream)
+}
+
+priv fn Connection.go_on(mut c: Connection, place: u64, bytes: [u8], mut events: Vec<Event>) {
+    let stream = c.talks[place].stream
+    c.talks[place].input.push_bytes(bytes)
+    let out: Vec<u8> = []
+    let is_ours = c.talks[place].side.is_asking
+    let choice = c.talks[place].side.receive(c.names, mut c.talks[place].input, mut out)
+    if out.len() > 0 { let _ = c.mux.send(stream, out) }
+    match choice {
+        .Waiting => c.mux.consumed(stream, bytes.len()),
+        .Failed => c.give_up(place, mut events),
+        .Agreed { place: name, rest } => {
+            c.talks[place].input.drop_front(rest)
+            let more = std.mem.take(mut c.talks[place].input)
+            let _ = c.talks.try_remove(place)
+            c.mux.consumed(stream, bytes.len() - more.len())
+            events.push(.Agreed { stream, place: name, is_ours })
+            if more.len() > 0 { events.push(.Data { stream, bytes: more }) }
+        }
+    }
+}
+
+/// Opens a stream for the first of some protocols that the other side speaks. Nothing if there
+/// are too many streams already or the connection isn't ready. With a single name, bytes can be
+/// sent at once. The window says how much of what the other side sends may wait here.
+pub fn Connection.open(mut c: Connection, names: Vec<str>, window: u64) -> Option<u32> {
+    if c.phase != .Ready || names.len() == 0 { return .None }
+    let .Some(stream) = c.mux.open(window) else { return .None }
+    let out: Vec<u8> = []
+    let side = asks(names.clone(), mut out)
+    let _ = c.mux.send(stream, out)
+    c.talks.push(Talk { stream, side, input: [], since: c.now })
+    .Some(stream)
+}
+
+/// Leaves bytes to be sent on a stream. False if it is gone, or was ended by this side, or its
+/// protocol has to be agreed on first.
+pub fn Connection.send(mut c: Connection, stream: u32, bytes: [u8]) -> bool {
+    if c.find_talk(stream) is .Some(place) {
+        if !c.talks[place].side.proposer.is_sure() { return false }
+    }
+    c.mux.send(stream, bytes)
+}
+
+/// How many bytes of a stream wait to be sent.
+pub fn Connection.waiting(c: Connection, stream: u32) -> u64 { c.mux.waiting(stream) }
+
+/// The same for all streams together.
+pub fn Connection.waiting_in_all(c: Connection) -> u64 { c.mux.waiting_in_all() }
+
+/// How many bytes came on all streams and weren't used yet.
+pub fn Connection.held(c: Connection) -> u64 { c.mux.held }
+
+/// Says that some bytes of a stream were used, so that the other side may send others.
+pub fn Connection.consumed(mut c: Connection, stream: u32, count: u64) { c.mux.consumed(stream, count) }
+
+/// Lets the other side send more ahead on a stream than the 256 KiB that all start with.
+pub fn Connection.widen(mut c: Connection, stream: u32, window: u64) { c.mux.widen(stream, window) }
+
+/// Sends what waits on a stream, and nothing after it. The other side may still send.
+pub fn Connection.finish(mut c: Connection, stream: u32) { c.mux.finish(stream) }
+
+/// Gives up a stream in both directions. There are no more events of it.
+pub fn Connection.reset(mut c: Connection, stream: u32) {
+    if c.find_talk(stream) is .Some(place) { let _ = c.talks.try_remove(place) }
+    c.mux.reset(stream)
+}
+
+/// Tells the other side that this one leaves. 0 stands for a normal end.
+pub fn Connection.go_away(mut c: Connection, code: u32) {
+    if c.phase == .Ready { c.mux.go_away(code) }
+}
+
+/// Encrypts what streams have to send, until enough is in `output` for now.
+pub fn Connection.fill(mut c: Connection) {
+    if c.phase != .Ready { return }
+    let text = std.bytes.Bytes.new()
+    while c.output.len() < AHEAD {
+        text.clear()
+        c.mux.write(LONGEST_NOISE - TAG_SIZE - LARGEST_FRAME - FRAME_HEADER, mut text)
+        if text.len() == 0 { return }
+        if !(try c.seal(text)).is_ok() { return }
+    }
+}
+
+/// Tells the time in milliseconds, at least every few seconds. Gives up streams whose protocol
+/// isn't agreed on in time or on which the other side takes nothing, and fails if the connection
+/// doesn't get ready in time.
+pub fn Connection.tick(mut c: Connection, now: u64, mut events: Vec<Event>) fails { ConnectionError } {
+    c.now = now
+    if c.phase == .Closed { fail .Closed }
+    if c.phase != .Ready {
+        if passed(now, c.start) < LONGEST_WAIT { return }
+        c.close()
+        fail .TooSlow
+    }
+    let place: u64 = 0
+    while place < c.talks.len() {
+        if passed(now, c.talks[place].since) >= LONGEST_WAIT { c.give_up(place, mut events) } else { place += 1 }
+    }
+    // What waits for them would only take up memory.
+    for stream in c.mux.stuck(now, LONGEST_WAIT) {
+        c.reset(stream)
+        events.push(.Reset(stream))
+    }
+}
+
+/// The time between two readings of a clock, which may have been set back.
+priv fn passed(now: u64, before: u64) -> u64 { if now > before { now - before } else { 0 } }
+
+/// How long all that comes before a protocol may take, in milliseconds.
+const LONGEST_WAIT: u64 = 10_000

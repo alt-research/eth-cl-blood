@@ -1,0 +1,256 @@
+/// Votes from Izar on. Each has a signature of its own, also in a block (EIP-8530), and only the
+/// core and the orbit of an epoch vote (EIP-8558). So nothing is put together here. What matters is
+/// which votes to take, since a block only has room for so many signatures.
+namespace pools
+
+priv struct SignedVote {
+    attester: u64
+    committee: u64
+    /// Where the validator is in its committee.
+    place: u64
+    /// The key that the signature was checked with. A state in which the validator has another one
+    /// can't use it.
+    key: [u8; 40]
+    signature: Vec<u8>
+}
+
+/// A committee that someone voted in.
+priv struct Turnout {
+    index: u64
+    length: u64
+    voted: Places
+}
+
+/// The votes for the same data.
+priv struct SignedEntry {
+    data: types.AttestationData
+    decision: [u8; 32]
+    /// In the order of their numbers.
+    committees: Vec<Turnout>
+    votes: Vec<SignedVote>
+}
+
+pub struct SignedVotes {
+    priv entries: Vec<SignedEntry>
+    /// The first slot whose votes a block can still have.
+    priv earliest: u64
+}
+
+pub fn SignedVotes.new() -> SignedVotes { SignedVotes { entries: [], earliest: 0 } }
+
+/// How many different things were voted for.
+pub fn SignedVotes.len(pool: SignedVotes) -> u64 { pool.entries.len() }
+
+/// Adds the checked vote of one validator, which is at `place` in its committee and has this key.
+pub fn SignedVotes.add(mut pool: SignedVotes, vote: types.SingleAttestation, duty: Duty, place: u64, key: [u8; 40]) -> Added {
+    let data = vote.data
+    if data.slot < pool.earliest { return .Old }
+    if place >= duty.length || duty.committee != vote.committee_index { return .Wrong }
+    let entry_at = pool.entries.len()
+    for i in 0..pool.entries.len() { if pool.entries[i].data == data { entry_at = i } }
+    if entry_at == pool.entries.len() {
+        make_room(mut pool.entries, data.slot)
+        entry_at = pool.entries.len()
+        pool.entries.push(SignedEntry { data, decision: duty.decision, committees: [], votes: [] })
+    }
+    if pool.entries[entry_at].decision != duty.decision { return .Wrong }
+    let at: u64 = 0
+    for committee in pool.entries[entry_at].committees { if committee.index < duty.committee { at += 1 } }
+    if at == pool.entries[entry_at].committees.len() || pool.entries[entry_at].committees[at].index != duty.committee {
+        let new = Turnout { index: duty.committee, length: duty.length, voted: Places.none(duty.length) }
+        pool.entries[entry_at].committees.insert(at, move new) ?? {}
+    }
+    if pool.entries[entry_at].committees[at].length != duty.length { return .Wrong }
+    if !pool.entries[entry_at].committees[at].voted.add(place) { return .Known }
+    pool.entries[entry_at].votes.push(SignedVote {
+        attester: vote.attester_index
+        committee: duty.committee
+        place
+        key
+        signature: vote.pq_signature.items.clone()
+    })
+    .New
+}
+
+/// If a slot has as many entries as it may, drops the one with the fewest votes.
+priv fn make_room(mut entries: Vec<SignedEntry>, slot: u64) {
+    let count: u64 = 0
+    let smallest: u64 = 0
+    let least = std.u64.MAX
+    for i in 0..entries.len() {
+        if entries[i].data.slot != slot { continue }
+        count += 1
+        if entries[i].votes.len() < least {
+            least = entries[i].votes.len()
+            smallest = i
+        }
+    }
+    if count >= MOST_DATA_PER_SLOT { let _ = entries.try_remove(smallest) }
+}
+
+/// Some of an entry's votes as one attestation.
+priv fn join_signed(entry: SignedEntry, s: spec.Spec, move chosen: Vec<u64>) -> types.Attestation {
+    // The bits come in the order of the committees, and the signatures in that of the validators.
+    chosen.sort_by { a, b => entry.votes[a].attester.cmp(entry.votes[b].attester) }
+    let bits: ssz.Bits<types.shape.AggregationBits> = ssz.Bits { bytes: [], len: 0 }
+    let attestation = ssz.Ssz.zero<types.Attestation>(s)
+    for committee in entry.committees {
+        let start = bits.len
+        for i in chosen {
+            if entry.votes[i].committee != committee.index { continue }
+            if bits.len == start {
+                bits.len += committee.length
+                bits.bytes.resize_u8((bits.len + 7) / 8, 0)
+                transition.set_bit(mut attestation.committee_bits, committee.index, true)
+            }
+            transition.set_bit(mut bits, start + entry.votes[i].place, true)
+        }
+    }
+    attestation.aggregation_bits = bits
+    attestation.data = entry.data
+    for i in chosen { attestation.pq_signatures.items.push(ssz.Seq { items: entry.votes[i].signature.clone() }) }
+    attestation
+}
+
+/// Which data comes first in a block, by the validator's specification: that of the slot before,
+/// then what is still in time for the source, then what is of the last epoch, then the rest.
+priv fn class_of(state: types.BeaconState, s: spec.Spec, data: types.AttestationData) -> u64 {
+    let delay = state.slot - data.slot
+    if delay <= s.min_attestation_inclusion_delay {
+        0
+    } else if delay <= transition.integer_squareroot(s.slots_per_epoch) {
+        1
+    } else if data.target.epoch < transition.get_current_epoch(state, s) {
+        2
+    } else {
+        3
+    }
+}
+
+/// An entry that a block can have votes of, with what decides when its turn is.
+@derive(Copy)
+priv struct Turn {
+    at: u64
+    flags: u8
+    class: u64
+    slot: u64
+    votes: u64
+}
+
+/// Of the same class, the oldest comes first, since its time ends first, and of a slot what most
+/// voted for.
+priv fn compare_turns(a: Turn, b: Turn) -> Ordering {
+    if a.class != b.class { return a.class.cmp(b.class) }
+    if a.slot != b.slot { return a.slot.cmp(b.slot) }
+    if a.votes != b.votes { return b.votes.cmp(a.votes) }
+    a.at.cmp(b.at)
+}
+
+/// The attestations for a block for the state's slot, with at most `room` signatures. `state` is
+/// as in `Attestations.choose`. A vote is only taken if it brings its validator something that no
+/// vote before it did.
+pub fn SignedVotes.choose(pool: SignedVotes, state: types.BeaconState, s: spec.Spec, mut c: transition.Context, room: u64) -> Vec<types.Attestation> fails { transition.Invalid } {
+    let turns: Vec<Turn> = []
+    for at in 0..pool.entries.len() {
+        let data = pool.entries[at].data
+        let .Some(flags) = earned_flags(state, s, data, pool.entries[at].decision) else { continue }
+        turns.push(Turn { at, flags, class: class_of(state, s, data), slot: data.slot, votes: pool.entries[at].votes.len() })
+    }
+    turns.sort_by(compare_turns)
+    let left = room
+    let orbit_left = s.max_orbit_attestation_signatures_per_block
+    let chosen: Vec<types.Attestation> = []
+    // The flags that validators get by the votes so far.
+    let given: std.Map<u64, u8> = std.Map.new()
+    for turn in turns {
+        if chosen.len() >= s.max_attestations_izar || left == 0 { break }
+        let data = pool.entries[turn.at].data
+        let epoch = data.target.epoch
+        let is_current = epoch == transition.get_current_epoch(state, s)
+        let set = transition.check_attesting_set(state, s, epoch)?
+        let committees = members_of(pool.entries[turn.at], state, s, mut c)?
+        let some: Vec<u64> = []
+        for i in 0..pool.entries[turn.at].votes.len() {
+            if left == 0 { break }
+            let attester = pool.entries[turn.at].votes[i].attester
+            if !is_member(pool.entries[turn.at], i, committees) { continue }
+            let had = if is_current { state.current_epoch_participation.at(attester) } else { state.previous_epoch_participation.at(attester) }
+            // Someone may vote in both epochs.
+            let key = attester * 2 + (if is_current { 1 } else { 0 })
+            let known = had | (given.get_cloned(key) ?? 0)
+            if turn.flags & ~known == 0 { continue }
+            let has_other_key = state.validators.with(attester) { validator => validator.pq_pubkey != pool.entries[turn.at].votes[i].key }
+            if has_other_key { continue }
+            let is_in_orbit = state.attesting_sets.with(set) { it => is_in(it.orbit.items, attester) }
+            if is_in_orbit {
+                if orbit_left == 0 { continue }
+                orbit_left -= 1
+            }
+            left -= 1
+            given.insert(key, known | turn.flags)
+            some.push(i)
+        }
+        if !some.is_empty() { chosen.push(join_signed(pool.entries[turn.at], s, move some)) }
+    }
+    chosen
+}
+
+/// The members of all committees of an entry, in their order. Empty for one of another length than
+/// the votes say.
+priv fn members_of(entry: SignedEntry, state: types.BeaconState, s: spec.Spec, mut c: transition.Context) -> Vec<Vec<u64>> fails { transition.Invalid } {
+    let place = c.find_committees(state, s, entry.data.target.epoch)?
+    let all: Vec<Vec<u64>> = []
+    for committee in entry.committees {
+        let members: Vec<u64> = []
+        c.add_committee(place, entry.data.slot, committee.index, s, mut members)
+        if members.len() != committee.length { members.clear() }
+        all.push(move members)
+    }
+    all
+}
+
+/// Whether the validator of a vote is where it was in its committee.
+priv fn is_member(entry: SignedEntry, vote: u64, committees: Vec<Vec<u64>>) -> bool {
+    for i in 0..committees.len() {
+        if entry.committees[i].index == entry.votes[vote].committee {
+            return entry.votes[vote].place < committees[i].len() && committees[i][entry.votes[vote].place] == entry.votes[vote].attester
+        }
+    }
+    false
+}
+
+/// Whether a sorted list has a number.
+priv fn is_in(sorted: [u64], number: u64) -> bool {
+    let from: u64 = 0
+    let to = sorted.len()
+    while from < to {
+        let middle = (from + to) / 2
+        if sorted[middle] == number { return true }
+        if sorted[middle] < number { from = middle + 1 } else { to = middle }
+    }
+    false
+}
+
+/// The votes as attestations, for all data or only for those of a slot or a committee. For whoever
+/// wants to look at them.
+pub fn SignedVotes.list(pool: SignedVotes, s: spec.Spec, slot: Option<u64>, committee: Option<u64>) -> Vec<types.Attestation> {
+    let found: Vec<types.Attestation> = []
+    for entry in pool.entries {
+        if slot is .Some(wanted) && wanted != entry.data.slot { continue }
+        let some: Vec<u64> = []
+        for i in 0..entry.votes.len() {
+            if committee is .Some(wanted) && wanted != entry.votes[i].committee { continue }
+            some.push(i)
+        }
+        if !some.is_empty() { found.push(join_signed(entry, s, move some)) }
+    }
+    found
+}
+
+/// Forgets the votes that no block from a slot on can have.
+pub fn SignedVotes.prune(mut pool: SignedVotes, s: spec.Spec, slot: u64) {
+    let start = slot - slot % s.slots_per_epoch
+    pool.earliest = std.num.max<u64>(pool.earliest, start.saturating_sub(s.slots_per_epoch))
+    let earliest = pool.earliest
+    pool.entries.retain { entry => entry.data.slot >= earliest }
+}

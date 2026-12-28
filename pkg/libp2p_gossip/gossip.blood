@@ -1,0 +1,1160 @@
+/// The router: it takes RPCs of peers and verdicts on messages, and says who gets what.
+namespace libp2p.gossip
+
+@derive(Eq, Show)
+pub enum Event {
+    /// A message that this side didn't have. It isn't passed on before `report`.
+    Message { id: MessageId, digest: [u8; 4], topic: Topic, ssz: Vec<u8>, from: Peer }
+    Subscribed { peer: Peer, digest: [u8; 4], topic: Topic }
+    Unsubscribed { peer: Peer, digest: [u8; 4], topic: Topic }
+    /// The peer doesn't take what is sent to it. It should be cut off.
+    Stuck(Peer)
+}
+
+/// Nobody can keep this side waiting for longer.
+const LONGEST_BACKOFF: u64 = 86_400_000
+
+/// Peers whose promises are watched, peers that have to stay out of one mesh, and peers that left
+/// and are remembered. New ids of peers cost nothing, so there have to be limits.
+const MOST_PROMISES: u64 = 4096
+const MOST_BACKOFFS: u64 = 4096
+const MOST_GONE: u64 = 1024
+
+/// A peer that isn't in the mesh has to be so much faster than the one that leaves, unless this
+/// side doesn't know it yet. One that is less late than `FAST` is worth being asked back.
+const GAIN: f64 = 20.0
+const FAST: f64 = 60.0
+
+const MOST_TOPICS: u64 = 1024
+
+priv struct Channel {
+    is_free: bool
+    digest: [u8; 4]
+    topic: Topic
+    name: str
+    config: TopicConfig
+    is_joined: bool
+    mesh: Vec<Peer>
+    /// Until when peers stay out of the mesh.
+    backoff: std.SecureMap<libp2p.PeerId, u64>
+    /// The peers that get this side's own messages while it doesn't follow the topic, and when
+    /// the last one was sent.
+    fanout: Vec<Peer>
+    published: u64
+}
+
+priv struct Promise { peer: Peer, id: MessageId, until: u64 }
+
+pub struct Gossip {
+    config: Config
+    /// The rules whose topics exist, and how many subnets for columns they have. Names that a
+    /// peer makes up take no room.
+    pub digests: Vec<[u8; 4]>
+    pub columns: u64
+    dice: Dice
+    key: std.crypto.SipKey
+    peers: Vec<PeerState>
+    free_peers: Vec<u64>
+    gone: std.SecureMap<libp2p.PeerId, Gone>
+    channels: Vec<Channel>
+    places: std.SecureMap<u64, u64>
+    messages: Messages
+    promises: Vec<Promise>
+    timed: Vec<Timed>
+    /// Peers for which something waits since the last `take_waiting`.
+    listed: Vec<Peer>
+    beat: u64
+    decayed: u64
+    /// How many peers were picked for meshes whose messages are timed.
+    picks: u64
+    compressor: snappy.CompressScratch
+    decompressor: snappy.DecompressScratch
+}
+
+/// Random numbers that nobody else can foretell.
+priv struct Dice { seed: [u8; 32], count: u64, left: Vec<u64> }
+
+priv fn Dice.next(mut d: Dice) -> u64 {
+    if d.left.len() == 0 {
+        let text: [u8; 40] = [0; 40]
+        let _ = std.slice.copy_bytes(mut text, d.seed)
+        std.bytes.store_u64_le_slice(mut text, 32, d.count)
+        d.count += 1
+        let hash = std.crypto.sha256(text)
+        for i in 0..4 { d.left.push(std.bytes.load_u64_le(hash, 8 * i)) }
+    }
+    d.left.try_pop() ?? 0
+}
+
+/// Keeps only `count` of the items, chosen by chance.
+priv fn Dice.choose<T: std.Copy>(mut d: Dice, mut items: Vec<T>, count: u64) {
+    let size = items.len()
+    for i in 0..std.num.min<u64>(count, size) {
+        let j = i + d.next() % (size - i)
+        items.swap(i, j)
+    }
+    items.truncate(count)
+}
+
+/// `seed` has to be random and secret, and `now` is any clock in milliseconds.
+pub fn Gossip.new(config: Config, seed: [u8; 32], now: u64) -> Gossip {
+    let hash = std.crypto.sha256(seed)
+    let half: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut half, hash[..16])
+    let key = std.crypto.SipKey.from_bytes(half)
+    Gossip {
+        config, digests: [], columns: 128, dice: Dice { seed, count: 0, left: [] }, key, peers: [], free_peers: [],
+        gone: std.SecureMap.with_key(key), channels: [], places: std.SecureMap.with_key(key),
+        messages: Messages.new(key), promises: [], timed: [], listed: [], beat: 0, decayed: now, picks: 0,
+        compressor: snappy.CompressScratch.new(), decompressor: snappy.DecompressScratch.new(),
+    }
+}
+
+/// Where a peer is, if it is still there.
+priv fn Gossip.find(g: Gossip, peer: Peer) -> Option<u64> {
+    let place = peer.place.to_u64()
+    if place < g.peers.len() && g.peers[place].turn == peer.turn && g.peers[place].is_here { .Some(place) } else { .None }
+}
+
+priv fn Gossip.name_peer(g: Gossip, place: u64) -> Peer { Peer { place: place.to_u32(), turn: g.peers[place].turn } }
+
+/// Marks a peer for which something waits.
+priv fn Gossip.list(mut g: Gossip, place: u64) {
+    if !g.peers[place].is_listed {
+        g.peers[place].is_listed = true
+        g.listed.push(g.name_peer(place))
+    }
+}
+
+/// The peers for which something waits since the last time. `next_rpc` gives it.
+pub fn Gossip.take_waiting(mut g: Gossip) -> Vec<Peer> {
+    let listed = std.mem.take(mut g.listed)
+    for peer in listed {
+        if g.find(peer) is .Some(place) { g.peers[place].is_listed = false }
+    }
+    listed
+}
+
+priv fn Gossip.channel(g: Gossip, digest: [u8; 4], topic: Topic) -> Option<u64> {
+    g.places.get_cloned(topic.key(digest))
+}
+
+/// Whether a peer may bring up a topic.
+priv fn Gossip.is_real(g: Gossip, digest: [u8; 4], topic: Topic) -> bool {
+    let is_there = match topic {
+        .Column(number) => number < g.columns,
+        .Vote(number) => number < 64,
+        .SyncMessage(number) => number < 4,
+        _ => true,
+    }
+    is_there && g.digests.any({ known => known == digest })
+}
+
+priv fn Gossip.channel_or_new(mut g: Gossip, digest: [u8; 4], topic: Topic) -> Option<u64> {
+    if g.channel(digest, topic) is .Some(place) { return .Some(place) }
+    let channel = Channel {
+        is_free: false, digest, topic, name: topic.name(digest), config: TopicConfig {}, is_joined: false, mesh: [],
+        backoff: std.SecureMap.with_key(g.key), fanout: [], published: 0,
+    }
+    let place = match g.channels.find_index({ c => c.is_free }) {
+        .Some(place) => {
+            g.channels[place] = channel
+            place
+        }
+        .None => {
+            if g.channels.len() == MOST_TOPICS { return .None }
+            g.channels.push(channel)
+            g.channels.len() - 1
+        }
+    }
+    g.places.insert(topic.key(digest), place)
+    .Some(place)
+}
+
+// Scores.
+
+priv fn Gossip.compute_score(g: Gossip, place: u64, now: u64) -> f64 {
+    let sum: f64 = 0.0
+    for counters in g.peers[place].counters { sum += counters.score(g.channels[counters.topic].config, now) }
+    let c = g.config
+    std.f64.min(sum, c.topic_cap) + g.peers[place].application
+        + surplus(g.peers[place].same.to_f64(), c.colocation_threshold) * c.colocation_weight
+        + surplus(g.peers[place].behaviour, c.behaviour_threshold) * c.behaviour_weight
+}
+
+priv fn Gossip.rescore(mut g: Gossip, place: u64, now: u64) { g.peers[place].score = g.compute_score(place, now) }
+
+/// The score of a peer that is there.
+pub fn Gossip.score(g: Gossip, peer: Peer, now: u64) -> Option<f64> {
+    match g.find(peer) {
+        .Some(place) => .Some(g.compute_score(place, now)),
+        .None => .None,
+    }
+}
+
+/// Sets what the rest of the node thinks of a peer.
+pub fn Gossip.rate(mut g: Gossip, peer: Peer, score: f64, now: u64) {
+    if g.find(peer) is .Some(place) {
+        g.peers[place].application = score
+        g.rescore(place, now)
+    }
+}
+
+priv fn Gossip.punish(mut g: Gossip, place: u64, points: f64, now: u64) {
+    g.peers[place].behaviour += points
+    g.rescore(place, now)
+}
+
+priv fn Gossip.note_invalid(mut g: Gossip, place: u64, channel: u64, now: u64) {
+    let i = g.peers[place].counters_of(channel)
+    g.peers[place].counters[i].invalid += 1.0
+    g.rescore(place, now)
+}
+
+// Peers.
+
+/// Addresses whose nodes may belong to one person: one of IPv4, or 2^64 of IPv6.
+pub fn group_of(address: std.sys.SocketAddr) -> Vec<u8> {
+    match address {
+        .V4 { ip, .. } => ip.octets()[..].to_vec(),
+        .V6 { ip, .. } => ip.octets()[..8].to_vec(),
+    }
+}
+
+/// Counts anew how many peers there are of a group.
+priv fn Gossip.count_group(mut g: Gossip, group: [u8], now: u64) {
+    if group.len() == 0 { return }
+    let same: u64 = 0
+    for peer in g.peers {
+        if peer.is_here && peer.group.view_of().eq(group) { same += 1 }
+    }
+    for place in 0..g.peers.len() {
+        if g.peers[place].is_here && g.peers[place].group.view_of().eq(group) {
+            g.peers[place].same = same
+            g.rescore(place, now)
+        }
+    }
+}
+
+/// A peer with which gossip can start. One id must not be there twice.
+pub fn Gossip.connect(mut g: Gossip, id: libp2p.PeerId, version: Version, is_dialed: bool, group: [u8], now: u64) -> Peer {
+    let old = g.gone.remove(id) ?? Gone { left: now, behaviour: 0.0, application: 0.0, counters: [] }
+    let place = g.free_peers.try_pop() ?? g.peers.len()
+    let turn: u32 = if place < g.peers.len() { g.peers[place].turn.wrapping_add(1) } else { 0 }
+    let state = PeerState {
+        turn, is_here: true, id, version, is_dialed, group: group.to_vec(), same: 1, follows: [0; 16],
+        counters: old.counters.clone(), behaviour: old.behaviour, application: old.application, score: 0.0, ihaves: 0,
+        asked: 0, refused: std.SecureMap.with_key(g.key), subscriptions: [], control: [],
+        messages: std.VecDeque.new(), queued_bytes: 0, is_listed: false, is_stuck: false,
+    }
+    if place == g.peers.len() { g.peers.push(state) } else { g.peers[place] = state }
+    for i in 0..g.channels.len() {
+        if g.channels[i].is_joined { g.peers[place].put_subscription(g.channels[i].name, true) }
+    }
+    g.rescore(place, now)
+    g.count_group(group, now)
+    g.list(place)
+    g.name_peer(place)
+}
+
+pub fn Gossip.disconnect(mut g: Gossip, peer: Peer, now: u64) {
+    let .Some(place) = g.find(peer) else { return }
+    for i in 0..g.channels.len() {
+        g.leave_mesh(i, peer)
+    }
+    g.empty_queue(place)
+    let score = g.compute_score(place, now)
+    g.peers[place].is_here = false
+    g.peers[place].refused.clear()
+    g.free_peers.push(place)
+    g.count_group(g.peers[place].group.clone(), now)
+    if score >= 0.0 { return }
+    // A bad peer can't start anew by coming back. What it has done well doesn't count any more.
+    let counters = std.mem.take(mut g.peers[place].counters)
+    for i in 0..counters.len() { counters[i].first = 0.0 }
+    if g.gone.len() >= MOST_GONE {
+        let first = g.gone.keys_view()[0]
+        let least = g.gone.values_view()[0].left
+        for i in 0..g.gone.len() {
+            if g.gone.values_view()[i].left < least {
+                first = g.gone.keys_view()[i]
+                least = g.gone.values_view()[i].left
+            }
+        }
+        let _ = g.gone.remove(first)
+    }
+    let state = Gone {
+        left: now, behaviour: g.peers[place].behaviour, application: g.peers[place].application, counters,
+    }
+    g.gone.insert(g.peers[place].id, state)
+}
+
+/// The peers in the mesh of a topic.
+pub fn Gossip.mesh(g: Gossip, digest: [u8; 4], topic: Topic) -> Vec<Peer> {
+    match g.channel(digest, topic) {
+        .Some(place) => g.channels[place].mesh.clone(),
+        .None => [],
+    }
+}
+
+/// The peers that follow a topic.
+pub fn Gossip.followers(g: Gossip, digest: [u8; 4], topic: Topic) -> Vec<Peer> {
+    match g.channel(digest, topic) {
+        .Some(place) => g.followers_above(place, std.f64.NEG_INFINITY),
+        .None => [],
+    }
+}
+
+priv fn Gossip.followers_above(g: Gossip, channel: u64, least: f64) -> Vec<Peer> {
+    let out: Vec<Peer> = []
+    for place in 0..g.peers.len() {
+        if g.peers[place].is_here && g.peers[place].has_topic(channel) && g.peers[place].score >= least {
+            out.push(g.name_peer(place))
+        }
+    }
+    out
+}
+
+// Meshes.
+
+priv fn Gossip.is_in_mesh(g: Gossip, channel: u64, peer: Peer) -> bool {
+    g.channels[channel].mesh.any({ other => other == peer })
+}
+
+priv fn Gossip.join_mesh(mut g: Gossip, channel: u64, peer: Peer, now: u64) {
+    let .Some(place) = g.find(peer) else { return }
+    g.channels[channel].mesh.push(peer)
+    let i = g.peers[place].counters_of(channel)
+    g.peers[place].counters[i].meshed = .Some(now)
+}
+
+priv fn Gossip.leave_mesh(mut g: Gossip, channel: u64, peer: Peer) {
+    let .Some(i) = g.channels[channel].mesh.find_index({ other => other == peer }) else { return }
+    let _ = g.channels[channel].mesh.try_remove(i)
+    if g.find(peer) is .Some(place) {
+        let j = g.peers[place].counters_of(channel)
+        g.peers[place].counters[j].meshed = .None
+    }
+}
+
+priv fn Gossip.graft(mut g: Gossip, channel: u64, peer: Peer, now: u64) {
+    let .Some(place) = g.find(peer) else { return }
+    g.join_mesh(channel, peer, now)
+    g.peers[place].put_graft(g.channels[channel].name)
+    g.list(place)
+}
+
+/// Takes a peer out of a mesh, or refuses it, and tells it for how long.
+priv fn Gossip.prune(mut g: Gossip, channel: u64, peer: Peer, backoff: u64, now: u64) {
+    let .Some(place) = g.find(peer) else { return }
+    g.leave_mesh(channel, peer)
+    g.set_backoff(channel, place, now + backoff)
+    g.peers[place].put_prune(g.channels[channel].name, backoff)
+    g.list(place)
+}
+
+priv fn Gossip.set_backoff(mut g: Gossip, channel: u64, place: u64, until: u64) {
+    let id = g.peers[place].id
+    let old = g.channels[channel].backoff.get_cloned(id) ?? 0
+    if until > old && (old > 0 || g.channels[channel].backoff.len() < MOST_BACKOFFS) {
+        g.channels[channel].backoff.insert(id, until)
+    }
+}
+
+/// Until when a peer has to stay out of a mesh.
+priv fn Gossip.backoff_of(g: Gossip, channel: u64, place: u64, now: u64) -> Option<u64> {
+    match g.channels[channel].backoff.get_cloned(g.peers[place].id) {
+        .Some(until) => if until > now { .Some(until) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Peers that could come into a mesh, with a score of at least `least`.
+priv fn Gossip.candidates(g: Gossip, channel: u64, least: f64, now: u64) -> Vec<Peer> {
+    let out: Vec<Peer> = []
+    for peer in g.followers_above(channel, least) {
+        if !g.is_in_mesh(channel, peer) && g.backoff_of(channel, peer.place.to_u64(), now).is_none() { out.push(peer) }
+    }
+    out
+}
+
+/// Follows a topic from now on. False if there is no room for it.
+pub fn Gossip.subscribe(mut g: Gossip, digest: [u8; 4], topic: Topic, config: TopicConfig, now: u64) -> bool {
+    let .Some(channel) = g.channel_or_new(digest, topic) else { return false }
+    g.channels[channel].config = config
+    if g.channels[channel].is_joined { return true }
+    g.channels[channel].is_joined = true
+    for place in 0..g.peers.len() {
+        if g.peers[place].is_here {
+            g.peers[place].put_subscription(g.channels[channel].name, true)
+            g.list(place)
+        }
+    }
+    // The peers that got this side's messages so far come first.
+    let known = std.mem.take(mut g.channels[channel].fanout)
+    let candidates = g.candidates(channel, 0.0, now)
+    known.retain({ peer => candidates.any({ other => other == peer }) })
+    g.dice.choose(mut known, g.config.degree)
+    candidates.retain({ peer => !known.any({ other => other == peer }) })
+    g.dice.choose(mut candidates, g.config.degree - known.len())
+    for peer in known { g.graft(channel, peer, now) }
+    for peer in candidates { g.graft(channel, peer, now) }
+    true
+}
+
+pub fn Gossip.unsubscribe(mut g: Gossip, digest: [u8; 4], topic: Topic, now: u64) {
+    let .Some(channel) = g.channel(digest, topic) else { return }
+    if !g.channels[channel].is_joined { return }
+    g.channels[channel].is_joined = false
+    for place in 0..g.peers.len() {
+        if g.peers[place].is_here {
+            g.peers[place].put_subscription(g.channels[channel].name, false)
+            g.list(place)
+        }
+    }
+    for peer in g.channels[channel].mesh.clone() { g.prune(channel, peer, g.config.unsubscribe_backoff, now) }
+}
+
+// Messages.
+
+/// Leaves a message for some peers.
+priv fn Gossip.send(mut g: Gossip, message: u64, to: [Peer], is_own: bool, now: u64) {
+    let id = g.messages.list[message].id
+    let size = g.messages.list[message].rpc.len()
+    for peer in to {
+        let .Some(place) = g.find(peer) else { continue }
+        if g.peers[place].refused.contains(id) || g.peers[place].queued_bytes + size > g.config.most_queued_bytes {
+            continue
+        }
+        g.peers[place].messages.push_back(Waiting { message, since: now, is_own })
+        g.peers[place].queued_bytes += size
+        g.messages.list[message].users += 1
+        g.list(place)
+    }
+}
+
+/// Takes the next message that waits for a peer. Nothing if there is none.
+priv fn Gossip.take_message(mut g: Gossip, place: u64) -> Option<Waiting> {
+    let .Some(waiting) = g.peers[place].messages.pop_front() else { return .None }
+    g.peers[place].queued_bytes -= g.messages.list[waiting.message].rpc.len()
+    .Some(waiting)
+}
+
+priv fn Gossip.empty_queue(mut g: Gossip, place: u64) {
+    loop {
+        let .Some(waiting) = g.take_message(place) else { return }
+        g.messages.release(waiting.message)
+    }
+}
+
+/// Whether a message has waited for too long.
+priv fn Gossip.is_late(g: Gossip, waiting: Waiting, now: u64) -> bool {
+    passed(now, waiting.since) > (if waiting.is_own { g.config.latest_own } else { g.config.latest })
+}
+
+/// Adds the next RPC for a peer, with its length, to what is sent on its stream. False if there
+/// is none. It should be called only once the peer has taken most of the last ones, since what
+/// it says it doesn't want, or what is late, is left out.
+pub fn Gossip.next_rpc(mut g: Gossip, peer: Peer, now: u64, mut out: Vec<u8>) -> bool {
+    let .Some(place) = g.find(peer) else { return false }
+    let subscriptions = std.mem.take(mut g.peers[place].subscriptions)
+    let control = std.mem.take(mut g.peers[place].control)
+    if subscriptions.len() + control.len() > 0 {
+        let size = subscriptions.len() + (if control.len() > 0 { field_size(control.len()) } else { 0 })
+        libp2p.push_varint(mut out, size)
+        out.push_bytes(subscriptions)
+        if control.len() > 0 { push_field(mut out, 3, control) }
+        return true
+    }
+    loop {
+        let .Some(waiting) = g.take_message(place) else { return false }
+        let id = g.messages.list[waiting.message].id
+        let is_wanted = !g.is_late(waiting, now) && !g.peers[place].refused.contains(id)
+        if is_wanted { out.push_bytes(g.messages.list[waiting.message].rpc) }
+        g.messages.release(waiting.message)
+        if is_wanted { return true }
+    }
+}
+
+/// Sends a message of this node to those that follow its topic. Gives its id, or nothing if it is
+/// known already, too large, or there is no room for its topic.
+pub fn Gossip.publish(mut g: Gossip, digest: [u8; 4], topic: Topic, ssz: [u8], now: u64) -> Option<MessageId> {
+    let name = topic.name(digest)
+    let id = MessageId.new(name, 1, ssz)
+    if g.messages.has(id) || ssz.len() > g.config.largest_message { return .None }
+    let .Some(channel) = g.channel_or_new(digest, topic) else { return .None }
+    let data: Vec<u8> = []
+    if !(try snappy.compress_into(ssz, mut g.compressor, mut data)).is_ok() { return .None }
+    // A peer that has promised to send it may find out first that this side has it.
+    g.keep_promise(id)
+    let message = g.messages.add(Message {
+        id, topic: channel, verdict: .Some(.Accept), beat: g.beat, is_kept: true, users: 0,
+        rpc: write_message(name, data), senders: [], asked: [],
+    })
+    let good = g.followers_above(channel, g.config.publish_threshold)
+    let known = if g.channels[channel].is_joined { g.channels[channel].mesh.clone() } else { g.channels[channel].fanout.clone() }
+    known.retain({ peer => good.any({ other => other == peer }) })
+    if known.len() < g.config.degree {
+        good.retain({ peer => !known.any({ other => other == peer }) })
+        g.dice.choose(mut good, g.config.degree - known.len())
+        known.append_copy(good)
+    }
+    g.send(message, known, true, now)
+    if !g.channels[channel].is_joined {
+        g.channels[channel].fanout = known
+        g.channels[channel].published = now
+    }
+    .Some(id)
+}
+
+/// Says whether a message is good. A good one is passed on, and a bad one costs those that sent it.
+pub fn Gossip.report(mut g: Gossip, id: MessageId, verdict: Verdict, now: u64) {
+    let .Some(message) = g.messages.find(id) else { return }
+    if g.messages.list[message].verdict.is_some() { return }
+    let channel = g.messages.list[message].topic
+    let senders = g.messages.list[message].senders.clone()
+    g.messages.decide(message, verdict, g.beat)
+    for i in 0..senders.len() {
+        let .Some(place) = g.find(senders[i]) else { continue }
+        if verdict == .Reject { g.note_invalid(place, channel, now) }
+        if verdict == .Accept && i == 0 {
+            let j = g.peers[place].counters_of(channel)
+            let most = g.channels[channel].config.first_cap
+            g.peers[place].counters[j].first = std.f64.min(g.peers[place].counters[j].first + 1.0, most)
+            g.rescore(place, now)
+        }
+    }
+    if verdict == .Accept {
+        let to = g.channels[channel].mesh.clone()
+        to.retain({ peer => !senders.any({ other => other == peer }) })
+        g.send(message, to, false, now)
+    }
+}
+
+/// The parts of a message that count.
+priv struct Parts { data: (u64, u64), topic: (u64, u64), is_signed: bool }
+
+priv fn read_message(message: [u8]) -> Option<Parts> {
+    let parts = Parts { data: (0, 0), topic: (0, 0), is_signed: false }
+    let at: u64 = 0
+    loop {
+        match libp2p.next_field(message, mut at) {
+            .End => return .Some(parts),
+            .Bad => return .None,
+            .Bytes { field, from, to } => match field {
+                2 => { parts.data = (from, to) }
+                4 => { parts.topic = (from, to) }
+                1 => { parts.is_signed = true }
+                3 => { parts.is_signed = true }
+                5 => { parts.is_signed = true }
+                6 => { parts.is_signed = true }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+/// False if it isn't a message at all.
+priv fn Gossip.receive_message(mut g: Gossip, place: u64, message: [u8], now: u64, mut events: Vec<Event>) -> bool {
+    let .Some(parts) = read_message(message) else { return false }
+    let name = message[parts.topic.0..parts.topic.1]
+    let .Some((digest, topic)) = Topic.read(name) else { return true }
+    let .Some(channel) = g.channel(digest, topic) else { return true }
+    if !g.channels[channel].is_joined { return true }
+    let data = message[parts.data.0..parts.data.1]
+    let largest = std.num.min<u64>(g.channels[channel].config.largest, g.config.largest_message)
+    // Neither names nor signatures belong to these messages, and nothing larger is ever valid.
+    if parts.is_signed || ((try snappy.uncompressed_length(data)).ok() ?? 0) > largest {
+        g.note_invalid(place, channel, now)
+        return true
+    }
+    let from = g.name_peer(place)
+    let ssz: Vec<u8> = []
+    let is_good = (try snappy.decompress_with_scratch_into(data, largest, mut g.decompressor, mut ssz)).is_ok()
+    let id = if is_good { MessageId.new(name, 1, ssz) } else { MessageId.new(name, 0, data) }
+    // Promises are made only for messages that weren't there, so a copy keeps none.
+    g.keep_promise(id)
+    if g.messages.known.get_cloned(id) is .Some(known) {
+        note_time(mut g.timed, id, from, now)
+        g.receive_copy(place, channel, known, now)
+        return true
+    }
+    if !is_good {
+        g.messages.add_bad(id)
+        g.note_invalid(place, channel, now)
+        return true
+    }
+    if g.messages.pending >= g.config.most_pending
+        || g.messages.pending_bytes + data.len() > g.config.most_pending_bytes { return true }
+    let _ = g.messages.add(Message {
+        id, topic: channel, verdict: .None, beat: 0, is_kept: true, users: 0,
+        rpc: write_message(g.channels[channel].name, data), senders: [from], asked: [],
+    })
+    if data.len() >= g.config.idontwant_size { g.refuse_copies(channel, id, from) }
+    if g.is_timed(channel) { g.start_timing(channel, id, from, now) }
+    events.push(.Message { id, digest, topic, ssz, from })
+    true
+}
+
+/// A peer sent a message that this side has, or had.
+priv fn Gossip.receive_copy(mut g: Gossip, place: u64, channel: u64, known: Known, now: u64) {
+    let peer = g.name_peer(place)
+    if known.place is .Some(message) {
+        if g.messages.list[message].senders.any({ other => other == peer }) { return }
+        g.messages.list[message].senders.push(peer)
+    }
+    if known.is_bad { g.note_invalid(place, channel, now) }
+}
+
+/// Tells the mesh that this side has a message, so that not everybody sends it.
+priv fn Gossip.refuse_copies(mut g: Gossip, channel: u64, id: MessageId, from: Peer) {
+    let body: Vec<u8> = []
+    write_ids(mut body, 1, [id])
+    for i in 0..g.channels[channel].mesh.len() {
+        let peer = g.channels[channel].mesh[i]
+        if peer == from { continue }
+        if g.find(peer) is .Some(place) {
+            if g.peers[place].version == .V12 {
+                g.peers[place].put_spare(IDONTWANT, body)
+                g.list(place)
+            }
+        }
+    }
+}
+
+priv fn Gossip.keep_promise(mut g: Gossip, id: MessageId) {
+    if g.promises.len() > 0 { g.promises.retain({ promise => promise.id != id }) }
+}
+
+// RPCs.
+
+/// Takes an RPC without its length. False if it makes no sense: then the peer has to go.
+pub fn Gossip.receive(mut g: Gossip, from: Peer, rpc: [u8], now: u64, mut events: Vec<Event>) -> bool {
+    let .Some(place) = g.find(from) else { return true }
+    let at: u64 = 0
+    loop {
+        // Nothing that such a peer says is looked at.
+        if g.peers[place].score < g.config.graylist_threshold { return true }
+        let is_right = match libp2p.next_field(rpc, mut at) {
+            .End => return true,
+            .Bad => false,
+            .Bytes { field, from: start, to } => match field {
+                1 => g.receive_subscription(place, rpc[start..to], mut events),
+                2 => g.receive_message(place, rpc[start..to], now, mut events),
+                3 => g.receive_control(place, rpc[start..to], now),
+                _ => true,
+            },
+            _ => true,
+        }
+        if !is_right { return false }
+    }
+}
+
+priv fn Gossip.receive_subscription(mut g: Gossip, place: u64, message: [u8], mut events: Vec<Event>) -> bool {
+    let follows = false
+    let name: (u64, u64) = (0, 0)
+    let at: u64 = 0
+    loop {
+        match libp2p.next_field(message, mut at) {
+            .End => break,
+            .Bad => return false,
+            .Number { field, value } => if field == 1 { follows = value != 0 },
+            .Bytes { field, from, to } => if field == 2 { name = (from, to) },
+            _ => {}
+        }
+    }
+    let .Some((digest, topic)) = Topic.read(message[name.0..name.1]) else { return true }
+    let peer = g.name_peer(place)
+    if follows {
+        if !g.is_real(digest, topic) { return true }
+        let .Some(channel) = g.channel_or_new(digest, topic) else { return true }
+        if g.peers[place].has_topic(channel) { return true }
+        g.peers[place].set_topic(channel, true)
+        events.push(.Subscribed { peer, digest, topic })
+    } else {
+        let .Some(channel) = g.channel(digest, topic) else { return true }
+        if !g.peers[place].has_topic(channel) { return true }
+        g.peers[place].set_topic(channel, false)
+        g.leave_mesh(channel, peer)
+        events.push(.Unsubscribed { peer, digest, topic })
+    }
+    true
+}
+
+/// The ids in the field with some number, at most so many. Ids of another length are none of this
+/// network. Nothing if it isn't a list of ids at all.
+priv fn read_ids(message: [u8], number: u64, most: u64) -> Option<Vec<MessageId>> {
+    let ids: Vec<MessageId> = []
+    let at: u64 = 0
+    loop {
+        match libp2p.next_field(message, mut at) {
+            .End => return .Some(ids),
+            .Bad => return .None,
+            .Bytes { field, from, to } => if field == number && to - from == 20 && ids.len() < most {
+                let bytes: [u8; 20] = [0; 20]
+                let _ = std.slice.copy_bytes(mut bytes, message[from..to])
+                ids.push(MessageId { bytes })
+            },
+            _ => {}
+        }
+    }
+}
+
+priv fn Gossip.receive_control(mut g: Gossip, place: u64, message: [u8], now: u64) -> bool {
+    let at: u64 = 0
+    loop {
+        let gossips = g.peers[place].score >= g.config.gossip_threshold
+        let is_right = match libp2p.next_field(message, mut at) {
+            .End => return true,
+            .Bad => false,
+            .Bytes { field, from, to } => match field {
+                1 => !gossips || g.receive_ihave(place, message[from..to], now),
+                2 => !gossips || g.receive_iwant(place, message[from..to], now),
+                3 => g.receive_graft(place, message[from..to], now),
+                4 => g.receive_prune(place, message[from..to], now),
+                5 => g.receive_idontwant(place, message[from..to], now),
+                _ => true,
+            },
+            _ => true,
+        }
+        if !is_right { return false }
+    }
+}
+
+/// Which topic a part for control is about, if this side has it, and the number in field 3.
+priv enum About { Channel { place: u64, number: Option<u64> }, Nothing, Bad }
+
+priv fn Gossip.read_about(g: Gossip, message: [u8]) -> About {
+    let name: (u64, u64) = (0, 0)
+    let number: Option<u64> = .None
+    let at: u64 = 0
+    loop {
+        match libp2p.next_field(message, mut at) {
+            .End => break,
+            .Bad => return .Bad,
+            .Number { field, value } => if field == 3 { number = .Some(value) },
+            .Bytes { field, from, to } => if field == 1 { name = (from, to) },
+            _ => {}
+        }
+    }
+    let .Some((digest, topic)) = Topic.read(message[name.0..name.1]) else { return .Nothing }
+    match g.channel(digest, topic) {
+        .Some(place) => .Channel { place, number },
+        .None => .Nothing,
+    }
+}
+
+priv fn Gossip.receive_ihave(mut g: Gossip, place: u64, message: [u8], now: u64) -> bool {
+    g.peers[place].ihaves += 1
+    if g.peers[place].ihaves > g.config.most_ihave_messages { return true }
+    let channel = match g.read_about(message) {
+        .Bad => return false,
+        .Nothing => return true,
+        .Channel { place: channel, .. } => channel,
+    }
+    let .Some(ids) = read_ids(message, 2, g.config.most_ihave_ids) else { return false }
+    let room = g.config.most_ihave_ids - g.peers[place].asked
+    if !g.channels[channel].is_joined || room == 0 { return true }
+    ids.retain({ id => !g.messages.has(id) })
+    g.dice.choose(mut ids, room)
+    if ids.len() == 0 { return true }
+    if g.promises.len() < MOST_PROMISES {
+        g.promises.push(Promise { peer: g.name_peer(place), id: ids[0], until: now + g.config.iwant_followup })
+    }
+    g.peers[place].asked += ids.len()
+    let body: Vec<u8> = []
+    write_ids(mut body, 1, ids)
+    g.peers[place].put_spare(IWANT, body)
+    g.list(place)
+    true
+}
+
+priv fn Gossip.receive_iwant(mut g: Gossip, place: u64, message: [u8], now: u64) -> bool {
+    let .Some(ids) = read_ids(message, 1, g.config.most_ihave_ids) else { return false }
+    let peer = g.name_peer(place)
+    for id in ids {
+        let .Some(i) = g.messages.find(id) else { continue }
+        if g.messages.list[i].verdict != .Some(.Accept) { continue }
+        let j = match g.messages.list[i].asked.find_index({ asked => asked.peer == peer }) {
+            .Some(j) => j,
+            .None => {
+                g.messages.list[i].asked.push(Asked { peer, count: 0 })
+                g.messages.list[i].asked.len() - 1
+            }
+        }
+        if g.messages.list[i].asked[j].count == g.config.retransmissions { continue }
+        g.messages.list[i].asked[j].count += 1
+        g.send(i, [peer], false, now)
+    }
+    true
+}
+
+priv fn Gossip.receive_idontwant(mut g: Gossip, place: u64, message: [u8], now: u64) -> bool {
+    // Once a peer has refused all it may, the rest isn't looked at.
+    let room = g.config.most_refused_ids - g.peers[place].refused.len()
+    let .Some(ids) = read_ids(message, 1, room) else { return false }
+    let peer = g.name_peer(place)
+    for id in ids {
+        note_time(mut g.timed, id, peer, now)
+        g.peers[place].refused.insert(id, g.beat)
+    }
+    true
+}
+
+priv fn Gossip.receive_graft(mut g: Gossip, place: u64, message: [u8], now: u64) -> bool {
+    let channel = match g.read_about(message) {
+        .Bad => return false,
+        .Nothing => return true,
+        .Channel { place: channel, .. } => channel,
+    }
+    let peer = g.name_peer(place)
+    if !g.channels[channel].is_joined || g.is_in_mesh(channel, peer) { return true }
+    let backoff = g.config.prune_backoff
+    if g.backoff_of(channel, place, now) is .Some(until) {
+        let is_flood = now + backoff < until + g.config.graft_flood
+        g.punish(place, if is_flood { 2.0 } else { 1.0 }, now)
+        g.prune(channel, peer, backoff, now)
+        return true
+    }
+    // A full mesh only takes peers that this side has dialed, so that nobody can crowd it.
+    let is_full = g.channels[channel].mesh.len() >= g.config.degree_high && !g.peers[place].is_dialed
+    if g.peers[place].score < 0.0 || is_full {
+        g.prune(channel, peer, backoff, now)
+    } else {
+        g.join_mesh(channel, peer, now)
+    }
+    true
+}
+
+priv fn Gossip.receive_prune(mut g: Gossip, place: u64, message: [u8], now: u64) -> bool {
+    let channel: u64 = 0
+    let backoff = g.config.prune_backoff
+    match g.read_about(message) {
+        .Bad => return false,
+        .Nothing => return true,
+        .Channel { place: found, number } => {
+            channel = found
+            if number is .Some(seconds) {
+                backoff = if seconds > LONGEST_BACKOFF / 1000 { LONGEST_BACKOFF } else { seconds * 1000 }
+            }
+        }
+    }
+    let peer = g.name_peer(place)
+    if !g.is_in_mesh(channel, peer) { return true }
+    g.leave_mesh(channel, peer)
+    g.set_backoff(channel, place, now + backoff)
+    true
+}
+
+// What is done from time to time.
+
+/// Has to be called every 700 ms.
+pub fn Gossip.heartbeat(mut g: Gossip, now: u64, mut events: Vec<Event>) {
+    g.beat += 1
+    g.break_promises(now)
+    let decays = passed(now, g.decayed) >= g.config.decay_interval
+    if decays {
+        g.decayed = now
+        g.decay(now)
+    }
+    for place in 0..g.peers.len() {
+        if !g.peers[place].is_here { continue }
+        g.rescore(place, now)
+        g.peers[place].ihaves = 0
+        g.peers[place].asked = 0
+        let first = passed(g.beat, g.config.history_length)
+        g.peers[place].refused.retain({ _, beat => beat >= first })
+        g.drop_late(place, now)
+        if g.peers[place].is_stuck { events.push(.Stuck(g.name_peer(place))) }
+    }
+    g.settle(now)
+    let fresh = g.fresh_ids()
+    for channel in 0..g.channels.len() {
+        if g.channels[channel].is_free { continue }
+        if passed(now, g.channels[channel].published) > g.config.fanout_ttl { g.channels[channel].fanout = [] }
+        g.channels[channel].backoff.retain({ _, until => until > now })
+        if g.channels[channel].is_joined {
+            g.tend_mesh(channel, now)
+            if g.is_time_to_swap(channel) { g.swap_slowest(channel, now) }
+        }
+        if fresh[channel].len() > 0 { g.announce(channel, fresh[channel]) }
+    }
+    g.messages.age(g.beat + 1 - std.num.min<u64>(g.beat + 1, g.config.history_length), now, g.config)
+    if decays { g.forget_channels() }
+}
+
+/// Drops what waits for a peer for too long already, which is always at the front but for this
+/// side's own messages.
+priv fn Gossip.drop_late(mut g: Gossip, place: u64, now: u64) {
+    loop {
+        let .Some(waiting) = g.peers[place].messages.front() else { return }
+        if !g.is_late(waiting, now) { return }
+        if g.take_message(place) is .Some(old) { g.messages.release(old.message) }
+    }
+}
+
+priv fn Gossip.break_promises(mut g: Gossip, now: u64) {
+    let broken: Vec<Peer> = []
+    for promise in g.promises {
+        if promise.until <= now { broken.push(promise.peer) }
+    }
+    if broken.len() == 0 { return }
+    g.promises.retain({ promise => promise.until > now })
+    for peer in broken {
+        if g.find(peer) is .Some(place) { g.punish(place, 1.0, now) }
+    }
+}
+
+priv fn shrink(value: f64, decay: f64, zero: f64) -> f64 {
+    let less = value * decay
+    if less < zero { 0.0 } else { less }
+}
+
+priv fn Gossip.decay(mut g: Gossip, now: u64) {
+    let zero = g.config.decay_to_zero
+    for place in 0..g.peers.len() {
+        if !g.peers[place].is_here { continue }
+        g.peers[place].behaviour = shrink(g.peers[place].behaviour, g.config.behaviour_decay, zero)
+        for i in 0..g.peers[place].counters.len() {
+            let config = g.channels[g.peers[place].counters[i].topic].config
+            g.peers[place].counters[i].first = shrink(g.peers[place].counters[i].first, config.first_decay, zero)
+            g.peers[place].counters[i].invalid = shrink(g.peers[place].counters[i].invalid, config.invalid_decay, zero)
+        }
+    }
+    g.gone.retain({ _, old => passed(now, old.left) <= g.config.retain })
+    for i in 0..g.gone.len() {
+        let behaviour_decay = g.config.behaviour_decay
+        g.gone.with_value_mut(i, { mut old => old.behaviour = shrink(old.behaviour, behaviour_decay, zero) })
+        for j in 0..g.gone.values_view()[i].counters.len() {
+            let factor = g.channels[g.gone.values_view()[i].counters[j].topic].config.invalid_decay
+            g.gone.with_value_mut(i, { mut old => old.counters[j].invalid = shrink(old.counters[j].invalid, factor, zero) })
+        }
+    }
+}
+
+/// A peer of a mesh as it is looked at once in a heartbeat.
+@derive(Copy)
+priv struct Ranked { peer: Peer, score: f64, is_dialed: bool }
+
+/// The peers of a mesh, the best first.
+priv fn Gossip.ranked(g: Gossip, channel: u64) -> Vec<Ranked> {
+    let out: Vec<Ranked> = []
+    for peer in g.channels[channel].mesh {
+        let state = g.peers[peer.place.to_u64()]
+        out.push(Ranked { peer, score: state.score, is_dialed: state.is_dialed })
+    }
+    out.sort_by({ a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } })
+    out
+}
+
+priv fn Gossip.tend_mesh(mut g: Gossip, channel: u64, now: u64) {
+    let c = g.config
+    let mesh: Vec<Ranked> = []
+    for ranked in g.ranked(channel) {
+        if ranked.score < 0.0 { g.prune(channel, ranked.peer, c.prune_backoff, now) } else { mesh.push(ranked) }
+    }
+    if mesh.len() < c.degree_low {
+        let candidates = g.candidates(channel, 0.0, now)
+        for peer in g.pick(channel, candidates, c.degree - mesh.len()) { g.graft(channel, peer, now) }
+    }
+    if mesh.len() > c.degree_high { g.cut_mesh(channel, mesh, now) }
+    let dialed = g.channels[channel].mesh.count({ peer => g.peers[peer.place.to_u64()].is_dialed })
+    if g.channels[channel].mesh.len() >= c.degree_low && dialed < c.degree_out {
+        let candidates = g.candidates(channel, 0.0, now)
+        candidates.retain({ peer => g.peers[peer.place.to_u64()].is_dialed })
+        g.dice.choose(mut candidates, c.degree_out - dialed)
+        for peer in candidates { g.graft(channel, peer, now) }
+    }
+    if g.beat % c.opportunistic_ticks == 0 && mesh.len() > 0 {
+        let median = mesh[mesh.len() / 2].score
+        if median < c.opportunistic_threshold {
+            let better = g.candidates(channel, 0.0, now)
+            better.retain({ peer => g.peers[peer.place.to_u64()].score > median })
+            g.dice.choose(mut better, c.opportunistic_peers)
+            for peer in better { g.graft(channel, peer, now) }
+        }
+    }
+}
+
+/// Makes a mesh smaller. The best stay, enough that this side has dialed, and others by chance.
+priv fn Gossip.cut_mesh(mut g: Gossip, channel: u64, mesh: [Ranked], now: u64) {
+    let c = g.config
+    let kept = c.degree_score
+    let dialed: u64 = mesh[..kept].to_vec().count({ ranked => ranked.is_dialed })
+    let others = mesh[kept..].to_vec()
+    g.dice.choose(mut others, others.len())
+    let rest: Vec<Peer> = []
+    for ranked in others {
+        if ranked.is_dialed && dialed < c.degree_out {
+            dialed += 1
+            kept += 1
+        } else {
+            rest.push(ranked.peer)
+        }
+    }
+    for peer in rest {
+        if kept < c.degree { kept += 1 } else { g.prune(channel, peer, c.prune_backoff, now) }
+    }
+}
+
+/// The messages of each topic that others should hear of.
+priv fn Gossip.fresh_ids(g: Gossip) -> Vec<Vec<MessageId>> {
+    let out: Vec<Vec<MessageId>> = Vec.filled(g.channels.len(), [])
+    for i in 0..g.messages.accepted.len() {
+        let .Some(place) = g.messages.accepted.get(i) else { break }
+        if g.messages.list[place].beat + g.config.history_gossip >= g.beat {
+            out[g.messages.list[place].topic].push(g.messages.list[place].id)
+        }
+    }
+    out
+}
+
+/// Tells some peers outside of the mesh which messages there are.
+priv fn Gossip.announce(mut g: Gossip, channel: u64, ids: [MessageId]) {
+    let others = g.followers_above(channel, g.config.gossip_threshold)
+    others.retain({ peer => !g.is_in_mesh(channel, peer) && !g.channels[channel].fanout.any({ other => other == peer }) })
+    let share = (others.len().to_f64() * g.config.gossip_factor).to_u64()
+    g.dice.choose(mut others, std.num.max<u64>(g.config.degree_lazy, share))
+    for peer in others {
+        let some = ids.to_vec()
+        g.dice.choose(mut some, g.config.most_ihave_ids)
+        let body: Vec<u8> = []
+        push_field(mut body, 1, g.channels[channel].name)
+        write_ids(mut body, 2, some)
+        let place = peer.place.to_u64()
+        g.peers[place].put_spare(IHAVE, body)
+        g.list(place)
+    }
+}
+
+/// Frees the places of topics that nobody needs: neither this side nor a peer follows them, no
+/// message of theirs is there, and no peer has to stay out of their mesh. Without this, the topics
+/// of old forks would stay, and in the end there would be no room for new ones.
+priv fn Gossip.forget_channels(mut g: Gossip) {
+    let used: Vec<bool> = []
+    for channel in g.channels {
+        used.push(channel.is_joined || channel.fanout.len() > 0 || channel.backoff.len() > 0)
+    }
+    for message in g.messages.list {
+        if message.is_kept || message.users > 0 { used[message.topic] = true }
+    }
+    for timed in g.timed { used[timed.topic] = true }
+    for peer in g.peers {
+        for i in 0..used.len() {
+            if peer.is_here && peer.has_topic(i) { used[i] = true }
+        }
+    }
+    for i in 0..g.channels.len() {
+        if used[i] || g.channels[i].is_free { continue }
+        g.channels[i].is_free = true
+        let _ = g.places.remove(g.channels[i].topic.key(g.channels[i].digest))
+        for place in 0..g.peers.len() { g.peers[place].counters.retain({ counters => counters.topic != i }) }
+        for j in 0..g.gone.len() {
+            g.gone.with_value_mut(j, { mut old => old.counters.retain({ counters => counters.topic != i }) })
+        }
+    }
+}
+
+// Slow peers.
+
+priv fn Gossip.is_timed(g: Gossip, channel: u64) -> bool { g.channels[channel].config.is_timed && g.config.swap_ticks > 0 }
+
+/// Times a new message. Some of the mesh may have said already that they have it.
+pub fn Gossip.start_timing(mut g: Gossip, channel: u64, id: MessageId, from: Peer, now: u64) {
+    if g.timed.len() >= MOST_TIMED { return }
+    let had: Vec<Had> = [Had { peer: from, late: 0 }]
+    for peer in g.channels[channel].mesh {
+        if peer != from && g.peers[peer.place.to_u64()].refused.contains(id) { had.push(Had { peer, late: 0 }) }
+    }
+    g.timed.push(Timed { id, topic: channel, since: now, had })
+}
+
+/// Notes how late the peers of the meshes had the last messages. Only good messages count, or a
+/// peer could make the others look slow with some that nobody else has.
+priv fn Gossip.settle(mut g: Gossip, now: u64) {
+    let timed = std.mem.take(mut g.timed)
+    for one in move timed {
+        if passed(now, one.since) < SETTLED {
+            g.timed.push(one)
+            continue
+        }
+        let is_good = match g.messages.find(one.id) {
+            .Some(message) => g.messages.list[message].verdict == .Some(.Accept),
+            .None => false,
+        }
+        if !is_good { continue }
+        for peer in g.channels[one.topic].mesh {
+            let place = peer.place.to_u64()
+            let i = g.peers[place].counters_of(one.topic)
+            if (g.peers[place].counters[i].meshed ?? std.u64.MAX) < one.since {
+                g.peers[place].counters[i].lateness.add(one.lateness(peer))
+            }
+        }
+    }
+}
+
+priv fn Gossip.lateness_of(g: Gossip, channel: u64, peer: Peer) -> Option<f64> {
+    g.peers[peer.place.to_u64()].lateness_on(channel)
+}
+
+/// Not all topics swap at the same time.
+priv fn Gossip.is_time_to_swap(g: Gossip, channel: u64) -> bool {
+    g.is_timed(channel) && (g.beat + channel * 7) % g.config.swap_ticks == 0
+}
+
+/// Swaps the slowest peer of a mesh for another one if it is much slower than the fastest. A small
+/// mesh gets another peer without losing one.
+priv fn Gossip.swap_slowest(mut g: Gossip, channel: u64, now: u64) {
+    let c = g.config
+    let mesh = g.ranked(channel)
+    let dialed = mesh.count({ ranked => ranked.is_dialed })
+    let fastest: f64 = std.f64.INFINITY
+    let slowest: f64 = -1.0
+    let slow: Option<Peer> = .None
+    for ranked in mesh {
+        let .Some(late) = g.lateness_of(channel, ranked.peer) else { continue }
+        fastest = std.f64.min(fastest, late)
+        // Peers that all came by themselves could be one attacker.
+        if ranked.is_dialed && dialed <= c.degree_out { continue }
+        if late > slowest {
+            slowest = late
+            slow = .Some(ranked.peer)
+        }
+    }
+    let .Some(peer) = slow else { return }
+    let is_slow = slowest > fastest + c.swap_gap
+    if !is_slow && mesh.len() >= c.degree { return }
+    let candidates = g.candidates(channel, 0.0, now)
+    candidates.retain({ other => (g.lateness_of(channel, other) ?? -GAIN) + GAIN < slowest })
+    let chosen = g.pick(channel, candidates, 1)
+    if chosen.len() == 0 { return }
+    // A mesh below the lowest degree has no candidates left, or it would have got them before this.
+    if is_slow { g.prune(channel, peer, c.prune_backoff, now) }
+    g.graft(channel, chosen[0], now)
+}
+
+/// Picks new peers for a mesh by chance. If its messages are timed, every other one is the fastest
+/// that is known. The rest still come by chance, so that this side gets to know more of them, and
+/// nobody can fill a mesh by being fast.
+priv fn Gossip.pick(mut g: Gossip, channel: u64, candidates: Vec<Peer>, count: u64) -> Vec<Peer> {
+    let left = candidates.clone()
+    g.dice.choose(mut left, left.len())
+    let out: Vec<Peer> = []
+    while out.len() < count && left.len() > 0 {
+        let place: u64 = 0
+        if g.is_timed(channel) {
+            g.picks += 1
+            let least = FAST
+            for i in 0..(if g.picks % 2 == 0 { left.len() } else { 0 }) {
+                let late = g.lateness_of(channel, left[i]) ?? FAST
+                if late < least {
+                    least = late
+                    place = i
+                }
+            }
+        }
+        if left.try_remove(place) is .Some(peer) { out.push(peer) }
+    }
+    out
+}

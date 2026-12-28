@@ -1,0 +1,766 @@
+/// All connections that share one address. Packets and the time go in, and packets come out. The
+/// socket is somebody else's, so everything here can be tested without a network.
+namespace libp2p.quic
+
+/// How much the connections of an endpoint may use. Numbers of connections are those of peers
+/// that have dialed, unless something else is said.
+@derive(Copy)
+pub struct Limits {
+    /// All of them, also those that this side has dialed.
+    pub most: u64 = 200
+    /// Those whose handshake isn't done yet.
+    pub most_unready: u64 = 32
+    /// Those from one address of IPv4, or one network of IPv6.
+    pub most_from_one: u64 = 8
+    /// From so many unready ones on, a new peer has to prove first that it gets what is sent to
+    /// its address. That costs it one more round trip.
+    pub proof_from: u64 = 16
+    /// The same, for the unready ones from one address.
+    pub proof_from_one: u64 = 2
+    /// Streams that a peer may have open at the same time.
+    pub streams: u64 = 128
+    /// Bytes of all streams of a connection that came and were not used yet.
+    pub most_held: u64 = 8_388_608
+}
+
+/// Why a connection has ended.
+@derive(Copy, Eq, Show)
+pub enum Ending {
+    /// This side wanted so.
+    Dropped
+    /// The other side did, and gave this code.
+    Left(u64)
+    /// The other side has found a fault, for which QUIC has this code. From 256 on it is an alert
+    /// of TLS.
+    Refused(u64)
+    /// The other side has broken the rules of QUIC or TLS. This is the code that it's told.
+    Broken(u64)
+    /// It hasn't shown a right certificate.
+    Certificate(CertificateError)
+    /// Its key is right, but of a kind that Ethereum doesn't use.
+    OtherKey
+    /// It is somebody else than it should be.
+    Stranger
+    /// It doesn't speak libp2p.
+    NotLibp2p
+    /// The handshake took too long.
+    TooSlow
+    /// Nothing came for too long.
+    Silent
+}
+
+/// The same as `libp2p.Connection` would say.
+pub fn Ending.error(why: Ending) -> libp2p.ConnectionError {
+    match why {
+        .Dropped | .Left(_) | .Silent => .Closed,
+        .Refused(_) | .Broken(_) | .NotLibp2p => .Protocol,
+        .Certificate(_) | .OtherKey => .Noise(.Identity),
+        .Stranger => .Noise(.Stranger),
+        .TooSlow => .TooSlow,
+    }
+}
+
+/// A packet for the network.
+pub struct Outgoing {
+    pub to: std.sys.SocketAddr
+    pub bytes: Vec<u8>
+}
+
+/// Times in nanoseconds.
+priv const HANDSHAKE_LIMIT: u64 = 10_000_000_000
+priv const IDLE_LIMIT: u64 = 30_000_000_000
+priv const KEEP_ALIVE: u64 = 5_000_000_000
+/// How long a peer has to come back with the token that it was given.
+priv const TOKEN_LIFE: u64 = 10_000_000_000
+/// How long a packet without an answer waits at most before a connection is forgotten.
+priv const LONG_ENOUGH: u64 = 1_000_000_000
+
+/// The same if it never came to be one: shorter than a peer waits before it sends its first packet
+/// again.
+priv const SHORT_REST: u64 = 300_000_000
+
+/// The names that this side gives itself have this size, and nobody may use a shorter one for the
+/// first packet.
+priv const NAME_SIZE: u64 = 8
+priv const LONGEST_NAME: u64 = 20
+
+/// No first packet is shorter, so that an answer isn't much longer.
+priv const SHORTEST_FIRST: u64 = 1200
+
+/// The most that ngtcp2 writes for one connection at a time.
+priv const LARGEST_WRITE: u64 = 65536
+/// Bytes of packets for the network that may wait here. How many of them a connection adds at a time
+/// is up to ngtcp2, which spreads them over the time of a round trip.
+priv const MOST_WAITING: u64 = 1_048_576
+
+/// How many connections that have ended are remembered.
+priv const MOST_BURIED: u64 = 256
+
+/// Kinds of codes for the last packet, and the alerts that this side gives.
+priv const OWN_FAILURE: u32 = 0
+priv const ALERT: u32 = 1
+priv const APPLICATION: u32 = 2
+priv const BAD_CERTIFICATE: u64 = 42
+priv const NO_CERTIFICATE: u64 = 116
+priv const NO_PROTOCOL: u64 = 120
+
+/// The name of a connection in packets that come here.
+@derive(Copy, Eq)
+priv struct Name {
+    bytes: [u8; 20]
+    size: u64
+}
+
+impl std.SipHash for Name {
+    fn sip_hash(name: Self, key: std.crypto.SipKey) -> u64 { key.hash13(name.bytes[..name.size]) }
+}
+
+priv fn name_of(bytes: [u8]) -> Name {
+    let name = Name { bytes: [0; 20], size: bytes.len() }
+    let _ = std.slice.copy_bytes(mut name.bytes, bytes)
+    name
+}
+
+priv fn name_from(number: u64) -> Name {
+    let bytes: [u8; 8] = [0; 8]
+    std.bytes.store_u64_be_slice(mut bytes, 0, number)
+    name_of(bytes)
+}
+
+@derive(Copy, Eq)
+priv enum State {
+    Free
+    /// It is getting ready.
+    Opening
+    /// The other side is known.
+    Known
+    /// It has ended, but its user doesn't know yet, or hasn't dropped it.
+    Ended(Ending)
+    /// Only packets that are late still come.
+    Buried
+}
+
+/// What the endpoint knows of a connection. Its handle has the same place in another list.
+priv struct Slot {
+    turn: u32
+    state: State
+    is_dialer: bool
+    at: std.sys.SocketAddr
+    expected: Option<libp2p.PeerId>
+    peer: Option<libp2p.PublicKey>
+    /// The names that packets for it may have.
+    names: Vec<Name>
+    /// When something has to be done.
+    due: u64
+    /// How long to wait for an answer.
+    patience: u64
+    /// Something has happened that its user hasn't looked at.
+    is_touched: bool
+    /// The last packet of this side, how many have come since, and at which number it's sent again.
+    last: Vec<u8>
+    late: u64
+    repeat_at: u64
+}
+
+priv fn empty_slot(turn: u32) -> Slot {
+    Slot {
+        turn, state: .Free, is_dialer: false, at: std.sys.SocketAddr.unspecified(0), expected: .None, peer: .None,
+        names: [], due: std.u64.MAX, patience: LONG_ENOUGH, is_touched: false, last: [], late: 0, repeat_at: 1,
+    }
+}
+
+/// It has to be closed at its end, and everything that was made with it is useless then.
+pub linear struct Endpoint {
+    pub limits: Limits
+    /// The time in seconds since 1970, for certificates. It has to be set now and then.
+    pub date: u64
+    /// Whether the network takes several packets of the same size in one piece.
+    pub joins_packets: bool
+    /// What the tokens for new peers are made from, and those that end a connection which nobody
+    /// here knows any more.
+    priv secret: [u8; 32]
+    priv resets: [u8; 32]
+    priv key: Key
+    priv for_dialing: Tls
+    priv for_listening: Tls
+    priv handles: Vec<Option<Handle>>
+    priv slots: Vec<Slot>
+    priv free: Vec<u32>
+    priv routes: std.SecureMap<Name, u32>
+    priv touched: Vec<Number>
+    priv buried: u64
+    /// Packets that wait to be sent: the first `used` bytes, and where each is.
+    priv out: Vec<u8>
+    priv used: u64
+    priv packets: Vec<Packet>
+    priv sent: u64
+}
+
+/// An endpoint for the peer with this secret key. `random` has to be random and secret, and
+/// `date` is the time in seconds since 1970. Nothing if OpenSSL can't do its work.
+pub fn Endpoint.new(secret: secp256k1.SecretKey, random: [u8; 32], limits: Limits, date: u64) -> Option<Endpoint>
+    needs { Native, secp256k1.Native } {
+    let .Some(key) = Native.key_new() else { return .None }
+    let certificate = certificate_for(key, secret) ?? []
+    // It is the same after a restart, so that peers learn then that their connections are gone.
+    let text: Vec<u8> = Vec.with_capacity_u8(64)
+    text.push_str("libp2p.quic resets ")
+    text.push_bytes(secret.expose_bytes())
+    let resets = std.crypto.sha256(text)
+    std.mem.volatile_zero_slice(mut text)
+    endpoint_with(move key, certificate, random, resets, limits, date)
+}
+
+priv fn endpoint_with(
+    move key: Key, certificate: [u8], random: [u8; 32], resets: [u8; 32], limits: Limits, date: u64,
+) -> Option<Endpoint> needs { Native } {
+    let .Some(for_dialing) = Native.tls_new(key, certificate, 0) else {
+        free_key(move key)
+        return .None
+    }
+    let .Some(for_listening) = Native.tls_new(key, certificate, 1) else {
+        free_tls(move for_dialing)
+        free_key(move key)
+        return .None
+    }
+    let bytes: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut bytes, std.crypto.sha256(random)[..16])
+    .Some(Endpoint {
+        limits, date, joins_packets: false, secret: random, resets, key, for_dialing, for_listening,
+        handles: [], slots: [], free: [], routes: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(bytes)),
+        touched: [], buried: 0,
+        out: Vec.filled(MOST_WAITING + LARGEST_WRITE, 0u8), used: 0, packets: [], sent: 0,
+    })
+}
+
+/// Forgets all connections at once. Their peers are not told.
+pub fn Endpoint.close(move e: Endpoint) needs { Native } {
+    let Endpoint { key, for_dialing, for_listening, handles, .. } = move e
+    for one in move handles { free_handle(move one) }
+    free_tls(move for_dialing)
+    free_tls(move for_listening)
+    free_key(move key)
+}
+
+/// How many connections there are, also those that are still getting ready.
+pub fn Endpoint.len(e: Endpoint) -> u64 { e.slots.len() - e.free.len() - e.buried }
+
+priv fn Endpoint.settings(e: Endpoint) -> Settings {
+    Settings {
+        stream_window: FIRST_WINDOW, window: e.limits.most_held, streams: e.limits.streams, handshake: HANDSHAKE_LIMIT,
+        idle: IDLE_LIMIT, keep_alive: KEEP_ALIVE, secret: e.resets,
+    }
+}
+
+priv fn Endpoint.number(e: Endpoint, place: u64) -> Number { Number { place: place.to_u32(), turn: e.slots[place].turn } }
+
+priv fn Endpoint.place_of(e: Endpoint, number: Number) -> Option<u64> {
+    let place = number.place.to_u64()
+    if place >= e.slots.len() || e.slots[place].turn != number.turn { return .None }
+    if e.slots[place].state == .Free || e.slots[place].state == .Buried { .None } else { .Some(place) }
+}
+
+priv fn Endpoint.add(mut e: Endpoint, move handle: Handle, is_dialer: bool, at: std.sys.SocketAddr) -> u64
+    needs { Native } {
+    let place = match e.free.try_pop() {
+        .Some(place) => place.to_u64(),
+        .None => {
+            e.slots.push(empty_slot(0))
+            e.handles.push(.None)
+            e.slots.len() - 1
+        }
+    }
+    let slot = empty_slot(e.slots[place].turn)
+    slot.state = .Opening
+    slot.is_dialer = is_dialer
+    slot.at = at
+    e.slots[place] = slot
+    free_handle(move std.mem.replace(mut e.handles[place], .Some(move handle)))
+    let _ = e.look(place)
+    place
+}
+
+/// Dials a peer, whose id has to be `expected` if that is known. `names` are the protocols that
+/// this side takes on streams. `now` is in nanoseconds, of any clock that is never set back.
+/// Nothing if there are too many connections. The connection has events when it is ready.
+pub fn Endpoint.dial(
+    mut e: Endpoint, to: std.sys.SocketAddr, expected: Option<libp2p.PeerId>, names: [str], now: u64,
+) -> Option<Connection> needs { Native } {
+    if e.len() >= e.limits.most { return .None }
+    let .Some(handle) = Native.dial(e.for_dialing, place_of(to), e.settings(), now) else { return .None }
+    let place = e.add(move handle, true, to)
+    e.slots[place].expected = expected
+    e.touch(place)
+    .Some(new_connection(e.number(place), true, names, now / 1_000_000))
+}
+
+/// The connection of a peer that has dialed. `receive` gives its number.
+pub fn Endpoint.accept(e: Endpoint, number: Number, names: [str], now: u64) -> Connection {
+    new_connection(number, false, names, now / 1_000_000)
+}
+
+/// Where the other side of a connection is.
+pub fn Endpoint.address(e: Endpoint, number: Number) -> Option<std.sys.SocketAddr> {
+    if e.place_of(number) is .Some(place) { .Some(e.slots[place].at) } else { .None }
+}
+
+/// Puts a connection on the list of those that have to be looked at.
+priv fn Endpoint.touch(mut e: Endpoint, place: u64) {
+    if !e.slots[place].is_touched {
+        e.slots[place].is_touched = true
+        e.touched.push(e.number(place))
+    }
+}
+
+/// Whether there are such connections. Then nothing should wait for the network.
+pub fn Endpoint.has_touched(e: Endpoint) -> bool { e.touched.len() > 0 }
+
+/// The connections to which something has happened. For each of them, `advance` and then `fill`
+/// have to be called.
+pub fn Endpoint.take_touched(mut e: Endpoint) -> Vec<Number> {
+    let touched = std.mem.take(mut e.touched)
+    for number in touched { e.slots[number.place.to_u64()].is_touched = false }
+    touched
+}
+
+/// Reads what a connection has to say about itself. It has to be done after each call that may
+/// change something: packets for a name that isn't known here get lost.
+priv fn Endpoint.look(mut e: Endpoint, place: u64) -> Facts needs { Native } {
+    let facts = Facts {
+        due: std.u64.MAX, streams: 0, patience: LONG_ENOUGH, code: 0, is_done: 0, is_libp2p: 0, is_application: 0, segment: 0,
+        remote: place_of(e.slots[place].at), unused: 0,
+    }
+    let known: Vec<u64> = []
+    let gone: Vec<u64> = []
+    if e.handles[place] is .Some(handle) {
+        Native.look(handle, mut facts)
+        let number: u64 = 0
+        loop {
+            match Native.name(handle, mut number) {
+                0 => break,
+                1 => known.push(number),
+                _ => gone.push(number),
+            }
+        }
+    }
+    for number in known { e.learn_name(place, name_from(number)) }
+    for number in gone { forget_name(mut e, place, name_from(number)) }
+    e.slots[place].due = facts.due
+    e.slots[place].patience = facts.patience
+    // It changes if a router on the way forgets who has asked.
+    e.slots[place].at = address_of(facts.remote)
+    facts
+}
+
+priv fn Endpoint.learn_name(mut e: Endpoint, place: u64, name: Name) {
+    e.slots[place].names.push(name)
+    e.routes.insert(name, place.to_u32())
+}
+
+priv fn forget_name(mut e: Endpoint, place: u64, name: Name) {
+    if e.slots[place].names.find_index({ other => other == name }) is .Some(i) {
+        let _ = e.slots[place].names.try_remove(i)
+        let _ = e.routes.remove(name)
+    }
+}
+
+priv fn is_long(packet: [u8]) -> bool { packet.len() >= 7 && packet[0] & 0x80 != 0 }
+
+/// Takes a packet from the network. Gives the number of a connection if it's a new one, for
+/// `accept`. Whoever doesn't want it calls `refuse`.
+pub fn Endpoint.receive(mut e: Endpoint, from: std.sys.SocketAddr, packet: [u8], now: u64) -> Option<Number>
+    needs { Native, secp256k1.Native } {
+    if is_long(packet) { return e.greet(from, packet, now) }
+    // The second bit is one in each packet of QUIC version 1.
+    if packet.len() < 1 + NAME_SIZE || packet[0] & 0x40 == 0 { return .None }
+    match e.routes.get_cloned(name_of(packet[1..1 + NAME_SIZE])) {
+        .Some(place) => e.pass(place.to_u64(), from, packet, now),
+        .None => if !e.is_reset(from, packet, now) { e.send_away(from, packet) },
+    }
+    .None
+}
+
+/// A peer that has forgotten a connection says so in a packet that names none. Only the connection
+/// itself knows such a packet. Tells whether that has ended one.
+priv fn Endpoint.is_reset(mut e: Endpoint, from: std.sys.SocketAddr, packet: [u8], now: u64) -> bool
+    needs { Native, secp256k1.Native } {
+    for place in 0..e.slots.len() {
+        if e.slots[place].at != from || e.slots[place].state != .Known { continue }
+        e.pass(place, from, packet, now)
+        if e.slots[place].state is .Ended(_) { return true }
+    }
+    false
+}
+
+/// Tells the sender of a packet to forget a connection that isn't here any more. The answer is
+/// shorter than the packet, so that two endpoints can't go on like this forever.
+priv fn Endpoint.send_away(mut e: Endpoint, to: std.sys.SocketAddr, packet: [u8]) needs { Native } {
+    let size = std.num.min<u64>(packet.len() - 1, 43)
+    if size < 21 { return }
+    let answer: Vec<u8> = Vec.filled(size, 0u8)
+    if Native.forget(e.resets, std.bytes.load_u64_be(packet, 1), mut answer) == 1 { e.send(place_of(to), answer) }
+}
+
+/// Takes a packet of the kind with a long header, which all of a handshake have.
+priv fn Endpoint.greet(mut e: Endpoint, from: std.sys.SocketAddr, packet: [u8], now: u64) -> Option<Number>
+    needs { Native, secp256k1.Native } {
+    let version = std.bytes.load_u32_be(packet, 1)
+    let size = packet[5].to_u64()
+    if packet.len() < 7 + size { return .None }
+    let theirs = packet[6..6 + size]
+    let own_size = packet[6 + size].to_u64()
+    if packet.len() < 7 + size + own_size { return .None }
+    let own = packet[7 + size..7 + size + own_size]
+    if size <= LONGEST_NAME {
+        if e.routes.get_cloned(name_of(theirs)) is .Some(place) {
+            e.pass(place.to_u64(), from, packet, now)
+            return .None
+        }
+    }
+    if packet.len() < SHORTEST_FIRST || version == 0 { return .None }
+    if version != 1 {
+        // The names go back in the other order, and then the one version that there is here.
+        let answer: Vec<u8> = [0x80 | packet[0], 0, 0, 0, 0, own_size.to_u8()]
+        answer.push_bytes(own)
+        answer.push(size.to_u8())
+        answer.push_bytes(theirs)
+        answer.push_bytes([0, 0, 0, 1])
+        e.send(place_of(from), answer)
+        return .None
+    }
+    // Only the first kind of packets opens a connection.
+    if packet[0] & 0x70 != 0x40 || size < NAME_SIZE || size > LONGEST_NAME || own_size > LONGEST_NAME { return .None }
+    e.open(from, packet, theirs, own, now)
+}
+
+/// Addresses that may belong to the same peer: those of IPv4 count alone, and those of IPv6 with
+/// their network, of which everybody has many.
+priv fn group_of(address: std.sys.SocketAddr) -> (u64, bool) {
+    match address {
+        .V4 { ip, .. } => (ip.bits().to_u64(), false),
+        .V6 { ip, .. } => (std.bytes.load_u64_be(ip.octets(), 0), true),
+    }
+}
+
+/// Opens a connection for the first packet of a peer, unless there are too many.
+priv fn Endpoint.open(
+    mut e: Endpoint, from: std.sys.SocketAddr, packet: [u8], theirs: [u8], own: [u8], now: u64,
+) -> Option<Number> needs { Native, secp256k1.Native } {
+    let (group, is_v6) = group_of(from)
+    let unready: u64 = 0
+    let unready_from_one: u64 = 0
+    let from_one: u64 = 0
+    // Those that ended a moment ago also were work.
+    let recent: u64 = 0
+    let recent_from_one: u64 = 0
+    for slot in e.slots {
+        if slot.is_dialer || slot.state == .Free { continue }
+        let (other, is_other_v6) = group_of(slot.at)
+        let is_same = other == group && is_other_v6 == is_v6
+        if slot.state == .Buried {
+            recent += 1
+            if is_same { recent_from_one += 1 }
+            continue
+        }
+        if is_same { from_one += 1 }
+        if slot.state == .Opening {
+            unready += 1
+            if is_same { unready_from_one += 1 }
+        }
+    }
+    let original: [u8; 20] = [0; 20]
+    let known = Native.token(e.secret, place_of(from), packet, mut original, TOKEN_LIFE, now)
+    if known < 0 { return .None }
+    let are_many = unready + recent >= e.limits.proof_from || unready_from_one + recent_from_one >= e.limits.proof_from_one
+    if known == 0 && are_many {
+        e.ask_for_proof(from, theirs, own, now)
+        return .None
+    }
+    if e.len() >= e.limits.most || unready >= e.limits.most_unready || from_one >= e.limits.most_from_one { return .None }
+    let before = original[..known.to_u64()]
+    let made = Native.listen(e.for_listening, packet, before, place_of(from), e.settings(), now)
+    let .Some(handle) = made else { return .None }
+    let place = e.add(move handle, false, from)
+    // Until the other side has seen a name of this side's, its packets have the one that it made up.
+    e.learn_name(place, name_of(theirs))
+    let result = e.read(place, from, packet, now)
+    if result == UNPROVED || result == DROPPED {
+        // The rest of the greeting may be on its way, and shouldn't open another one.
+        e.rest(place, now + SHORT_REST)
+        if result == UNPROVED { e.ask_for_proof(from, theirs, own, now) }
+        return .None
+    }
+    e.go_on(place, result, now)
+    .Some(e.number(place))
+}
+
+/// Has a peer come again with a token, which it only gets if its address is right.
+priv fn Endpoint.ask_for_proof(mut e: Endpoint, from: std.sys.SocketAddr, theirs: [u8], own: [u8], now: u64)
+    needs { Native } {
+    let answer: Vec<u8> = Vec.filled(256, 0u8)
+    let size = Native.retry(e.secret, place_of(from), 1, own, theirs, mut answer, now).to_u64()
+    if size > 0 { e.send(place_of(from), answer[..size]) }
+}
+
+priv fn Endpoint.read(mut e: Endpoint, place: u64, from: std.sys.SocketAddr, packet: [u8], now: u64) -> i32
+    needs { Native } {
+    match e.handles[place] {
+        .Some(handle) => Native.read(handle, packet, place_of(from), now),
+        .None => DROPPED,
+    }
+}
+
+/// Does what follows from a packet that was read.
+priv fn Endpoint.go_on(mut e: Endpoint, place: u64, result: i32, now: u64) needs { Native, secp256k1.Native } {
+    let facts = e.look(place)
+    e.touch(place)
+    if result != GOES_ON {
+        e.fall(place, result, facts, now)
+    } else if e.slots[place].state == .Opening && facts.is_done != 0 {
+        e.judge(place, facts, now)
+    }
+}
+
+/// Gives a packet to its connection.
+priv fn Endpoint.pass(mut e: Endpoint, place: u64, from: std.sys.SocketAddr, packet: [u8], now: u64)
+    needs { Native, secp256k1.Native } {
+    match e.slots[place].state {
+        .Opening | .Known => {
+            let result = e.read(place, from, packet, now)
+            e.go_on(place, result, now)
+        }
+        // The other side may not have got the last packet. It is sent again, but ever more seldom,
+        // and never to somebody who sends less.
+        .Ended(_) | .Buried => {
+            e.slots[place].late += 1
+            let last = e.slots[place].last.clone()
+            if last.len() == 0 || e.slots[place].late != e.slots[place].repeat_at { return }
+            e.slots[place].repeat_at *= 2
+            if last.len() <= 3 * packet.len() { e.send(place_of(e.slots[place].at), last) }
+        }
+        .Free => {}
+    }
+}
+
+/// Reads the certificate of the other side. `count` is how many it has shown, and `size` that of
+/// the first, which is in `bytes` if it isn't too long.
+priv fn check_certificates(count: u32, bytes: [u8], size: u64, date: u64) -> Identity
+    needs { Native, secp256k1.Native } fails { CertificateError } {
+    if count != 1 { fail .Count }
+    if size > bytes.len() { fail .Malformed }
+    read_certificate(bytes[..size], date)?
+}
+
+/// Finds out who is on the other side, once the handshake is done. Nothing was sent since then, and
+/// nobody has seen anything that came with it.
+priv fn Endpoint.judge(mut e: Endpoint, place: u64, facts: Facts, now: u64) needs { Native, secp256k1.Native } {
+    if facts.is_libp2p == 0 {
+        e.end(place, .NotLibp2p, ALERT, NO_PROTOCOL, now)
+        return
+    }
+    let bytes: Vec<u8> = Vec.filled(LARGEST_CERTIFICATE, 0u8)
+    let size = std.ffi.CSize.from_u64(0)
+    let count = match e.handles[place] {
+        .Some(handle) => Native.certificate(handle, mut bytes, mut size),
+        .None => 0,
+    }
+    match try check_certificates(count, bytes, size.to_u64(), e.date) {
+        .Err(why) => e.end(place, .Certificate(why), ALERT, if count == 0 { NO_CERTIFICATE } else { BAD_CERTIFICATE }, now),
+        .Ok(peer) => {
+            let expected = e.slots[place].expected ?? peer.id
+            if peer.id != expected {
+                e.end(place, .Stranger, ALERT, BAD_CERTIFICATE, now)
+            } else if peer.key.is_none() {
+                e.end(place, .OtherKey, ALERT, BAD_CERTIFICATE, now)
+            } else {
+                e.slots[place].peer = peer.key
+                e.slots[place].state = .Known
+            }
+        }
+    }
+}
+
+/// Ends a connection after ngtcp2 has said that it can't go on.
+priv fn Endpoint.fall(mut e: Endpoint, place: u64, result: i32, facts: Facts, now: u64) needs { Native } {
+    match result {
+        LEFT => e.finish(place, if facts.is_application != 0 { .Left(facts.code) } else { .Refused(facts.code) }),
+        FAILED => e.end(place, .Broken(facts.code), OWN_FAILURE, 0, now),
+        LATE => e.finish(place, .TooSlow),
+        IDLE => e.finish(place, .Silent),
+        _ => e.finish(place, .Broken(0)),
+    }
+}
+
+/// Ends a connection and tells the other side why.
+priv fn Endpoint.end(mut e: Endpoint, place: u64, why: Ending, kind: u32, code: u64, now: u64) needs { Native } {
+    let to = place_of(e.slots[place].at)
+    let last: Vec<u8> = Vec.filled(1500, 0u8)
+    let size = match e.handles[place] {
+        .Some(handle) => Native.close(handle, kind, code, mut last, mut to, now).to_u64(),
+        .None => 0,
+    }
+    last.truncate(size)
+    if size > 0 { e.send(to, last) }
+    e.slots[place].last = last
+    e.finish(place, why)
+}
+
+priv fn Endpoint.finish(mut e: Endpoint, place: u64, why: Ending) {
+    e.slots[place].state = .Ended(why)
+    e.slots[place].due = std.u64.MAX
+    e.touch(place)
+}
+
+/// Gives a connection all that has come for it. If this fails, the connection has ended, and has
+/// to be dropped.
+pub fn Endpoint.advance(mut e: Endpoint, mut c: Connection, mut events: Vec<libp2p.Event>)
+    needs { Native } fails { Ending } {
+    let .Some(place) = e.place_of(c.number) else { fail .Dropped }
+    if c.is_closed() { fail .Dropped }
+    if e.slots[place].peer is .Some(key) {
+        if !c.is_ready() { get_ready(mut c, key, mut events) }
+        if e.handles[place] is .Some(handle) { pull(mut c, handle, mut events) }
+    }
+    if e.slots[place].state is .Ended(why) {
+        c.close()
+        fail why
+    }
+    let facts = e.look(place)
+    c.may_open = facts.streams - std.num.min<u64>(c.opened, facts.streams)
+}
+
+/// Writes what a connection has to say into packets, as far as it may send now. The packets wait
+/// until somebody sends them.
+pub fn Endpoint.fill(mut e: Endpoint, mut c: Connection, now: u64) needs { Native } {
+    let .Some(place) = e.place_of(c.number) else { return }
+    if e.slots[place].state is .Ended(_) { return }
+    let result = GOES_ON
+    loop {
+        // Once there is room again it goes on.
+        if e.used > MOST_WAITING {
+            e.touch(place)
+            break
+        }
+        let start = e.used
+        let to = place_of(e.slots[place].at)
+        let size = std.ffi.CSize.from_u64(0)
+        if e.handles[place] is .Some(handle) {
+            if c.is_ready() && !push(mut c, handle) {
+                result = DROPPED
+                break
+            }
+            result = Native.write(handle, mut e.out[start..start + LARGEST_WRITE], mut to, mut size, now)
+        }
+        if size.to_u64() == 0 || result != GOES_ON { break }
+        e.used += size.to_u64()
+        let facts = e.look(place)
+        e.add_packets(start, size.to_u64(), facts.segment.to_u64(), to)
+    }
+    let facts = e.look(place)
+    if result != GOES_ON { e.fall(place, result, facts, now) }
+}
+
+/// Lists packets that are in the buffer already.
+priv fn Endpoint.add_packets(mut e: Endpoint, start: u64, size: u64, segment: u64, to: Place) {
+    let step = if e.joins_packets { size } else { segment }
+    let at: u64 = 0
+    while at < size {
+        let part = std.num.min<u64>(step, size - at)
+        e.packets.push(Packet { start: start + at, size: part.to_u32(), segment: segment.to_u32(), place: to, unused: 0 })
+        at += part
+    }
+}
+
+priv fn Endpoint.send(mut e: Endpoint, to: Place, bytes: [u8]) {
+    // Whoever sends so much that this buffer is full gets no answers to more.
+    if e.used > MOST_WAITING { return }
+    let start = e.used
+    e.used += std.slice.copy_bytes(mut e.out[start..], bytes)
+    e.add_packets(start, bytes.len(), bytes.len(), to)
+}
+
+/// All packets that wait to be sent, each by itself. A `Port` takes them from the buffer instead.
+pub fn Endpoint.take_packets(mut e: Endpoint) -> Vec<Outgoing> {
+    let list: Vec<Outgoing> = []
+    for packet in e.packets[e.sent..] {
+        let start = packet.start
+        let end = start + packet.size.to_u64()
+        while start < end {
+            let next = std.num.min<u64>(start + packet.segment.to_u64(), end)
+            list.push(Outgoing { to: address_of(packet.place), bytes: e.out[start..next].to_vec() })
+            start = next
+        }
+    }
+    clear_packets(mut e)
+    list
+}
+
+priv fn clear_packets(mut e: Endpoint) {
+    e.used = 0
+    e.packets.clear()
+    e.sent = 0
+}
+
+/// When `wake` has to be called, or the greatest number if nothing is to be done.
+pub fn Endpoint.due(e: Endpoint) -> u64 {
+    let due = std.u64.MAX
+    for slot in e.slots { if slot.due < due { due = slot.due } }
+    due
+}
+
+/// Does what has to be done now: sends packets again that got no answer, keeps connections alive,
+/// and ends those that take too long.
+pub fn Endpoint.wake(mut e: Endpoint, now: u64) needs { Native } {
+    for place in 0..e.slots.len() {
+        if e.slots[place].due > now { continue }
+        if e.slots[place].state == .Buried {
+            e.release(place)
+            continue
+        }
+        let result = match e.handles[place] {
+            .Some(handle) => Native.wake(handle, now),
+            .None => DROPPED,
+        }
+        let facts = e.look(place)
+        e.touch(place)
+        if result != GOES_ON { e.fall(place, result, facts, now) }
+    }
+}
+
+/// Ends a connection, and tells the other side unless it has ended already. The code of
+/// `go_away` goes with it. What streams still have to send is lost.
+pub fn Endpoint.drop(mut e: Endpoint, mut c: Connection, now: u64) needs { Native } {
+    e.bury(c.number, (c.leaving ?? 0).to_u64(), now)
+    c.close()
+}
+
+/// The same for a new one that nobody has accepted.
+pub fn Endpoint.refuse(mut e: Endpoint, number: Number, now: u64) needs { Native } { e.bury(number, 0, now) }
+
+priv fn Endpoint.bury(mut e: Endpoint, number: Number, code: u64, now: u64) needs { Native } {
+    let .Some(place) = e.place_of(number) else { return }
+    if !(e.slots[place].state is .Ended(_)) { e.end(place, .Dropped, APPLICATION, code, now) }
+    if e.slots[place].is_touched { e.touched.retain({ other => other != number }) }
+    e.slots[place].is_touched = false
+    let is_quiet = e.slots[place].state == .Ended(.TooSlow) || e.slots[place].state == .Ended(.Silent)
+    let patience = std.num.min<u64>(e.slots[place].patience, LONG_ENOUGH)
+    e.rest(place, now + (if is_quiet { 0 } else { 3 * patience }))
+}
+
+/// Frees what ngtcp2 has of a connection. For some time its packets are not answered as if nobody
+/// knew of it, since some may be on their way.
+priv fn Endpoint.rest(mut e: Endpoint, place: u64, until: u64) needs { Native } {
+    free_handle(move std.mem.replace(mut e.handles[place], .None))
+    e.slots[place].state = .Buried
+    e.slots[place].due = until
+    e.buried += 1
+    if e.buried > MOST_BURIED { e.release(place) }
+}
+
+/// Forgets a connection that was buried.
+priv fn Endpoint.release(mut e: Endpoint, place: u64) {
+    for name in e.slots[place].names { let _ = e.routes.remove(name) }
+    e.slots[place] = empty_slot(e.slots[place].turn.wrapping_add(1))
+    e.free.push(place.to_u32())
+    e.buried -= 1
+}
