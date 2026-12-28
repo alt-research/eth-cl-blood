@@ -1,0 +1,239 @@
+/// What the Beacon API hears about the node and its chain.
+///
+/// All of it comes from the board, the disk and the hall, so no answer keeps the chain waiting.
+namespace beacon
+
+/// How long the newest block may take to get to the disk, in milliseconds.
+priv const DISK_MS: u64 = 500
+
+// ── Places ──
+
+pub fn View.find(view: View, root: [u8; 32]) -> Option<u64> { view.places.find_index() { place => place.root == root } }
+
+/// The last block of the head's chain up to a slot, among those that the board has.
+pub fn View.last_at(view: View, slot: u64) -> Option<u64> {
+    let last: Option<u64> = .None
+    for i in 0..view.places.len() { if view.places[i].is_canonical && view.places[i].slot <= slot { last = .Some(i) } }
+    last
+}
+
+/// Whether a payload that a block builds on, or that it has itself before Gloas, isn't known to be valid.
+pub fn View.is_unchecked(view: View, i: u64) -> bool {
+    let at = i
+    if !view.places[at].has_envelope { return !view.places[at].is_valid }
+    loop {
+        let child = view.places[at]
+        let .Some(parent) = view.find(child.parent) else { return false }
+        if !view.places[parent].has_envelope || view.places[parent].payload == child.parent_payload { return !view.places[parent].is_valid }
+        at = parent
+    }
+}
+
+/// The first slot of the last final epoch.
+priv fn View.final_slot(view: View, s: spec.Spec) -> u64 { view.finalized.epoch * s.slots_per_epoch }
+
+priv fn View.block_place(view: View, i: u64, s: spec.Spec) -> beacon_api.BlockPlace {
+    let place = view.places[i]
+    beacon_api.BlockPlace {
+        root: place.root, slot: place.slot, is_canonical: place.is_canonical, is_finalized: place.is_canonical && place.slot <= view.final_slot(s), is_optimistic: view.is_unchecked(i)
+    }
+}
+
+/// Of a block that is only on disk, which are all final.
+priv fn old_place(root: [u8; 32], slot: u64) -> beacon_api.BlockPlace { beacon_api.BlockPlace { root, slot, is_canonical: true, is_finalized: true, is_optimistic: false } }
+
+/// How far a node may be behind before it is syncing, in slots. In a chain that stands still for everybody, no
+/// node is.
+priv const SLOTS_BEHIND: u64 = 2
+
+pub fn syncing_of(chain: Chain, hall: Hall) -> beacon_api.Syncing needs { std.sys.Clock } {
+    let view = chain.board.view()
+    let now = std.num.max<u64>(hall.station.slot_at(chain.now_ms()), view.head_slot)
+    let distance = now - view.head_slot
+    beacon_api.Syncing {
+        head_slot: view.head_slot, distance, is_syncing: distance > SLOTS_BEHIND && !hall.is_synced.load(.Acquire), is_optimistic: view.is_optimistic
+        is_execution_offline: hall.has_execution && !view.is_execution_there
+    }
+}
+
+/// A block's encoding from the disk. One that has just come may be on its way there.
+priv fn read_soon(chain: Chain, kind: storage.Kind, root: [u8; 32]) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now() + DISK_MS * 1_000_000
+    loop {
+        let read: Result<Option<Vec<u8>>, storage.Trouble> = try chain.reader.get(kind, root, 0)
+        if read is .Ok(.Some(bytes)) { return .Some(bytes) }
+        let .Some(i) = chain.board.view().find(root) else { return .None }
+        if kind == .Envelope && chain.board.view().places[i].seen_ms == 0 || std.sys.Clock.now() >= until { return .None }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+// ── States ──
+
+priv fn View.state_place(view: View, i: u64, s: spec.Spec) -> beacon_api.StatePlace {
+    let place = view.places[i]
+    beacon_api.StatePlace { root: place.state_root, slot: place.state_slot, is_finalized: place.is_canonical && place.state_slot <= view.final_slot(s), is_optimistic: view.is_unchecked(i) }
+}
+
+/// The state of the head's chain in a slot, which may be one between two blocks.
+priv fn state_at(chain: Chain, hall: Hall, view: View, slot: u64) -> Option<beacon_api.StatePlace> needs { bls.Blst, std.tasks.Tasks } {
+    let i = view.last_at(slot) ?? return .None
+    let s = hall.station.network
+    if view.places[i].state_slot == slot { return .Some(view.state_place(i, s)) }
+    let .Some(one) = move Moved.find(hall.moved, chain.board, s, view.places[i].root, slot) else { return .None }
+    let root = one.root
+    StateOf.release(move one)
+    .Some(beacon_api.StatePlace { root, slot, is_finalized: slot <= view.final_slot(s), is_optimistic: view.is_unchecked(i) })
+}
+
+/// Where the state is that knows the duties of an epoch.
+priv fn state_for(chain: Chain, hall: Hall, epoch: u64, is_exact: bool) -> beacon_api.StatePlace needs { bls.Blst, std.sys.Clock, std.tasks.Tasks } fails { web.Refusal } {
+    let view = chain.board.view()
+    let s = hall.station.network
+    let now = hall.station.epoch_of(hall.station.slot_at(chain.now_ms()))
+    if epoch > now + 1 { fail web.Refusal { status: 400, why: "the epoch is too far ahead" } }
+    let .Some(head) = view.find(view.head) else { fail beacon_api.is_behind() }
+    let reached = view.places[head].state_slot / s.slots_per_epoch
+    // Izar draws the duties of its first epoch anew, and validators have other keys in it. No state from before knows them, and
+    // until it begins, each block can still change who stays.
+    let is_apart = (s.fork_at(reached) < .Izar) != (s.fork_at(epoch) < .Izar)
+    if is_apart && epoch > now && s.fork_at(now) < .Izar { fail web.Refusal { status: 400, why: "nobody knows the duties of Izar's first epoch before it begins" } }
+    if reached == epoch || !is_exact && !is_apart && (reached + 1 == epoch || epoch + 1 == reached) { return view.state_place(head, s) }
+    let start = epoch * s.slots_per_epoch
+    // For an epoch that is over, the last state of it, and for one that hasn't begun its first one.
+    let slot = if epoch < reached { start + s.slots_per_epoch - 1 } else { start }
+    if epoch < reached && view.last_at(slot) is .Some(i) && view.places[i].state_slot >= start { return view.state_place(i, s) }
+    state_at(chain, hall, view, start) ?? fail web.Refusal { status: 404, why: "the node doesn't have a state of the epoch any more" }
+}
+
+priv fn find_state_of(chain: Chain, hall: Hall, id: beacon_api.Id) -> Option<beacon_api.StatePlace> needs { bls.Blst, std.sys.Clock, std.tasks.Tasks } {
+    let view = chain.board.view()
+    let s = hall.station.network
+    match id {
+        .Head => {
+            let i = view.find(view.head) ?? return .None
+            .Some(view.state_place(i, s))
+        }
+        .Genesis => state_at(chain, hall, view, 0),
+        // The block may be from before the epoch's start.
+        .Finalized => state_at(chain, hall, view, view.finalized.epoch * s.slots_per_epoch),
+        .Justified => state_at(chain, hall, view, view.justified.epoch * s.slots_per_epoch),
+        .Slot(slot) => if slot > hall.station.slot_at(chain.now_ms()) && slot > view.head_slot { .None } else { state_at(chain, hall, view, slot) },
+        .Root(root) => {
+            for i in 0..view.places.len() { if view.places[i].state_root == root { return .Some(view.state_place(i, s)) } }
+            let (slot, block) = Moved.slot_of(hall.moved, root) ?? return .None
+            let i = view.find(block) ?? return .None
+            .Some(beacon_api.StatePlace { root, slot, is_finalized: view.places[i].is_canonical && slot <= view.final_slot(s), is_optimistic: view.is_unchecked(i) })
+        }
+    }
+}
+
+/// The API's own handle of a state that was found.
+priv fn take_state_of(chain: Chain, hall: Hall, root: [u8; 32]) -> Option<types.BeaconState> {
+    if move Moved.with_root(hall.moved, root) is .Some(state) { return .Some(move state) }
+    for place in chain.board.view().places { if place.state_root == root { return chain.board.state(place.root) } }
+    .None
+}
+
+// ── The service ──
+
+/// The node as the API sees it.
+pub layer NodeChain(chain: Chain, hall: Hall): beacon_api.Chain needs { bls.Blst, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    fn settings() -> spec.Spec { hall.station.network.clone() }
+
+    fn version() -> beacon_api.ClientVersion { api_version(own_version()) }
+
+    fn execution_client() -> Option<beacon_api.ClientVersion> {
+        let known: Option<engine.ClientVersion> = Shared.with_mutex(hall.client) { mut client => client.clone() }
+        if known is .Some(version) { .Some(api_version(version)) } else { .None }
+    }
+
+    fn identity() -> beacon_api.Identity { Shared.with_mutex(hall.identity) { mut one => one.clone() } }
+
+    fn peers() -> Vec<beacon_api.Peer> { Shared.with_mutex(hall.peers) { mut all => all.clone() } }
+
+    fn is_peer_id(text: str) -> bool { looks_like_peer(text) }
+
+    fn syncing() -> beacon_api.Syncing { syncing_of(chain, hall) }
+
+    fn genesis() -> Option<beacon_api.Genesis> { .Some(beacon_api.Genesis { time: hall.station.genesis_ms / 1000, validators_root: hall.station.validators_root }) }
+
+    fn find_block(id: beacon_api.Id) -> Option<beacon_api.BlockPlace> {
+        let view = chain.board.view()
+        let s = hall.station.network
+        match id {
+            .Head => {
+                let i = view.find(view.head) ?? return .None
+                .Some(view.block_place(i, s))
+            }
+            .Genesis => if hall.first is .Some((root, _)) { .Some(old_place(root, 0)) } else { .None },
+            .Finalized => {
+                let i = view.find(view.finalized.root) ?? return .None
+                .Some(view.block_place(i, s))
+            }
+            .Justified => .None,
+            .Slot(slot) => {
+                if slot < view.places[0].slot {
+                    let roots = chain.reader.roots_at(slot)
+                    return if roots.is_empty() { .None } else { .Some(old_place(roots[0], slot)) }
+                }
+                let i = view.last_at(slot) ?? return .None
+                if view.places[i].slot == slot { .Some(view.block_place(i, s)) } else { .None }
+            }
+            .Root(root) => {
+                if view.find(root) is .Some(i) { return .Some(view.block_place(i, s)) }
+                if hall.first is .Some((first, _)) && first == root { return .Some(old_place(root, 0)) }
+                let slot = chain.reader.slot_of(root) ?? return .None
+                if slot < view.places[0].slot && chain.reader.roots_at(slot).contains(root) { .Some(old_place(root, slot)) } else { .None }
+            }
+        }
+    }
+
+    fn find_blocks(slot: Option<u64>, parent: Option<[u8; 32]>) -> Vec<beacon_api.BlockPlace> {
+        let view = chain.board.view()
+        let found: Vec<beacon_api.BlockPlace> = []
+        for i in 0..view.places.len() {
+            let place = view.places[i]
+            if (slot ?? place.slot) == place.slot && (parent ?? place.parent) == place.parent { found.push(view.block_place(i, hall.station.network)) }
+        }
+        if slot is .Some(asked) && parent is .None && asked < view.places[0].slot { for root in chain.reader.roots_at(asked) { found.push(old_place(root, asked)) } }
+        found
+    }
+
+    fn block(root: [u8; 32]) -> Option<Vec<u8>> {
+        if hall.first is .Some((first, bytes)) && first == root && !bytes.is_empty() { return .Some(bytes.clone()) }
+        read_soon(chain, .Block, root)
+    }
+
+    fn envelope(block_root: [u8; 32]) -> Option<Vec<u8>> { read_soon(chain, .Envelope, block_root) }
+
+    fn columns(place: beacon_api.BlockPlace, asked: Vec<u64>) -> Vec<Vec<u8>> fails { web.Refusal } {
+        let found: Vec<Vec<u8>> = []
+        for index in chain.reader.indices(.Column, place.root) {
+            if !asked.is_empty() && !asked.contains(index) { continue }
+            let read: Result<Option<Vec<u8>>, storage.Trouble> = try chain.reader.get(.Column, place.root, index)
+            if read is .Ok(.Some(bytes)) { found.push(bytes) }
+        }
+        found
+    }
+
+    fn find_state(id: beacon_api.Id) -> Option<beacon_api.StatePlace> { find_state_of(chain, hall, id) }
+
+    fn state(place: beacon_api.StatePlace) -> Option<types.BeaconState> { take_state_of(chain, hall, place.root) }
+
+    fn state_in(epoch: u64, is_exact: bool) -> beacon_api.StatePlace fails { web.Refusal } { state_for(chain, hall, epoch, is_exact)? }
+}
+
+priv fn api_version(version: engine.ClientVersion) -> beacon_api.ClientVersion {
+    beacon_api.ClientVersion { code: version.code.clone(), name: version.name.clone(), version: version.version.clone(), commit: version.commit.clone() }
+}
+
+/// Whether a text can be a peer's name: base 58, and as long as those of the kinds of keys that there are.
+priv fn looks_like_peer(text: str) -> bool {
+    if text.len() < 40 || text.len() > 64 { return false }
+    for byte in std.bytes.of_str(text) {
+        let is_letter = byte >= 'a' && byte <= 'z' && byte != 'l' || byte >= 'A' && byte <= 'Z' && byte != 'I' && byte != 'O'
+        if !is_letter && (byte < '1' || byte > '9') { return false }
+    }
+    true
+}

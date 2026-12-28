@@ -1,0 +1,213 @@
+/// The task that hears first what the chain says: it puts votes into the pools for blocks of this node,
+/// tells the API's listeners what is new, and hands on to the front what the network has to know.
+namespace beacon
+
+/// How long the task waits for the chain at most, in milliseconds. Then it looks at the clock.
+priv const KEEPER_WAIT_MS: u64 = 200
+/// Of how many blocks the task remembers that it has told that their payload is there.
+priv const MOST_TOLD: u64 = 16
+
+priv struct Keeper {
+    slot: Option<u64>
+    /// Blocks whose payload the listeners know to be there.
+    told: Vec<[u8; 32]>
+    /// The head that they know.
+    head: [u8; 32]
+}
+
+priv fn bring_chain(chain: Chain, posts: std.sync.Channel<Post>, hall: Hall, doors: Doors) needs { bls.Blst, std.sys.Clock } {
+    let keeper = Keeper { slot: .None, told: [], head: chain.board.view().head }
+    loop {
+        let .Some(events) = chain.outbox.next(KEEPER_WAIT_MS) else { return }
+        keeper.keep(chain, hall, events)
+        if doors.has_api { keeper.tell_news(chain, hall, doors.remotes[0], events) }
+        // Nobody else needs the messages.
+        events.retain { event => !(event is .Accepted { .. }) }
+        if !events.is_empty() { let _ = posts.send(.Chain(events)) }
+    }
+}
+
+// ── The pools ──
+
+/// Puts what the chain has accepted into the pools, and forgets there what is over.
+pub fn Keeper.keep(mut k: Keeper, chain: Chain, hall: Hall, events: Vec<Event>) needs { bls.Blst, std.sys.Clock } {
+    let slot = hall.station.slot_at(chain.now_ms())
+    if k.slot != .Some(slot) {
+        k.slot = .Some(slot)
+        let s = hall.station.rules_of(hall.station.era_at_slot(slot).fork)
+        Shared.with_mutex(hall.pools) { mut waiting => waiting.on_slot(s, slot) }
+        Shared.with_mutex(hall.wishes) { mut wishes => wishes.forget_old(slot, hall.station.epoch_of(slot)) }
+    }
+    if events.any({ event => event is .Accepted { .. } }) {
+        Shared.with_mutex(hall.pools) { mut waiting =>
+            for event in events { if event is .Accepted { message, voters } { add_message(mut waiting, hall.station, message, voters) } }
+        }
+    }
+    for event in events {
+        match event {
+            .Accepted { message: .Preferences(signed), .. } => Shared.with_mutex(hall.wishes) { mut wishes => wishes.prefer(signed) },
+            .Final { checkpoint, .. } => {
+                let .Some(state) = move chain.board.state(checkpoint.root) else { continue }
+                let s = hall.station.rules_of(hall.station.era_at_slot(state.slot).fork)
+                Shared.with_mutex(hall.pools) { mut waiting => waiting.on_finalized(state, s) }
+                ssz.Live.release(move state)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What the pools ask for, from what the gossip rules say.
+priv fn duty_of(voters: gossip_rules.Voters) -> pools.Duty { pools.Duty { decision: voters.decision, committee: voters.committee, length: voters.length } }
+
+/// Puts one message where blocks and aggregates find it. The pools leave out what they have, and what they have no room for.
+priv fn add_message(mut waiting: pools.Pools, station: Station, message: Message, voters: Option<gossip_rules.Voters>) needs { bls.Blst } {
+    match message {
+        .Exit(signed) => { let _ = waiting.operations.add_exit(signed) }
+        .CredentialsChange(signed) => { let _ = waiting.operations.add_change(signed) }
+        .ProposerSlashing(slashing) => { let _ = waiting.operations.add_proposer_slashing(slashing) }
+        .AttesterSlashing(slashing) => { let _ = waiting.operations.add_attester_slashing(slashing) }
+        .Bid(signed) => { let _ = waiting.bids.add(signed) }
+        _ => {}
+    }
+    let .Some(who) = voters else { return }
+    if message is .Vote { attestation, .. } && who.pq_key is .Some(key) {
+        if !who.places.is_empty() { let _ = waiting.votes.add(attestation, duty_of(who), who.places[0], key) }
+        return
+    }
+    let .Some(signature) = who.signature else { return }
+    let slot = message.slot(station.network) ?? 0
+    let s = station.rules_of(station.era_at_slot(slot).fork)
+    match message {
+        .Vote { attestation, .. } => if !who.places.is_empty() { let _ = waiting.attestations.add_single(attestation.data, duty_of(who), who.places[0], signature) },
+        .OldVote { attestation, .. } => if !who.places.is_empty() { let _ = waiting.attestations.add_single(attestation.data, duty_of(who), who.places[0], signature) },
+        .Aggregate(signed) => { let _ = waiting.attestations.add_sum(signed.message.aggregate.data, duty_of(who), signed.message.aggregate.aggregation_bits, signature) }
+        .SyncMessage { message: one, .. } => { let _ = waiting.sync.add_message(s, one, who.places, signature) }
+        .Contribution(signed) => { let _ = waiting.sync.add_contribution(s, signed.message.contribution, signature) }
+        .PayloadVote(vote) => { let _ = waiting.payloads.add(s, vote.data, who.places, signature) }
+        _ => {}
+    }
+}
+
+// ── The news ──
+
+/// Tells the API's listeners what has happened. News that nobody waits for aren't written.
+pub fn Keeper.tell_news(mut k: Keeper, chain: Chain, hall: Hall, remote: web.Remote, events: Vec<Event>) {
+    let view = chain.board.view()
+    for event in events {
+        match event {
+            .Accepted { message, .. } => tell_message(hall.station, remote, message),
+            .Added { facts, .. } => {
+                if !beacon_api.wants(remote, .Block) { continue }
+                let bid = if facts.has_envelope { bid_of(chain, facts.root) } else { Option<(u64, [u8; 32])>.None }
+                beacon_api.tell(remote, beacon_api.block_news(facts.slot, facts.root, bid, view.find(facts.root) is .Some(i) && view.is_unchecked(i)))
+            }
+            .PayloadAdded { root } => {
+                if !beacon_api.wants(remote, .ExecutionPayload) { continue }
+                let .Some(i) = view.find(root) else { continue }
+                let .Some((builder, hash)) = bid_of(chain, root) else { continue }
+                beacon_api.tell(remote, beacon_api.payload_news(view.places[i].slot, builder, hash, root, .Some(!view.places[i].is_valid)))
+            }
+            .ColumnAdded { root, index } => {
+                if !beacon_api.wants(remote, .DataColumnSidecar) { continue }
+                if view.find(root) is .Some(i) { beacon_api.tell(remote, beacon_api.column_news(view.places[i].slot, root, index)) }
+            }
+            .Head { root, is_optimistic, .. } => k.tell_head(chain, hall, remote, view, root, is_optimistic),
+            .Final { checkpoint, .. } => {
+                if !beacon_api.wants(remote, .FinalizedCheckpoint) { continue }
+                let state_root = if view.find(checkpoint.root) is .Some(i) { view.places[i].state_root } else { ssz.ZERO_ROOT }
+                beacon_api.tell(remote, beacon_api.finalized_news(checkpoint, state_root, view.is_optimistic))
+            }
+            _ => {}
+        }
+    }
+    // Whoever watches payloads waits for this.
+    for place in view.places {
+        if place.seen_ms == 0 || !place.has_columns || place.slot + 2 < view.slot || k.told.contains(place.root) { continue }
+        if k.told.len() >= MOST_TOLD { let _ = k.told.try_remove(0) }
+        k.told.push(place.root)
+        if beacon_api.wants(remote, .ExecutionPayloadAvailable) { beacon_api.tell(remote, beacon_api.payload_available_news(place.slot, place.root)) }
+    }
+}
+
+/// The builder and the hash of the payload that a block of the chain has promised.
+priv fn bid_of(chain: Chain, root: [u8; 32]) -> Option<(u64, [u8; 32])> {
+    let .Some(state) = move chain.board.state(root) else { return .None }
+    let bid = state.latest_execution_payload_bid
+    let found = (bid.builder_index, bid.block_hash)
+    ssz.Live.release(move state)
+    .Some(found)
+}
+
+pub fn Keeper.tell_head(mut k: Keeper, chain: Chain, hall: Hall, remote: web.Remote, view: View, root: [u8; 32], is_optimistic: bool) {
+    let old = k.head
+    k.head = root
+    let .Some(i) = view.find(root) else { return }
+    let place = view.places[i]
+    let s = hall.station.network
+    let epoch = place.slot / s.slots_per_epoch
+    if beacon_api.wants(remote, .Head) || beacon_api.wants(remote, .HeadV2) {
+        let .Some(state) = move chain.board.state(root) else { return }
+        let first = if hall.first is .Some((known, _)) { known } else { ssz.ZERO_ROOT }
+        let current = root_before_epoch(state, s, epoch) ?? first
+        let previous = root_before_epoch(state, s, epoch.saturating_sub(1)) ?? first
+        ssz.Live.release(move state)
+        let change = beacon_api.HeadChange {
+            slot: place.slot, block: root, state: place.state_root, is_epoch_transition: view.find(place.parent) is .Some(parent) && view.places[parent].slot / s.slots_per_epoch < epoch
+            previous_dependent_root: previous, current_dependent_root: current, is_optimistic, is_full: view.is_full
+        }
+        if beacon_api.wants(remote, .Head) { beacon_api.tell(remote, beacon_api.head_news(change)) }
+        if beacon_api.wants(remote, .HeadV2) { beacon_api.tell(remote, beacon_api.head_v2_news(s.fork_at(epoch), change)) }
+    }
+    if old == root || !beacon_api.wants(remote, .ChainReorg) { return }
+    let .Some(before) = view.find(old) else { return }
+    let (at, from) = (i, before)
+    while at != from {
+        // Each block comes after its parent.
+        if at > from {
+            at = view.find(view.places[at].parent) ?? return
+        } else {
+            from = view.find(view.places[from].parent) ?? return
+        }
+    }
+    if at == before { return }
+    beacon_api.tell(remote, beacon_api.reorg_news(beacon_api.Reorg {
+        slot: place.slot, depth: view.places[before].slot - view.places[at].slot, old_block: old, new_block: root, old_state: view.places[before].state_root, new_state: place.state_root
+        epoch, is_optimistic
+    }))
+}
+
+/// The last block before an epoch, if there was one.
+priv fn root_before_epoch(state: types.BeaconState, s: spec.Spec, epoch: u64) -> Option<[u8; 32]> {
+    let start = epoch * s.slots_per_epoch
+    if start == 0 { return .None }
+    let found: Result<[u8; 32], transition.Invalid> = try transition.get_block_root_at_slot(state, s, start - 1)
+    found.ok()
+}
+
+/// Tells of a message as it came.
+priv fn tell_message(station: Station, remote: web.Remote, message: Message) {
+    let s = station.rules_of(station.era_at_slot(message.slot(station.network) ?? 0).fork)
+    match message {
+        .Block(signed) => if beacon_api.wants(remote, .BlockGossip) { beacon_api.tell(remote, beacon_api.block_gossip_news(signed.message.slot, ssz.Ssz.root(signed.message, s))) },
+        .Envelope(signed) => if beacon_api.wants(remote, .ExecutionPayloadGossip) {
+            let one = signed.message
+            beacon_api.tell(remote, beacon_api.payload_news(one.payload.slot_number, one.builder_index, one.payload.block_hash, one.beacon_block_root, .None))
+        },
+        .Vote { attestation, .. } => tell_value(remote, .SingleAttestation, s, attestation),
+        .Aggregate(signed) => tell_value(remote, .Attestation, s, signed.message.aggregate),
+        .Contribution(signed) => tell_value(remote, .ContributionAndProof, s, signed),
+        .PayloadVote(vote) => tell_value(remote, .PayloadAttestationMessage, s, vote),
+        .Exit(signed) => tell_value(remote, .VoluntaryExit, s, signed),
+        .CredentialsChange(signed) => tell_value(remote, .BlsToExecutionChange, s, signed),
+        .ProposerSlashing(slashing) => tell_value(remote, .ProposerSlashing, s, slashing),
+        .AttesterSlashing(slashing) => tell_value(remote, .AttesterSlashing, station.rules_of(station.era_at_slot(slashing.attestation_1.data.slot).fork), slashing),
+        .Bid(signed) => tell_value(remote, .ExecutionPayloadBid, s, signed),
+        .Preferences(signed) => tell_value(remote, .ProposerPreferences, station.rules_of(station.era_at_slot(signed.message.proposal_slot).fork), signed),
+        .OldVote { .. } | .SyncMessage { .. } | .Column { .. } => {}
+    }
+}
+
+priv fn tell_value<T: ssz.Ssz>(remote: web.Remote, topic: beacon_api.Topic, s: spec.Spec, value: T) {
+    if beacon_api.wants(remote, topic) { beacon_api.tell(remote, beacon_api.value_news(topic, s, value)) }
+}

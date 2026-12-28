@@ -1,0 +1,126 @@
+/// A whole node that answers the Beacon API and the metrics, asked over its sockets.
+namespace beacon
+
+/// How long an answer may take, in milliseconds.
+priv const ANSWER_MS: u64 = 10_000
+
+/// Asks a server on this machine. The status and the body of the answer, or 0 if there is none.
+priv fn ask_raw(port: u64, method: str, target: str, fields: Vec<web.Field>, body: [u8]) -> (u64, Vec<u8>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let opened: Result<web.Client, web.Failure> = move try web.Client.open("http://127.0.0.1:$port", web.Limits {})
+    let .Ok(client) = move opened else { return (0, []) }
+    let answer: Result<web.Reply, web.Failure> = try client.call(method, target, fields, body, ANSWER_MS)
+    client.close()
+    match answer {
+        .Ok(reply) => (reply.status, reply.body.view_of().to_vec()),
+        .Err(_) => (0, []),
+    }
+}
+
+/// The same with the text of the answer.
+priv fn ask_server(port: u64, method: str, target: str, fields: Vec<web.Field>, body: [u8]) -> (u64, str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let (status, bytes) = ask_raw(port, method, target, fields, body)
+    (status, std.text.from_utf8_lossy(bytes))
+}
+
+priv fn hex_of(root: [u8; 32]) -> str {
+    let digits = "0x"
+    std.enc.push_hex(mut digits, root, 32)
+    digits
+}
+
+/// Runs a node with a chain and servers, and asks it things. What was wrong.
+priv fn question_node(w: World, last: u64, work: Labour, place: str) -> str
+    needs {
+        bls.Blst, kzg.Ckzg, secp256k1.Native, libp2p.quic.Engine, libp2p.node.Ends, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio
+        std.sys.Dns, std.tasks.Tasks, Execution
+    } {
+    let localhost = std.sys.SocketAddr.localhost(0).ip()
+    let door = Door { address: localhost, port: 0, hosts: ["localhost", "127.0.0.1"] }
+    let setup = Setup { api: .Some(door.clone()), metrics: .Some(door), has_execution: true, ..local_setup(w, 1, false) }
+    let now_ms = w.time_of(w.made[last].slot + 1, 100)
+    let .Some(chain) = move open_local(place, w, setup, now_ms) else { return "the chain can't be opened" }
+    defer Chain.close(move chain)
+    let signs = Signs.new()
+    defer Signs.release(move signs)
+    let trouble = ""
+    scope {
+        let run = fork { try run_node(chain, setup, signs) }
+        give_all(chain, w.parcels_for([setup.clone()]))
+        if wait_for_head(chain, w.made[last].root) {
+            let _ = wait_for_record(signs)
+            trouble = wrong_answers(w, last, signs.api_port.load(.Acquire), signs.metrics_port.load(.Acquire), chain.board.view())
+            if trouble == "" { trouble = wrong_work(w, chain, work, signs.api_port.load(.Acquire)) }
+        } else { trouble = "the head is of slot ${chain.board.view().head_slot}" }
+        let before = clock_ms()
+        signs.stop.store(true, .Release)
+        let end = std.tasks.Task.join_ok(move run)
+        if trouble == "" { trouble = trouble_at_end(end, clock_ms() - before) }
+    }
+    trouble
+}
+
+/// The first answer that isn't as it should be.
+priv fn wrong_answers(w: World, last: u64, api: u64, metrics: u64, view: View) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let made = w.made[last]
+    let s = w.network
+    let epoch = made.slot / s.slots_per_epoch
+    let root = hex_of(made.root)
+    let state_root = hex_of(made.signed.message.state_root)
+    let final_root = hex_of(view.finalized.root)
+    let empty = made.slot
+    // The last slot without a block.
+    for i in 0..w.made.len_linear() { if i > 0 && w.made[i].slot > w.made[w.made[i].parent].slot + 1 && w.made[i].slot < made.slot { empty = w.made[i].slot - 1 } }
+    let all: Vec<(u64, str, str)> = [
+        (200, "/eth/v1/node/version", "eth-cl-blood/0.1.0"), (200, "/eth/v1/node/identity", "/tcp/"), (200, "/eth/v1/node/identity", "\"enr\":\"enr:")
+        (200, "/eth/v1/node/syncing", "\"head_slot\":\"${made.slot}\",\"sync_distance\":\"1\",\"is_syncing\":false"), (200, "/eth/v1/node/peers", "\"data\":[]")
+        (200, "/eth/v1/beacon/genesis", "\"genesis_time\":\"1700000000\""), (200, "/eth/v1/config/spec", "\"SLOTS_PER_EPOCH\":\"${s.slots_per_epoch}\"")
+        (200, "/eth/v1/beacon/headers/head", "$root"), (200, "/eth/v1/beacon/headers/$root", "\"canonical\":true"), (200, "/eth/v1/beacon/headers?slot=${made.slot}", "$root")
+        (200, "/eth/v1/beacon/headers/finalized", "$final_root"), (200, "/eth/v1/beacon/blocks/${made.slot}/root", "$root"), (404, "/eth/v1/beacon/blocks/$empty/root", "not found")
+        (404, "/eth/v1/beacon/blocks/${made.slot + 1}/root", "not found"), (200, "/eth/v2/beacon/blocks/head", "\"state_root\":\"$state_root\"")
+        (404, "/eth/v2/beacon/blocks/18446744073709551615", "not found"), (200, "/eth/v1/beacon/states/head/root", "$state_root")
+        (200, "/eth/v1/beacon/states/$state_root/fork", "\"epoch\":"), (200, "/eth/v1/beacon/states/head/finality_checkpoints", "$final_root")
+        (200, "/eth/v1/beacon/states/finalized/root", "\"finalized\":true"), (200, "/eth/v1/beacon/states/justified/root", "\"finalized\":false")
+        (200, "/eth/v1/beacon/states/$empty/root", "\"root\":\"0x"), (404, "/eth/v1/beacon/states/${made.slot + 40}/root", "not found")
+        (404, "/eth/v1/beacon/states/18446744073709551615/root", "not found"), (404, "/eth/v1/beacon/states/${hex_of([9; 32])}/root", "not found")
+        (200, "/eth/v1/beacon/states/head/committees?epoch=$epoch", "\"validators\":[\""), (200, "/eth/v1/beacon/states/head/validators?id=3", "\"index\":\"3\"")
+        (200, "/eth/v1/validator/duties/proposer/$epoch", "\"slot\":\"${epoch * s.slots_per_epoch}\""), (200, "/eth/v1/validator/duties/proposer/${epoch + 1}", "\"dependent_root\":\"0x")
+        (400, "/eth/v1/validator/duties/proposer/${epoch + 2}", "too far"), (400, "/eth/v1/validator/duties/proposer/18446744073709551615", "too far")
+        (400, "/eth/v1/beacon/states/here/root", "Invalid state ID")
+    ]
+    for (status, target, words) in all {
+        let (got, text) = ask_server(api, "GET", target, [], [])
+        let start = if text.len() > 300 { text[..300] } else { text }
+        if got != status || !text.contains(words) { return "$target: $got $start" }
+    }
+    let (_, name) = ask_server(api, "GET", "/eth/v1/node/version", [web.Field { name: "Host", value: "pages.example" }], [])
+    if name.contains("eth-cl-blood") { return "the API answers to any name" }
+    for (epochs, status) in [(0u64, 200u64), (1, 200)] {
+        let (got, text) = ask_server(api, "POST", "/eth/v1/validator/duties/attester/${epoch + epochs}", [web.Field { name: "Content-Type", value: "application/json" }], std.bytes.of_str("[\"0\",\"63\",\"99\"]"))
+        if got != status || !text.contains("\"validator_index\":\"63\"") || text.contains("\"99\"") { return "attester duties: $got $text" }
+    }
+    let (got, text) = ask_server(metrics, "GET", "/metrics", [], [])
+    if got != 200 || !text.contains("beacon_head_slot ${made.slot}\n") || !text.contains("beacon_finalized_epoch ${view.finalized.epoch}\n") { return "metrics: $got $text" }
+    ""
+}
+
+@timeout(ms: 120_000)
+test "a node answers the Beacon API and tells its metrics" {
+    provide {
+        std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, bls.Blst, kzg.Ckzg, libp2p.node.Ends, libp2p.ngtcp2.Live, secp256k1.Native
+    } {
+        for fork in [spec.Fork.Electra, .Gloas] {
+            let (w, last) = long_world(fork, 60)?
+            defer World.release(move w)
+            let folder = std.r#test.TempDir.with_prefix("node")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let work = w.work(last)?
+            let book: Shared<Mutex<BakerBook>> = Shared.new_mutex(BakerBook { orders: [] })
+            defer Shared.release_mutex(move book)
+            let place = folder.join("node")?
+            let said = provide { Baker(book) } { question_node(w, last, work, place) }
+            std.r#test.assert_eq_str("$fork", said, "")
+        }
+    }
+}
