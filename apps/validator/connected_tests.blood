@@ -21,6 +21,8 @@ layer web.Handler.Beacon(world: std.sync.Shared<std.sync.Mutex<World>>): web.Han
         let said = std.sync.Shared.with_mutex(world) { mut w =>
             if asked.method == "POST" { for one in signed_in(w, 0, now, asked) { w.sent.push(one) } }
             note_exit(mut w, 0, now, asked)
+            let manner = w.nodes[0].clone()
+            note_recipients(mut w, manner, asked)
             let node = w.nodes[0].clone()
             answer_of(mut w, node, now, asked)
         }
@@ -46,7 +48,7 @@ priv fn tell_news(world: std.sync.Shared<std.sync.Mutex<World>>, remote: web.Rem
 
 /// What the program says at its end. It is stopped at `end`.
 priv fn run_until(options: Options, end: u64) -> str
-    needs { Nodes, validator_core.Signer, Diary, bls.Blst, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    needs { Nodes, validator_core.Signer, Diary, bls.Blst, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     let ended = std.tasks.race_n_ok(2, 2) { i =>
         if i == 0 {
             let _ = pause(end.saturating_sub(now_ms()))
@@ -66,6 +68,50 @@ priv fn settle(mut w: World) needs { std.sys.Fs, std.sys.Random, bls.Blst, std.t
         w.pubkeys.push(secret.public_key().write())
     }
     assert w.pubkeys.len() == 4
+}
+
+/// Asks the key manager on a port, with the token in a folder and under a name. Gives what it says.
+priv fn ask_port(port: u64, name: str, folder: str, call: Call) -> Said needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let token = std.sys.Fs.read_text("$folder/api-token.txt") ?? ""
+    try {
+        let client = move web.Client.open("http://$name:$port", web.Limits { most_body: 1_000_000 })?
+        defer web.Client.close(move client)
+        let reply = client.call(call.method, call.path, [web.Field { name: "Authorization", value: "Bearer $token" }], std.bytes.of_str(call.body), 20_000)?
+        Said { status: reply.status, text: std.bytes.to_str(reply.body.view_of()) ?? "?" }
+    } catch { _ => Said { status: 0, text: "nothing came" } }
+}
+
+/// The status that a key manager gives to whoever calls it by another name, with the right token.
+priv fn status_for(port: u64, host: str, folder: str) -> str needs { std.sys.Fs, std.sys.Net } {
+    let token = std.sys.Fs.read_text("$folder/api-token.txt") ?? ""
+    try {
+        let fd = move std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = std.sys.Net.send(fd, "GET /eth/v1/keystores HTTP/1.1\r\nHost: $host\r\nAuthorization: Bearer $token\r\nConnection: close\r\n\r\n")?
+        let got = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(fd, mut got, 65_536)? > 0 {}
+        let text = got.to_str() ?? ""
+        if text.len() > 12 { text[9..12].clone() } else { text }
+    } catch { _ => "no answer" }
+}
+
+/// The ports on which key managers listen, in the order of the lines that say so.
+priv fn ports_in(w: World) -> Vec<u64> {
+    let ports: Vec<u64> = []
+    for line in w.lines {
+        let start = "the key manager listens on 127.0.0.1, port "
+        if line.starts_with(start) { ports.push(std.num.parse_u64(line[start.len()..]) ?? 0) }
+    }
+    ports
+}
+
+/// Waits until the made-up network has come so far, but not longer than `end`.
+priv fn wait_for(world: std.sync.Shared<std.sync.Mutex<World>>, end: u64, is_so: |World| -> bool) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    while now_ms() < end {
+        if std.sync.Shared.with_mutex(world, { w => is_so(w) }) { return true }
+        if !pause(20) { return false }
+    }
+    false
 }
 
 /// Whether a signature is good. Everything here is made up, so a key that can't be read is a fault.
@@ -162,5 +208,135 @@ test "one leaves over a real connection, with its keystore and a real signature"
         let .Some(harmless) = chain_of(s).exit(message, exit.epoch) else { return }
         hold(exit.who == 2 && is_signed(w.key(2), harmless.root(), exit.signature), "a good exit", w)
         hold(has_line(w, "leaves in epoch") && !has_line(w, "password"), "what the user reads", w)
+    }
+}
+
+/// How many votes and blocks of a validator the node has.
+priv fn made_by(w: World, who: u64) -> u64 {
+    let count: u64 = 0
+    for one in w.sent { if one.who == who && (one.kind == .Vote || one.kind == .Block) { count += 1 } }
+    count
+}
+
+/// Moves the key of validator 1 from the first program to the second one while both work. Gives
+/// what went wrong, if anything did.
+priv fn move_key(world: std.sync.Shared<std.sync.Mutex<World>>, keystore: str, end: u64) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, bls.Blst } {
+    if !wait_for(world, end, { w => ports_in(w).len() == 2 && made_by(w, 1) >= 2 }) { return "the first program does nothing" }
+    let ports = std.sync.Shared.with_mutex(world) { w => ports_in(w) }
+    let key = public_text(2)
+    let list = Call { method: "GET", path: "/eth/v1/keystores" }
+    if ask_port(ports[0], "127.0.0.1", "/data", list).status != 200 { return "the first program has no list of its keys" }
+    if ask_port(ports[0], "127.0.0.1", "/data2", list).status != 403 { return "someone else's token is fine" }
+    // A web page may have a name that leads here.
+    for (host, status) in [("localhost:${ports[0]}", "200"), ("[::1]", "200"), ("keys.test", "403"), ("127.0.0.1.keys.test:${ports[0]}", "403")] {
+        let given = status_for(ports[0], host, "/data")
+        if given != status { return "called $host, it gives $given" }
+    }
+    let gone = ask_port(ports[0], "127.0.0.1", "/data", deletion_of([key.clone()]))
+    let at = std.json.Cursor.new(std.bytes.of_str(gone.text))
+    let past = try { at.field("slashing_protection")?.as_str()? } catch { _ => return "nothing about the past: ${gone.text}" }
+    if gone.status != 200 || !past.contains(key) || !past.contains("target_epoch") { return "it isn't gone: ${gone.text}" }
+    // Something may still have been on its way. Afterwards, there is nothing for a whole epoch.
+    let _ = pause(300)
+    let before = std.sync.Shared.with_mutex(world) { w => made_by(w, 1) }
+    let _ = pause(EPOCH * 1_000)
+    if std.sync.Shared.with_mutex(world, { w => made_by(w, 1) }) != before { return "it still signs" }
+    let come = ask_port(ports[1], "localhost", "/data2", import_of([keystore.clone()], ["password 1"], past))
+    if come.status != 200 || !come.text.contains("\"imported\"") { return "it doesn't come: ${come.text}" }
+    if !wait_for(world, end, { w => made_by(w, 1) >= before + 2 }) { return "the second program does nothing with it" }
+    ""
+}
+
+test "a key moves from one program to another while they run, with what it signed" {
+    provide {
+        std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.tasks.PoolTasks, bls.Blst
+    } {
+        let s = small_spec([(.Fulu, 0)])
+        s.slot_duration_ms = 1_000
+        let start = new_world(s, 4, [Manner { head_at: 150 }])
+        start.genesis = now_ms() / 1000 + 2
+        settle(mut start)?
+        let keystore = std.sys.Fs.read_text("/keys/key1.json")?
+        std.sys.Fs.make_dir_all("/keys2")?
+        std.sys.Fs.make_dir_all("/passwords2")?
+        let world = made(start)
+        defer std.sync.Shared.release_mutex(move world)
+        let end = start.start_of(24)
+        let server = move web.Server.open(0, web.Settings { farewell: 500 })?
+        let remote = server.remote()
+        defer remote.release()
+        let first = world_options()
+        first.is_new = true
+        first.has_http = true
+        first.http_port = 0
+        let second = Options { data: "/data2", keys: "/keys2", passwords: "/passwords2", ..first.clone() }
+        let why = provide { Nodes.Web(["http://127.0.0.1:${server.port()}"]), Diary.Kept(world), validator_core.Signer.Local, web.Out.Socket, web.Handler.Beacon(world) } {
+            scope {
+                let moving = fork {
+                    let whys = std.tasks.race_n_ok(4, 4) { i =>
+                        if i == 0 { return Result<str, str>.Ok(run_until(first, end)) }
+                        // The ports are told in this order.
+                        if i == 1 {
+                            let _ = wait_for(world, end) { w => ports_in(w).len() == 1 }
+                            return .Ok(run_until(second, end))
+                        }
+                        if i == 2 { return .Ok(move_key(world, keystore, end)) }
+                        tell_news(world, remote, end)
+                        .Ok("it took too long")
+                    }
+                    remote.stop()
+                    match whys { .Ok(why) => why, .Err(why) => why }
+                }
+                server.run()
+                moving.join_ok()
+            }
+        }
+        // Among all that was sent, no key signed two votes of an epoch or two blocks of a slot.
+        let w = after(world)
+        hold(why == "", why, w)
+        hold(made_by(w, 0) > 4 && has_line(w, "the key manager deleted") && has_line(w, "the key manager added"), "the others went on", w)
+        hold(!has_line(w, "password 1") && !has_line(w, "The record has nothing"), "the lines", w)
+    }
+}
+
+test "a program that has to end takes its key manager along" {
+    provide {
+        std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.tasks.PoolTasks, bls.Blst
+    } {
+        let s = small_spec([(.Fulu, 0)])
+        s.slot_duration_ms = 1_000
+        let start = new_world(s, 4, [Manner { head_at: 150 }])
+        start.genesis = now_ms() / 1000 + 2
+        settle(mut start)?
+        let world = made(start)
+        defer std.sync.Shared.release_mutex(move world)
+        let end = start.start_of(15)
+        let server = move web.Server.open(0, web.Settings { farewell: 500 })?
+        let remote = server.remote()
+        defer remote.release()
+        let options = world_options()
+        options.is_new = true
+        options.has_http = true
+        options.http_port = 0
+        let ending = provide { Nodes.Web(["http://127.0.0.1:${server.port()}"]), Diary.Kept(world), validator_core.Signer.Local, web.Out.Socket, web.Handler.Beacon(world) } {
+            scope {
+                let program = fork {
+                    let ending = run_until(options, end)
+                    remote.stop()
+                    ending
+                }
+                let breaking = fork {
+                    let _ = wait_for(world, end) { w => ports_in(w).len() == 1 && made_by(w, 1) > 0 }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+                }
+                server.run()
+                breaking.join_ok()
+                program.join_ok()
+            }
+        }
+        let w = after(world)
+        hold(ending.starts_with("slashing protection can't be written"), "it ends with $ending", w)
+        hold(ports_in(w).len() == 1, "it had a key manager", w)
     }
 }

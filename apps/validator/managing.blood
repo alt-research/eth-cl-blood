@@ -1,0 +1,446 @@
+/// The key manager: lists, adds and deletes keys while the program runs, together with what they have
+/// signed, and sets who gets the fees, the gas limit and the graffiti of single keys.
+///
+/// Whoever has the token can take the keys' place in the network, so it listens on this machine only
+/// unless it's told otherwise, and looks at the token before it reads anything else.
+///
+/// **A key that is deleted** signs nothing from the moment that `Keys.remove` returns. Then its files
+/// go, and only after that what it has signed is read out of the record. So everything that it signed
+/// before is in the answer. If a crash comes in between, either the key is still here, or the
+/// answer can be had again: the record keeps it.
+///
+/// **A key that is imported** first gets its past into the record, then its password and its keystore
+/// onto the disk, and only then signs. If a crash comes in between, the import can be sent again.
+namespace validator
+
+/// How long a node may take to say who a validator is, in milliseconds.
+priv const LOOK_UP: u64 = 5_000
+/// How often the end of the program is looked for, in nanoseconds.
+priv const LOOK_AROUND: u64 = 200_000_000
+/// Where the choices for single keys are kept, in the folder of the record.
+pub const PER_KEY: str = "per-key.json"
+priv const LONGEST_CHOICES: u64 = 67_108_864
+
+/// What the key manager needs beside the desk.
+pub linear struct Manager {
+    priv token: std.sync.Mutex<std.crypto.Secret<Vec<u8>>>
+    priv data: str
+    priv keys: str
+    priv passwords: str
+    /// The keys that are here at the start. One whose files can't be deleted stays in the list.
+    priv held: Vec<Held>
+}
+
+pub fn Manager.new(options: Options, held: Vec<Held>) -> Manager needs { std.sys.Fs, std.sys.Random } fails { Ending } {
+    let path = if options.token_path == "" { "${options.data}/api-token.txt" } else { options.token_path.clone() }
+    Manager {
+        token: std.sync.Mutex.new(open_token(path)?), data: options.data.clone(), keys: options.keys.clone(), passwords: options.passwords.clone()
+        held: held.clone()
+    }
+}
+
+pub fn Manager.close(move manager: Manager) {
+    let Manager { token, .. } = move manager
+    std.sync.Mutex.into_inner(move token).wipe()
+}
+
+/// Reads what was chosen for single keys.
+pub fn read_choices(options: Options) -> validator_core.PerKey needs { std.sys.Fs } fails { Ending } {
+    let all = validator_core.PerKey.new(validator_core.Wants { fee_recipient: options.fee_recipient, gas_limit: options.gas_limit, graffiti: options.graffiti })
+    let path = "${options.data}/$PER_KEY"
+    if !(std.sys.Fs.exists(path) ?? true) { return all }
+    try { all.read(std.sys.Fs.read_regular_bounded(path, LONGEST_CHOICES)?.view_of())? } catch {
+        validator_core.BadAnswer { why } => fail Ending { why: "$path can't be used: $why" },
+        error => fail Ending { why: "$path can't be read: $error" },
+    }
+    all
+}
+
+// ── What changes on the desk ──
+
+/// Takes in keys that weren't here. If they look out for others with the same key, they begin with
+/// that now, also if they were here before.
+pub fn take_in_keys(desk: Desk, pubkeys: [[u8; 48]]) needs { std.sys.Clock } {
+    let clock = desk.plan.clock
+    let now: Option<u64> = match clock.slot_at(now_ms()) { .Some(slot) => .Some(clock.epoch_of(slot)), .None => .None }
+    desk.book.with { mut book =>
+        book.lookout.add(pubkeys, now)
+        for pubkey in pubkeys { if !book.pubkeys.contains(pubkey) { book.pubkeys.push(pubkey) } }
+        book.has_changed = true
+    }
+}
+
+/// Forgets keys and all their duties.
+pub fn give_up_keys(desk: Desk, pubkeys: [[u8; 48]]) {
+    desk.book.with { mut book =>
+        book.pubkeys.retain { pubkey => !validator_core.is_among(pubkey, pubkeys) }
+        book.ours.retain { one => !validator_core.is_among(one.pubkey, pubkeys) }
+        book.aggregators.retain { one => !validator_core.is_among(one.duty.pubkey, pubkeys) }
+        book.duties.drop_keys(pubkeys)
+        book.lookout.forget(pubkeys)
+        book.has_changed = true
+    }
+}
+
+// ── The files of a key ──
+
+/// Deletes the keystore first and then its password, so that a crash never leaves a keystore without
+/// one, with which the program wouldn't start.
+priv fn delete_files(held: Held) needs { std.sys.Fs } fails { std.sys.IoError } {
+    delete_file(held.keystore)?
+    delete_file(held.password)?
+    // The folder goes too if nothing else is in it. If it stays, that does no harm.
+    let folder = std.path.parent(held.keystore) ?? return
+    if !held.keystore.ends_with("/voting-keystore.json") { return }
+    let _ = try { if std.sys.Fs.list(folder)?.is_empty() { std.sys.Fs.remove_tree(folder)? } }
+}
+
+/// Writes the password of a key and then its keystore.
+priv fn write_files(manager: Manager, pubkey: [u8; 48], derivation: str, text: str, password: std.crypto.Secret<Vec<u8>>) -> Held
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = "0x${std.enc.hex_str(pubkey)}"
+    let held = Held { pubkey, derivation: derivation.clone(), keystore: "${manager.keys}/$name/voting-keystore.json", password: "${manager.passwords}/$name" }
+    // An old keystore may have another password.
+    delete_file(held.keystore)?
+    write_private(held.password, password.expose_bytes())?
+    make_private_folder("${manager.keys}/$name")?
+    write_private(held.keystore, std.bytes.of_str(text))?
+    held
+}
+
+// ── Requests ──
+
+/// A keystore of an import that could be opened.
+@derive(Eq)
+priv struct Opened { pubkey: [u8; 48], derivation: str }
+
+/// Opens one keystore of an import. Its key waits among `waiting` until its past and its files are on
+/// disk.
+priv fn open_new(desk: Desk, waiting: validator_core.Keys, text: str, password: std.crypto.Secret<Vec<u8>>) -> Result<Opened, validator_core.Outcome>
+    needs { bls.Blst } {
+    let store = try { keystore.Keystore.read(std.bytes.of_str(text))? } catch { why => return .Err(.Failed { why: "the keystore can't be used: $why" }) }
+    // To open it takes a second and much memory. One that names a key of ours needn't be.
+    if store.pubkey is .Some(pubkey) && desk.keys.has(pubkey) { return .Err(.Duplicate) }
+    // Where a password is read, the end of its line isn't a part of it.
+    let bytes = password.expose_bytes()
+    if bytes.len > 0 && (bytes[bytes.len - 1] == '\n' || bytes[bytes.len - 1] == '\r') { return .Err(.Failed { why: "a password that ends with a line break can't be kept in a file" }) }
+    let secret = try { move unlock(store, password)? } catch { BadKeys { why } => return .Err(.Failed { why: "the keystore can't be opened: $why" }) }
+    let pubkey = secret.public_key().write()
+    let _ = waiting.add(move secret)
+    .Ok(Opened { pubkey, derivation: store.path.clone() })
+}
+
+/// Takes in what keys have signed elsewhere.
+priv fn take_in_past(desk: Desk, text: str) needs { std.sys.Fs, Diary } fails { validator_core.Refused } {
+    try { desk.guard.with { mut guard => guard.import(text)? } } catch {
+        slashing_protection.BadImport.File { bad } => fail validator_core.Refused { status: 400, why: "`slashing_protection` can't be taken in: $bad" },
+        slashing_protection.BadImport.Record { trouble } => {
+            desk.stop("slashing protection can't be written: $trouble")
+            fail validator_core.Refused { status: 500, why: "the record of what was signed can't be written" }
+        }
+    }
+}
+
+/// Imports keystores with what their keys have signed.
+priv fn import_keys(desk: Desk, manager: Manager, mut held: Vec<Held>, import: validator_core.Import) -> Vec<validator_core.Outcome>
+    needs { Diary, bls.Blst, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { validator_core.Refused } {
+    let waiting = validator_core.Keys.new()
+    defer validator_core.Keys.close(move waiting)
+    let passwords = import.passwords.view_linear()
+    let opened = std.tasks.for_n_bounded(import.keystores.len(), OPENED_AT_ONCE) { i => open_new(desk, waiting, import.keystores[i], passwords[i]) }
+    if import.history is .Some(text) { take_in_past(desk, text)? }
+
+    let outcomes: Vec<validator_core.Outcome> = []
+    let added: Vec<[u8; 48]> = []
+    for i in 0..opened.len() {
+        let one = match opened[i] {
+            .Ok(one) => one.clone(),
+            .Err(outcome) => { outcomes.push(outcome.clone()); continue }
+        }
+        if desk.keys.has(one.pubkey) { outcomes.push(.Duplicate); continue }
+        let files = try {
+            // It was deleted before, but its files couldn't be. Two keystores with one key would keep
+            // the program from starting.
+            for old in held { if old.pubkey == one.pubkey { delete_files(old)? } }
+            held.retain { old => old.pubkey != one.pubkey }
+            write_files(manager, one.pubkey, one.derivation, import.keystores[i], passwords[i])?
+        } catch { error => { outcomes.push(.Failed { why: "its files can't be written: $error" }); continue } }
+        held.push(files)
+        let _ = desk.keys.take_over(waiting, one.pubkey)
+        added.push(one.pubkey)
+        outcomes.push(.Imported)
+        let is_known = desk.guard.with { guard => guard.knows(one.pubkey) }
+        let warning = if is_known { "" } else { ". The record has nothing that it has signed. If it signed elsewhere, delete it at once and import that with it" }
+        Diary.write("the key manager added ${short(one.pubkey)}$warning")
+    }
+    if !added.is_empty() { take_in_keys(desk, added) }
+    outcomes
+}
+
+/// Deletes keys, and gives what they have signed.
+priv fn delete_keys(desk: Desk, manager: Manager, mut held: Vec<Held>, pubkeys: [[u8; 48]]) -> (Vec<validator_core.Outcome>, str)
+    needs { Diary, std.sys.Fs } {
+    // From here on, they sign nothing.
+    let removed = desk.keys.remove(pubkeys)
+    give_up_keys(desk, pubkeys)
+    let outcomes: Vec<validator_core.Outcome> = []
+    let gone: Vec<[u8; 48]> = []
+    for pubkey in pubkeys {
+        let place: Option<u64> = .None
+        for i in 0..held.len() { if held[i].pubkey == pubkey { place = .Some(i) } }
+        if place is .Some(i) {
+            let why = try { delete_files(held[i])?; "" } catch { error => "$error" }
+            if why != "" {
+                Diary.write("${short(pubkey)} signs nothing any more, but its files can't be deleted: $why")
+                outcomes.push(.Failed { why: "it signs nothing now, but may after a restart, since its files can't all be deleted: $why" })
+                continue
+            }
+            let _ = held.try_remove(i)
+            Diary.write("the key manager deleted ${short(pubkey)}")
+            outcomes.push(.Deleted)
+        } else if desk.guard.with({ guard => guard.knows(pubkey) }) {
+            outcomes.push(.NotActive)
+        } else {
+            outcomes.push(.NotFound)
+            continue
+        }
+        if !gone.contains(pubkey) { gone.push(pubkey) }
+    }
+    forget_choices(desk, manager.data, gone)
+    (outcomes, desk.guard.with { guard => guard.export_of(removed, gone) })
+}
+
+/// Writes the choices for single keys, and only then lets them count.
+priv fn keep_choices(desk: Desk, data: str, change: |mut validator_core.PerKey| -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = desk.book.with { book => book.per_key.clone() }
+    change(mut all)
+    write_private("$data/$PER_KEY", std.bytes.of_str(all.write()))?
+    desk.book.with { mut book =>
+        book.per_key = all.clone()
+        book.has_changed = true
+    }
+}
+
+/// A key that comes back later begins with the program's choices.
+priv fn forget_choices(desk: Desk, data: str, pubkeys: [[u8; 48]]) needs { Diary, std.sys.Fs } {
+    let has_some = desk.book.with { book =>
+        let has_some = false
+        for pubkey in pubkeys { if book.per_key.choices(pubkey) != (validator_core.Choices {}) { has_some = true } }
+        has_some
+    }
+    if !has_some { return }
+    try {
+        keep_choices(desk, data, { mut all => for pubkey in pubkeys { all.choose(pubkey, validator_core.Choices {}) } })?
+    } catch { error => Diary.write("the choices for deleted keys stay, since they can't be written: $error") }
+}
+
+/// Sets something for a key, or takes it back.
+fn change_choice(desk: Desk, data: str, pubkey: [u8; 48], choices: validator_core.Choices)
+    needs { Diary, std.sys.Fs, std.sys.Clock } fails { validator_core.Refused } {
+    let clock = desk.plan.clock
+    let before = desk.book.with { book => book.per_key.wants(pubkey).fee_recipient }
+    // The nodes, or builders from Gloas on, may know the old address for a while.
+    let until = clock.first_slot(clock.epoch_of(clock.slot_at(now_ms()) ?? 0) + 2)
+    try { keep_choices(desk, data, { mut all => all.choose(pubkey, choices) })? } catch { error =>
+        fail validator_core.Refused { status: 500, why: "it can't be written: $error" }
+    }
+    desk.book.with { mut book =>
+        let slot = clock.slot_at(now_ms()) ?? 0
+        book.former.retain { old => slot < old.until }
+        if book.per_key.wants(pubkey).fee_recipient != before { book.former.push(Former { pubkey, fee_recipient: before, until }) }
+    }
+    Diary.write("the key manager changed a setting of ${short(pubkey)}")
+}
+
+/// Signs an exit, and gives it to whoever asked. Nothing is sent.
+priv fn sign_exit(desk: Desk, pubkey: [u8; 48], asked: Option<u64>) -> types.SignedVoluntaryExit
+    needs { Nodes, validator_core.Signer, Diary, std.sys.Clock, std.tasks.Tasks } fails { validator_core.Refused } {
+    let clock = desk.plan.clock
+    let .Some(slot) = clock.slot_at(now_ms()) else { fail validator_core.Refused { status: 400, why: "the network hasn't begun yet" } }
+    let epoch = asked ?? clock.epoch_of(slot)
+    if epoch == spec.FAR_FUTURE { fail validator_core.Refused { status: 400, why: "that epoch never comes" } }
+    let .Some(request) = validator_core.ask_validators([pubkey]) else { fail validator_core.Refused { status: 404, why: "there is no such key" } }
+    let answer = ask_any<Vec<validator_core.Standing>>(desk, request, PATIENCE, now_ms() + LOOK_UP) { answer =>
+        try { .Ok(validator_core.read_standings(answer.body)?) } catch { validator_core.BadAnswer { why } => .Err(why.clone()) }
+    }
+    let index: Option<u64> = .None
+    match answer {
+        .Ok(found) => { for one in found { if one.pubkey == pubkey { index = .Some(one.index) } } }
+        .Err(why) => fail validator_core.Refused { status: 500, why: "nobody says which validator this is: $why" }
+    }
+    let .Some(validator_index) = index else { fail validator_core.Refused { status: 404, why: "the chain has no validator with this key" } }
+    let message = types.VoluntaryExit { epoch, validator_index }
+    let .Some(harmless) = desk.plan.chain.exit(message, clock.epoch_of(slot)) else {
+        fail validator_core.Refused { status: 400, why: validator_core.Stays.ByContract.why() }
+    }
+    let .Some(signature) = sign_harmless(desk, [(pubkey, harmless)])[0] else { fail validator_core.Refused { status: 404, why: "there is no such key" } }
+    Diary.write("the key manager signed an exit of ${short(pubkey)} from epoch $epoch on")
+    types.SignedVoluntaryExit { message, signature }
+}
+
+priv fn need_key(desk: Desk, pubkey: [u8; 48]) fails { validator_core.Refused } {
+    if !desk.keys.has(pubkey) { fail validator_core.Refused { status: 404, why: "there is no such key" } }
+}
+
+/// Does what a request asks for, and writes the answer. Gives its status.
+priv fn serve(desk: Desk, manager: Manager, mut held: Vec<Held>, asked: validator_core.Asked, body: [u8], mut out: std.bytes.Bytes) -> u64
+    needs { Nodes, validator_core.Signer, Diary, bls.Blst, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { validator_core.Refused } {
+    match asked {
+        .ListKeys => {
+            let keys: Vec<([u8; 48], str)> = []
+            for one in held { if desk.keys.has(one.pubkey) { keys.push((one.pubkey, one.derivation.clone())) } }
+            validator_core.write_keys(mut out, keys)
+        }
+        .ImportKeys => {
+            let import = validator_core.read_import(body)?
+            defer import.wipe()
+            validator_core.write_imported(mut out, import_keys(desk, manager, mut held, import)?)
+        }
+        .DeleteKeys => {
+            let (outcomes, history) = delete_keys(desk, manager, mut held, validator_core.read_pubkeys(body)?)
+            validator_core.write_deleted(mut out, outcomes, history)
+        }
+        .Get { setting, pubkey } => {
+            need_key(desk, pubkey)?
+            validator_core.write_setting(mut out, setting, pubkey, desk.book.with { book => book.per_key.wants(pubkey) })
+        }
+        .Choose { setting, pubkey } => {
+            need_key(desk, pubkey)?
+            let before = desk.book.with { book => book.per_key.choices(pubkey) }
+            change_choice(desk, manager.data, pubkey, validator_core.read_choice(setting, body, before)?)?
+            return 202
+        }
+        .Forget { setting, pubkey } => {
+            need_key(desk, pubkey)?
+            let before = desk.book.with { book => book.per_key.choices(pubkey) }
+            change_choice(desk, manager.data, pubkey, before.without(setting))?
+            return 204
+        }
+        .Exit { pubkey, epoch } => {
+            need_key(desk, pubkey)?
+            out.push_str("{\"data\":${validator_core.exit_text(sign_exit(desk, pubkey, epoch)?)}}")
+        }
+    }
+    200
+}
+
+priv fn name_of(method: web.Method) -> str {
+    match method { .Get => "GET", .Post => "POST", .Delete => "DELETE", _ => "another" }
+}
+
+/// A request whose token is right and whose body is there.
+priv linear struct Order {
+    asked: validator_core.Asked
+    /// It may have passwords.
+    body: std.crypto.Secret<Vec<u8>>
+}
+
+/// What is said to whoever asked: a body, or why it wasn't done.
+priv struct Reply { status: u64, body: std.bytes.Bytes, refusal: Option<str> }
+
+/// Looks at the token and at what is asked for, and hands the request over to the task that has the
+/// desk. There is one request at a time, so the next reply is always this one's.
+layer web.Handler.KeyManager(token: std.sync.Mutex<std.crypto.Secret<Vec<u8>>>, orders: std.sync.Channel<Order>, replies: std.sync.Channel<Reply>): web.Handler {
+    /// Called before the body is read. Without the token, nobody even hears which paths there are.
+    fn allow(head: web.Head) -> u64 fails { web.Refusal } {
+        try {
+            token.with { token => validator_core.check_token(head.field("authorization"), token)? }
+            validator_core.read_asked(name_of(head.method), head.path, head.query)?.most_body()
+        } catch { validator_core.Refused { status, why } => fail web.Refusal { status, why: why.clone() } }
+    }
+
+    fn answer(move request: web.Request, mut answer: web.Answer) {
+        let web.Request { head, body } = move request
+        let body = std.crypto.Secret.new<Vec<u8>>(std.bytes.Bytes.into_vec(move body))
+        let asked = try { validator_core.read_asked(name_of(head.method), head.path, head.query)? } catch { validator_core.Refused { status, why } => {
+            body.wipe()
+            answer.refuse(status, why)
+            return
+        } }
+        match move orders.send(make_order(asked, move body)) {
+            .Ok(_) => {}
+            .Err(.Full(left)) | .Err(.Closed(left)) => drop_order(move left)
+        }
+        let .Ok(reply) = move try { replies.recv()? } else {
+            answer.refuse(503, "the program ends")
+            return
+        }
+        if reply.refusal is .Some(why) { answer.refuse(reply.status, why); return }
+        answer.status = reply.status
+        if reply.status != 204 { answer.kind("application/json") }
+        answer.body.push_bytes(reply.body.view_of())
+    }
+}
+
+priv fn make_order(asked: validator_core.Asked, move body: std.crypto.Secret<Vec<u8>>) -> Order { Order { asked, body: move body } }
+
+priv fn drop_order(move order: Order) {
+    let Order { body, .. } = move order
+    body.wipe()
+}
+
+/// Does what the requests ask for, one after another, until no more can come. Once the program is to
+/// end, it calls `stop`.
+fn keep_serving(desk: Desk, manager: Manager, orders: std.sync.Channel<Order>, replies: std.sync.Channel<Reply>, stop: || -> ())
+    needs { Nodes, validator_core.Signer, Diary, bls.Blst, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let held = manager.held.clone()
+    while true {
+        if desk.is_over() { stop() }
+        let order = match move orders.recv_timeout(LOOK_AROUND) {
+            .Ok(order) => move order,
+            .Err(.Timeout) => continue,
+            .Err(_) => return,
+        }
+        let reply = Reply { status: 200, body: std.bytes.Bytes.new(), refusal: .None }
+        try { reply.status = serve(desk, manager, mut held, order.asked, order.body.expose_bytes(), mut reply.body)? } catch {
+            validator_core.Refused { status, why } => { reply.status = status; reply.refusal = .Some(why.clone()) }
+        }
+        drop_order(move order)
+        if replies.send(move reply) is .Err(_) { return }
+    }
+}
+
+/// Answers requests until the program ends.
+pub fn keep_managing(desk: Desk, manager: Manager, options: Options)
+    needs { Nodes, validator_core.Signer, Diary, bls.Blst, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let where = match options.http_address { .Some(address) => address.text(), .None => "127.0.0.1" }
+    let hosts: Vec<str> = ["localhost", "127.0.0.1", "[::1]"]
+    hosts.push(if options.http_address is .Some(.V6(_)) { "[$where]" } else { where.clone() })
+    for host in options.http_hosts { hosts.push(host.clone()) }
+    // An import may take minutes, and holds up only other requests to the key manager.
+    let settings = web.Settings { address: options.http_address, hosts, workers: 1, most_waiting: 16, most_clients: 32, most_listeners: 0, most_coming: 67_108_864 }
+    let server = try { move web.Server.open(options.http_port, settings)? } catch { error => {
+        desk.stop("the key manager can't listen on port ${options.http_port}: $error")
+        return
+    } }
+    let remote = server.remote()
+    defer remote.release()
+    Diary.write("the key manager listens on $where, port ${server.port()}")
+    if !where.starts_with("127.") && where != "::1" {
+        Diary.write("other machines may reach the key manager. There is no TLS, so whoever is in between can read its token and passwords")
+    }
+    let orders = std.sync.Channel.new<Order>(1)
+    let replies = std.sync.Channel.new<Reply>(1)
+    // A task gets the server through this, as it can't be taken along.
+    let doors = std.sync.Channel.new<web.Server>(1)
+    match move doors.send(move server) {
+        .Ok(_) => {}
+        .Err(.Full(left)) | .Err(.Closed(left)) => web.Server.close(move left)
+    }
+    provide { web.Handler.KeyManager(manager.token, orders, replies), web.Out.Socket } {
+        scope {
+            let listening = fork {
+                if move try { doors.recv()? } is .Ok(server) { server.run() }
+                // Now no more can come.
+                orders.close()
+            }
+            keep_serving(desk, manager, orders, replies) { remote.stop() }
+            remote.stop()
+            replies.close()
+            listening.join_ok()
+        }
+    }
+    doors.close_drain { move left => web.Server.close(move left) }
+    orders.close_drain { move order => drop_order(move order) }
+    replies.close_drain { move _reply => }
+}
