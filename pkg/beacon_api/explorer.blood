@@ -1,0 +1,323 @@
+/// What those ask who look at the chain: blobs, blinded blocks, fork choice and rewards.
+namespace beacon_api
+
+/// A block with the header of its payload instead of the payload, which has the same root.
+priv fn blinded(signed: types.SignedBeaconBlock, s: spec.Spec) -> types.SignedBlindedBeaconBlock {
+    let types.SignedBeaconBlock { message, signature, .. } = signed.clone()
+    let types.BeaconBlock { slot, proposer_index, parent_root, state_root, body } = message
+    let payload = body.execution_payload
+    let header = types.ExecutionPayloadHeader {
+        parent_hash: payload.parent_hash, fee_recipient: payload.fee_recipient, state_root: payload.state_root
+        receipts_root: payload.receipts_root, logs_bloom: payload.logs_bloom.clone(), prev_randao: payload.prev_randao
+        block_number: payload.block_number, gas_limit: payload.gas_limit, gas_used: payload.gas_used, timestamp: payload.timestamp
+        extra_data: payload.extra_data.clone(), base_fee_per_gas: payload.base_fee_per_gas, block_hash: payload.block_hash
+        transactions_root: ssz.Ssz.root(payload.transactions, s)
+        withdrawals_root: if s.has(.Capella) { ssz.Ssz.root(payload.withdrawals, s) } else { [0; 32] }
+        blob_gas_used: payload.blob_gas_used, excess_blob_gas: payload.excess_blob_gas
+    }
+    types.SignedBlindedBeaconBlock {
+        message: types.BlindedBeaconBlock {
+            slot, proposer_index, parent_root, state_root
+            body: types.BlindedBeaconBlockBody {
+                randao_reveal: body.randao_reveal, eth1_data: body.eth1_data, graffiti: body.graffiti
+                proposer_slashings: body.proposer_slashings, attester_slashings: body.attester_slashings
+                attestations: body.attestations, deposits: body.deposits, voluntary_exits: body.voluntary_exits
+                sync_aggregate: body.sync_aggregate, execution_payload_header: header
+                bls_to_execution_changes: body.bls_to_execution_changes, blob_kzg_commitments: body.blob_kzg_commitments
+                execution_requests: body.execution_requests
+            }
+        }
+        signature
+    }
+}
+
+priv fn tell_blinded(call: Call, mut a: web.Answer) needs { Chain } fails { web.Refusal } {
+    let place = find_block(call)?
+    let s = rules_at(call, place.slot)
+    if s.has(.Gloas) { fail bad("blocks have no payload that could be left out since Gloas") }
+    // Before the merge, there is nothing to leave out.
+    if !s.has(.Bellatrix) { return tell_block(call, mut a)? }
+    let block = read_stored<types.SignedBeaconBlock>(s, stored_block(place)?)?
+    give(mut a, call.form, s, blinded(block, s), place.is_optimistic, place.is_finalized)
+}
+
+/// All blobs of a block, or those that are asked for by their versioned hashes.
+priv fn tell_blobs(call: Call, mut a: web.Answer) needs { Chain, web.Out } fails { web.Refusal } {
+    let place = find_block(call)?
+    let asked: Vec<[u8; 32]> = []
+    for text in all_of(call, "versioned_hashes") { asked.push(root(text) ?? { fail bad("Invalid versioned hash: ${short(text)}") }) }
+    let blobs = Chain.blobs(place, asked)?
+    if call.form == .Ssz {
+        // All of them have the same size, so their list is just one after the other.
+        a.kind(SSZ)
+        for blob in blobs {
+            a.body.push_bytes(blob)
+            if !web.Out.flow(mut a) { return }
+        }
+        return
+    }
+    open_known(mut a, .None, place.is_optimistic, place.is_finalized)
+    a.body.push_byte('[')
+    for i in 0..blobs.len() {
+        if i > 0 { a.body.push_byte(',') }
+        ssz.push_hex(mut a.body, blobs[i])
+        if !web.Out.flow(mut a) { return }
+    }
+    a.body.push_str("]}")
+}
+
+/// The columns of a block's blobs that the node has, or those that are asked for.
+priv fn tell_columns(call: Call, mut a: web.Answer) needs { Chain, web.Out } fails { web.Refusal } {
+    let place = find_block(call)?
+    let s = rules_at(call, place.slot)
+    let asked: Vec<u64> = []
+    for text in all_of(call, "indices") { asked.push(number(text) ?? { fail bad("Invalid column index: ${short(text)}") }) }
+    let columns = Chain.columns(place, asked)?
+    if call.form == .Ssz {
+        // Where each of them starts, and then all of them.
+        a.kind(SSZ)
+        a.field("Eth-Consensus-Version", s.fork.name())
+        let at = columns.len() * 4
+        for column in columns {
+            a.body.push_u32_le(at.to_u32())
+            at += column.len()
+        }
+        for column in columns {
+            a.body.push_bytes(column)
+            if !web.Out.flow(mut a) { return }
+        }
+        return
+    }
+    open_known(mut a, .Some(s.fork), place.is_optimistic, place.is_finalized)
+    a.body.push_byte('[')
+    for i in 0..columns.len() {
+        if i > 0 { a.body.push_byte(',') }
+        ssz.Ssz.json(read_stored<types.DataColumnSidecar>(s, columns[i])?, s, mut a.body)
+        if !web.Out.flow(mut a) { return }
+    }
+    a.body.push_str("]}")
+}
+
+// ── Fork choice ──
+
+priv fn status_name(status: PayloadStatus) -> str {
+    match status {
+        .Pending => "pending",
+        .Empty => "empty",
+        .Full => "full",
+    }
+}
+
+priv fn tell_heads(mut a: web.Answer) needs { Records } fails { web.Refusal } {
+    let leaves = Records.leaves()?
+    open_data(mut a)
+    a.body.push_byte('[')
+    for i in 0..leaves.len() {
+        if i > 0 { a.body.push_byte(',') }
+        a.body.push_byte('{')
+        put_hex(mut a.body, "root", leaves[i].root)
+        put_number(mut a.body, "slot", leaves[i].slot)
+        put_flag(mut a.body, "execution_optimistic", leaves[i].is_optimistic)
+        put_text(mut a.body, "payload_status", status_name(if leaves[i].is_full { .Full } else { .Empty }))
+        a.body.push_byte('}')
+    }
+    a.body.push_str("]}")
+}
+
+/// All nodes of fork choice. Version 1, which has no data around it, has one node for each block,
+/// and version 2 one for each block and state of its payload.
+priv fn tell_fork_choice(call: Call, mut a: web.Answer, version: u64) needs { Records } fails { web.Refusal } {
+    let choice = Records.fork_choice()?
+    if version > 1 { open_data(mut a) } else { a.kind(JSON) }
+    a.body.push_byte('{')
+    put_value(mut a.body, "justified_checkpoint", choice.justified, call.s)
+    put_value(mut a.body, "finalized_checkpoint", choice.finalized, call.s)
+    name(mut a.body, "fork_choice_nodes")
+    a.body.push_byte('[')
+    let is_first = true
+    for node in choice.nodes {
+        // Those of blocks have another block as their parent.
+        if version == 1 && node.parent_root == node.root { continue }
+        if !is_first { a.body.push_byte(',') }
+        is_first = false
+        push_node(mut a.body, node, call.s, version)
+    }
+    a.body.push_str("],\"extra_data\":{}}")
+    if version > 1 { a.body.push_byte('}') }
+}
+
+priv fn push_node(mut out: std.bytes.Bytes, node: ChoiceNode, s: spec.Spec, version: u64) {
+    out.push_byte('{')
+    put_number(mut out, "slot", node.slot)
+    put_hex(mut out, "block_root", node.root)
+    if version > 1 { put_text(mut out, "payload_status", status_name(node.status)) }
+    put_hex(mut out, "parent_root", node.parent_root)
+    if version > 1 {
+        match node.parent_status {
+            .Some(status) => put_text(mut out, "parent_payload_status", status_name(status)),
+            .None => {
+                name(mut out, "parent_payload_status")
+                out.push_str("null")
+            }
+        }
+        put_value(mut out, "justified_checkpoint", node.justified, s)
+        put_value(mut out, "finalized_checkpoint", node.finalized, s)
+    } else {
+        put_number(mut out, "justified_epoch", node.justified.epoch)
+        put_number(mut out, "finalized_epoch", node.finalized.epoch)
+    }
+    put_number(mut out, "weight", node.weight)
+    put_text(mut out, "validity", match node.validity {
+        .Valid => "valid",
+        .Invalid => "invalid",
+        .Optimistic => "optimistic",
+    })
+    put_hex(mut out, "execution_block_hash", if version > 1 { node.execution_block_hash } else { node.own_block_hash })
+    if version > 1 {
+        put_number(mut out, "payload_attester_count", node.payload_votes)
+        put_number(mut out, "payload_availability_yes_count", node.payload_present)
+        put_number(mut out, "payload_data_availability_yes_count", node.payload_available)
+    }
+    out.push_str(",\"extra_data\":{}}")
+}
+
+// ── Rewards ──
+
+/// A number that may be below zero.
+priv fn put_signed(mut out: std.bytes.Bytes, title: str, value: i64) {
+    name(mut out, title)
+    out.push_byte('"')
+    if value < 0 { out.push_byte('-') }
+    out.push_u64(value.unsigned_abs())
+    out.push_byte('"')
+}
+
+priv fn tell_block_rewards(call: Call, mut a: web.Answer) needs { Chain, Records } fails { web.Refusal } {
+    let place = find_block(call)?
+    let rewards = Records.block_rewards(place)?
+    open_known(mut a, .None, place.is_optimistic, place.is_finalized)
+    a.body.push_byte('{')
+    put_number(mut a.body, "proposer_index", rewards.proposer)
+    put_number(mut a.body, "total", rewards.total)
+    put_number(mut a.body, "attestations", rewards.attestations)
+    put_number(mut a.body, "sync_aggregate", rewards.sync_aggregate)
+    put_number(mut a.body, "proposer_slashings", rewards.proposer_slashings)
+    put_number(mut a.body, "attester_slashings", rewards.attester_slashings)
+    a.body.push_str("}}")
+}
+
+/// The validators that a body names, in order and each once. Nothing if it names nobody.
+priv fn asked_validators(call: Call) -> Option<Vec<u64>> needs { Chain } fails { web.Refusal } {
+    let who = read_who(listed(call)?)?
+    // The head knows all validators.
+    let .Some(place) = Chain.find_state(.Head) else { fail unknown("State not found") }
+    let known = move take_state(call, place)?
+    defer release_known(move known)
+    places_of(known, move who)
+}
+
+priv fn tell_sync_rewards(call: Call, mut a: web.Answer) needs { Chain, Records } fails { web.Refusal } {
+    let place = find_block(call)?
+    let asked = asked_validators(call)?
+    let rewards = Records.sync_rewards(place)?
+    open_known(mut a, .None, place.is_optimistic, place.is_finalized)
+    a.body.push_byte('[')
+    let is_first = true
+    for (validator, reward) in rewards {
+        if asked is .Some(asked) { if (try asked.binary_search(validator)) is .Err(_) { continue } }
+        if !is_first { a.body.push_byte(',') }
+        is_first = false
+        a.body.push_byte('{')
+        put_number(mut a.body, "validator_index", validator)
+        put_signed(mut a.body, "reward", reward)
+        a.body.push_byte('}')
+    }
+    a.body.push_str("]}")
+}
+
+priv fn tell_attestation_rewards(call: Call, mut a: web.Answer) needs { Chain, Records, web.Out } fails { web.Refusal } {
+    let epoch = asked_epoch(call)?
+    let rewards = Records.attestation_rewards(epoch, asked_validators(call)?)?
+    open_known(mut a, .None, rewards.is_optimistic, rewards.is_finalized)
+    a.body.push_byte('{')
+    name(mut a.body, "ideal_rewards")
+    a.body.push_byte('[')
+    for i in 0..rewards.ideal.len() {
+        let ideal = rewards.ideal[i]
+        if i > 0 { a.body.push_byte(',') }
+        a.body.push_byte('{')
+        put_number(mut a.body, "effective_balance", ideal.effective_balance)
+        put_number(mut a.body, "head", ideal.head)
+        put_number(mut a.body, "target", ideal.target)
+        put_number(mut a.body, "source", ideal.source)
+        if ideal.inclusion_delay is .Some(reward) { put_number(mut a.body, "inclusion_delay", reward) }
+        // Who does everything right isn't inactive.
+        put_number(mut a.body, "inactivity", 0)
+        a.body.push_byte('}')
+    }
+    a.body.push_byte(']')
+    name(mut a.body, "total_rewards")
+    a.body.push_byte('[')
+    for i in 0..rewards.each.len() {
+        let own = rewards.each[i]
+        if i > 0 { a.body.push_byte(',') }
+        a.body.push_byte('{')
+        put_number(mut a.body, "validator_index", own.validator)
+        put_signed(mut a.body, "head", own.head)
+        put_signed(mut a.body, "target", own.target)
+        put_signed(mut a.body, "source", own.source)
+        if own.inclusion_delay is .Some(reward) { put_number(mut a.body, "inclusion_delay", reward) }
+        put_signed(mut a.body, "inactivity", own.inactivity)
+        a.body.push_byte('}')
+        if !web.Out.flow(mut a) { return }
+    }
+    a.body.push_str("]}}")
+}
+
+// ── Light clients ──
+
+priv fn tell_light_bootstrap(call: Call, mut a: web.Answer) needs { Records } fails { web.Refusal } {
+    let text = call.places[0]
+    let .Some(block_root) = root(text) else { fail bad("Invalid block root: ${short(text)}") }
+    let (fork, bootstrap) = Records.light_bootstrap(block_root)?
+    give_made(mut a, call, call.s.at(fork), bootstrap, true)
+}
+
+priv fn tell_light_finality(call: Call, mut a: web.Answer) needs { Records } fails { web.Refusal } {
+    let (fork, update) = Records.light_finality_update()?
+    give_made(mut a, call, call.s.at(fork), update, true)
+}
+
+priv fn tell_light_optimistic(call: Call, mut a: web.Answer) needs { Records } fails { web.Refusal } {
+    let (fork, update) = Records.light_optimistic_update()?
+    give_made(mut a, call, call.s.at(fork), update, true)
+}
+
+/// The best updates of some periods. In JSON, it is a list without data around it. In SSZ, each
+/// follows its length and the digest of its fork, and the length counts the digest's 4 bytes too.
+priv fn tell_light_updates(call: Call, mut a: web.Answer) needs { Records } fails { web.Refusal } {
+    let start = needed(call, "start_period")?
+    let count = needed(call, "count")?
+    let updates = Records.light_updates(start, count)?
+    if call.form == .Ssz {
+        a.kind(SSZ)
+        for update in updates {
+            let bytes = ssz.encode(update.update, call.s.at(update.fork))
+            a.body.push_u64_le(bytes.len() + 4)
+            a.body.push_bytes(update.digest)
+            a.body.push_bytes(bytes)
+        }
+        return
+    }
+    a.kind(JSON)
+    a.body.push_byte('[')
+    for i in 0..updates.len() {
+        let s = call.s.at(updates[i].fork)
+        if i > 0 { a.body.push_byte(',') }
+        a.body.push_byte('{')
+        put_text(mut a.body, "version", s.fork.name())
+        put_value(mut a.body, "data", updates[i].update, s)
+        a.body.push_byte('}')
+    }
+    a.body.push_byte(']')
+}

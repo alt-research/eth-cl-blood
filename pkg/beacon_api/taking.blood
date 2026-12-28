@@ -1,0 +1,330 @@
+/// What validators and others hand in, for the node to check and publish.
+namespace beacon_api
+
+/// The fork that a header names, as some requests have to.
+priv fn version_of(call: Call) -> spec.Fork fails { web.Refusal } {
+    let .Some(name) = call.version else { fail bad("the header Eth-Consensus-Version is missing") }
+    spec.Fork.from_name(std.text.ascii_lower_str(name)) ?? { fail bad("the header Eth-Consensus-Version names no fork") }
+}
+
+/// The rules of the fork that a header names.
+priv fn named_rules(call: Call) -> spec.Spec fails { web.Refusal } { call.s.at(version_of(call)?) }
+
+/// The same for what there is since Gloas.
+priv fn named_late_rules(call: Call) -> spec.Spec fails { web.Refusal } {
+    let s = named_rules(call)?
+    if !s.has(.Gloas) { fail bad(NOT_APART.clone()) }
+    s
+}
+
+/// What has to be right before something is published.
+priv fn asked_level(call: Call) -> Level fails { web.Refusal } {
+    match first_of(call, "broadcast_validation") {
+        .None | .Some("gossip") => .Gossip,
+        .Some("consensus") => .Consensus,
+        .Some("consensus_and_equivocation") => .ConsensusAndEquivocation,
+        .Some(other) => fail bad("Invalid broadcast validation: ${short(other)}"),
+    }
+}
+
+// ── Lists, of which one bad item doesn't keep the others from being used ──
+
+/// The items of a list that can be read, where they are in it, and why the others can't be.
+priv struct Picked<T> {
+    items: Vec<T>
+    places: Vec<u64>
+    failures: Vec<(u64, web.Refusal)>
+}
+
+priv fn pick<T: ssz.Ssz>(call: Call, s: spec.Spec) -> Picked<T> from {} fails { web.Refusal } {
+    let picked = Picked<T> { items: [], places: [], failures: [] }
+    if call.body_form == .Ssz {
+        picked.items = read_body<ssz.Seq<T, types.shape.Handful>>(call, s)?.items
+        for i in 0..picked.items.len() { picked.places.push(i) }
+        return picked
+    }
+    let list = document(call.body)?
+    if !is_a(list, .Array) { fail bad("the body is no list") }
+    let place: u64 = 0
+    while next_of(mut list)? is .Some(item) {
+        try {
+            picked.items.push(ssz.Ssz.from_json<T>(s, item)?)
+            picked.places.push(place)
+        } catch { ssz.Misread { path } => picked.failures.push((place, bad(if path.len() == 0 { "it can't be read" } else { "it can't be read, at $path" }))) }
+        place += 1
+    }
+    picked
+}
+
+/// Hands things to the node, whose places are those of their items, and says which failed.
+priv fn hand_in(mut a: web.Answer, move things: Vec<Handed>, places: Vec<u64>, move failures: Vec<(u64, web.Refusal)>) needs { Work } fails { web.Refusal } {
+    let refused = if things.len() == 0 { [] } else { Work.take(move things)? }
+    tell_failures(mut a, places, move failures, refused)
+}
+
+/// Answers with 200 and nothing else, or with what failed and why. `refused` counts only the items
+/// that could be read.
+priv fn tell_failures(mut a: web.Answer, places: Vec<u64>, move failures: Vec<(u64, web.Refusal)>, refused: Vec<(u64, web.Refusal)>) {
+    for (i, refusal) in refused { failures.push((if i < places.len() { places[i] } else { i }, web.Refusal { status: refusal.status, why: refusal.why.clone() })) }
+    if failures.len() == 0 { return }
+    std.slice.sort_by(mut failures) { one, other => one.0.cmp(other.0) }
+    // The client may try again if the fault isn't its own.
+    let status: u64 = 400
+    for (_, refusal) in failures { if refusal.status == 500 { status = 500 } }
+    a.status = status
+    a.kind(JSON)
+    a.body.push_str("{\"code\":")
+    a.body.push_u64(status)
+    a.body.push_str(",\"message\":\"some failures\",\"failures\":[")
+    let is_first = true
+    for (i, refusal) in failures {
+        if !is_first { a.body.push_byte(',') }
+        is_first = false
+        // Unlike other numbers, this one has no quotation marks.
+        a.body.push_str("{\"index\":")
+        a.body.push_u64(i)
+        put_text(mut a.body, "message", refusal.why)
+        a.body.push_byte('}')
+    }
+    a.body.push_str("]}")
+}
+
+/// Hands in one thing.
+priv fn hand_one(move thing: Handed) needs { Work } fails { web.Refusal } {
+    let things: Vec<Handed> = []
+    things.push(move thing)
+    for (_, refusal) in Work.take(move things)? { fail web.Refusal { status: refusal.status, why: refusal.why.clone() } }
+}
+
+priv fn take_votes(call: Call, mut a: web.Answer) needs { Work } fails { web.Refusal } {
+    let s = named_rules(call)?
+    if !s.has(.Electra) { fail bad("votes are only taken as they are since Electra") }
+    let Picked { items, places, failures } = pick<types.SingleAttestation>(call, s)?
+    let things: Vec<Handed> = Vec.with_capacity(items.len())
+    for item in move items { things.push(.Vote(item)) }
+    hand_in(mut a, move things, places, move failures)?
+}
+
+priv fn take_aggregates(call: Call, mut a: web.Answer) needs { Work } fails { web.Refusal } {
+    let Picked { items, places, failures } = pick<types.SignedAggregateAndProof>(call, named_rules(call)?)?
+    let things: Vec<Handed> = Vec.with_capacity(items.len())
+    for item in move items { things.push(.Aggregate(item)) }
+    hand_in(mut a, move things, places, move failures)?
+}
+
+priv fn take_sync_messages(call: Call, mut a: web.Answer) needs { Chain, Work } fails { web.Refusal } {
+    let Picked { items, places, failures } = pick<types.SyncCommitteeMessage>(call, rules_now(call))?
+    let things: Vec<Handed> = Vec.with_capacity(items.len())
+    for item in move items { things.push(.SyncMessage(item)) }
+    hand_in(mut a, move things, places, move failures)?
+}
+
+priv fn take_contributions(call: Call, mut a: web.Answer) needs { Chain, Work } fails { web.Refusal } {
+    let Picked { items, places, failures } = pick<types.SignedContributionAndProof>(call, rules_now(call))?
+    let things: Vec<Handed> = Vec.with_capacity(items.len())
+    for item in move items { things.push(.Contribution(item)) }
+    hand_in(mut a, move things, places, move failures)?
+}
+
+priv fn take_payload_votes(call: Call, mut a: web.Answer) needs { Work } fails { web.Refusal } {
+    let Picked { items, places, failures } = pick<types.PayloadAttestationMessage>(call, named_late_rules(call)?)?
+    let things: Vec<Handed> = Vec.with_capacity(items.len())
+    for item in move items { things.push(.PayloadVote(item)) }
+    hand_in(mut a, move things, places, move failures)?
+}
+
+/// They are published in the epoch before Gloas already, when nothing else has its form yet.
+priv fn take_preferences(call: Call, mut a: web.Answer) needs { Work } fails { web.Refusal } {
+    let named = version_of(call)?
+    let s = call.s.at(if named < .Gloas { .Gloas } else { named })
+    let Picked { items, places, failures } = pick<types.SignedProposerPreferences>(call, s)?
+    let things: Vec<Handed> = Vec.with_capacity(items.len())
+    for item in move items { things.push(.Preferences(item)) }
+    hand_in(mut a, move things, places, move failures)?
+}
+
+priv fn take_credentials_changes(call: Call, mut a: web.Answer) needs { Chain, Work } fails { web.Refusal } {
+    let Picked { items, places, failures } = pick<types.SignedBlsToExecutionChange>(call, rules_now(call))?
+    let things: Vec<Handed> = Vec.with_capacity(items.len())
+    for item in move items { things.push(.CredentialsChange(item)) }
+    hand_in(mut a, move things, places, move failures)?
+}
+
+/// What proposers want of builders, which the node hands to each of them.
+priv fn take_builder_preferences(call: Call, mut a: web.Answer) needs { Work } fails { web.Refusal } {
+    let s = named_rules(call)?
+    if !s.has(.Gloas) { fail bad("builders take preferences this way only from Gloas on") }
+    let Picked { items, places, failures } = pick<types.BuilderPreferencesEntry>(call, s)?
+    let refused = if items.len() == 0 { [] } else { Work.submit_preferences(move items)? }
+    tell_failures(mut a, places, move failures, refused)
+}
+
+/// Exits can be from any fork, and look the same in all but the last ones.
+priv fn take_exit(call: Call) needs { Chain, Work } fails { web.Refusal } { hand_one(.Exit(read_body(call, rules_now(call))?))? }
+
+priv fn take_proposer_slashing(call: Call) needs { Chain, Work } fails { web.Refusal } { hand_one(.ProposerSlashing(read_body(call, rules_now(call))?))? }
+
+/// How many can sign one attestation depends on the fork, which version 2 has to name.
+priv fn take_attester_slashing(call: Call, version: u64) needs { Chain, Work } fails { web.Refusal } {
+    let s = rules_now(call)
+    if version > 1 || call.version.is_some() {
+        if version_of(call)? != s.fork { fail bad("the fork is ${s.fork.name()}, not that of the header") }
+    }
+    hand_one(.AttesterSlashing(read_body(call, s)?))?
+}
+
+/// What a builder bids for a block.
+priv fn take_bid(call: Call) needs { Work } fails { web.Refusal } {
+    let s = named_late_rules(call)?
+    let signed = read_body<types.SignedExecutionPayloadBid>(call, s)?
+    if rules_at(call, signed.message.slot).fork != s.fork { fail bad("the bid's slot isn't in the fork of the header") }
+    hand_one(.Bid(signed))?
+}
+
+// ── Blocks ──
+
+/// The slot of the block in the body, whether blobs come with it or not, and whether it is signed
+/// or blinded.
+priv fn slot_in(call: Call) -> Option<u64> fails { web.Refusal } {
+    if call.body_form == .Json {
+        let whole = document(call.body)?
+        let signed = member(whole, "signed_block") ?? whole
+        let .Some(message) = member(signed, "message") else { return .None }
+        return member_number(message, "slot")
+    }
+    // A signed block starts with the place of the block, and a block with blobs with three places.
+    let bytes = call.body.view_of()
+    let from: u64 = 0
+    if bytes.len() >= 4 && std.bytes.load_u32_le(bytes, 0) == 12 { from = 12 }
+    if bytes.len() < from + 4 { return .None }
+    let at = from + std.bytes.load_u32_le(bytes, from).to_u64()
+    if bytes.len() < at + 8 { return .None }
+    .Some(std.bytes.load_u64_le(bytes, at))
+}
+
+/// The rules at the slot of the block in the body. A header has to name the same fork, from version
+/// 2 on.
+priv fn rules_of_block(call: Call, version: u64) -> spec.Spec fails { web.Refusal } {
+    let named: Option<spec.Fork> = if version > 1 || call.version.is_some() { .Some(version_of(call)?) } else { .None }
+    let .Some(slot) = slot_in(call)? else { fail bad("the body is no signed block") }
+    let s = rules_at(call, slot)
+    if named is .Some(fork) {
+        if fork != s.fork { fail bad("the block's slot is in ${s.fork.name()}, not in the fork of the header") }
+    }
+    s
+}
+
+/// Publishes a block.
+priv fn take_block(call: Call, mut a: web.Answer, version: u64) needs { Work } fails { web.Refusal } {
+    let level = asked_level(call)?
+    let s = rules_of_block(call, version)?
+    let builder_url = call.builder_url.clone()
+    let block = if has_blobs(s) {
+        let types.SignedBlockContents { signed_block, kzg_proofs, blobs } = read_body<types.SignedBlockContents>(call, s)?
+        SignedBlock { signed: signed_block, blobs: Blobs { proofs: kzg_proofs.items, blobs: blobs.items }, builder_url }
+    } else {
+        SignedBlock { signed: read_body<types.SignedBeaconBlock>(call, s)?, blobs: Blobs.none(), builder_url }
+    }
+    a.status = if Work.take_block(move block, level)? { 200 } else { 202 }
+}
+
+/// Publishes a block whose payload a builder has.
+priv fn take_blinded(call: Call, mut a: web.Answer, version: u64) needs { Work } fails { web.Refusal } {
+    let level = asked_level(call)?
+    let s = rules_of_block(call, version)?
+    if !s.has(.Bellatrix) || s.has(.Gloas) { fail bad("blocks are blinded only from Bellatrix until Fulu") }
+    a.status = if Work.take_blinded(read_body<types.SignedBlindedBeaconBlock>(call, s)?, level)? { 200 } else { 202 }
+}
+
+/// Publishes the payload of a block.
+priv fn take_payload(call: Call, mut a: web.Answer) needs { Work } fails { web.Refusal } {
+    let level = asked_level(call)?
+    let s = named_late_rules(call)?
+    let payload = match call.has_blobs {
+        .Some("true") => {
+            let types.EnvelopeContents { signed_execution_payload_envelope, kzg_proofs, blobs } = read_body<types.EnvelopeContents>(call, s)?
+            SignedPayload { signed: signed_execution_payload_envelope, blobs: .Some(Blobs { proofs: kzg_proofs.items, blobs: blobs.items }) }
+        }
+        .Some("false") => SignedPayload { signed: read_body<types.SignedExecutionPayloadEnvelope>(call, s)?, blobs: .None },
+        .Some(text) => fail bad("Invalid Eth-Blob-Data-Included: ${short(text)}"),
+        .None => fail bad("the header Eth-Blob-Data-Included is missing"),
+    }
+    if rules_at(call, payload.signed.message.payload.slot_number).fork != s.fork { fail bad("the payload's slot isn't in the fork of the header") }
+    a.status = if Work.take_payload(move payload, level)? { 200 } else { 202 }
+}
+
+// ── What validators will do ──
+
+/// Reads all items of the list that the body is. All of them have to be right.
+priv fn each_of<T>(call: Call, read: |std.json.Cursor| -> Option<T> from {}) -> Vec<T> from {} fails { web.Refusal } {
+    let list = document(call.body)?
+    if !is_a(list, .Array) { fail bad("the body is no list") }
+    let found: Vec<T> = []
+    while next_of(mut list)? is .Some(item) {
+        let .Some(value) = read(item) else { fail bad("the body can't be read, at [${found.len()}]") }
+        found.push(value)
+    }
+    found
+}
+
+priv fn read_committee_wish(item: std.json.Cursor) -> Option<CommitteeWish> {
+    let .Some(validator) = member_number(item, "validator_index") else { return .None }
+    let .Some(committee) = member_number(item, "committee_index") else { return .None }
+    let .Some(committees_at_slot) = member_number(item, "committees_at_slot") else { return .None }
+    let .Some(slot) = member_number(item, "slot") else { return .None }
+    let .Some(flag) = member(item, "is_aggregator") else { return .None }
+    let is_aggregator = try { flag.as_bool()? } catch { std.json.Bad { .. } => return .None }
+    .Some(CommitteeWish { validator, committee, committees_at_slot, slot, is_aggregator })
+}
+
+priv fn read_sync_wish(item: std.json.Cursor) -> Option<SyncWish> {
+    let .Some(validator) = member_number(item, "validator_index") else { return .None }
+    let .Some(until_epoch) = member_number(item, "until_epoch") else { return .None }
+    let .Some(list) = member(item, "sync_committee_indices") else { return .None }
+    let texts = try { texts_in(list, "")? } catch { web.Refusal { .. } => return .None }
+    let places: Vec<u64> = []
+    for text in texts {
+        let .Some(place) = number(text) else { return .None }
+        places.push(place)
+    }
+    .Some(SyncWish { validator, places, until_epoch })
+}
+
+priv fn read_fee_wish(item: std.json.Cursor) -> Option<FeeWish> {
+    let .Some(validator) = member_number(item, "validator_index") else { return .None }
+    let .Some(text) = member(item, "fee_recipient") else { return .None }
+    let bytes = try { ssz.read_bytes(text)? } catch { ssz.Misread { .. } => return .None }
+    if bytes.len() != 20 { return .None }
+    let recipient: [u8; 20] = [0; 20]
+    let _ = std.slice.copy_bytes(mut recipient, bytes)
+    .Some(FeeWish { validator, recipient })
+}
+
+priv fn take_registrations(call: Call) needs { Work } fails { web.Refusal } {
+    if call.body_form == .Ssz {
+        let list = read_body<ssz.Seq<types.SignedValidatorRegistration, types.shape.Everyone>>(call, call.s)?
+        Work.register(move list.items)?
+        return
+    }
+    Work.register(each_of<types.SignedValidatorRegistration>(call) { item =>
+        try { .Some(ssz.Ssz.from_json<types.SignedValidatorRegistration>(call.s, item)?) } catch { ssz.Misread { .. } => .None }
+    }?)?
+}
+
+/// Who of some validators was seen at work in an epoch.
+priv fn tell_liveness(call: Call, mut a: web.Answer) needs { Work } fails { web.Refusal } {
+    let epoch = asked_epoch(call)?
+    let indices = listed_numbers(call)?
+    let live = Work.liveness(epoch, indices)?
+    if live.len() != indices.len() { fail broken("some validators are missing") }
+    open_data(mut a)
+    a.body.push_byte('[')
+    for i in 0..indices.len() {
+        if i > 0 { a.body.push_byte(',') }
+        a.body.push_byte('{')
+        put_number(mut a.body, "index", indices[i])
+        put_flag(mut a.body, "is_live", live[i])
+        a.body.push_byte('}')
+    }
+    a.body.push_str("]}")
+}

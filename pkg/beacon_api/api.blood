@@ -20,6 +20,10 @@ priv struct Call {
     s: spec.Spec
     /// The fork that the request says that its body is of.
     version: Option<str>
+    /// What else the head may say of a block or a payload: its builder, and whether blobs are in the
+    /// body.
+    builder_url: Option<str>
+    has_blobs: Option<str>
     body: std.bytes.Bytes
     /// The form of the body.
     body_form: Form
@@ -62,7 +66,7 @@ priv fn epoch_at(call: Call, slot: u64) -> u64 { slot / call.s.slots_per_epoch }
 priv fn rules_at(call: Call, slot: u64) -> spec.Spec { call.s.at(call.s.fork_at(epoch_at(call, slot))) }
 
 /// Answers the requests for the Beacon API. What `desk` remembers is only for speed.
-pub layer Api(desk: Shared<Mutex<Memory>>): web.Handler needs { Chain, web.Out } {
+pub layer Api(desk: Shared<Mutex<Memory>>): web.Handler needs { Chain, Records, Work, web.Out } {
     fn allow(head: web.Head) -> u64 {
         match find_row(head.method, head.path) {
             .Row(i, _) => most_of(ROUTES[i].2),
@@ -75,7 +79,7 @@ pub layer Api(desk: Shared<Mutex<Memory>>): web.Handler needs { Chain, web.Out }
     }
 }
 
-priv fn respond(move request: web.Request, mut a: web.Answer, desk: Shared<Mutex<Memory>>) needs { Chain, web.Out } fails { web.Refusal } {
+priv fn respond(move request: web.Request, mut a: web.Answer, desk: Shared<Mutex<Memory>>) needs { Chain, Records, Work, web.Out } fails { web.Refusal } {
     let web.Request { head, body } = move request
     let (row, places) = match find_row(head.method, head.path) {
         .Row(i, places) => (i, places),
@@ -98,11 +102,16 @@ priv fn respond(move request: web.Request, mut a: web.Answer, desk: Shared<Mutex
     if head.field("accept") is .Some(accept) { form = wanted_form(accept, gives)? }
     let call = Call {
         places, query, form, s: Chain.settings(),
-        version: match head.field("eth-consensus-version") { .Some(text) => .Some(text.to_owned()), .None => .None },
+        version: said_in(head, "eth-consensus-version"),
+        builder_url: said_in(head, "eth-builder-url"),
+        has_blobs: said_in(head, "eth-blob-data-included"),
         body: move body, body_form,
     }
     act(path, call, mut a, desk)?
 }
+
+/// A field of the head as text of its own.
+priv fn said_in(head: web.Head, title: str) -> Option<str> { match head.field(title) { .Some(text) => .Some(text.to_owned()), .None => .None } }
 
 /// The form of a body by its `Content-Type` field.
 priv fn form_of(said: str, takes: Takes) -> Form fails { web.Refusal } {
@@ -179,7 +188,7 @@ priv fn read_stored<T: ssz.Ssz>(s: spec.Spec, bytes: Vec<u8>) -> T fails { web.R
     try { ssz.Ssz.read<T>(s, bytes)? } catch { ssz.Fault { .. } => fail broken("the stored data can't be read") }
 }
 
-priv fn act(path: str, call: Call, mut a: web.Answer, desk: Shared<Mutex<Memory>>) needs { Chain, web.Out } fails { web.Refusal } {
+priv fn act(path: str, call: Call, mut a: web.Answer, desk: Shared<Mutex<Memory>>) needs { Chain, Records, Work, web.Out } fails { web.Refusal } {
     match path {
         "GET /eth/v1/node/health" => tell_health(call, mut a)?,
         "GET /eth/v1/node/version" => tell_version(mut a),
@@ -223,6 +232,62 @@ priv fn act(path: str, call: Call, mut a: web.Answer, desk: Shared<Mutex<Memory>
         "POST /eth/v1/validator/duties/attester/*" => tell_vote_duties(call, mut a, desk)?,
         "POST /eth/v1/validator/duties/sync/*" => tell_sync_duties(call, mut a)?,
         "POST /eth/v1/validator/duties/ptc/*" => tell_payload_duties(call, mut a)?,
+        "GET /eth/v1/events" => listen_to(call, mut a)?,
+        "GET /eth/v1/beacon/blinded_blocks/*" => tell_blinded(call, mut a)?,
+        "GET /eth/v1/beacon/blobs/*" => tell_blobs(call, mut a)?,
+        "GET /eth/v1/debug/beacon/data_column_sidecars/*" => tell_columns(call, mut a)?,
+        "GET /eth/v2/debug/beacon/heads" => tell_heads(mut a)?,
+        "GET /eth/v1/debug/fork_choice" => tell_fork_choice(call, mut a, 1)?,
+        "GET /eth/v2/debug/fork_choice" => tell_fork_choice(call, mut a, 2)?,
+        "GET /eth/v2/beacon/pool/attestations" => tell_pooled_votes(call, mut a)?,
+        "POST /eth/v2/beacon/pool/attestations" => take_votes(call, mut a)?,
+        "GET /eth/v1/beacon/pool/attester_slashings" => give_list(mut a, rules_now(call), Work.pooled_attester_slashings()?, false),
+        "GET /eth/v2/beacon/pool/attester_slashings" => give_list(mut a, rules_now(call), Work.pooled_attester_slashings()?, true),
+        "POST /eth/v1/beacon/pool/attester_slashings" => take_attester_slashing(call, 1)?,
+        "POST /eth/v2/beacon/pool/attester_slashings" => take_attester_slashing(call, 2)?,
+        "GET /eth/v1/beacon/pool/proposer_slashings" => give_list(mut a, rules_now(call), Work.pooled_proposer_slashings()?, false),
+        "POST /eth/v1/beacon/pool/proposer_slashings" => take_proposer_slashing(call)?,
+        "GET /eth/v1/beacon/pool/voluntary_exits" => give_list(mut a, rules_now(call), Work.pooled_exits()?, false),
+        "POST /eth/v1/beacon/pool/voluntary_exits" => take_exit(call)?,
+        "GET /eth/v1/beacon/pool/bls_to_execution_changes" => give_list(mut a, rules_now(call), Work.pooled_credentials_changes()?, false),
+        "POST /eth/v1/beacon/pool/bls_to_execution_changes" => take_credentials_changes(call, mut a)?,
+        "POST /eth/v1/beacon/pool/sync_committees" => take_sync_messages(call, mut a)?,
+        "GET /eth/v1/beacon/pool/payload_attestations" => tell_pooled_payload_votes(call, mut a)?,
+        "POST /eth/v1/beacon/pool/payload_attestations" => take_payload_votes(call, mut a)?,
+        "GET /eth/v1/beacon/proposer_preferences" => tell_preferences(call, mut a)?,
+        "POST /eth/v1/beacon/blocks" => take_block(call, mut a, 1)?,
+        "POST /eth/v2/beacon/blocks" => take_block(call, mut a, 2)?,
+        "POST /eth/v1/beacon/blinded_blocks" => take_blinded(call, mut a, 1)?,
+        "POST /eth/v2/beacon/blinded_blocks" => take_blinded(call, mut a, 2)?,
+        "POST /eth/v1/beacon/execution_payload_envelopes" => take_payload(call, mut a)?,
+        "POST /eth/v1/beacon/execution_payload_bids" => take_bid(call)?,
+        "GET /eth/v3/validator/blocks/*" => tell_new_block(call, mut a)?,
+        "POST /eth/v4/validator/blocks/*" => tell_late_block(call, mut a)?,
+        "GET /eth/v1/validator/attestation_data" => tell_vote_data(call, mut a)?,
+        "GET /eth/v2/validator/aggregate_attestation" => tell_aggregate(call, mut a)?,
+        "POST /eth/v2/validator/aggregate_and_proofs" => take_aggregates(call, mut a)?,
+        "GET /eth/v1/validator/sync_committee_contribution" => tell_contribution(call, mut a)?,
+        "POST /eth/v1/validator/contribution_and_proofs" => take_contributions(call, mut a)?,
+        "GET /eth/v1/validator/payload_attestation_data" => tell_payload_data(call, mut a)?,
+        "GET /eth/v1/validator/execution_payload_envelopes/*/*" => tell_new_envelope(call, mut a)?,
+        "POST /eth/v1/validator/beacon_committee_subscriptions" => Work.join_committees(each_of(call, read_committee_wish)?)?,
+        "POST /eth/v1/validator/sync_committee_subscriptions" => Work.join_sync_committees(each_of(call, read_sync_wish)?)?,
+        "POST /eth/v1/validator/prepare_beacon_proposer" => Work.prepare(each_of(call, read_fee_wish)?)?,
+        "POST /eth/v1/validator/register_validator" => take_registrations(call)?,
+        "POST /eth/v1/validator/proposer_preferences" => take_preferences(call, mut a)?,
+        "POST /eth/v1/validator/builder_preferences" => take_builder_preferences(call, mut a)?,
+        "POST /eth/v1/validator/liveness/*" => tell_liveness(call, mut a)?,
+        // As other nodes do, and as the Beacon API allows.
+        "POST /eth/v1/validator/beacon_committee_selections" | "POST /eth/v1/validator/sync_committee_selections" => {
+            fail web.Refusal { status: 501, why: "Only the middleware of distributed validators combines selection proofs" }
+        }
+        "GET /eth/v1/beacon/rewards/blocks/*" => tell_block_rewards(call, mut a)?,
+        "POST /eth/v1/beacon/rewards/attestations/*" => tell_attestation_rewards(call, mut a)?,
+        "POST /eth/v1/beacon/rewards/sync_committee/*" => tell_sync_rewards(call, mut a)?,
+        "GET /eth/v1/beacon/light_client/bootstrap/*" => tell_light_bootstrap(call, mut a)?,
+        "GET /eth/v1/beacon/light_client/updates" => tell_light_updates(call, mut a)?,
+        "GET /eth/v1/beacon/light_client/finality_update" => tell_light_finality(call, mut a)?,
+        "GET /eth/v1/beacon/light_client/optimistic_update" => tell_light_optimistic(call, mut a)?,
         _ => fail not_done(),
     }
 }
