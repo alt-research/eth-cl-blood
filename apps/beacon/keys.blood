@@ -1,0 +1,148 @@
+/// The public keys of validators as points, and the checks of the signatures that blocks need.
+///
+/// Making the point of a key takes longer than anything else that a node does with a validator, so
+/// each is made once. A block of a large network has the votes of tens of thousands of validators,
+/// and their keys have to be added up: that is split into parts, which threads work off side by
+/// side with the signatures.
+namespace beacon
+
+/// What is known of one validator's key.
+@derive(Copy)
+priv enum Known {
+    /// Nobody has asked for it yet.
+    Nothing
+    /// Its bytes aren't a key.
+    NoKey
+    Point(bls.PublicKey)
+}
+
+pub struct Keys {
+    /// By the index of the validator.
+    priv points: Vec<Known>
+    /// How many of the validators are the same in every state from now on, since a final state has
+    /// them.
+    priv settled: u64
+    /// The bytes of the keys from there on. Two branches could have different new validators.
+    priv late: Vec<[u8; 48]>
+}
+
+/// How many keys one thread reads or adds up at a time.
+priv const KEYS_AT_ONCE: u64 = 4096
+
+/// Makes the points of all validators who can still sign something. The rest is made when somebody
+/// asks. All validators of `state` have to be final.
+pub fn Keys.of(state: types.BeaconState, s: spec.Spec) -> Keys needs { bls.Blst, std.tasks.Tasks } {
+    let count = state.validators.len()
+    let epoch = state.slot / s.slots_per_epoch
+    let starts: Vec<u64> = Vec.from_fn((count + KEYS_AT_ONCE - 1) / KEYS_AT_ONCE) { i => i * KEYS_AT_ONCE }
+    let parts = std.tasks.par_map_dynamic(starts, 1) { start =>
+        let part: Vec<Known> = Vec.with_capacity(KEYS_AT_ONCE)
+        state.validators.each_in(start, std.num.min<u64>(start + KEYS_AT_ONCE, count)) { _, validator =>
+            part.push(if epoch < validator.exit_epoch { read_key(validator.pubkey) } else { .Nothing })
+        }
+        part
+    }
+    let points: Vec<Known> = Vec.with_capacity(count)
+    for part in parts { points.append_copy(part) }
+    Keys { points, settled: count, late: [] }
+}
+
+priv fn read_key(bytes: [u8; 48]) -> Known needs { bls.Blst } {
+    if bls.PublicKey.read(bytes) is .Some(point) { .Point(point) } else { .NoKey }
+}
+
+/// Makes the keys fit the validators of `state`, and makes the points of those that `claims` name.
+pub fn Keys.follow(mut keys: Keys, state: types.BeaconState, claims: Vec<transition.Claim>) needs { bls.Blst } fails { transition.Invalid } {
+    let count = state.validators.len()
+    // The first of the new validators that isn't the one of this state.
+    let same = keys.settled
+    while same < std.num.min<u64>(count, keys.points.len()) {
+        let is_same = state.validators.with(same) { validator => validator.pubkey == keys.late[same - keys.settled] }
+        if !is_same { break }
+        same += 1
+    }
+    if same < count {
+        keys.points.truncate(same)
+        keys.late.truncate(same - keys.settled)
+        state.validators.each_in(same, count) { _, validator =>
+            keys.points.push(.Nothing)
+            keys.late.push(validator.pubkey)
+        }
+    }
+    for claim in claims {
+        let .Validators { indices } = claim.signers else { continue }
+        for index in indices {
+            transition.check(index < count, "there is no such validator")?
+            if keys.points[index] is .Nothing {
+                keys.points[index] = read_key(state.validators.with(index) { validator => validator.pubkey })
+            }
+        }
+    }
+}
+
+/// Some of the signers of a claim.
+@derive(Copy)
+priv struct Part { claim: u64, from: u64, to: u64 }
+
+/// What came of adding up some keys.
+@derive(Copy)
+priv enum Sum {
+    NoKey
+    /// The keys cancel each other out.
+    Infinity
+    Point(bls.PublicKey)
+}
+
+priv fn Keys.add_up(keys: Keys, claims: [transition.Claim], part: Part) -> Sum needs { bls.Blst } {
+    let points: Vec<bls.PublicKey> = Vec.with_capacity(part.to - part.from)
+    match claims[part.claim].signers {
+        .Validators { indices } => {
+            for i in part.from..part.to {
+                let .Point(point) = keys.points[indices[i]] else { return .NoKey }
+                points.push(point)
+            }
+        }
+        .Keys { pubkeys } => {
+            for i in part.from..part.to {
+                let .Some(point) = bls.PublicKey.read(pubkeys[i]) else { return .NoKey }
+                points.push(point)
+            }
+        }
+    }
+    if bls.PublicKey.sum(points) is .Some(sum) { .Point(sum) } else { .Infinity }
+}
+
+/// Turns claims into what `bls.verify_batch` takes. `follow` has to come first.
+pub fn Keys.sets(keys: Keys, claims: [transition.Claim]) -> Vec<bls.SignatureSet> needs { bls.Blst, std.tasks.Tasks } fails { transition.Invalid } {
+    let parts: Vec<Part> = []
+    for i in 0..claims.len() {
+        let count = match claims[i].signers {
+            .Validators { indices } => indices.len(),
+            .Keys { pubkeys } => pubkeys.len(),
+        }
+        let from: u64 = 0
+        while from < count {
+            parts.push(Part { claim: i, from, to: std.num.min<u64>(from + KEYS_AT_ONCE, count) })
+            from += KEYS_AT_ONCE
+        }
+    }
+    let sums = std.tasks.par_map_dynamic(parts, 1) { part => keys.add_up(claims, part) }
+    let signatures = std.tasks.par_map_dynamic(claims, 1) { claim => bls.Signature.read(claim.signature) }
+    let sets: Vec<bls.SignatureSet> = Vec.with_capacity(claims.len())
+    let next: u64 = 0
+    for i in 0..claims.len() {
+        let some: Vec<bls.PublicKey> = []
+        while next < parts.len() && parts[next].claim == i {
+            match sums[next] {
+                .NoKey => fail transition.Invalid { why: "a public key is no valid point" },
+                .Infinity => (),
+                .Point(point) => some.push(point),
+            }
+            next += 1
+        }
+        let .Some(key) = bls.PublicKey.sum(some) else { fail transition.Invalid { why: "a signature has no signers" } }
+        let .Some(signature) = signatures[i] else { fail transition.Invalid { why: "a signature is no valid point" } }
+        sets.push(bls.SignatureSet { key, message: claims[i].message, signature })
+    }
+    sets
+}
