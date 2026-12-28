@@ -8,7 +8,7 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 
 ## What works
 
-| Part | Official tests (v1.7.3, minimal and mainnet) |
+| Part | Published tests (Ethereum's own are v1.7.3, minimal and mainnet) |
 |---|---|
 | Encoding, decoding and hash tree roots of all containers, Phase 0 to Izar | 66,312 of 66,312 cases of `ssz_static` |
 | Merkle proofs into states and block bodies | 24 of 24 cases of `merkle_proof`, and 54 of 54 of `light_client/single_merkle_proof` |
@@ -18,7 +18,13 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | Upgrades of the state between all forks | 434 of 434 cases of `fork`, and 506 of 506 of `transition` |
 | The first state from deposits | 10 of 10 cases of `genesis` |
 | Which columns of the blobs a node keeps | 128 of 128 cases of `networking/get_custody_groups` and `compute_columns_for_custody_group` |
+| Slots, blocks and all operations of all forks | 6,249 of 6,249 cases of `operations`, 1,620 of 1,620 of `sanity`, 100 of 100 of `finality`, 320 of 320 of `random` |
 | BLS signatures, on top of [blst](https://github.com/supranational/blst) | 139 of 139 cases |
+| KZG commitments and proofs for blobs and cells, on top of [c-kzg-4844](https://github.com/ethereum/c-kzg-4844) | 344 of 344 cases |
+| Signatures and key agreement on secp256k1, on top of [libsecp256k1](https://github.com/bitcoin-core/secp256k1) | 959 of 1,215 cases of [Project Wycheproof](https://github.com/C2SP/wycheproof), 256 not run |
+| Fork choice of all forks, with late payloads and optimistic sync | 980 of 980 cases of `fork_choice`, 10 of 10 of `sync`, and 10,304 of 10,304 of the specs' compliance tests (minimal, Altair to Gloas) |
+| What a validator must not sign (EIP-3076), with a record on disk | 38 of 38 cases |
+| Keystores and keys from seeds (EIP-2333, 2334, 2335 and BIP-39) | the examples in these EIPs |
 | Everything else | Not there yet |
 
 ## Try it
@@ -27,13 +33,18 @@ It needs Blood 0.0.25, Clang and Git on Linux.
 
 ```sh
 tools/get_blst.sh
-export LIBRARY_PATH="$PWD/.native/blst"
+tools/get_ckzg.sh
+tools/get_secp256k1.sh
+export LIBRARY_PATH="$PWD/.native/ckzg:$PWD/.native/blst:$PWD/.native/secp256k1"
 blood check
 blood test
 blood build conformance.main -o conformance
 ./conformance consensus PATH/TO/TESTS minimal fulu ssz_static
 ./conformance bls PATH/TO/BLS-TESTS
+./conformance kzg PATH/TO/KZG-TESTS
+./conformance secp256k1 .native/secp256k1/src/wycheproof
 ./conformance ssz PATH/TO/SSZ-SPECS/FIXTURES
+./conformance slashing PATH/TO/SLASHING-PROTECTION-TESTS
 ```
 
 The program names each case that fails, and counts those that it can't run yet.
@@ -45,9 +56,15 @@ The program names each case that fails, and counts those that it can't run yet.
 | `pkg/spec` | Forks, presets and a network's settings |
 | `pkg/ssz` | Simple Serialize: encoding, hash trees, proofs, the derives for containers, and the long lists of the state |
 | `pkg/types` | All containers |
+| `pkg/transition` | Slots, blocks, operations, the end of an epoch, and upgrades between forks |
 | `pkg/bls` | Keys, signatures and their checks |
 | `pkg/light` | Light clients, and what a node keeps to serve them |
-| `pkg/sidecars` | Which columns of the blobs a node keeps |
+| `pkg/kzg` | Commitments and proofs for blobs and cells, and the trusted setup |
+| `pkg/secp256k1` | Signatures, recovery and key agreement for the network layer |
+| `pkg/fork_choice` | Blocks, votes and payloads as a node learns of them, and the head that follows |
+| `pkg/sidecars` | Which columns a node keeps, and whether blobs and columns are those of their block |
+| `pkg/slashing_protection` | What a validator has signed, on disk before it signs again |
+| `pkg/keystore` | Files with secret keys, and keys from seeds and mnemonics |
 | `apps/conformance` | Runs the official tests |
 | `apps/speed` | Times the parts that take most of the time |
 
@@ -55,4 +72,4 @@ The program names each case that fails, and counts those that it can't run yet.
 
 ## Licenses
 
-GPL-3.0-only, see [LICENSE](LICENSE). The folder `.claude/skills/blood` holds the instructions for coding agents from the [Blood repository](https://github.com/anomalyco/blood) at v0.0.25, under its MIT license.
+GPL-3.0-only, see [LICENSE](LICENSE). The folder `.claude/skills/blood` holds the instructions for coding agents from the [Blood repository](https://github.com/anomalyco/blood) at v0.0.25, under its MIT license. The text in `pkg/kzg/trusted_setup.blood` is the file `src/trusted_setup.txt` of c-kzg-4844 v2.1.8, under the Apache License 2.0.

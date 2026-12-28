@@ -84,43 +84,45 @@ Nobody can change a page by mistake that another state has: `Shared` lends its c
 - The nodes are kept apart from the items. From Gloas on, long lists are progressive (EIP-7916): they have subtrees of 1, 4, 16 and so on chunks, which don't line up with pages of items.
 - The lowest levels are left out, and hashed again where something changed. For numbers and roots these are three levels. Two take twice the memory and aren't faster. For containers it is their own root. Keeping that takes 65 MB in place of 32 for a million validators and isn't faster either, since finding a neighbour's root in memory costs about as much as its eight hashes. Only items with long lists inside keep theirs.
 - After a cut, the last chunk that is left counts as changed, because its neighbours are gone.
-- If more than half of the chunks of a list of numbers changed, its tree is made anew.
+- If more than a quarter of the chunks of a list of numbers changed, its tree is made anew. For 10,000 random changes to a million participation bytes, 27% of the chunks, following them took 3.3 ms and a new tree 2.9 ms.
 - A new fork can change the form of a list, and the roots of its items. The list remembers for which ones its tree stands.
 
 The two sync committees are `ssz.Held`: one shared value with its root, which saves 49 KB per copy and 2,000 hashes per root.
 
 ### Times
 
-`speed state WHAT`, one thread, with a million validators, best of three rounds. Other programs used 7 to 10% of the machine's 32 threads at the time.
+`speed state WHAT`, one thread, with a million validators, best of three rounds. Other programs used 3 to 10% of the machine's 32 threads at the time.
 
 | | Validators | Balances | Participation |
 |---|---|---|---|
 | Copy and release | 10 ns | 10 ns | 10 ns |
-| Copy, one change, release | 13 µs | 2.1 µs | 0.6 µs |
-| Root after 1 change to a copy | 29 µs | 10 µs | 8 µs |
-| Root after 100 scattered changes | 760 µs | 280 µs | 198 µs |
-| Root after 10,000 scattered changes | 34 ms | 9.4 ms | 2.8 ms |
-| Root made anew | 1,170 ms | 27 ms | 3.0 ms |
+| Copy, one change, release | 13 µs | 2.3 µs | 0.6 µs |
+| Root after 1 change to a copy | 28 µs | 10 µs | 8 µs |
+| Root after 100 random changes | 700 µs | 260 µs | 180 µs |
+| Root after 10,000 random changes | 36 ms | 9.8 ms | 3.8 ms (busy machine) |
+| Root made anew | 1,140 ms | 26 ms | 2.9 ms |
 | Memory of the items | 252 MB | 8 MB | 1 MB |
 | Memory of the tree | 32 MB | 2 MB | less than 1 MB |
+
+The one time marked as from a busy machine was taken later, best of six rounds. A new tree took 4.2 ms then.
 
 A whole state in the form of Fulu:
 
 | | Time |
 |---|---|
 | Copy and release | 0.6 µs |
-| A block's changes to a copy: 530 balances and 31,250 votes, all scattered, and three roots | 1.0 ms |
-| Root after them | 4.0 ms |
-| Release after them | 0.3 ms |
+| A block's changes to a copy: 530 balances and 31,250 votes at random places, and three roots | 1.1 ms |
+| Root after them | 3.9 ms |
+| Release after them | 0.2 ms |
 | Root made anew | 1.2 s |
 
-Votes touch most of the participation's 31,250 chunks, so that tree is made anew. Alone, that takes 3 ms.
+The participation takes most of the root after a block: so many random votes touch about 63% of its chunks, and a new tree for it takes 2.9 ms.
 
 ### What could be better
 
-- A validator takes 232 bytes in memory, because the type has the keys of both of its forms. Until Izar, 121 bytes of that are in use. A registry that keeps keys and addresses in one list and the numbers in another would copy about 50 bytes for a changed balance or epoch in place of 232. That isn't built or measured.
+- A validator takes 232 bytes in memory, because the type has the keys of both of its forms. Until Izar, only 121 bytes of that are in use. A registry with one form at a time would need about half of the 252 MB. If keys and addresses were also apart from the numbers, a change of an epoch or balance would leave them shared. Neither is built or measured.
 - A changed validator is hashed alone. Eight changed ones side by side could use the vectors at every level.
-- Dropping the first items of a queue makes the whole list anew.
+- Dropping the first items of a queue makes the whole list and its tree anew.
 
 ## Light clients
 
@@ -155,3 +157,40 @@ A `PublicKey` is always a point of the right group and never infinity, and a `Si
 | The same on 8 threads | 72 ms |
 
 A batch multiplies each signature with a random factor of 64 bits. Without the factors, two wrong signatures whose sum is right would pass.
+
+## Blobs and cells
+
+KZG commitments come from [c-kzg-4844](https://github.com/ethereum/c-kzg-4844), again through a narrow binding of our own. It is the reference code, its blobs were audited in 2023 and its cells in 2025, Prysm, Teku and Nimbus use it, and it is built on the same blst. We build it with our blst v0.3.17, which is one release newer than the one it names. Code of our own would have to do as much and would have had no audit. Blood's `kzg` has no cells.
+
+The library trusts its caller with every length, so `pkg/kzg` checks all lengths and counts before it calls. It fails with `BadInput` if the input breaks the rules, and with `Broken` if the library had no memory. A wrong proof is neither: the answer is `false`.
+
+A `Setup` owns the library's struct, whose pointers lead to the library's own memory. It is linear: the compiler refuses a program that doesn't free it or that frees it twice. After loading, the library only reads it, so all threads share one. Its points are in the program itself, as the text of the library's `trusted_setup.txt`. Loading checks the SHA-256 of that text, and its points are the same as those in the consensus specs.
+
+| `apps/speed`, on one thread | Time |
+|---|---|
+| Load the setup | 2.2 s |
+| Load it with tables for proofs of cells (96 MiB) | 3.0 s |
+| Commitment of a blob | 61 ms |
+| Proof of a blob | 62 ms |
+| Check a blob | 2.5 ms |
+| Check 6 blobs at once | 10.6 ms |
+| Cells of a blob, without proofs | 4.0 ms |
+| Cells and proofs of a blob | 350 ms |
+| The same with tables | 222 ms |
+| Check the 128 cells of a blob at once | 22.7 ms |
+| Check a column of 6 blobs | 5.2 ms |
+| All cells and proofs from 64 cells | 377 ms |
+| The same with tables | 250 ms |
+
+So a cell costs 0.18 ms to check among 128 and 0.87 ms among 6: columns that arrive together should be checked together. A node that only checks doesn't need the tables.
+
+Recovery doesn't notice wrong cells. It gives back another blob, so cells have to be checked first.
+
+The official tests don't notice if only the first cell of a batch is checked, or if a batch has no random factors. The tests in `pkg/kzg` do.
+## Keys of the network
+
+Node records, discovery and libp2p use the curve secp256k1. `pkg/secp256k1` binds [libsecp256k1](https://github.com/bitcoin-core/secp256k1) for that, since secret keys are used on data that others choose, and that library is built and tested to take the same time for all of them. Its own test for this (`ctime_tests.c`, under MemorySanitizer) reports nothing for the build that `tools/get_secp256k1.sh` makes, except that this test has no assembly.
+
+The library hashes the point of a key agreement. Discovery wants the point itself and RLPx its coordinate x, so a C file of a few lines (`shim.c`) gives the library a function that hands the point out. It has no branch and no table.
+
+A public key is kept as its two coordinates and not in the library's own form, which may change with each release. So keys can be compared, and a node's ID is the hash of the bytes that are there. A `SecretKey` holds its own blinded context and its public key, and has to be wiped.
