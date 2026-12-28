@@ -356,11 +356,11 @@ Somebody is only blamed for what is certain. A peer that says that slots are emp
 
 ### Forward
 
-Up to 10 batches of 32 slots are under way at once. Their blocks can come in any order, but the program gets them in the order of the chain, and up to three parts at a time, so that it can check one while it applies another. If the first block of a batch builds on something unknown, its peer has to show where that branch leaves ours. If it can't, all that it gave is dropped.
+Up to 10 batches of 32 slots are under way at once. Their blocks can come in any order, but the program gets them in the order of the chain, and up to three parts at a time, so that it can check one while it applies another. If the first block of a batch builds on something unknown, its peer has to show where that branch leaves ours. If it can't, all that it gave is dropped. The same goes for a branch whose payloads or columns nobody has, and then its peer isn't asked for blocks for five minutes if there are others, on this node's branch or ahead on another one. When all who are ahead are on other branches, the node starts again from the last final block, which all share, and first asks those whose head it doesn't have.
 
 ### Backward
 
-Every block names the one before it, so an older block is right for sure once the next one is, but for its signature. Four batches are under way, from new to old. All that a program has to store to go on later is a record of 121 bytes. The specs let a peer cut an answer short without saying so. So where a parent is missing, the slots between are asked for once more before anybody is blamed.
+Every block names the one before it, so an older block is right for sure once the next one is, but for its signature. Four batches are under way, from new to old. All that a program has to store to go on later is a record of 121 bytes. The specs let a peer cut an answer short without saying so. So where a parent is missing, the slots between are asked for once more before anybody is blamed. A peer whose blocks didn't fit four times in a row is only asked again when the others are no better: which side is wrong isn't known at that point, but a quick peer of another chain would answer first each time.
 
 ### Single blocks
 
