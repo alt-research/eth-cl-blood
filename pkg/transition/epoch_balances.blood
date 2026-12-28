@@ -75,49 +75,95 @@ priv fn follow(h: Hysteresis, old: u64, balance: u64, limit: u64) -> u64 {
     }
 }
 
-/// The effective balances after they changed, in sums.
-@derive(Copy)
+/// The effective balances after they changed.
 priv struct Followed {
-    /// Of those who are active in the current epoch. It says how much balance can move from here on.
+    /// The sum of those who are active in the current epoch. It says how much balance can move from
+    /// here on.
     now: u64
     /// Of those who are active in the next one.
     next: Sum
+    /// All of them in increments, or nothing if they don't fit.
+    weights: Vec<u16>
 }
 
-/// Lets effective balances follow the real ones, in the state and in the columns.
-priv fn follow_balances(mut state: types.BeaconState, s: spec.Spec, mut c: Columns, balances: Vec<u64>) -> Followed fails { Invalid } {
-    let n = c.effective.len()
-    if balances.len() != n || c.marks.len() != n { fail short() }
+/// How effective balances change in a share of the validators.
+priv struct Moves {
+    places: Vec<u64>
+    /// The old ones and the new ones.
+    changes: Vec<(u64, u64)>
+    next: Sum
+    weights: Vec<u16>
+    are_whole: bool
+}
+
+priv fn moves_of(s: spec.Spec, c: Columns, balances: Vec<u64>, from: u64, to: u64) -> Moves {
     let h = hysteresis_of(s)
     let is_izar = s.has(.Izar)
-    if is_izar && c.limits.len() != n { fail short() }
     let small = if s.has(.Electra) { s.min_activation_balance } else { s.max_effective_balance }
     let large = if s.has(.Electra) { s.max_effective_balance_electra } else { s.max_effective_balance }
+    let moves = Moves { places: [], changes: [], next: Sum { balance: 0, count: 0 }, weights: Vec.with_capacity(to - from), are_whole: true }
     let next = Sum { balance: 0, count: 0 }
-    let places: Vec<u64> = []
-    let changes: Vec<(u64, u64)> = []
-    for i in 0..n {
+    let are_whole = true
+    for i in from..to {
         let mark = c.marks[i]
         let old = c.effective[i]
         let limit = if is_izar { c.limits[i] } else if mark & COMPOUNDS != 0 { large } else { small }
         let new = follow(h, old, balances[i], limit)
         if new != old {
-            c.effective[i] = new
-            places.push(i)
-            changes.push((old, new))
+            moves.places.push(i)
+            moves.changes.push((old, new))
         }
         if mark & ACTIVE_NEXT != 0 {
             next.balance = next.balance.saturating_add(new)
             next.count += 1
         }
+        let whole = divided(new, h.increment)
+        are_whole = are_whole && whole * h.increment.by == new && whole <= 0xffff
+        moves.weights.push((whole & 0xffff).to_u16())
     }
-    let now = c.active.balance
-    let at: u64 = 0
-    state.validators.edit_at(places) { _, mut v =>
-        let (old, new) = changes[at]
-        at += 1
-        v.effective_balance = new
-        if is_active_validator(v, c.epoch) { now = now.saturating_add(new).saturating_sub(old) }
+    moves.next = next
+    moves.are_whole = are_whole
+    moves
+}
+
+/// Whether the balances and the columns have the same validators.
+priv fn check_balances(s: spec.Spec, c: Columns, balances: Vec<u64>) fails { Invalid } {
+    let n = c.effective.len()
+    if balances.len() != n || c.marks.len() != n { fail short() }
+    if s.has(.Izar) && c.limits.len() != n { fail short() }
+}
+
+/// Lets effective balances follow the real ones, in the state and in the columns. Threads share out
+/// the validators.
+priv fn follow_balances(mut state: types.BeaconState, s: spec.Spec, mut c: Columns, balances: Vec<u64>) -> Followed needs { std.tasks.Tasks } fails { Invalid } {
+    check_balances(s, c, balances)?
+    apply_moves(mut state, mut c, all_moves(s, c, balances))
+}
+
+/// The moves of all shares, in order.
+priv fn all_moves(s: spec.Spec, c: Columns, balances: Vec<u64>) -> Vec<Moves> needs { std.tasks.Tasks } {
+    let n = c.effective.len()
+    std.tasks.par_map_dynamic(shares_of(n), 1) { from => moves_of(s, c, balances, from, std.num.min<u64>(from + SHARE, n)) }
+}
+
+/// Writes the moves of all validators, which come in shares, into the state and the columns.
+priv fn apply_moves(mut state: types.BeaconState, mut c: Columns, all: Vec<Moves>) -> Followed {
+    let followed = Followed { now: c.active.balance, next: Sum { balance: 0, count: 0 }, weights: Vec.with_capacity(c.effective.len()) }
+    let are_whole = true
+    for moves in all {
+        let at: u64 = 0
+        state.validators.edit_at(moves.places) { i, mut v =>
+            let (old, new) = moves.changes[at]
+            at += 1
+            v.effective_balance = new
+            c.effective[i] = new
+            if is_active_validator(v, c.epoch) { followed.now = followed.now.saturating_add(new).saturating_sub(old) }
+        }
+        followed.next.balance = followed.next.balance.saturating_add(moves.next.balance)
+        followed.next.count += moves.next.count
+        followed.weights.append_copy(moves.weights)
+        are_whole = are_whole && moves.are_whole
     }
-    Followed { now, next }
+    if !are_whole { followed.weights = [] }
+    followed
 }
