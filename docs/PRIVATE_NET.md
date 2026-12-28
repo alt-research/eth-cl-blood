@@ -16,7 +16,7 @@ export RATTLE_BEACON=PATH/beacon RATTLE_VALIDATOR=PATH/validator ETH_RATTLE=PATH
 tools/private_net/private_net.py run NEW-FOLDER
 ```
 
-This takes about four minutes with slots of 2 s and epochs of 8 slots: 20 s until the chain starts, one epoch that isn't counted, six that are, and one more for the last votes. `run` ends with 0 only if all was well, and with 1 if not. The folder keeps the settings, the logs of all programs (`node1/beacon.log` and so on) and their data.
+This takes about two and a half minutes with slots of 2 s and epochs of 8 slots: 20 s until the chain starts, one epoch that isn't counted, six that are, and one more for the last votes. `run` ends with 0 only if all was well, and with 1 if not. The folder keeps the settings, the logs of all programs (`node1/beacon.log` and so on) and their data.
 
 | Command | |
 |---|---|
