@@ -37,9 +37,20 @@ pub fn find_keystores(folder: str) -> Vec<KeyFile> needs { std.sys.Fs } fails { 
     found
 }
 
+/// A key that signs here, and where its files are.
+@derive(Eq)
+pub struct Held {
+    pub pubkey: [u8; 48]
+    /// The way to it from a seed, if its keystore says so.
+    pub derivation: str
+    pub keystore: str
+    pub password: str
+}
+
+priv fn password_file(folder: str, name: str) -> str needs { std.sys.Fs } { if has_file("$folder/$name") { "$folder/$name" } else { "$folder/$name.txt" } }
+
 /// The password for a keystore. A line's end after it isn't a part of it.
-priv fn read_password(folder: str, name: str) -> std.crypto.Secret<Vec<u8>> needs { std.sys.Fs } fails { BadKeys } {
-    let path = if has_file("$folder/$name") { "$folder/$name" } else { "$folder/$name.txt" }
+priv fn read_password(path: str, name: str) -> std.crypto.Secret<Vec<u8>> needs { std.sys.Fs } fails { BadKeys } {
     let bytes = try { std.sys.Fs.read_regular_bounded(path, LONGEST_PASSWORD)? } catch {
         error => fail BadKeys { why: "there is no password for $name: $error" }
     }
@@ -48,37 +59,69 @@ priv fn read_password(folder: str, name: str) -> std.crypto.Secret<Vec<u8>> need
     std.crypto.Secret.new<Vec<u8>>(move secret)
 }
 
+/// Opens a keystore. Neither the password nor the key is in an error.
+pub fn unlock(store: keystore.Keystore, password: std.crypto.Secret<Vec<u8>>) -> bls.SecretKey needs { bls.Blst } fails { BadKeys } {
+    let text = try { std.bytes.to_str(password.expose_bytes())? } catch { _ => fail BadKeys { why: "the password isn't UTF-8" } }
+    defer std.text.zeroize(mut text)
+    try { move store.open(text)? } catch {
+        keystore.BadKeystore.WrongPassword => fail BadKeys { why: "the password is wrong" },
+        why => fail BadKeys { why: "$why" },
+    }
+}
+
 /// Opens one keystore and adds its key.
-priv fn load_key(keys: std.sync.Mutex<validator_core.Keys>, file: KeyFile, passwords: str)
+priv fn load_key(keys: validator_core.Keys, file: KeyFile, passwords: str) -> Held
     needs { std.sys.Fs, bls.Blst } fails { BadKeys } {
     let name: view str = file.name
     let bytes = try { std.sys.Fs.read_regular_bounded(file.path, LONGEST_KEYSTORE)? } catch {
         error => fail BadKeys { why: "the keystore $name can't be read: $error" }
     }
     let store = try { keystore.Keystore.read(bytes.view_of())? } catch { why => fail BadKeys { why: "the keystore $name can't be used: $why" } }
-    let password = read_password(passwords, name)?
+    let password_at = password_file(passwords, name)
+    let password = read_password(password_at, name)?
     defer password.wipe()
-    let text = try { std.bytes.to_str(password.expose_bytes())? } catch { _ => fail BadKeys { why: "the password for $name isn't UTF-8" } }
-    defer std.text.zeroize(mut text)
-    let secret = try { move store.open(text)? } catch { why => fail BadKeys { why: "the keystore $name can't be opened: $why" } }
+    let secret = try { move unlock(store, password)? } catch { BadKeys { why } => fail BadKeys { why: "the keystore $name can't be opened: $why" } }
+    let pubkey = secret.public_key().write()
     // The same key twice would vote twice.
-    if !keys.with({ mut keys => keys.add(move secret) }) { fail BadKeys { why: "the key in $name is in another keystore as well" } }
+    if !keys.add(move secret) { fail BadKeys { why: "the key in $name is in another keystore as well" } }
+    Held { pubkey, derivation: store.path.clone(), keystore: file.path.clone(), password: password_at }
 }
 
-/// Loads all keys of a folder. If one can't be loaded, none is used: it's better to notice than to
-/// miss a validator.
-pub fn load_keys(folder: str, passwords: str) -> validator_core.Keys
-    needs { std.sys.Fs, bls.Blst, std.tasks.Tasks } fails { BadKeys } {
+/// The public key that a keystore says it holds, if it does. It isn't checked before the keystore is
+/// opened.
+priv fn named_key(file: KeyFile) -> Option<[u8; 48]> needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded(file.path, LONGEST_KEYSTORE)?
+        keystore.Keystore.read(bytes.view_of())?.pubkey
+    } catch { _ => .None }
+}
+
+/// The keystores in a folder with these names or public keys, in this order.
+pub fn find_named(folder: str, wanted: [str]) -> Vec<KeyFile> needs { std.sys.Fs } fails { BadKeys } {
     let files = find_keystores(folder)?
-    if files.is_empty() { fail BadKeys { why: "there is no keystore in $folder" } }
-    let keys = std.sync.Mutex.new(validator_core.Keys.new())
-    let faults = std.tasks.for_n_bounded(files.len(), OPENED_AT_ONCE) { i =>
-        try { load_key(keys, files[i], passwords)?; "" } catch { BadKeys { why } => why.clone() }
+    let found: Vec<KeyFile> = []
+    for name in wanted {
+        let pubkey: [u8; 48] = [0; 48]
+        let is_key = name.len() == 98 && name.starts_with("0x") && (std.enc.hex_decode(name[2..], mut pubkey) ?? 0) == 48
+        let place: Option<u64> = .None
+        for i in 0..files.len() {
+            if files[i].name == name || (is_key && named_key(files[i]) == .Some(pubkey)) { place = .Some(i); break }
+        }
+        let .Some(i) = place else { fail BadKeys { why: "no keystore in $folder has the name or the public key $name" } }
+        if found.contains(files[i]) { fail BadKeys { why: "the keystore ${files[i].name} is meant twice" } }
+        found.push(files[i].clone())
     }
-    let keys = std.sync.Mutex.into_inner(move keys)
-    errdefer validator_core.Keys.close(move keys)
-    for why in faults {
-        if why != "" { fail BadKeys { why: why.clone() } }
+    found
+}
+
+/// Opens keystores and adds their keys. If one can't be opened, none should be used: it's better to
+/// notice than to miss a validator.
+pub fn open_keys(keys: validator_core.Keys, files: [KeyFile], passwords: str) -> Vec<Held>
+    needs { std.sys.Fs, bls.Blst, std.tasks.Tasks } fails { BadKeys } {
+    let opened = std.tasks.for_n_bounded(files.len(), OPENED_AT_ONCE) { i => try load_key(keys, files[i], passwords) }
+    let held: Vec<Held> = []
+    for one in opened {
+        match one { .Ok(some) => held.push(some.clone()), .Err(BadKeys { why }) => fail BadKeys { why: why.clone() } }
     }
-    keys
+    held
 }

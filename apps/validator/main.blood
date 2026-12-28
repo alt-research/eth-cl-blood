@@ -83,9 +83,21 @@ priv fn lock_keys(folder: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { E
     lock
 }
 
+/// Opens all keystores. There have to be some, unless the key manager can bring them later.
+priv fn load_keys(options: Options, keys: validator_core.Keys) -> Vec<Held> needs { std.sys.Fs, bls.Blst, std.tasks.Tasks } fails { Ending } {
+    try {
+        let files = find_keystores(options.keys)?
+        if files.is_empty() && !options.has_http { fail Ending { why: "there is no keystore in ${options.keys}" } }
+        open_keys(keys, files, options.passwords)?
+    } catch {
+        BadKeys { why } => fail Ending { why: why.clone() },
+        Ending { why } => fail Ending { why: why.clone() },
+    }
+}
+
 /// Does what the options say.
 pub fn start(options: Options)
-    needs { Nodes, validator_core.Signer, Diary, bls.Blst, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Ending } {
+    needs { Nodes, validator_core.Signer, Diary, bls.Blst, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { Ending } {
     let network = find_network(options.nodes.len())?
     let chain = validator_core.Chain { spec: network.spec.clone(), genesis_validators_root: network.genesis.validators_root }
     let clock = validator_core.Clock.new(chain.spec, network.genesis.time)
@@ -104,8 +116,9 @@ pub fn start(options: Options)
     defer validator_core.Guard.close(std.sync.Mutex.into_inner(move guard))
     let lock = move lock_keys(options.keys)?
     defer lock.release()
-    let keys = try { move load_keys(options.keys, options.passwords)? } catch { BadKeys { why } => fail Ending { why } }
+    let keys = validator_core.Keys.new()
     defer validator_core.Keys.close(move keys)
+    let held = load_keys(options, keys)?
 
     let now = clock.slot_at(now_ms())
     let epoch = clock.epoch_of(now ?? 0)
@@ -113,7 +126,7 @@ pub fn start(options: Options)
     let was_cut = guard.with { guard => guard.was_cut() }
     let pubkeys = keys.pubkeys()
     guard.with { guard => tell_unknown(guard, pubkeys) }
-    let plan = make_plan(options, chain, clock, pubkeys, now, was_cut)
+    let plan = make_plan(chain, clock, now, was_cut)
     Diary.write("${keys.len()} keys, slot ${now ?? 0} of epoch $epoch, fork ${chain.spec.fork_at(epoch).name()}")
     if was_cut { Diary.write("the last run was cut off while it wrote, so blocks and votes begin with epoch ${epoch + 1}") }
     if chain.spec.epochs[spec.Fork.Izar.index()] != spec.FAR_FUTURE {
@@ -122,9 +135,18 @@ pub fn start(options: Options)
     let lookout = validator_core.Lookout.new(options.looks_out)
     lookout.add(pubkeys, if now is .Some(_) { .Some(epoch) } else { .None })
     if options.looks_out { Diary.write("nothing is signed before the network was silent about these keys for an epoch") }
-    let book = std.sync.Mutex.new(Book.new(options.nodes.len(), move lookout))
+    let book = std.sync.Mutex.new(Book.new(options.nodes.len(), pubkeys, read_choices(options)?, move lookout))
     defer { let _ = std.sync.Mutex.into_inner(move book) }
-    fail Ending { why: run(Desk { plan, book, guard, keys }) }
+    let desk = Desk { plan, book, guard, keys }
+    if !options.has_http { fail Ending { why: run(desk) } }
+    let manager = Manager.new(options, held)?
+    defer Manager.close(move manager)
+    let endings = std.tasks.for_n_bounded(2, 2) { i =>
+        if i == 0 { return run(desk) }
+        keep_managing(desk, manager, options)
+        ""
+    }
+    fail Ending { why: endings[0].clone() }
 }
 
 pub fn main() -> u8 {
@@ -140,7 +162,10 @@ pub fn main() -> u8 {
             return 2
         } }
         provide { Nodes.Web(options.nodes.clone()), Diary.Printed } {
-            try { start(options)?; 0 } catch { Ending { why } => {
+            try {
+                if options.command is .Exit { who } { leave(options, who.clone())? } else { start(options)? }
+                0
+            } catch { Ending { why } => {
                 Diary.write("validator: $why")
                 1
             } }

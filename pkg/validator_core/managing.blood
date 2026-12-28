@@ -1,0 +1,277 @@
+/// What programs ask of the key manager, and what it answers (Ethereum's keymanager-APIs).
+namespace validator_core
+
+/// A request that isn't done: the status of the answer, and why.
+@derive(Eq, Show)
+pub struct Refused { pub status: u64, pub why: str }
+
+priv fn wrong(why: str) -> Refused { Refused { status: 400, why: why.clone() } }
+
+/// What can be chosen for a single key.
+@derive(Copy, Eq, Show)
+pub enum Setting { FeeRecipient, GasLimit, Graffiti }
+
+/// What a request is about, from its first line.
+@derive(Copy, Eq, Show)
+pub enum Asked {
+    ListKeys
+    ImportKeys
+    DeleteKeys
+    Get { setting: Setting, pubkey: [u8; 48] }
+    Choose { setting: Setting, pubkey: [u8; 48] }
+    Forget { setting: Setting, pubkey: [u8; 48] }
+    /// Without an epoch, the present one is meant.
+    Exit { pubkey: [u8; 48], epoch: Option<u64> }
+}
+
+/// How long the body may be. Only an import has keystores and what their keys have signed, for
+/// thousands of keys.
+pub fn Asked.most_body(asked: Asked) -> u64 {
+    match asked {
+        .ImportKeys => 16_777_216,
+        .DeleteKeys => 1_048_576,
+        .Choose { .. } => 4_096,
+        // An empty object does no harm.
+        .Exit { .. } | .Forget { .. } => 64,
+        .ListKeys | .Get { .. } => 0,
+    }
+}
+
+/// The epoch in what is behind the question mark, if there is one. Another name there means
+/// something that this program wouldn't do, so it isn't passed over.
+priv fn epoch_in(query: str) -> Option<u64> fails { Refused } {
+    if query == "" { return .None }
+    let why = "only epoch=NUMBER may be behind the question mark"
+    if !query.starts_with("epoch=") { fail wrong(why) }
+    .Some(number_of(query[6..]) ?? fail wrong(why))
+}
+
+/// Reads which of the requests this is.
+pub fn read_asked(method: str, path: str, query: str) -> Asked fails { Refused } {
+    let no_method = Refused { status: 405, why: "this path has no such method" }
+    let no_path = Refused { status: 404, why: "there is no such path" }
+    if path == "/eth/v1/keystores" {
+        return match method {
+            "GET" => .ListKeys,
+            "POST" => .ImportKeys,
+            "DELETE" => .DeleteKeys,
+            _ => fail no_method
+        }
+    }
+    let start = "/eth/v1/validator/"
+    if !path.starts_with(start) { fail no_path }
+    let rest = path[start.len()..].clone()
+    let slash = rest.find("/") ?? fail no_path
+    let pubkey: [u8; 48] = [0; 48]
+    let name = rest[slash + 1..].clone()
+    let setting: Option<Setting> = match name {
+        "feerecipient" => .Some(.FeeRecipient),
+        "gas_limit" => .Some(.GasLimit),
+        "graffiti" => .Some(.Graffiti),
+        "voluntary_exit" => .None,
+        _ => fail no_path
+    }
+    try { read_hex(rest[..slash], mut pubkey, "pubkey")? } catch { BadAnswer { .. } => fail wrong("the public key isn't 0x and 96 hexadecimal digits") }
+    let .Some(setting) = setting else {
+        if method != "POST" { fail no_method }
+        return .Exit { pubkey, epoch: epoch_in(query)? }
+    }
+    match method {
+        "GET" => .Get { setting, pubkey },
+        "POST" => .Choose { setting, pubkey },
+        "DELETE" => .Forget { setting, pubkey },
+        _ => fail no_method
+    }
+}
+
+/// Compares the token of a request with ours. How long that takes doesn't say where they differ.
+pub fn check_token(field: Option<view str>, token: std.crypto.Secret<Vec<u8>>) fails { Refused } {
+    let .Some(field) = field else { fail Refused { status: 401, why: "the token is missing" } }
+    let space = field.find(" ") ?? field.len()
+    // A scheme is the same in capital and in small letters (RFC 9110, 11.1).
+    if space == field.len() || !std.text.eq_ignore_ascii_case(field[..space], "Bearer") {
+        fail Refused { status: 401, why: "the token has to come as `Authorization: Bearer TOKEN`" }
+    }
+    let given = std.text.trim(field[space..])
+    if !std.crypto.ct_eq(std.bytes.of_str(given), token.expose_bytes()) { fail Refused { status: 403, why: "the token is wrong" } }
+}
+
+/// Keys that are to be used from now on.
+pub linear struct Import {
+    pub keystores: Vec<str>
+    /// One for each keystore, in the same order.
+    pub passwords: Vec<std.crypto.Secret<Vec<u8>>>
+    /// What the keys have signed elsewhere (EIP-3076).
+    pub history: Option<str>
+}
+
+pub fn Import.wipe(move import: Import) {
+    let Import { passwords, .. } = move import
+    passwords.drain_with { move password => password.wipe() }
+}
+
+/// The start of a body, once all of it is known to be JSON.
+priv fn body_of(body: [u8]) -> std.json.Cursor fails { Refused } {
+    let top = std.json.Cursor.new(body)
+    let whole = top
+    try { whole.skip_value()? } catch { std.json.Bad { .. } => fail wrong("the body isn't JSON") }
+    if !whole.at_end() { fail wrong("there is something behind the body's JSON") }
+    top
+}
+
+priv fn list_in(top: std.json.Cursor, name: str) -> std.json.Cursor fails { Refused } {
+    try {
+        let list = top.field(name)?
+        if list.kind()? is .Array { return list }
+    } catch { std.json.Bad { .. } => {} }
+    fail wrong("the body has no list `$name`")
+}
+
+/// The texts of a list, one after another.
+priv fn next_text(mut list: std.json.Cursor, name: str) -> Option<str> fails { Refused } {
+    try {
+        match list.next_elem()? { .Some(item) => .Some(item.as_str()?), .None => .None }
+    } catch { std.json.Bad { .. } => fail wrong("something in `$name` isn't text") }
+}
+
+pub fn read_import(body: [u8]) -> Import fails { Refused } {
+    let top = body_of(body)?
+    let import = Import { keystores: [], passwords: Vec.new_linear<std.crypto.Secret<Vec<u8>>>(), history: .None }
+    errdefer import.wipe()
+    let keystores = list_in(top, "keystores")?
+    while next_text(mut keystores, "keystores")? is .Some(text) { import.keystores.push(text) }
+    let passwords = list_in(top, "passwords")?
+    while next_text(mut passwords, "passwords")? is .Some(text) {
+        import.passwords.push_linear(std.crypto.Secret.new<Vec<u8>>(std.bytes.of_str(text)))
+        std.text.zeroize(mut text)
+    }
+    if import.keystores.len() != import.passwords.len_linear() { fail wrong("there have to be as many passwords as keystores") }
+    import.history = try { top.opt_str("slashing_protection")? } catch { std.json.Bad { .. } => fail wrong("`slashing_protection` has to be text") }
+    import
+}
+
+/// The keys that are to be deleted.
+pub fn read_pubkeys(body: [u8]) -> Vec<[u8; 48]> fails { Refused } {
+    let list = list_in(body_of(body)?, "pubkeys")?
+    let found: Vec<[u8; 48]> = []
+    while next_text(mut list, "pubkeys")? is .Some(text) {
+        let pubkey: [u8; 48] = [0; 48]
+        try { read_hex(text, mut pubkey, "pubkeys")? } catch { BadAnswer { .. } => fail wrong("a public key isn't 0x and 96 hexadecimal digits") }
+        found.push(pubkey)
+    }
+    found
+}
+
+/// Reads a new choice for a key, and adds it to those that it has.
+pub fn read_choice(setting: Setting, body: [u8], before: Choices) -> Choices fails { Refused } {
+    let top = body_of(body)?
+    let choices = before
+    match setting {
+        .FeeRecipient => {
+            let address: [u8; 20] = [0; 20]
+            try { read_hex(text(top, "ethaddress")?, mut address, "ethaddress")? } catch { BadAnswer { .. } => fail wrong("`ethaddress` has to be 0x and 40 hexadecimal digits") }
+            // Fees that go there are lost.
+            if address == [0; 20] { fail wrong("the fee recipient can't be zero") }
+            choices.fee_recipient = .Some(address)
+        }
+        .GasLimit => {
+            let why = "`gas_limit` has to be a number above zero"
+            let limit = try { number(top, "gas_limit")? } catch { BadAnswer { .. } => fail wrong(why) }
+            if limit == 0 { fail wrong(why) }
+            choices.gas_limit = .Some(limit)
+        }
+        .Graffiti => {
+            let said = try { text(top, "graffiti")? } catch { BadAnswer { .. } => fail wrong("`graffiti` has to be text") }
+            let .Some(graffiti) = graffiti_of(said) else { fail wrong("the graffiti has more than 32 bytes") }
+            choices.graffiti = .Some(graffiti)
+        }
+    }
+    choices
+}
+
+pub fn Choices.without(choices: Choices, setting: Setting) -> Choices {
+    let left = choices
+    match setting {
+        .FeeRecipient => { left.fee_recipient = .None }
+        .GasLimit => { left.gas_limit = .None }
+        .Graffiti => { left.graffiti = .None }
+    }
+    left
+}
+
+// ── Answers ──
+
+/// What became of one key.
+@derive(Eq, Show)
+pub enum Outcome {
+    Imported
+    /// It's here already, and nothing was changed.
+    Duplicate
+    Deleted
+    /// It isn't here, but the record has what it has signed.
+    NotActive
+    NotFound
+    Failed { why: str }
+}
+
+priv fn push_outcomes(mut out: std.bytes.Bytes, outcomes: [Outcome]) {
+    out.push_str("\"data\":[")
+    for i in 0..outcomes.len() {
+        if i > 0 { out.push_str(",") }
+        let name = match outcomes[i] {
+            .Imported => "imported",
+            .Duplicate => "duplicate",
+            .Deleted => "deleted",
+            .NotActive => "not_active",
+            .NotFound => "not_found",
+            .Failed { .. } => "error",
+        }
+        out.push_str("{\"status\":\"$name\"")
+        if outcomes[i] is .Failed { why } {
+            out.push_str(",\"message\":")
+            std.json.push_str(mut out, why)
+        }
+        out.push_str("}")
+    }
+    out.push_str("]")
+}
+
+pub fn write_imported(mut out: std.bytes.Bytes, outcomes: [Outcome]) {
+    out.push_str("{")
+    push_outcomes(mut out, outcomes)
+    out.push_str("}")
+}
+
+/// With the deleted keys goes all that they have signed, for whoever uses them next.
+pub fn write_deleted(mut out: std.bytes.Bytes, outcomes: [Outcome], history: str) {
+    out.push_str("{")
+    push_outcomes(mut out, outcomes)
+    out.push_str(",\"slashing_protection\":")
+    std.json.push_str(mut out, history)
+    out.push_str("}")
+}
+
+/// The keys that sign here, each with the path that led to it from a seed.
+pub fn write_keys(mut out: std.bytes.Bytes, keys: [([u8; 48], str)]) {
+    out.push_str("{\"data\":[")
+    for i in 0..keys.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str("{\"validating_pubkey\":\"0x${std.enc.hex_str(keys[i].0)}\",\"derivation_path\":")
+        std.json.push_str(mut out, keys[i].1)
+        out.push_str(",\"readonly\":false}")
+    }
+    out.push_str("]}")
+}
+
+pub fn write_setting(mut out: std.bytes.Bytes, setting: Setting, pubkey: [u8; 48], wants: Wants) {
+    out.push_str("{\"data\":{\"pubkey\":\"0x${std.enc.hex_str(pubkey)}\",")
+    match setting {
+        .FeeRecipient => out.push_str("\"ethaddress\":\"0x${std.enc.hex_str(wants.fee_recipient)}\"")
+        .GasLimit => out.push_str("\"gas_limit\":\"${wants.gas_limit}\"")
+        .Graffiti => {
+            out.push_str("\"graffiti\":")
+            std.json.push_str(mut out, graffiti_text(wants.graffiti))
+        }
+    }
+    out.push_str("}}")
+}

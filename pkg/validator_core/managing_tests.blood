@@ -1,0 +1,164 @@
+/// Tests of what the key manager is asked, and of the choices for single keys.
+namespace validator_core
+
+priv const KEY_TEXT: str = "0x010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+priv const KEY_ONE: [u8; 48] = [1; 48]
+
+priv fn asked_of(method: str, path: str, query: str) -> str {
+    try { "${read_asked(method, path, query)?}" } catch { Refused { status, .. } => "$status" }
+}
+
+test "each path and method means one thing, and all else is refused" {
+    let key = "/eth/v1/validator/$KEY_TEXT"
+    assert read_asked("GET", "/eth/v1/keystores", "")? == .ListKeys
+    assert read_asked("POST", "/eth/v1/keystores", "")? == .ImportKeys
+    assert read_asked("DELETE", "/eth/v1/keystores", "")? == .DeleteKeys
+    for (name, setting) in [("feerecipient", Setting.FeeRecipient), ("gas_limit", .GasLimit), ("graffiti", .Graffiti)] {
+        assert read_asked("GET", "$key/$name", "")? == .Get { setting, pubkey: KEY_ONE }
+        assert read_asked("POST", "$key/$name", "")? == .Choose { setting, pubkey: KEY_ONE }
+        assert read_asked("DELETE", "$key/$name", "")? == .Forget { setting, pubkey: KEY_ONE }
+        assert asked_of("PUT", "$key/$name", "") == "405"
+    }
+    assert read_asked("POST", "$key/voluntary_exit", "")? == .Exit { pubkey: KEY_ONE, epoch: .None }
+    assert read_asked("POST", "$key/voluntary_exit", "epoch=0")? == .Exit { pubkey: KEY_ONE, epoch: .Some(0) }
+    assert read_asked("POST", "$key/voluntary_exit", "epoch=12")? == .Exit { pubkey: KEY_ONE, epoch: .Some(12) }
+    // An exit can't be taken back, so nothing is guessed.
+    for query in ["epoch=", "epoch=-1", "epoch=+1", "epoch=1x", "epoch=99999999999999999999", "epoch", "epochs=1", "a=1", "epoch=1&epoch=2"] {
+        std.test.assert_eq_str(query, asked_of("POST", "$key/voluntary_exit", query), "400")
+    }
+    assert asked_of("GET", "$key/voluntary_exit", "") == "405" && asked_of("PUT", "/eth/v1/keystores", "") == "405"
+    for path in ["/", "", "/eth/v1/keystores/", "/eth/v2/keystores", "/eth/v1/remotekeys", "/eth/v1/validator", "/eth/v1/validator/", key.clone(), "$key/", "$key/fee", "$key/graffiti/"] {
+        std.test.assert_eq_str(path, asked_of("GET", path, ""), "404")
+    }
+    for pubkey in ["", "0x", KEY_TEXT[2..].clone(), "${KEY_TEXT}01", KEY_TEXT[..96].clone(), "${KEY_TEXT[..97]}g"] {
+        std.test.assert_eq_str(pubkey, asked_of("GET", "/eth/v1/validator/$pubkey/graffiti", ""), "400")
+    }
+}
+
+priv fn token_answer(field: view str) -> u64 { token_result(.Some(field)) }
+
+priv fn token_result(field: Option<view str>) -> u64 {
+    let token = std.crypto.Secret.new<Vec<u8>>(std.bytes.of_str("0123456789abcdef"))
+    defer token.wipe()
+    try { check_token(field, token)?; 200 } catch { Refused { status, .. } => status }
+}
+
+test "only the right token is one" {
+    for field in ["Bearer 0123456789abcdef", "bearer 0123456789abcdef", "BEARER   0123456789abcdef "] { assert token_answer(field) == 200 }
+    for field in ["", "Bearer", "0123456789abcdef", "Basic 0123456789abcdef", "Bearer0123456789abcdef"] { assert token_answer(field) == 401 }
+    assert token_result(.None) == 401
+    for field in ["Bearer ", "Bearer 0123456789abcdeF", "Bearer 0123456789abcde", "Bearer 0123456789abcdef0", "Bearer x123456789abcdef"] { assert token_answer(field) == 403 }
+}
+
+/// What is read out of an import, or why it's refused. The passwords here are made up.
+priv fn import_text(body: str) -> str {
+    try {
+        let import = move read_import(std.bytes.of_str(body))?
+        defer import.wipe()
+        let out = std.text.join(import.keystores, "+")
+        for password in import.passwords.view_linear() { out.push("/${std.bytes.to_str(password.expose_bytes()) ?? "?"}") }
+        "$out:${import.history ?? "-"}"
+    } catch { Refused { status, why } => "$status $why" }
+}
+
+test "imports are read as a whole or not at all" {
+    std.test.assert_eq_str("two", import_text("{\"keystores\":[\"a\",\"b\"],\"passwords\":[\"p\",\"q\\u00e9\\n\"],\"slashing_protection\":\"h\"}"), "a+b/p/q\u{e9}\n:h")
+    std.test.assert_eq_str("no past", import_text("{\"passwords\":[\"p\"],\"keystores\":[\"a\"],\"other\":1}"), "a/p:-")
+    std.test.assert_eq_str("null", import_text("{\"keystores\":[],\"passwords\":[],\"slashing_protection\":null}"), ":-")
+    for body in [
+        "", "x", "[]", "{}", "{\"keystores\":[\"a\"]}", "{\"keystores\":[\"a\"],\"passwords\":[]}", "{\"keystores\":[],\"passwords\":[\"horse\"]}"
+        "{\"keystores\":\"a\",\"passwords\":[\"horse\"]}", "{\"keystores\":[1],\"passwords\":[\"horse\"]}", "{\"keystores\":[\"a\"],\"passwords\":[7]}"
+        "{\"keystores\":[\"a\"],\"passwords\":[\"horse\"],\"slashing_protection\":{}}", "{\"keystores\":[\"a\"],\"passwords\":[\"horse\"]"
+        "{\"keystores\":[\"a\"],\"passwords\":[\"horse\"]} x"
+    ] {
+        let said = import_text(body)
+        // No password is ever in an answer.
+        if !said.starts_with("400 ") || said.contains("horse") { std.test.fail_msg("$body: $said") }
+    }
+}
+
+test "keys that are to go are read as a whole or not at all" {
+    assert read_pubkeys(std.bytes.of_str("{\"pubkeys\":[\"$KEY_TEXT\",\"$KEY_TEXT\"]}"))? == [KEY_ONE, KEY_ONE]
+    assert read_pubkeys(std.bytes.of_str("{\"pubkeys\":[]}"))? == []
+    for body in ["", "{}", "{\"pubkeys\":\"$KEY_TEXT\"}", "{\"pubkeys\":[\"$KEY_TEXT\",\"${KEY_TEXT}0\"]}", "{\"pubkeys\":[null]}", "{\"pubkeys\":[\"$KEY_TEXT\"]"] {
+        assert (try read_pubkeys(std.bytes.of_str(body))).is_err()
+    }
+}
+
+/// The choices after one more, or nothing if it's refused.
+priv fn chosen(setting: Setting, body: str, before: Choices) -> Option<Choices> {
+    try { .Some(read_choice(setting, std.bytes.of_str(body), before)?) } catch { Refused { .. } => .None }
+}
+
+test "a choice leaves the others as they are" {
+    let address = "0x${std.enc.hex_str([5u8; 20])}"
+    let first = chosen(.FeeRecipient, "{\"pubkey\":\"x\",\"ethaddress\":\"$address\"}", Choices {}) ?? Choices {}
+    assert first == Choices { fee_recipient: .Some([5; 20]) }
+    let second = chosen(.GasLimit, "{\"gas_limit\":\"36000000\"}", first) ?? Choices {}
+    assert second == Choices { fee_recipient: .Some([5; 20]), gas_limit: .Some(36_000_000) }
+    let third = chosen(.Graffiti, "{\"graffiti\":\"caf\\u00e9\"}", second) ?? Choices {}
+    assert third.gas_limit == .Some(36_000_000) && graffiti_text(third.graffiti ?? [0; 32]) == "caf\u{e9}"
+    assert third.without(.Graffiti) == second && second.without(.GasLimit) == first && first.without(.FeeRecipient) == Choices {}
+    // An empty graffiti is one, too.
+    assert (chosen(.Graffiti, "{\"graffiti\":\"\"}", Choices {}) ?? Choices {}).graffiti == .Some([0; 32])
+    let zero = "0x${std.enc.hex_str([0u8; 20])}"
+    for (setting, body) in [
+        (Setting.FeeRecipient, "{\"ethaddress\":\"$zero\"}"), (.FeeRecipient, "{\"ethaddress\":\"${address[2..]}\"}"), (.FeeRecipient, "{\"ethaddress\":\"${address}0\"}")
+        (.FeeRecipient, "{}"), (.GasLimit, "{\"gas_limit\":\"0\"}"), (.GasLimit, "{\"gas_limit\":\"-1\"}"), (.GasLimit, "{\"gas_limit\":\"x\"}"), (.GasLimit, "{}")
+        (.Graffiti, "{\"graffiti\":\"123456789012345678901234567890123\"}"), (.Graffiti, "{\"graffiti\":7}"), (.Graffiti, "{}"), (.Graffiti, "")
+    ] { if chosen(setting, body, Choices {}) is .Some(_) { std.test.fail_msg("taken: $body") } }
+}
+
+priv fn program_wants() -> Wants { Wants { fee_recipient: [9; 20], gas_limit: 60_000_000, graffiti: [0; 32] } }
+
+test "choices for single keys outlast a restart" {
+    let all = PerKey.new(program_wants())
+    // In another order than their keys'.
+    for i in [7u8, 3, 9, 1, 5] { all.choose([i; 48], Choices { fee_recipient: .Some([i; 20]) }) }
+    all.choose([3; 48], Choices { gas_limit: .Some(30_000_000), graffiti: .Some([0xff; 32]) })
+    all.choose([9; 48], Choices {})
+    all.choose([8; 48], Choices {})
+    assert all.wants([7; 48]) == Wants { fee_recipient: [7; 20], ..program_wants() }
+    assert all.wants([3; 48]) == Wants { gas_limit: 30_000_000, graffiti: [0xff; 32], ..program_wants() }
+    assert all.wants([9; 48]) == program_wants() && all.wants([2; 48]) == program_wants()
+
+    let text = all.write()
+    let again = PerKey.new(program_wants())
+    again.read(std.bytes.of_str(text))?
+    assert again.write() == text
+    for i in 0..10u8 { assert again.choices([i; 48]) == all.choices([i; 48]) }
+    // With another program's wishes, only what was chosen stays.
+    let other = PerKey.new(Wants { fee_recipient: [8; 20], gas_limit: 1, graffiti: [1; 32] })
+    other.read(std.bytes.of_str(text))?
+    assert other.wants([7; 48]) == Wants { fee_recipient: [7; 20], gas_limit: 1, graffiti: [1; 32] }
+
+    let empty = PerKey.new(program_wants())
+    empty.read(std.bytes.of_str(empty.write()))?
+    // A file that isn't right gives nothing at all.
+    for (from, to) in [("0x01", "0x1"), ("30000000", "3e7"), ("\"0xff", "\"ff"), ("fee_recipient\":\"0x07", "fee_recipient\":\"07"), ("\"pubkey\"", "\"key\""), ("]}", "}")] {
+        let broken = text.replace(from, to)
+        assert broken != text
+        let other = PerKey.new(program_wants())
+        assert (try other.read(std.bytes.of_str(broken))).is_err() && other.write() == empty.write()
+    }
+}
+
+priv fn text_of(out: std.bytes.Bytes) -> str { std.bytes.to_str(out.view_of()) ?? "?" }
+
+test "answers have the form of the key manager's API" {
+    let out = std.bytes.Bytes.new()
+    write_keys(mut out, [(KEY_ONE, "m/12381/3600/0/0/0"), ([2; 48], "")])
+    std.test.assert_eq_str("keys", text_of(out), "{\"data\":[{\"validating_pubkey\":\"$KEY_TEXT\",\"derivation_path\":\"m/12381/3600/0/0/0\",\"readonly\":false},{\"validating_pubkey\":\"0x${std.enc.hex_str([2u8; 48])}\",\"derivation_path\":\"\",\"readonly\":false}]}")
+    out.clear()
+    write_imported(mut out, [.Imported, .Duplicate, .Failed { why: "a \"quote\"" }])
+    std.test.assert_eq_str("imported", text_of(out), "{\"data\":[{\"status\":\"imported\"},{\"status\":\"duplicate\"},{\"status\":\"error\",\"message\":\"a \\\"quote\\\"\"}]}")
+    out.clear()
+    write_deleted(mut out, [.Deleted, .NotActive, .NotFound], "{\"a\":1}")
+    std.test.assert_eq_str("deleted", text_of(out), "{\"data\":[{\"status\":\"deleted\"},{\"status\":\"not_active\"},{\"status\":\"not_found\"}],\"slashing_protection\":\"{\\\"a\\\":1}\"}")
+    let wants = Wants { fee_recipient: [5; 20], gas_limit: 7, graffiti: graffiti_of("me") ?? [0; 32] }
+    for (setting, expected) in [(Setting.FeeRecipient, "\"ethaddress\":\"0x${std.enc.hex_str([5u8; 20])}\""), (.GasLimit, "\"gas_limit\":\"7\""), (.Graffiti, "\"graffiti\":\"me\"")] {
+        out.clear()
+        write_setting(mut out, setting, KEY_ONE, wants)
+        std.test.assert_eq_str("a setting", text_of(out), "{\"data\":{\"pubkey\":\"$KEY_TEXT\",$expected}}")
+    }
+}

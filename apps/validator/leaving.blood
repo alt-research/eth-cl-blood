@@ -1,0 +1,193 @@
+/// `validator exit`: lets validators leave for good.
+///
+/// Nothing is signed before all of them may go and the user has said yes. An exit gets nobody
+/// slashed, so this needs neither the record nor the lock of a program that runs with the same keys.
+/// That one should keep running: whoever leaves has duties until the chain lets it go.
+namespace validator
+
+/// What has to be typed. Lighthouse and our Rattle client ask for the same words.
+priv const PHRASE: str = "Exit my validator"
+/// How long a node may take to look up validators, or to take an exit, in milliseconds.
+priv const LOOKUP: u64 = 10_000
+/// For how many epochs the exits may take to get into a block.
+priv const PATIENT_EPOCHS: u64 = 2
+
+/// The nodes that can be used now, and what they agree on.
+struct Agreed {
+    nodes: Vec<u64>
+    chain: validator_core.Chain
+    clock: validator_core.Clock
+    /// The epoch of the first one's head. Its state has to be at an exit's epoch already.
+    epoch: u64
+}
+
+/// Asks each node once who it is. All that can be used have to be of one network, since an exit for
+/// another one could be used there.
+priv fn agree(node_count: u64) -> Agreed needs { Nodes, Diary, std.sys.Clock } fails { Ending } {
+    let first: Option<Agreed> = .None
+    let nodes: Vec<u64> = []
+    for node in 0..node_count {
+        let network = match network_of(node) {
+            .Ok(network) => network,
+            .Err(why) => { Diary.write("node ${node + 1} can't be used: $why"); continue }
+        }
+        let state = ask_node<validator_core.Syncing>(node, validator_core.ask_syncing(), LOOKUP) { body =>
+            try { .Ok(validator_core.read_syncing(body)?) } catch { validator_core.BadAnswer { why } => .Err(why.clone()) }
+        }
+        let chain = validator_core.Chain { spec: network.spec.clone(), genesis_validators_root: network.genesis.validators_root }
+        let clock = validator_core.Clock.new(chain.spec, network.genesis.time)
+        let .Some(slot) = clock.slot_at(now_ms()) else { fail Ending { why: "the chain of node ${node + 1} hasn't begun yet" } }
+        let (trouble, head) = match state {
+            .Err(why) => (why.clone(), 0u64),
+            .Ok(state) if state.sync_distance > FEW => ("it is ${state.sync_distance} slots behind", 0u64),
+            // A node that says it's up to date may still be alone with an old head.
+            .Ok(state) if state.head_slot.saturating_add(chain.spec.slots_per_epoch) < slot => ("its head is ${slot - state.head_slot} slots old", 0u64),
+            .Ok(state) => (trouble_of(state), state.head_slot),
+        }
+        if trouble != "" { Diary.write("node ${node + 1} can't be used: $trouble"); continue }
+        if first is .Some(before) {
+            if other_network(before.chain, before.clock.genesis, network) is .Some(why) { fail Ending { why: "node ${node + 1} doesn't fit to the one before: $why" } }
+        } else {
+            first = .Some(Agreed { nodes: [], epoch: clock.epoch_of(std.num.min(head, slot)), chain, clock })
+        }
+        nodes.push(node)
+    }
+    let .Some(agreed) = move first else { fail Ending { why: "no node can be used now" } }
+    agreed.nodes = nodes
+    agreed
+}
+
+/// How the chain sees these keys now, in their order.
+priv fn look_up_standings(node: u64, pubkeys: [[u8; 48]]) -> Result<Vec<validator_core.Standing>, str> needs { Nodes } {
+    let request = validator_core.ask_validators(pubkeys) ?? return .Err("there is no key")
+    let answer = ask_node<Vec<validator_core.Standing>>(node, request, LOOKUP) { body =>
+        try { .Ok(validator_core.read_standings(body)?) } catch { validator_core.BadAnswer { why } => .Err(why.clone()) }
+    }
+    let found = match answer { .Ok(found) => found, .Err(why) => return .Err(why.clone()) }
+    let standings: Vec<validator_core.Standing> = []
+    for pubkey in pubkeys {
+        let place: Option<validator_core.Standing> = .None
+        for one in found { if one.pubkey == pubkey { place = .Some(one) } }
+        let .Some(standing) = place else { return .Err("the chain has no validator with the key ${short(pubkey)}") }
+        standings.push(standing)
+    }
+    .Ok(standings)
+}
+
+/// The numbers of the validators that a part of their stake is being withdrawn from.
+priv fn look_up_withdrawals(node: u64) -> Vec<u64> needs { Nodes, Diary } fails { Ending } {
+    let answer = try { Nodes.ask(node, validator_core.ask_waiting_withdrawals(), LOOKUP)? } catch { Silence { why } => fail Ending { why: "node ${node + 1}: $why" } }
+    if answer.status == 404 || answer.status == 405 || answer.status == 501 {
+        Diary.write("node ${node + 1} doesn't tell which withdrawals wait. If a validator here has one, its exit is refused")
+        return []
+    }
+    if answer.status != 200 { fail Ending { why: "node ${node + 1}: ${refusal_of(answer)}" } }
+    try { validator_core.read_waiting_withdrawals(answer.body)? } catch { validator_core.BadAnswer { why } => fail Ending { why: "node ${node + 1}: $why" } }
+}
+
+/// A line that the user types. Nothing if there is none.
+priv fn typed_line() -> str needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    while line.len() < 1_000 && std.bytes.find_byte_opt(line.view_of(), '\n') is .None {
+        if (std.sys.Stdio.read_in(mut line) ?? 0) == 0 { break }
+    }
+    let end = std.bytes.find_byte_opt(line.view_of(), '\n') ?? line.len()
+    let text = try { std.bytes.to_str(line.view_of()[..end])?.clone() } catch { _ => "" }
+    std.text.trim(text).clone()
+}
+
+/// Asks the user whether these validators should leave. False unless the right words come.
+priv fn is_agreed(agreed: Agreed, standings: [validator_core.Standing]) -> bool needs { std.sys.Stdio } {
+    let list = ""
+    for one in standings { list.push("  0x${std.enc.hex_str(one.pubkey)}, number ${one.index}, active since epoch ${one.activation_epoch}\n") }
+    let root = std.enc.hex_str(agreed.chain.genesis_validators_root)
+    std.sys.Stdio.eprintln("These validators leave their network for good, as far as it lets them:\n${list}The network's genesis validators root is 0x$root.
+This can't be taken back, and nobody can make them validators again with these keys.
+They keep their duties until the chain has let them go, so the validator client has to run on until then.
+Type \"$PHRASE\" to go on:")
+    typed_line() == PHRASE
+}
+
+/// Sends an exit to all nodes. Empty if one took it, and otherwise why none did.
+priv fn send_exit(nodes: [u64], signed: types.SignedVoluntaryExit) -> str needs { Nodes } {
+    let last = ""
+    let is_taken = false
+    for node in nodes {
+        let why = try {
+            let answer = Nodes.ask(node, validator_core.send_exit(signed), LOOKUP)?
+            if answer.status == 200 { is_taken = true; continue }
+            refusal_of(answer)
+        } catch { Silence { why } => why }
+        last = "node ${node + 1}: $why"
+    }
+    if is_taken { "" } else { last }
+}
+
+/// Waits until the chain lets them go, and says when each does. Gives how many it hasn't let go.
+priv fn await_exits(agreed: Agreed, pubkeys: Vec<[u8; 48]>) -> u64 needs { Nodes, Diary, std.sys.Clock, std.tasks.Tasks } {
+    let left = pubkeys.clone()
+    let end = now_ms() + PATIENT_EPOCHS * agreed.clock.slots_per_epoch * agreed.clock.slot_length
+    while now_ms() < end && pause(agreed.clock.slot_length) {
+        for node in agreed.nodes {
+            // Another node may know better, if one is away now.
+            let .Ok(standings) = look_up_standings(node, left) else { continue }
+            for one in standings {
+                if one.exit_epoch == spec.FAR_FUTURE { continue }
+                Diary.write("${short(one.pubkey)} leaves in epoch ${one.exit_epoch}, and its stake can be withdrawn from epoch ${one.withdrawable_epoch} on. It has duties until it has left")
+                left.retain { pubkey => pubkey != one.pubkey }
+            }
+            break
+        }
+        if left.is_empty() { break }
+    }
+    left.len()
+}
+
+/// Lets the validators with these names or public keys leave.
+pub fn leave(options: Options, who: Vec<str>)
+    needs { Nodes, validator_core.Signer, Diary, bls.Blst, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Ending } {
+    let files = try { find_named(options.keys, who)? } catch { BadKeys { why } => fail Ending { why } }
+    let keys = validator_core.Keys.new()
+    defer validator_core.Keys.close(move keys)
+    try { let _ = open_keys(keys, files, options.passwords)? } catch { BadKeys { why } => fail Ending { why } }
+    let_go(options, keys, keys.pubkeys())?
+}
+
+/// Lets the validators with these keys leave, all of them or none.
+priv fn let_go(options: Options, keys: validator_core.Keys, pubkeys: Vec<[u8; 48]>)
+    needs { Nodes, validator_core.Signer, Diary, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Ending } {
+    let agreed = agree(options.nodes.len())?
+    let now = agreed.clock.epoch_of(agreed.clock.slot_at(now_ms()) ?? 0)
+    if agreed.chain.spec.fork_at(now) >= spec.Fork.Izar { fail Ending { why: validator_core.Stays.ByContract.why() } }
+    let first = agreed.nodes[0]
+    let standings = match look_up_standings(first, pubkeys) { .Ok(found) => found, .Err(why) => fail Ending { why: why.clone() } }
+    let withdrawing = if agreed.chain.spec.fork_at(agreed.epoch) >= spec.Fork.Electra { look_up_withdrawals(first)? } else { [] }
+    let staying: u64 = 0
+    for one in standings {
+        let .Some(stays) = agreed.chain.why_stays(one, agreed.epoch, withdrawing.contains(one.index)) else { continue }
+        Diary.write("${short(one.pubkey)} can't leave now: ${stays.why()}")
+        staying += 1
+    }
+    if staying > 0 { fail Ending { why: "$staying of ${standings.len()} can't leave now, so nothing was signed" } }
+    if !options.is_sure && !is_agreed(agreed, standings) { fail Ending { why: "nothing was signed" } }
+
+    let exits: Vec<types.VoluntaryExit> = [types.VoluntaryExit { epoch: agreed.epoch, validator_index: one.index } for one in standings]
+    let permits: Vec<validator_core.Permit> = []
+    for i in 0..exits.len() {
+        let .Some(harmless) = agreed.chain.exit(exits[i], now) else { fail Ending { why: validator_core.Stays.ByContract.why() } }
+        permits.push(harmless.by(standings[i].pubkey))
+    }
+    let signatures = validator_core.Signer.sign(keys, permits)
+    let taken: Vec<[u8; 48]> = []
+    for i in 0..exits.len() {
+        let name = short(standings[i].pubkey)
+        let .Some(signature) = signatures[i] else { Diary.write("$name can't sign"); continue }
+        let why = send_exit(agreed.nodes, types.SignedVoluntaryExit { message: exits[i], signature })
+        Diary.write(if why == "" { "the exit of $name was sent" } else { "the exit of $name was refused: $why" })
+        if why == "" { taken.push(standings[i].pubkey) }
+    }
+    let refused = exits.len() - taken.len()
+    let waiting = if taken.is_empty() { 0 } else { await_exits(agreed, taken) }
+    if refused > 0 { fail Ending { why: "$refused of ${exits.len()} exits were refused by all nodes" } }
+    if waiting > 0 { fail Ending { why: "$waiting exits were sent, but aren't in the chain yet. The same command shows later whether they are" } }
+}

@@ -1,0 +1,312 @@
+/// Answers from the disk, over a connection in memory that takes only so many bytes in a time.
+namespace beacon
+
+/// How long each block in these tests is.
+priv const HEAVY: u64 = 100_000
+/// More than there is room for at once, next to what others have.
+priv const HEAVIEST: u64 = 3_000_000
+priv const HEAVY_BLOCKS: u64 = 128
+
+/// Two hosts, the first of which asks the second.
+priv struct Cable {
+    hosts: Vec<libp2p.node.Host>
+    asks: libp2p.node.Conn
+    answers: libp2p.node.Conn
+    now: u64
+    /// How many bytes the asking side takes in a millisecond.
+    pace: u64
+    chunks: Vec<u64>
+    /// How each request ended.
+    ends: Vec<str>
+    cuts: u64
+}
+
+priv fn test_host(number: u8, rules: spec.Spec, digests: [[u8; 4]]) -> Option<libp2p.node.Host> needs { secp256k1.Native } {
+    let .Some(secret) = move secp256k1.SecretKey.read([number; 32]) else { return .None }
+    let settings = libp2p.node.Settings { agent: "node $number", served: [.BlocksByRange, .ColumnsByRange], most_shared: 0 }
+    let host = libp2p.node.Host.new(secret, [number + 100; 32], settings, rules, libp2p.gossip.Config.new(libp2p.gossip.Pace {}), 0)
+    secret.wipe()
+    host.gossip.digests = digests.to_vec()
+    .Some(host)
+}
+
+priv fn Cable.new(rules: spec.Spec, digests: [[u8; 4]], pace: u64) -> Option<Cable> needs { secp256k1.Native } {
+    let hosts: Vec<libp2p.node.Host> = []
+    for number in [1u8, 2] { if move test_host(number, rules, digests) is .Some(host) { hosts.push(host) } }
+    if hosts.len() != 2 { return .None }
+    let address = libp2p.Multiaddr.from_tcp(std.sys.SocketAddr.localhost(9000))
+    let id = hosts[1].id
+    let asks = hosts[0].dial(address, .Some(id), [1; 32], 0)
+    let answers = hosts[1].accept(address, [2; 32], 0)
+    let cable = Cable { hosts, asks, answers, now: 0, pace: 1_000_000, chunks: [], ends: [], cuts: 0 }
+    for _ in 0..50 { cable.carry() }
+    let _ = cable.hosts[0].take_events()
+    let _ = cable.hosts[1].take_events()
+    cable.pace = pace
+    .Some(cable)
+}
+
+/// Ten milliseconds of the connection.
+priv fn Cable.carry(mut cable: Cable) needs { secp256k1.Native } {
+    cable.now += 10
+    for (from, conn, to, other) in [(0u64, cable.asks, 1u64, cable.answers), (1, cable.answers, 0, cable.asks)] {
+        let left = if from == 0 { 1_000_000u64 } else { cable.pace * 10 }
+        while left > 0 {
+            cable.hosts[from].fill(conn, cable.now)
+            let waiting = cable.hosts[from].output(conn)
+            if waiting.is_empty() { break }
+            let some = waiting[..std.num.min<u64>(waiting.len(), left)].to_vec()
+            cable.hosts[from].sent(conn, some.len())
+            cable.hosts[to].receive(other, some, cable.now)
+            left -= some.len()
+        }
+        cable.hosts[from].fill(conn, cable.now)
+    }
+    if cable.now % 700 == 0 { for i in 0..2 { cable.hosts[i].tick(cable.now) } }
+}
+
+/// Lets the server work in the network for some time, or until so many requests have ended.
+priv fn Cable.serve(mut cable: Cable, mut sv: Server, reader: storage.Reader, view: View, ms: u64, ends: u64) needs { std.sys.Fs, secp256k1.Native } {
+    let until = cable.now + ms
+    while cable.now < until && cable.ends.len() < ends {
+        for event in cable.hosts[1].take_events() {
+            match event {
+                .Asked { conn, stream, protocol, ssz } => sv.hear(.Asked { conn, stream, protocol, ssz: ssz.clone() }, reader, view, cable.now),
+                .Taken { conn, stream } => sv.hear(.Room { conn, stream }, reader, view, cable.now),
+                .Dropped { conn, stream } => sv.hear(.Over { conn, stream }, reader, view, cable.now),
+                _ => {}
+            }
+        }
+        let _ = sv.work(reader, cable.now)
+        for command in std.mem.take(mut sv.commands) {
+            match command {
+                .Respond { conn, stream, digest, ssz } => if !cable.hosts[1].respond(conn, stream, digest, ssz) {
+                    cable.hosts[1].cut_response(conn, stream)
+                    cable.cuts += 1
+                },
+                .EndResponse { conn, stream } => cable.hosts[1].end_response(conn, stream),
+                .Refuse { conn, stream, code, message } => cable.hosts[1].refuse(conn, stream, code, message),
+                _ => {}
+            }
+        }
+        cable.carry()
+        for event in cable.hosts[0].take_events() {
+            match event {
+                .Chunk { chunk: .Data { ssz, .. }, .. } => cable.chunks.push(std.bytes.load_u64_le(ssz, 100)),
+                .Chunk { chunk: .Error { code, .. }, .. } => cable.ends.push("$code"),
+                .Answered { .. } => cable.ends.push("whole"),
+                .Failed { failure, .. } => cable.ends.push("$failure"),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Bytes that no compression makes shorter, with what the disk wants to know of a block.
+priv fn heavy_block(noise: [u8], slot: u64) -> Vec<u8> {
+    let bytes = noise.to_vec()
+    std.bytes.store_u32_le_slice(mut bytes, 0, 100)
+    std.bytes.store_u64_le_slice(mut bytes, 100, slot)
+    let _ = std.slice.copy_bytes(mut bytes[116..148], root_at(slot - 1))
+    bytes
+}
+
+priv fn heavy_store(sizes: [u64]) -> storage.Store needs { std.sim.Disk, std.sys.Fs, std.sys.Random } fails { storage.Trouble, std.sys.IoError } {
+    let _ = std.sim.Disk.run(.Reset)?
+    let noise: Vec<u8> = []
+    while noise.len() < HEAVIEST { noise.push_bytes(made_up(9, noise.len())) }
+    let store = storage.Store.open("/disk", [7; 32], storage.Windows { blocks: 1000, columns: 1000, states: 1000 })?
+    errdefer storage.Store.close(move store)
+    for slot in 100..100 + HEAVY_BLOCKS {
+        let size = sizes[slot % sizes.len()]
+        let _ = store.put([storage.Item.block(root_at(slot), heavy_block(noise[..size], slot))?])?
+    }
+    store.finalize(99 + HEAVY_BLOCKS, root_at(99 + HEAVY_BLOCKS), [])?
+    move store
+}
+
+priv fn range_of_blocks(station: Station, from: u64, count: u64) -> libp2p.node.Ask {
+    let s = station.rules_of(.Electra)
+    let bytes: Vec<u8> = []
+    for number in [from, count, 1] { push_u64(mut bytes, number) }
+    libp2p.node.Ask { protocol: .BlocksByRange, most: count, rules: libp2p.reqresp.response_rules(s, .BlocksByRange, station.digests(100)), ssz: bytes }
+}
+
+/// What a server knows of the chain whose blocks are heavy.
+priv fn heavy_view(w: World) -> View fails { transition.Invalid } {
+    let d = new_desk(w, test_settings(w))?
+    let view = d.view()
+    Desk.release(move d)
+    view.places[0].slot = 100 + HEAVY_BLOCKS
+    view.slot = 100 + HEAVY_BLOCKS
+    view.head_slot = 100 + HEAVY_BLOCKS
+    view
+}
+
+test "a slow peer gets the whole of a long answer" {
+    provide { bls.Blst, secp256k1.Native, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let w = World.new(.Electra)
+        defer World.release(move w)
+        let store = heavy_store([HEAVY])?
+        defer storage.Store.close(move store)
+        let station = station_of(w, 0)
+        let view = heavy_view(w)?
+        let digests: Vec<[u8; 4]> = []
+        for (digest, _) in station.digests(100) { digests.push(digest) }
+        // In bytes for each millisecond: a megabyte in a second, and much less.
+        for pace in [1_000u64, 150] {
+            let .Some(cable) = Cable.new(station.rules_of(.Electra), digests, pace) else { fail std.NotFound {} }
+            let sv = Server.new(station, 100)
+            cable.hosts[0].ask(cable.asks, 1, [range_of_blocks(station, 100, HEAVY_BLOCKS)], cable.now)
+            let begun = cable.now
+            cable.serve(mut sv, store.reader, view, 200_000, 1)
+            let time = cable.now - begun
+            std.r#test.assert_msg(cable.ends == ["whole"] && cable.chunks.len() == HEAVY_BLOCKS && cable.cuts == 0, "$pace: ${cable.chunks.len()} blocks, ${cable.cuts} cuts, ${cable.ends}")
+            for i in 0..HEAVY_BLOCKS { assert cable.chunks[i] == 100 + i }
+            // The peer is what it takes so long for, and not the server.
+            let least = HEAVY * HEAVY_BLOCKS / pace
+            std.r#test.assert_msg(time < least + least / 10 + 1_000, "$pace: $time ms, not $least")
+        }
+    }
+}
+
+test "a peer that asks for more than it may waits, and still gets all of it" {
+    provide { bls.Blst, secp256k1.Native, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let w = World.new(.Electra)
+        defer World.release(move w)
+        let store = heavy_store([HEAVY])?
+        defer storage.Store.close(move store)
+        let station = station_of(w, 0)
+        let view = heavy_view(w)?
+        let digests: Vec<[u8; 4]> = []
+        for (digest, _) in station.digests(100) { digests.push(digest) }
+        let .Some(cable) = Cable.new(station.rules_of(.Electra), digests, 20_000) else { fail std.NotFound {} }
+        let sv = Server.new(station, 100)
+        let begun = cable.now
+        // Twice as much as anybody may have in ten seconds.
+        for request in 1..3 {
+            cable.hosts[0].ask(cable.asks, request, [range_of_blocks(station, 100, HEAVY_BLOCKS)], cable.now)
+            cable.serve(mut sv, store.reader, view, 60_000, request)
+        }
+        let time = cable.now - begun
+        std.r#test.assert_msg(cable.ends == ["whole", "whole"] && cable.chunks.len() == 2 * HEAVY_BLOCKS && cable.cuts == 0, "${cable.chunks.len()} blocks, ${cable.ends}")
+        std.r#test.assert_msg(time >= 10_000 && time < 12_000, "it took $time ms")
+    }
+}
+
+/// What a server says to a request, in words: which things it sends, or why it doesn't.
+priv fn said(mut sv: Server, conn: libp2p.node.Conn, protocol: libp2p.reqresp.Protocol, bytes: [u8], reader: storage.Reader, view: View, now: u64) -> str needs { std.sys.Fs } {
+    sv.hear(.Asked { conn, stream: 7, protocol, ssz: bytes.to_vec() }, reader, view, now)
+    let words: Vec<str> = []
+    for _ in 0..100 {
+        let _ = sv.work(reader, now)
+        for command in std.mem.take(mut sv.commands) {
+            match command {
+                .Respond { ssz, .. } => words.push(if ssz.len() == 3 { "${ssz[0]}.${ssz[1]}.${ssz[2]}" } else { "${std.bytes.load_u64_le(ssz, 100)}" }),
+                .Refuse { code, .. } => words.push("$code"),
+                .EndResponse { .. } => words.push("end"),
+                _ => {}
+            }
+        }
+        if sv.servings.is_empty() { break }
+        sv.hear(.Room { conn, stream: 7 }, reader, view, now)
+    }
+    std.text.join(words, " ")
+}
+
+/// A request in SSZ: numbers or roots, or a root and then a number.
+priv fn request_of(numbers: [u64], roots: [[u8; 32]]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for root in roots { bytes.push_bytes(root) }
+    for number in numbers { push_u64(mut bytes, number) }
+    bytes
+}
+
+test "each kind of request gets what is on disk and nothing else" {
+    provide { bls.Blst, secp256k1.Native, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let w = World.new(.Gloas)
+        defer World.release(move w)
+        let _ = std.sim.Disk.run(.Reset)?
+        let store = storage.Store.open("/disk", [7; 32], storage.Windows { blocks: 1000, columns: 1000, states: 1000 })?
+        defer storage.Store.close(move store)
+        let noise: Vec<u8> = Vec.filled(200, 1)
+        let side = made_up(6, 107)
+        for slot in 100u64..109 {
+            let items: Vec<storage.Item> = [storage.Item.block(root_at(slot), heavy_block(noise, slot))?]
+            // Payloads only in even slots.
+            if slot % 2 == 0 { items.push(storage.Item.of(.Envelope, root_at(slot), slot, 0, [slot.to_u8(), 200, 0])) }
+            for index in [1u64, 7] { items.push(storage.Item.of(.Column, root_at(slot), slot, index, [slot.to_u8(), 0, index.to_u8()])) }
+            let _ = store.put(items)?
+        }
+        let _ = store.put([storage.Item.block(side, heavy_block(noise, 107))?])?
+        store.finalize(106, root_at(106), [])?
+        let view = heavy_view(w)?
+        let first = view.places[0]
+        view.places = []
+        for (slot, root, is_canonical) in [(106u64, root_at(106), true), (107, root_at(107), true), (107, side, false), (108, root_at(108), true)] {
+            view.places.push(Place { slot, root, parent: root_at(slot - 1), is_canonical, ..first })
+        }
+        view.head = root_at(108)
+        view.head_slot = 108
+        view.slot = 109
+        let station = station_of(w, 0)
+        let .Some(cable) = Cable.new(station.rules_of(.Gloas), [], 1_000) else { fail std.NotFound {} }
+        let sv = Server.new(station, 100)
+        for (protocol, bytes, words) in [
+            (libp2p.reqresp.Protocol.BlocksByRange, request_of([98, 6, 1], []), "100 101 102 103 end")
+            (libp2p.reqresp.Protocol.BlocksByRange, request_of([104, 20, 1], []), "104 105 106 107 108 end")
+            (libp2p.reqresp.Protocol.BlocksByRange, request_of([109, 5, 1], []), "end")
+            (libp2p.reqresp.Protocol.BlocksByRange, request_of([50, 10, 1], []), "Code.ResourceUnavailable")
+            (libp2p.reqresp.Protocol.BlocksByRange, request_of([std.u64.MAX, std.u64.MAX, 1], []), "end")
+            (libp2p.reqresp.Protocol.BlocksByRange, request_of([98, 6], []), "Code.InvalidRequest")
+            (libp2p.reqresp.Protocol.BlocksByRoot, request_of([], [root_at(108), [3; 32], side]), "108 107 end")
+            (libp2p.reqresp.Protocol.BlocksByHead, request_of([5], [root_at(108)]), "108 107 106 105 104 end")
+            (libp2p.reqresp.Protocol.BlocksByHead, request_of([5], [[3; 32]]), "Code.ResourceUnavailable")
+            (libp2p.reqresp.Protocol.PayloadsByRange, request_of([101, 6], []), "102.200.0 104.200.0 106.200.0 end")
+            (libp2p.reqresp.Protocol.PayloadsByRoot, request_of([], [root_at(103), root_at(104)]), "104.200.0 end")
+        ] {
+            let found = said(mut sv, cable.answers, protocol, bytes, store.reader, view, 1_000)
+            std.r#test.assert_eq_str("$protocol", found, words)
+        }
+        let range: Vec<u8> = []
+        for number in [105u64, 2] { push_u64(mut range, number) }
+        for byte in [20u8, 0, 0, 0] { range.push(byte) }
+        for column in [1u64, 3, 7] { push_u64(mut range, column) }
+        assert said(mut sv, cable.answers, .ColumnsByRange, range, store.reader, view, 1_000) == "105.0.1 105.0.7 106.0.1 106.0.7 end"
+        let wanted = sync.Wanted { root: root_at(108), columns: std.BitSet128.empty() }
+        for column in [3u64, 7] { let _ = wanted.columns.set(column) }
+        let named: Vec<u8> = []
+        push_columns_by_root(mut named, [wanted])
+        assert said(mut sv, cable.answers, .ColumnsByRoot, named, store.reader, view, 1_000) == "108.0.7 end"
+        // Asking for what isn't here has a limit, too.
+        let answered: u64 = 0
+        for _ in 0..400 { if said(mut sv, cable.answers, .BlocksByRange, request_of([109, 5, 1], []), store.reader, view, 1_000_000) == "end" { answered += 1 } }
+        std.r#test.assert_msg(answered >= 128 && answered <= 256, "$answered of 400 were answered")
+        // A peer that takes nothing holds its answer for a while, and then no longer.
+        sv.hear(.Asked { conn: cable.answers, stream: 9, protocol: .BlocksByRoot, ssz: root_at(108).to_vec() }, store.reader, view, 2_000)
+        sv.servings[0].waits_since = .Some(2_000)
+        let _ = sv.work(store.reader, 2_000 + LONGEST_WAIT_MS - 1)
+        assert sv.servings.len() == 1 && sv.commands.is_empty()
+        let _ = sv.work(store.reader, 2_000 + LONGEST_WAIT_MS)
+        assert sv.servings.is_empty() && sv.commands.len() == 1 && sv.commands[0] is .Refuse { .. }
+    }
+}
+
+test "blocks of any size get to a slow peer, also right after small ones" {
+    provide { bls.Blst, secp256k1.Native, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let w = World.new(.Electra)
+        defer World.release(move w)
+        let store = heavy_store([2_000, HEAVIEST, 2_000, 200_000, 100_000])?
+        defer storage.Store.close(move store)
+        let station = station_of(w, 0)
+        let view = heavy_view(w)?
+        let digests: Vec<[u8; 4]> = []
+        for (digest, _) in station.digests(100) { digests.push(digest) }
+        let .Some(cable) = Cable.new(station.rules_of(.Electra), digests, 1_000) else { fail std.NotFound {} }
+        let sv = Server.new(station, 100)
+        cable.hosts[0].ask(cable.asks, 1, [range_of_blocks(station, 100, 12)], cable.now)
+        cable.serve(mut sv, store.reader, view, 200_000, 1)
+        std.r#test.assert_msg(cable.ends == ["whole"] && cable.chunks.len() == 12 && cable.cuts == 0, "${cable.chunks.len()} blocks, ${cable.cuts} cuts, ${cable.ends}")
+        for i in 0..12 { assert cable.chunks[i] == 100 + i }
+    }
+}

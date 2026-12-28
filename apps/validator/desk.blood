@@ -18,11 +18,6 @@ pub layer Diary.Printed: Diary needs { std.sys.Stdio, std.sys.Clock } {
 pub struct Plan {
     pub chain: validator_core.Chain
     pub clock: validator_core.Clock
-    /// Of all our keys.
-    pub pubkeys: Vec<[u8; 48]>
-    pub fee_recipient: [u8; 20]
-    pub gas_limit: u64
-    pub graffiti: [u8; 32]
     /// The first slot whose duties are done. It begins after the program does, so nothing that an
     /// earlier run did is done again.
     pub first_slot: u64
@@ -32,10 +27,9 @@ pub struct Plan {
 
 /// The plan of a run that begins in the slot `now`, or before the genesis. `was_cut` says whether
 /// the last run was stopped while it wrote down what it was about to sign.
-pub fn make_plan(options: Options, chain: validator_core.Chain, clock: validator_core.Clock, pubkeys: Vec<[u8; 48]>, now: Option<u64>, was_cut: bool) -> Plan {
+pub fn make_plan(chain: validator_core.Chain, clock: validator_core.Clock, now: Option<u64>, was_cut: bool) -> Plan {
     Plan {
-        chain: chain.clone(), clock, pubkeys: pubkeys.clone()
-        fee_recipient: options.fee_recipient, gas_limit: options.gas_limit, graffiti: options.graffiti
+        chain: chain.clone(), clock
         first_slot: if now is .Some(slot) { slot + 1 } else { 0 }
         first_epoch: if was_cut { clock.epoch_of(now ?? 0) + 1 } else { 0 }
     }
@@ -58,8 +52,19 @@ pub struct Aggregator {
     pub proof: [u8; 96]
 }
 
-/// Everything that is learned on the way.
+/// Who got a key's fees until something else was chosen. Until a slot, a node may still say so.
+@derive(Copy)
+pub struct Former { pub pubkey: [u8; 48], pub fee_recipient: [u8; 20], pub until: u64 }
+
+/// Everything that is learned on the way, and what the key manager changes.
 pub struct Book {
+    /// Of all our keys, whether or not the chain knows them.
+    pub pubkeys: Vec<[u8; 48]>
+    pub per_key: validator_core.PerKey
+    pub former: Vec<Former> = []
+    /// Whether keys or choices have changed since the last planning.
+    pub has_changed: bool = false
+    /// Those that the chain knows.
     pub ours: Vec<validator_core.Ours> = []
     pub nodes: Vec<NodeState>
     pub duties: validator_core.Duties
@@ -79,8 +84,9 @@ pub struct Book {
     pub over: Option<str> = .None
 }
 
-pub fn Book.new(node_count: u64, move lookout: validator_core.Lookout) -> Book {
+pub fn Book.new(node_count: u64, pubkeys: Vec<[u8; 48]>, per_key: validator_core.PerKey, move lookout: validator_core.Lookout) -> Book {
     Book {
+        pubkeys: pubkeys.clone(), per_key: per_key.clone()
         nodes: Vec.filled(node_count, NodeState {})
         duties: validator_core.Duties.new()
         done: validator_core.Done.new()
@@ -91,20 +97,46 @@ pub fn Book.new(node_count: u64, move lookout: validator_core.Lookout) -> Book {
 
 /// How old, in milliseconds, what a node says about itself may be.
 priv const OLD: u64 = 30_000
-/// How many slots a node may be behind.
-priv const NEAR: u64 = 2
+/// How many slots a node may be behind before it counts as far behind.
+priv const FEW: u64 = 8
 
-/// The nodes that can be asked now, in the user's order. One with a head that isn't checked yet
-/// isn't: nobody may sign for that.
-pub fn Book.usable(book: Book, now: u64) -> Vec<u64> {
-    let found: Vec<u64> = []
+/// The slot of the newest head that any node told of. No block is of a later slot than now's,
+/// whatever a node says.
+priv fn Book.newest_slot(book: Book, clock: validator_core.Clock, now: u64) -> u64 {
+    let newest = match book.newest { .Some(head) => head.slot, .None => 0 }
+    for node in book.nodes {
+        if node.is_ours && node.syncing is .Some(state) { newest = std.num.max(newest, state.head_slot) }
+    }
+    std.num.min(newest, clock.slot_at(now) ?? 0)
+}
+
+/// The nodes that can be asked now, the best first, and else in the user's order. One with a head
+/// that isn't checked yet isn't among them: nobody may sign for that.
+///
+/// A head some slots back is no trouble if no other node has a newer one: the slots after it have no
+/// block then. If validators stopped for that, no block would ever come again. So a node that is far
+/// behind is asked too if there is no better one. If it still has to catch up, it refuses.
+pub fn Book.usable(book: Book, clock: validator_core.Clock, now: u64) -> Vec<u64> {
+    let ready: Vec<u64> = []
+    let late: Vec<u64> = []
+    let far: Vec<u64> = []
+    let newest = book.newest_slot(clock, now)
     for i in 0..book.nodes.len() {
         let node = book.nodes[i]
         let .Some(state) = node.syncing else { continue }
         if !node.is_ours || state.is_optimistic || state.is_execution_offline || node.at + OLD < now { continue }
-        if state.sync_distance <= NEAR { found.push(i) }
+        if state.sync_distance > FEW {
+            far.push(i)
+        } else if state.is_syncing || state.head_slot.saturating_add(1) < newest {
+            // One slot is nothing: nodes hear of a block at different times.
+            late.push(i)
+        } else {
+            ready.push(i)
+        }
     }
-    found
+    if ready.is_empty() && late.is_empty() { return far }
+    for i in late { ready.push(i) }
+    ready
 }
 
 /// All nodes of our network.
@@ -158,6 +190,41 @@ pub fn Book.is_ours(book: Book, pubkey: [u8; 48], index: u64) -> bool {
         if one.index == index { return one.pubkey == pubkey }
     }
     false
+}
+
+/// What is asked for by the epoch, or by the period of a sync committee.
+@derive(Copy, Eq)
+pub enum Table { Blocks, Votes, Payloads, Sync }
+
+/// Whether it's known who of us has such a duty in a slot, and nothing has changed since.
+pub fn Book.knows(book: Book, chain: validator_core.Chain, table: Table, slot: u64) -> bool {
+    let count = book.ours.len()
+    let epoch = chain.epoch_of(slot)
+    if book.has_changed { return false }
+    match table {
+        .Blocks => book.duties.has_blocks(epoch, count),
+        .Votes => book.duties.has_votes(epoch, count),
+        .Payloads => book.duties.has_payloads(epoch, count),
+        .Sync => book.duties.has_sync(chain.sync_period(slot), count),
+    }
+}
+
+/// The block of a slot that one of us has to make now, unless it was begun already.
+pub fn Book.next_block(book: Book, slot: u64) -> Option<validator_core.BlockDuty> {
+    let duty = book.duties.block_at(slot)?
+    if book.lookout.may_sign(duty.pubkey) && !book.done.has(.Block, slot, duty.validator_index) { .Some(duty) } else { .None }
+}
+
+/// Whether one of us may do something of the kind in a slot.
+pub fn Book.has_duty(book: Book, chain: validator_core.Chain, table: Table, slot: u64) -> bool {
+    let has_any = false
+    match table {
+        .Blocks => { has_any = book.next_block(slot) is .Some(_) }
+        .Votes => { for duty in book.duties.votes_at(slot) { if book.lookout.may_sign(duty.pubkey) { has_any = true } } }
+        .Payloads => { for duty in book.duties.payloads_at(slot) { if book.lookout.may_sign(duty.pubkey) { has_any = true } } }
+        .Sync => { for duty in book.duties.sync_of(chain.sync_period(slot)) { if book.lookout.may_sign(duty.pubkey) { has_any = true } } }
+    }
+    has_any
 }
 
 /// What each task works with.
