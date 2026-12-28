@@ -1,0 +1,136 @@
+/// What changes in the state when a fork starts. Gloas and Izar have files of their own.
+namespace transition
+
+/// Changes a state to the rules of the next fork, and `s` with it. It is done at the fork's first
+/// slot, after the end of the epoch before.
+pub fn upgrade_to(mut state: types.BeaconState, mut s: spec.Spec, mut c: Context, fork: spec.Fork) needs { bls.Blst } fails { Invalid } {
+    check(fork.index() == s.fork.index() + 1, "forks can't be left out")?
+    // Izar pays builders by the rules of the fork before.
+    let quorum = if fork == .Izar { get_builder_payment_quorum_threshold(state, s, mut c)? } else { 0 }
+    s = s.at(fork)
+    c.start()
+    state.fork = types.Fork {
+        previous_version: state.fork.current_version
+        current_version: s.version_of(fork)
+        epoch: get_current_epoch(state, s)
+    }
+    match fork {
+        .Altair => upgrade_to_altair(mut state, s, mut c)?,
+        .Electra => upgrade_to_electra(mut state, s, mut c)?,
+        .Fulu => upgrade_to_fulu(mut state, s)?,
+        .Gloas => upgrade_to_gloas(mut state, s, mut c)?,
+        .Heze => upgrade_to_heze(mut state, s),
+        .Izar => upgrade_to_izar(mut state, s, mut c, quorum)?,
+        // The others only have new fields, which start with zeros. A state holds those already,
+        // since none of them has a fixed number of entries.
+        _ => {}
+    }
+}
+
+/// Marks what validators did instead of keeping their attestations, and starts with sync
+/// committees.
+priv fn upgrade_to_altair(mut state: types.BeaconState, s: spec.Spec, mut c: Context) needs { bls.Blst } fails { Invalid } {
+    let count = state.validators.len()
+    // What was attested in the previous epoch still has to count.
+    let epoch = get_previous_epoch(state, s)
+    let participation: Vec<u8> = Vec.zeroed_u8(count)
+    for record in state.previous_epoch_attestations.to_vec() {
+        let flags = duties_of(state, s, record, epoch)? & in_time(record.inclusion_delay, s)
+        for index in attesters_of(state, s, mut c, record, epoch)? {
+            participation[index] = participation[index] | flags
+        }
+    }
+    state.previous_epoch_attestations.replace([])
+    state.current_epoch_attestations.replace([])
+    state.previous_epoch_participation.replace(participation)
+    state.current_epoch_participation.replace(Vec.zeroed_u8(count))
+    state.inactivity_scores.replace(Vec.filled(count, 0u64))
+    // There was no committee before, so both are the same.
+    let committee = get_next_sync_committee(state, s, mut c)?
+    state.current_sync_committee.set(committee.clone())
+    state.next_sync_committee.set(move committee)
+}
+
+/// The duties for which an attestation counts that was included so many slots later.
+priv fn in_time(delay: u64, s: spec.Spec) -> u8 {
+    let duties: u8 = 0
+    if delay <= integer_squareroot(s.slots_per_epoch) { duties = duties | SOURCE }
+    if delay <= s.slots_per_epoch { duties = duties | TARGET }
+    if delay == s.min_attestation_inclusion_delay { duties = duties | HEAD }
+    duties
+}
+
+/// Goes from a limit on the number of validators who come and go to one on their balance
+/// (EIP-7251).
+priv fn upgrade_to_electra(mut state: types.BeaconState, s: spec.Spec, mut c: Context) fails { Invalid } {
+    let first = compute_activation_exit_epoch(get_current_epoch(state, s), s)?
+    let last = first
+    let waiting: Vec<(u64, u64)> = []
+    state.validators.each { i, v =>
+        if v.exit_epoch != spec.FAR_FUTURE && v.exit_epoch > last { last = v.exit_epoch }
+        if v.activation_epoch == spec.FAR_FUTURE { waiting.push((v.activation_eligibility_epoch, i)) }
+    }
+    state.deposit_requests_start_index = UNSET_DEPOSIT_REQUESTS_START_INDEX
+    state.earliest_exit_epoch = add(last, 1)?
+    state.earliest_consolidation_epoch = first
+    state.exit_balance_to_consume = get_exit_churn_limit(state, s, mut c)?
+    state.consolidation_balance_to_consume = get_consolidation_churn_limit(state, s, mut c)?
+
+    // Those who aren't active yet go back to the queue of deposits.
+    waiting.sort()
+    for (_, index) in waiting {
+        let balance = state.balances.at(index)
+        state.balances.set(index, 0)
+        state.validators.edit(index) { v =>
+            v.effective_balance = 0
+            v.activation_eligibility_epoch = spec.FAR_FUTURE
+        }
+        queue_as_deposit(mut state, index, balance)
+    }
+    // More of their balance can count from now on, but not at once.
+    let compounding: Vec<u64> = []
+    state.validators.each { i, v => if has_compounding_withdrawal_credential(v) { compounding.push(i) } }
+    for index in compounding {
+        let balance = state.balances.at(index)
+        if balance > s.min_activation_balance {
+            state.balances.set(index, s.min_activation_balance)
+            queue_as_deposit(mut state, index, balance - s.min_activation_balance)
+        }
+    }
+}
+
+/// Lets a validator's own balance wait in the queue of deposits. The signature stands for none, and
+/// the slot for no deposit from outside.
+priv fn queue_as_deposit(mut state: types.BeaconState, index: u64, amount: u64) {
+    let v = state.validators.at(index)
+    let signature: [u8; 96] = [0; 96]
+    signature[0] = 0xc0
+    state.pending_deposits.push(types.PendingDeposit {
+        pubkey: v.pubkey
+        withdrawal_credentials: v.withdrawal_credentials
+        amount
+        signature
+        slot: 0
+    })
+}
+
+/// Fixes the proposers of this epoch and the next (EIP-7917).
+priv fn upgrade_to_fulu(mut state: types.BeaconState, s: spec.Spec) fails { Invalid } {
+    state.proposer_lookahead.items = known_proposers(state, s)?
+}
+
+/// The proposers of the current epoch and of those after it whose randomness is fixed.
+priv fn known_proposers(state: types.BeaconState, s: spec.Spec) -> Vec<u64> fails { Invalid } {
+    let epoch = get_current_epoch(state, s)
+    let proposers: Vec<u64> = []
+    for i in 0..s.min_seed_lookahead + 1 { proposers.append_copy(get_beacon_proposer_indices(state, s, epoch + i)?) }
+    proposers
+}
+
+/// Nobody votes on the deposit contract any more.
+priv fn upgrade_to_heze(mut state: types.BeaconState, s: spec.Spec) {
+    state.eth1_data = ssz.Ssz.zero<types.Eth1Data>(s)
+    state.eth1_data_votes.replace([])
+    state.eth1_deposit_index = 0
+    state.deposit_requests_start_index = 0
+}

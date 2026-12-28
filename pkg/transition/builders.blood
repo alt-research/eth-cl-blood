@@ -1,0 +1,214 @@
+/// Builders, who sell payloads to proposers from Gloas on (EIP-7732).
+namespace transition
+
+pub fn get_builder(state: types.BeaconState, index: u64) -> types.Builder fails { Invalid } {
+    check(index < state.builders.len(), "there is no such builder")?
+    state.builders.at(index)
+}
+
+/// The index of the builder with a public key, which from Izar on is one of `name_of_pq`.
+pub fn find_builder(state: types.BeaconState, s: spec.Spec, key: [u8; 48]) -> Option<u64> {
+    let found: Option<u64> = .None
+    let is_pq = s.has(.Izar)
+    let pq_key: [u8; 40] = [0; 40]
+    if is_pq {
+        let .Some(named) = pq_key_in(key) else { return .None }
+        pq_key = named
+    }
+    state.builders.each { i, builder =>
+        let is_it = if is_pq { builder.pq_pubkey == pq_key } else { builder.pubkey == key }
+        if is_it && found is .None { found = .Some(i) }
+    }
+    found
+}
+
+/// Whether a builder's deposit is final, and it isn't leaving.
+pub fn is_active_builder(state: types.BeaconState, builder: types.Builder) -> bool {
+    builder.deposit_epoch < state.finalized_checkpoint.epoch && builder.withdrawable_epoch == spec.FAR_FUTURE
+}
+
+/// What a builder still has to pay.
+pub fn get_pending_balance_to_withdraw_for_builder(state: types.BeaconState, index: u64) -> u64 fails { Invalid } {
+    let sum: Option<u64> = .Some(0)
+    state.builder_pending_withdrawals.each { _, it => if it.builder_index == index { sum = more(sum, it.amount) } }
+    state.builder_pending_payments.each { _, it => if it.withdrawal.builder_index == index { sum = more(sum, it.withdrawal.amount) } }
+    let .Some(amount) = sum else { fail Invalid { why: "a number gets too large" } }
+    amount
+}
+
+/// A sum in a closure, which can't fail. `None` once it is too large.
+priv fn more(sum: Option<u64>, amount: u64) -> Option<u64> {
+    let .Some(old) = sum else { return .None }
+    let new = old.wrapping_add(amount)
+    if new < old { .None } else { .Some(new) }
+}
+
+/// Whether a builder has enough for a bid and all that it still has to pay, and keeps a deposit.
+pub fn can_builder_cover_bid(state: types.BeaconState, s: spec.Spec, index: u64, amount: u64) -> bool fails { Invalid } {
+    let bound = add(get_pending_balance_to_withdraw_for_builder(state, index)?, s.min_deposit_amount)?
+    get_builder(state, index)?.balance >= add(bound, amount)?
+}
+
+/// Puts a new builder in the place of one that has left, or at the end, and gives its index.
+/// Only one of the two keys counts, depending on the fork.
+pub fn add_builder_to_registry(
+    mut state: types.BeaconState,
+    s: spec.Spec,
+    pubkey: [u8; 48],
+    pq_pubkey: [u8; 40],
+    execution_address: [u8; 20],
+    amount: u64,
+    slot: u64,
+) -> u64 {
+    let epoch = get_current_epoch(state, s)
+    let builder = types.Builder {
+        pubkey
+        pq_pubkey
+        version: PAYLOAD_BUILDER_VERSION
+        execution_address
+        balance: amount
+        deposit_epoch: compute_epoch_at_slot(slot, s)
+        withdrawable_epoch: spec.FAR_FUTURE
+    }
+    let free: Option<u64> = .None
+    state.builders.each { i, old =>
+        if free is .None && old.withdrawable_epoch <= epoch && old.balance == 0 { free = .Some(i) }
+    }
+    if free is .Some(place) {
+        state.builders.set(place, builder)
+        return place
+    }
+    state.builders.push(builder)
+    state.builders.len() - 1
+}
+
+/// The first epoch in which a builder gets its balance back that leaves now.
+priv fn builder_exit_epoch(state: types.BeaconState, s: spec.Spec) -> u64 fails { Invalid } {
+    add(get_current_epoch(state, s), s.min_builder_withdrawability_delay)?
+}
+
+/// Makes a builder leave.
+pub fn initiate_builder_exit(mut state: types.BeaconState, s: spec.Spec, index: u64) fails { Invalid } {
+    let epoch = builder_exit_epoch(state, s)?
+    state.builders.edit(index) { mut builder => builder.withdrawable_epoch = epoch }
+}
+
+priv fn top_up_builder(mut state: types.BeaconState, s: spec.Spec, index: u64, amount: u64) fails { Invalid } {
+    let builder = get_builder(state, index)?
+    if builder.withdrawable_epoch != spec.FAR_FUTURE && builder.balance == 0 {
+        builder.withdrawable_epoch = builder_exit_epoch(state, s)?
+    }
+    builder.balance = add(builder.balance, amount)?
+    state.builders.set(index, builder)
+}
+
+pub fn process_builder_deposit_request(mut state: types.BeaconState, s: spec.Spec, request: types.BuilderDepositRequest) needs { bls.Blst } fails { Invalid } {
+    if request.withdrawal_credentials[0] != BUILDER_WITHDRAWAL_PREFIX { return }
+    if s.has(.Izar) {
+        process_pq_builder_deposit(mut state, s, request)?
+        return
+    }
+    if find_builder(state, s, request.pubkey) is .Some(index) {
+        top_up_builder(mut state, s, index, request.amount)?
+        return
+    }
+    let message = types.DepositMessage { pubkey: request.pubkey, withdrawal_credentials: request.withdrawal_credentials, amount: request.amount }
+    if !is_valid_deposit_signature(message, request.signature, DOMAIN_BUILDER_DEPOSIT, s) { return }
+    let address = address_of(request.withdrawal_credentials)
+    let slot = state.slot
+    let _ = add_builder_to_registry(mut state, s, request.pubkey, [0; 40], address, request.amount, slot)
+}
+
+/// A builder's deposit from Izar on. Nothing has to be signed. One with a BLS key only makes a
+/// builder that leaves at once, and can't add to that of someone else, who could have taken its
+/// key.
+priv fn process_pq_builder_deposit(mut state: types.BeaconState, s: spec.Spec, request: types.BuilderDepositRequest) fails { Invalid } {
+    let is_legacy = pq_key_in(request.pubkey) is .None
+    let key = compute_deposit_pubkey(request.pubkey, request.withdrawal_credentials)
+    let address = address_of(request.withdrawal_credentials)
+    if find_builder(state, s, name_of_pq(key)) is .Some(index) {
+        if is_legacy && get_builder(state, index)?.execution_address != address { return }
+        top_up_builder(mut state, s, index, request.amount)?
+        return
+    }
+    let slot = state.slot
+    let index = add_builder_to_registry(mut state, s, [0; 48], key, address, request.amount, slot)
+    if is_legacy { initiate_builder_exit(mut state, s, index)? }
+}
+
+pub fn process_builder_exit_request(mut state: types.BeaconState, s: spec.Spec, request: types.BuilderExitRequest) fails { Invalid } {
+    let .Some(index) = find_builder(state, s, request.pubkey) else { return }
+    let builder = get_builder(state, index)?
+    if !is_active_builder(state, builder) || builder.execution_address != request.source_address { return }
+    if get_pending_balance_to_withdraw_for_builder(state, index)? != 0 { return }
+    initiate_builder_exit(mut state, s, index)?
+}
+
+// ── Payments ──
+
+/// What a proposer gets for a bid that it took.
+priv fn owed_for(bid: types.ExecutionPayloadBid) -> types.BuilderPendingWithdrawal {
+    types.BuilderPendingWithdrawal { fee_recipient: bid.fee_recipient, amount: bid.value, builder_index: bid.builder_index }
+}
+
+/// Moves a payment to the queue of withdrawals.
+pub fn settle_builder_payment(mut state: types.BeaconState, s: spec.Spec, place: u64) {
+    let payment = state.builder_pending_payments.at(place)
+    if payment.withdrawal.amount > 0 { state.builder_pending_withdrawals.push(payment.withdrawal) }
+    state.builder_pending_payments.set(place, ssz.Ssz.zero<types.BuilderPendingPayment>(s))
+}
+
+// ── Bids and payloads ──
+
+/// Notes that a builder has to have signed its bid.
+pub fn expect_bid_signature(state: types.BeaconState, s: spec.Spec, mut c: Context, signed: types.SignedExecutionPayloadBid) fails { Invalid } {
+    let builder = get_builder(state, signed.message.builder_index)?
+    let domain = get_domain(state, s, DOMAIN_BEACON_BUILDER, get_current_epoch(state, s))
+    c.expect_builder(s, builder, compute_signing_root(signed.message, domain, s), signed.signature, signed.pq_signature.items)
+}
+
+/// The same for a payload, which the proposer can also have built.
+pub fn expect_envelope_signature(state: types.BeaconState, s: spec.Spec, mut c: Context, signed: types.SignedExecutionPayloadEnvelope) fails { Invalid } {
+    let index = signed.message.builder_index
+    let domain = get_domain(state, s, DOMAIN_BEACON_BUILDER, get_current_epoch(state, s))
+    let message = compute_signing_root(signed.message, domain, s)
+    if index == BUILDER_INDEX_SELF_BUILD {
+        c.expect_validator(state, s, state.latest_block_header.proposer_index, message, signed.signature, signed.pq_signature.items)?
+    } else {
+        c.expect_builder(s, get_builder(state, index)?, message, signed.signature, signed.pq_signature.items)
+    }
+}
+
+/// Takes a builder's offer for the payload of this block.
+pub fn process_execution_payload_bid(mut state: types.BeaconState, s: spec.Spec, mut c: Context, signed: types.SignedExecutionPayloadBid) fails { Invalid } {
+    let bid = signed.message
+    if bid.builder_index == BUILDER_INDEX_SELF_BUILD {
+        check(bid.value == 0, "a proposer can't pay itself")?
+        let is_unsigned = if s.has(.Izar) { is_zero(signed.pq_signature.items) } else { signed.signature == INFINITY_SIGNATURE }
+        check(is_unsigned, "a proposer's own bid isn't signed")?
+    } else {
+        let builder = get_builder(state, bid.builder_index)?
+        check(is_active_builder(state, builder), "a builder isn't active")?
+        check(builder.version == PAYLOAD_BUILDER_VERSION, "a builder isn't for payloads")?
+        check(can_builder_cover_bid(state, s, bid.builder_index, bid.value)?, "a builder can't pay its bid")?
+        expect_bid_signature(state, s, mut c, signed)?
+    }
+    let epoch = get_current_epoch(state, s)
+    let slot = state.slot
+    check(bid.blob_kzg_commitments.items.len() <= s.max_blobs(epoch), "a bid has too many blobs")?
+    check(bid.slot == slot && slot > 0, "a bid is for another slot")?
+    check(bid.parent_block_hash == state.latest_block_hash, "a bid builds on another payload")?
+    check(bid.block_hash != bid.parent_block_hash, "a bid's payload is its own parent")?
+    check(bid.parent_block_root == get_block_root_at_slot(state, s, slot - 1)?, "a bid builds on another block")?
+    check(bid.prev_randao == get_randao_mix(state, s, epoch), "a bid has the wrong randomness")?
+    if bid.value > 0 {
+        let payment = types.BuilderPendingPayment { weight: 0, withdrawal: owed_for(bid), proposer_index: c.proposer(state, s)? }
+        state.builder_pending_payments.set(s.slots_per_epoch + slot % s.slots_per_epoch, payment)
+    }
+    state.latest_execution_payload_bid = bid.clone()
+}
+
+priv fn is_zero(bytes: Vec<u8>) -> bool {
+    for byte in bytes { if byte != 0 { return false } }
+    true
+}

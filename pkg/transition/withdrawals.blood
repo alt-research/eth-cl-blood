@@ -1,0 +1,151 @@
+/// Withdrawals: what the execution layer has to pay out with a block (EIP-4895).
+namespace transition
+
+/// The withdrawals of a block, and how many entries of each queue they use up.
+pub struct ExpectedWithdrawals {
+    pub withdrawals: Vec<types.Withdrawal>
+    priv next_index: u64
+    priv builder_payments: u64
+    priv partials: u64
+    priv builders_seen: u64
+}
+
+priv fn note_withdrawal(mut expected: ExpectedWithdrawals, validator_index: u64, address: [u8; 20], amount: u64) fails { Invalid } {
+    expected.withdrawals.push(types.Withdrawal { index: expected.next_index, validator_index, address, amount })
+    expected.next_index = add(expected.next_index, 1)?
+}
+
+/// What is withdrawn from a validator or a builder so far.
+priv fn withdrawn(expected: ExpectedWithdrawals, validator_index: u64) -> u64 fails { Invalid } {
+    let amount: u64 = 0
+    for it in expected.withdrawals { if it.validator_index == validator_index { amount = add(amount, it.amount)? } }
+    amount
+}
+
+/// What the payload of a block for the state's slot has to withdraw.
+pub fn get_expected_withdrawals(state: types.BeaconState, s: spec.Spec) -> ExpectedWithdrawals fails { Invalid } {
+    let expected = ExpectedWithdrawals { withdrawals: [], next_index: state.next_withdrawal_index, builder_payments: 0, partials: 0, builders_seen: 0 }
+    // The sweep over the validators always gets a place.
+    let limit = s.max_withdrawals_per_payload - 1
+    if s.has(.Gloas) { add_builder_payments(state, mut expected, limit)? }
+    if s.has(.Electra) { add_partial_withdrawals(state, s, mut expected, limit)? }
+    if s.has(.Gloas) { sweep_builders(state, s, mut expected, limit)? }
+    sweep_validators(state, s, mut expected)?
+    expected
+}
+
+/// What builders owe to proposers.
+priv fn add_builder_payments(state: types.BeaconState, mut expected: ExpectedWithdrawals, limit: u64) fails { Invalid } {
+    let count = state.builder_pending_withdrawals.len()
+    while expected.withdrawals.len() < limit && expected.builder_payments < count {
+        let payment = state.builder_pending_withdrawals.at(expected.builder_payments)
+        note_withdrawal(mut expected, payment.builder_index | BUILDER_INDEX_FLAG, payment.fee_recipient, payment.amount)?
+        expected.builder_payments += 1
+    }
+}
+
+/// What validators asked for.
+priv fn add_partial_withdrawals(state: types.BeaconState, s: spec.Spec, mut expected: ExpectedWithdrawals, places: u64) fails { Invalid } {
+    let epoch = get_current_epoch(state, s)
+    let limit = std.num.min<u64>(places, expected.withdrawals.len() + s.max_pending_partials_per_withdrawals_sweep)
+    let count = state.pending_partial_withdrawals.len()
+    while expected.withdrawals.len() < limit && expected.partials < count {
+        let request = state.pending_partial_withdrawals.at(expected.partials)
+        if request.withdrawable_epoch > epoch { break }
+        let index = request.validator_index
+        let validator = get_validator(state, index)?
+        let balance = subtract(state.balances.at(index), withdrawn(expected, index)?)?
+        let least = s.min_activation_balance
+        if validator.exit_epoch == spec.FAR_FUTURE && validator.effective_balance >= least && balance > least {
+            note_withdrawal(mut expected, index, withdrawal_address(validator, s), std.num.min<u64>(request.amount, balance - least))?
+        }
+        expected.partials += 1
+    }
+}
+
+/// The balances of builders who left.
+priv fn sweep_builders(state: types.BeaconState, s: spec.Spec, mut expected: ExpectedWithdrawals, limit: u64) fails { Invalid } {
+    let epoch = get_current_epoch(state, s)
+    let count = state.builders.len()
+    let most = std.num.min<u64>(count, s.max_builders_per_withdrawals_sweep)
+    let index = state.next_withdrawal_builder_index
+    while expected.builders_seen < most && expected.withdrawals.len() < limit {
+        let builder = get_builder(state, index)?
+        let name = index | BUILDER_INDEX_FLAG
+        let balance = builder.balance.saturating_sub(withdrawn(expected, name)?)
+        if builder.withdrawable_epoch <= epoch && balance > 0 { note_withdrawal(mut expected, name, builder.execution_address, balance)? }
+        index = (index + 1) % count
+        expected.builders_seen += 1
+    }
+}
+
+/// The balances of validators who left, and what others have too much.
+priv fn sweep_validators(state: types.BeaconState, s: spec.Spec, mut expected: ExpectedWithdrawals) fails { Invalid } {
+    let epoch = get_current_epoch(state, s)
+    let count = state.validators.len()
+    let index = state.next_withdrawal_validator_index
+    for _ in 0..std.num.min<u64>(count, s.max_validators_per_withdrawals_sweep) {
+        if expected.withdrawals.len() >= s.max_withdrawals_per_payload { return }
+        let validator = get_validator(state, index)?
+        if has_execution_withdrawal_credential(validator, s) {
+            let balance = subtract(state.balances.at(index), withdrawn(expected, index)?)?
+            let most = get_max_effective_balance(validator, s)
+            if validator.withdrawable_epoch <= epoch && balance > 0 {
+                note_withdrawal(mut expected, index, withdrawal_address(validator, s), balance)?
+            } else if validator.effective_balance == most && balance > most {
+                note_withdrawal(mut expected, index, withdrawal_address(validator, s), balance - most)?
+            }
+        }
+        index = (index + 1) % count
+    }
+}
+
+/// Takes withdrawals from the balances, and moves all queues on.
+priv fn apply_withdrawals(mut state: types.BeaconState, s: spec.Spec, expected: ExpectedWithdrawals) fails { Invalid } {
+    for it in expected.withdrawals {
+        if s.has(.Gloas) && it.validator_index & BUILDER_INDEX_FLAG != 0 {
+            let index = it.validator_index & ~BUILDER_INDEX_FLAG
+            let balance = get_builder(state, index)?.balance.saturating_sub(it.amount)
+            state.builders.edit(index) { mut builder => builder.balance = balance }
+        } else {
+            decrease_balance(mut state, it.validator_index, it.amount)?
+        }
+    }
+    state.next_withdrawal_index = expected.next_index
+    if s.has(.Gloas) { state.builder_pending_withdrawals.drop_first(expected.builder_payments) }
+    if s.has(.Electra) { state.pending_partial_withdrawals.drop_first(expected.partials) }
+    if s.has(.Gloas) && state.builders.len() > 0 {
+        state.next_withdrawal_builder_index = add(state.next_withdrawal_builder_index, expected.builders_seen)? % state.builders.len()
+    }
+    let count = state.validators.len()
+    check(count > 0, "there are no validators")?
+    let next = if expected.withdrawals.len() == s.max_withdrawals_per_payload {
+        add(expected.withdrawals[expected.withdrawals.len() - 1].validator_index, 1)?
+    } else {
+        add(state.next_withdrawal_validator_index, s.max_validators_per_withdrawals_sweep)?
+    }
+    state.next_withdrawal_validator_index = next % count
+}
+
+/// Before Gloas, the payload comes with the block.
+pub fn process_withdrawals(mut state: types.BeaconState, s: spec.Spec, payload: types.ExecutionPayload) fails { Invalid } {
+    let expected = get_expected_withdrawals(state, s)?
+    let are_right = payload.withdrawals.items.len() == expected.withdrawals.len()
+    for i in 0..payload.withdrawals.items.len() {
+        if !are_right { break }
+        let it = payload.withdrawals.items[i]
+        let other = expected.withdrawals[i]
+        are_right = it.index == other.index && it.validator_index == other.validator_index && it.address == other.address && it.amount == other.amount
+    }
+    check(are_right, "a payload has the wrong withdrawals")?
+    apply_withdrawals(mut state, s, expected)?
+}
+
+/// From Gloas on, the payload comes later, and has to have these withdrawals. There are none if
+/// the last payload didn't come. The specification calls this `process_withdrawals`, too.
+pub fn process_expected_withdrawals(mut state: types.BeaconState, s: spec.Spec) fails { Invalid } {
+    if state.latest_block_hash != state.latest_execution_payload_bid.block_hash { return }
+    let expected = get_expected_withdrawals(state, s)?
+    apply_withdrawals(mut state, s, expected)?
+    state.payload_expected_withdrawals = ssz.Seq { items: expected.withdrawals }
+}

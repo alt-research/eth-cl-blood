@@ -1,0 +1,196 @@
+/// Tests of blocks and of all that is in them: `operations`, `sanity`, `finality` and `random`.
+namespace conformance
+
+/// Which cache keys a context makes doesn't matter here, and nobody chooses the signatures by it.
+priv const FIXED_KEY: [u8; 16] = [3; 16]
+priv const FIXED_SEED: [u8; 32] = [5; 32]
+
+/// What processing may answer besides an error in the case's files.
+pub enum Applied {
+    Done
+    Refused { why: str }
+    /// This program doesn't know the operation.
+    Unknown
+}
+
+/// The blocks of a case, in order.
+priv fn read_blocks(s: spec.Spec, place: str) -> Vec<types.SignedBeaconBlock>
+    needs { std.sys.Fs } fails { std.sys.IoError, snappy.Error, ssz.Fault, yaml.Error, BadInput } {
+    let Yaml { doc, top } = read_yaml(place, "meta.yaml")?
+    let blocks: Vec<types.SignedBeaconBlock> = []
+    for i in 0..number_at(doc, top, "blocks_count")? { blocks.push(read_value<types.SignedBeaconBlock>(s, place, "blocks_$i")?) }
+    blocks
+}
+
+/// The slot of the block before an attestation's, which only some cases have.
+priv fn read_parent_slot(place: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, yaml.Error, BadInput } {
+    if !std.sys.Fs.exists("$place/meta.yaml")? { return 0 }
+    let Yaml { doc, top } = read_yaml(place, "meta.yaml")?
+    if text_at(doc, top, "parent_slot") is .None { return 0 }
+    number_at(doc, top, "parent_slot")?
+}
+
+/// What the execution layer thinks of a payload.
+priv fn is_execution_valid(place: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, yaml.Error, BadInput } {
+    let Yaml { doc, top } = read_yaml(place, "execution.yaml")?
+    match name_at(doc, top, "execution_valid")? {
+        "true" => true,
+        "false" => false,
+        _ => fail BadInput { what: "execution_valid" },
+    }
+}
+
+/// Applies the only operation of a case. False if this program doesn't know it.
+priv fn apply_operation(name: str, place: str, mut state: types.BeaconState, s: spec.Spec, mut c: transition.Context) -> bool
+    needs { std.sys.Fs, bls.Blst }
+    fails { transition.Invalid, std.sys.IoError, snappy.Error, ssz.Fault, yaml.Error, BadInput } {
+    match name {
+        "attestation" => {
+            let slot = read_parent_slot(place)?
+            transition.process_attestation(mut state, s, mut c, read_value<types.Attestation>(s, place, name)?, slot)?
+        }
+        "attester_slashing" => transition.process_attester_slashing(mut state, s, mut c, read_value<types.AttesterSlashing>(s, place, name)?)?,
+        "block_header" => transition.process_block_header(mut state, s, mut c, read_value<types.BeaconBlock>(s, place, "block")?)?,
+        "bls_to_execution_change" => {
+            let change = read_value<types.SignedBlsToExecutionChange>(s, place, "address_change")?
+            transition.process_bls_to_execution_change(mut state, s, mut c, change)?
+        }
+        "builder_deposit_request" => transition.process_builder_deposit_request(mut state, s, read_value<types.BuilderDepositRequest>(s, place, name)?)?,
+        "builder_exit_request" => transition.process_builder_exit_request(mut state, s, read_value<types.BuilderExitRequest>(s, place, name)?)?,
+        "builder_pq_registration_request" => {
+            transition.process_builder_pq_registration(mut state, s, read_value<types.BuilderPqRegistrationRequest>(s, place, name)?)
+        }
+        "validator_pq_registration_request" => {
+            transition.process_validator_pq_registration(mut state, s, mut c, read_value<types.ValidatorPqRegistrationRequest>(s, place, name)?)?
+        }
+        "consolidation_request" => transition.process_consolidation_request(mut state, s, mut c, read_value<types.ConsolidationRequest>(s, place, name)?)?,
+        "deposit" => transition.process_deposit(mut state, s, mut c, read_value<types.Deposit>(s, place, name)?)?,
+        "deposit_request" => transition.process_deposit_request(mut state, s, read_value<types.DepositRequest>(s, place, name)?),
+        "execution_payload" => {
+            transition.process_execution_payload(mut state, s, read_value<types.BeaconBlockBody>(s, place, "body")?)?
+            transition.check(is_execution_valid(place)?, "the payload is invalid")?
+        }
+        "execution_payload_bid" => {
+            transition.process_execution_payload_bid(mut state, s, mut c, read_value<types.SignedExecutionPayloadBid>(s, place, name)?)?
+        }
+        "parent_execution_payload" => {
+            transition.process_parent_execution_payload(mut state, s, mut c, read_value<types.BeaconBlock>(s, place, "block")?)?
+        }
+        "payload_attestation" => transition.process_payload_attestation(state, s, mut c, read_value<types.PayloadAttestation>(s, place, name)?)?,
+        "proposer_slashing" => transition.process_proposer_slashing(mut state, s, mut c, read_value<types.ProposerSlashing>(s, place, name)?)?,
+        "randao" => transition.process_randao(mut state, s, mut c, read_value<types.BeaconBlockBody>(s, place, "body")?)?,
+        "sync_aggregate" => transition.process_sync_aggregate(mut state, s, mut c, read_value<types.SyncAggregate>(s, place, name)?)?,
+        "voluntary_exit" | "voluntary_exit_churn" => {
+            transition.process_voluntary_exit(mut state, s, mut c, read_value<types.SignedVoluntaryExit>(s, place, "voluntary_exit")?)?
+        }
+        "withdrawal_request" => transition.process_withdrawal_request(mut state, s, mut c, read_value<types.WithdrawalRequest>(s, place, name)?)?,
+        "withdrawals" => {
+            if s.has(.Gloas) {
+                transition.process_expected_withdrawals(mut state, s)?
+            } else {
+                transition.process_withdrawals(mut state, s, read_value<types.ExecutionPayload>(s, place, "execution_payload")?)?
+            }
+        }
+        _ => { return false }
+    }
+    true
+}
+
+/// Does what a case is about to the state, and checks all signatures.
+priv fn apply_case(
+    runner: str,
+    handler: str,
+    place: str,
+    mut state: types.BeaconState,
+    mut s: spec.Spec,
+) -> Applied
+    needs { std.sys.Fs, bls.Blst }
+    fails { std.sys.IoError, snappy.Error, ssz.Fault, yaml.Error, BadInput } {
+    let c = transition.Context.new(std.crypto.SipKey.from_bytes(FIXED_KEY))
+    try {
+        if runner == "operations" {
+            if !apply_operation(handler, place, mut state, s, mut c)? { return .Unknown }
+        } else if runner == "sanity" && handler == "slots" {
+            let Yaml { doc, top } = read_yaml(place, "slots.yaml")?
+            let .Some(count) = digits_of(doc.as_str(top) ?? "") else { fail BadInput { what: "number of slots" } }
+            let slot = state.slot + count
+            transition.process_slots(mut state, mut s, mut c, slot)?
+        } else {
+            for block in read_blocks(s, place)? { transition.state_transition(mut state, mut s, mut c, block)? }
+        }
+        c.verify_claims(state, FIXED_SEED)?
+        .Done
+    } catch {
+        transition.Invalid { why } => .Refused { why },
+        _ => ?,
+    }
+}
+
+/// One case. `None` if this program doesn't know what to do, or else what is wrong, if anything.
+priv fn check_state_case(network: spec.Spec, runner: str, handler: str, place: str) -> Option<Option<str>>
+    needs { std.sys.Fs, bls.Blst }
+    fails { std.sys.IoError, snappy.Error, ssz.Fault, yaml.Error, BadInput } {
+    let s = read_network(network, place)?
+    let expected: Option<Vec<u8>> = .None
+    if std.sys.Fs.exists("$place/post.ssz_snappy")? { expected = .Some(read_packed(place, "post")?) }
+    let state = ssz.Live.read<types.BeaconState>(s, read_packed(place, "pre")?)?
+    // From here on, the state remembers its hash trees, and each change has to keep them right.
+    let _ = ssz.Live.root(mut state, s)
+    let outcome: Option<Option<str>> = try {
+        match apply_case(runner, handler, place, mut state, mut s)? {
+            .Unknown => .None,
+            .Refused { why } => .Some(if expected is .None { .None } else { .Some("refused: $why") }),
+            .Done => .Some(match expected {
+                .None => .Some("accepted, but it's invalid"),
+                .Some(bytes) => state_difference(mut state, s, bytes),
+            }),
+        }
+    } catch {
+        std.sys.IoError { .. } => .Some(.Some("one of its files doesn't read")),
+        ssz.Fault { at } => .Some(.Some("a file doesn't decode at $at")),
+        BadInput { what } => .Some(.Some("the test has no $what")),
+        yaml.Error { .. } => .Some(.Some("one of its files isn't YAML")),
+        e => .Some(.Some("one of its files doesn't unpack: $e")),
+    }
+    ssz.Live.release(move state)
+    outcome
+}
+
+/// What is wrong with a state that should have this encoding.
+priv fn state_difference(mut state: types.BeaconState, s: spec.Spec, expected: Vec<u8>) -> Option<str> {
+    let ours: Vec<u8> = []
+    ssz.Live.write(state, s, mut ours)
+    if ours != expected {
+        let at: u64 = 0
+        while at < ours.len() && at < expected.len() && ours[at] == expected[at] { at += 1 }
+        return .Some("another state: ${ours.len()} bytes for ${expected.len()}, and different from $at on")
+    }
+    try {
+        let fresh = ssz.Live.read<types.BeaconState>(s, expected)?
+        let is_same = ssz.Live.root(mut fresh, s) == ssz.Live.root(mut state, s)
+        ssz.Live.release(move fresh)
+        if is_same { .None } else { .Some("the right state, but another root") }
+    } catch {
+        ssz.Fault { at } => .Some("the state after it doesn't decode at $at"),
+    }
+}
+
+/// All cases of a folder. False if this program doesn't know what they are about.
+pub fn check_states(s: spec.Spec, runner: str, handler: str, folder: str, mut tally: Tally) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, bls.Blst } fails { std.sys.IoError } {
+    for case in std.sys.Fs.list(folder)? {
+        let place = "$folder/${case.name}"
+        let outcome: Option<Option<str>> = try {
+            check_state_case(s, runner, handler, place)?
+        } catch {
+            std.sys.IoError { .. } => .Some(.Some("one of its files doesn't read")),
+            ssz.Fault { at } => .Some(.Some("the state doesn't decode at $at")),
+            BadInput { what } => .Some(.Some("the test has no $what")),
+            yaml.Error { .. } => .Some(.Some("one of its files isn't YAML")),
+            e => .Some(.Some("one of its files doesn't unpack: $e")),
+        }
+        let .Some(wrong) = outcome else { return false }
+        tally.note(place, wrong)?
+    }
+    true
+}

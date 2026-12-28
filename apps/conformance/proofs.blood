@@ -20,10 +20,42 @@ priv fn proved_part(case: str, index: u64) -> Vec<ssz.Step> {
     }
 }
 
+/// The root of a value and our own proof of one of its parts.
+priv struct OwnProof {
+    root: [u8; 32]
+    index: u64
+    proof: ssz.Proof
+}
+
+priv fn prove_part<T: ssz.Ssz>(s: spec.Spec, bytes: Vec<u8>, part: Vec<ssz.Step>) -> OwnProof
+    fails { ssz.Fault, ssz.NoPath, ssz.NoNode } {
+    let value = ssz.Ssz.read<T>(s, bytes)?
+    let index = ssz.Ssz.index<T>(s, part)?
+    OwnProof { root: ssz.Ssz.root(value, s), index, proof: ssz.prove(value, s, index)? }
+}
+
+/// The same for a state, which has its own functions for this.
+priv fn prove_state_part(s: spec.Spec, bytes: Vec<u8>, case: str) -> OwnProof fails { ssz.Fault } {
+    let state = ssz.Live.read<types.BeaconState>(s, bytes)?
+    let root = ssz.Live.root(mut state, s)
+    let parts = light.parts_of(mut state, s)
+    ssz.Live.release(move state)
+    let (index, node, branch) = match case {
+        "current_sync_committee_merkle_proof" => {
+            (light.state_index(s.fork, light.CURRENT_COMMITTEE), parts.current_committee_root, parts.current_committee_branch)
+        }
+        "next_sync_committee_merkle_proof" => {
+            (light.state_index(s.fork, light.NEXT_COMMITTEE), parts.next_committee_root, parts.next_committee_branch)
+        }
+        _ => (light.finalized_index(s.fork), parts.finalized.root, parts.finality_branch),
+    }
+    OwnProof { root, index, proof: ssz.Proof { node, branch } }
+}
+
 /// Finds the part, makes the proof ourselves, and checks it and wrong ones.
-priv fn check_proof_case<T: ssz.Ssz>(s: spec.Spec, case: str, place: str) -> Option<str>
+priv fn check_proof_case(s: spec.Spec, name: str, case: str, place: str) -> Option<str>
     needs { std.sys.Fs } fails { std.sys.IoError, snappy.Error, yaml.Error, ssz.Fault, BadInput } {
-    let value = ssz.Ssz.read<T>(s, snappy.decompress(std.sys.Fs.read("$place/object.ssz_snappy")?, 1u64 << 30)?)?
+    let bytes = snappy.decompress(std.sys.Fs.read("$place/object.ssz_snappy")?, 1u64 << 30)?
     let doc = yaml.parse_bytes(std.sys.Fs.read("$place/proof.yaml")?)?
     let .Some(top) = doc.root_id() else { fail BadInput { what: "content" } }
     let .Some(leaf) = array_32(bytes_at(doc, top, "leaf") ?? []) else { fail BadInput { what: "leaf" } }
@@ -37,17 +69,23 @@ priv fn check_proof_case<T: ssz.Ssz>(s: spec.Spec, case: str, place: str) -> Opt
 
     let part = proved_part(case, index)
     if part.is_empty() { return .Some("proves a part that this program doesn't know") }
-    let ours = ssz.Ssz.index<T>(s, part) ?? 0
-    if ours != index { return .Some("the part has the index $ours") }
-    let proof = try {
-        ssz.prove(value, s, index)?
+    let own = try {
+        if name == "BeaconState" {
+            prove_state_part(s, bytes, case)?
+        } else {
+            prove_part<types.BeaconBlockBody>(s, bytes, part)?
+        }
     } catch {
-        reason => return .Some("has no such node: $reason"),
+        ssz.Fault { at } => fail ssz.Fault { at },
+        ssz.NoPath.NoField => return .Some("has no such part"),
+        _ => return .Some("has no such node"),
     }
+    if own.index != index { return .Some("the part has the index ${own.index}") }
+    let proof = own.proof
     if proof.node != leaf { return .Some("has another node there") }
     if proof.branch != branch { return .Some("makes another branch") }
 
-    let root = ssz.Ssz.root(value, s)
+    let root = own.root
     if !ssz.is_valid_branch(leaf, branch, index, root) { return .Some("refuses the proof") }
     // One node alone needs the same siblings in both kinds of proof.
     let alone = ssz.Multiproof { nodes: [leaf], helpers: branch.clone() }
@@ -63,13 +101,15 @@ priv fn check_proof_case<T: ssz.Ssz>(s: spec.Spec, case: str, place: str) -> Opt
     .None
 }
 
-/// All cases in a folder, for values of one type. Always true: the type is known.
-priv fn check_proof_cases<T: ssz.Ssz>(s: spec.Spec, folder: str, mut tally: Tally) -> bool
+/// Checks the proofs into values of the type with this name. False if this program knows no such
+/// type.
+pub fn check_proofs(s: spec.Spec, name: str, folder: str, mut tally: Tally) -> bool
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if name != "BeaconBlockBody" && name != "BeaconState" { return false }
     for case in std.sys.Fs.list(folder)? {
         let place = "$folder/${case.name}"
         let wrong: Option<str> = try {
-            check_proof_case<T>(s, case.name, place)?
+            check_proof_case(s, name, case.name, place)?
         } catch {
             std.sys.IoError { .. } => .Some("one of its files doesn't read"),
             ssz.Fault { at } => .Some("doesn't read at $at"),
@@ -80,15 +120,4 @@ priv fn check_proof_cases<T: ssz.Ssz>(s: spec.Spec, folder: str, mut tally: Tall
         tally.note(place, wrong)?
     }
     true
-}
-
-/// Checks the proofs into values of the type with this name. False if this program knows no such
-/// type.
-pub fn check_proofs(s: spec.Spec, name: str, folder: str, mut tally: Tally) -> bool
-    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    match name {
-        "BeaconBlockBody" => check_proof_cases<types.BeaconBlockBody>(s, folder, mut tally)?,
-        "BeaconState" => check_proof_cases<types.BeaconState>(s, folder, mut tally)?,
-        _ => false,
-    }
 }

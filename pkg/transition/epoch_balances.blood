@@ -1,0 +1,104 @@
+/// What changes in balances and in effective balances at the end of an epoch, besides rewards.
+///
+/// The balances are all in one list here, since the end of an epoch changes almost every one.
+namespace transition
+
+/// Takes more from slashed validators the more there are. `places` are those who pay now.
+priv fn pay_for_slashings(state: types.BeaconState, s: spec.Spec, total: u64, c: Columns, places: [u64], mut balances: Vec<u64>) fails { Invalid } {
+    if places.len() == 0 { return }
+    let multiplier = if s.has(.Bellatrix) {
+        s.proportional_slashing_multiplier_bellatrix
+    } else if s.has(.Altair) {
+        s.proportional_slashing_multiplier_altair
+    } else {
+        s.proportional_slashing_multiplier
+    }
+    let sum: u64 = 0
+    for slashed in state.slashings.to_vec() { sum = add(sum, slashed)? }
+    let slashed = std.num.min<u64>(multiply(sum, multiplier)?, total)
+    let is_electra = s.has(.Electra)
+    for i in places {
+        let penalty = slashing_penalty(c.effective[i], slashed, total, s.effective_balance_increment, is_electra)?
+        balances[i] = balances[i].saturating_sub(penalty)
+    }
+}
+
+/// What a slashed validator pays in the middle of its time, when `slashed` of `total` were
+/// slashed. Electra rounds in another order (EIP-7251).
+pub fn slashing_penalty(effective: u64, slashed: u64, total: u64, increment: u64, is_electra: bool) -> u64 fails { Invalid } {
+    let increments = effective / increment
+    if is_electra { return multiply(slashed / (total / increment), increments)? }
+    multiply(scale(increments, slashed, total)?, increment)?
+}
+
+/// Moves balances of validators that became one with another.
+priv fn consolidate(mut state: types.BeaconState, next_epoch: u64, mut balances: Vec<u64>) fails { Invalid } {
+    let done: u64 = 0
+    for it in state.pending_consolidations.to_vec() {
+        check(it.source_index < balances.len() && it.target_index < balances.len(), "there is no such validator")?
+        let source = state.validators.at(it.source_index)
+        if !source.slashed {
+            if source.withdrawable_epoch > next_epoch { break }
+            let amount = std.num.min<u64>(balances[it.source_index], source.effective_balance)
+            balances[it.source_index] -= amount
+            balances[it.target_index] = add(balances[it.target_index], amount)?
+        }
+        done += 1
+    }
+    state.pending_consolidations.drop_first(done)
+}
+
+/// How far a balance has to be from the effective one to change it.
+priv struct Hysteresis {
+    increment: u64
+    down: u64
+    up: u64
+}
+
+priv fn hysteresis_of(s: spec.Spec) -> Hysteresis {
+    let step = s.effective_balance_increment / s.hysteresis_quotient
+    Hysteresis {
+        increment: s.effective_balance_increment
+        down: step * s.hysteresis_downward_multiplier
+        up: step * s.hysteresis_upward_multiplier
+    }
+}
+
+/// The effective balance that goes with a balance. Small changes don't count, since each one
+/// changes a validator, and with it many hashes.
+priv fn follow(h: Hysteresis, old: u64, balance: u64, limit: u64) -> u64 {
+    if balance.saturating_add(h.down) < old || old.saturating_add(h.up) < balance {
+        std.num.min<u64>(balance - balance % h.increment, limit)
+    } else {
+        old
+    }
+}
+
+/// Lets effective balances follow the real ones, in the state and in the columns. Gives the sum of
+/// those who are active in the next epoch.
+priv fn follow_balances(mut state: types.BeaconState, s: spec.Spec, mut c: Columns, balances: Vec<u64>) -> Sum fails { Invalid } {
+    let n = c.effective.len()
+    if balances.len() != n || c.marks.len() != n { fail short() }
+    let h = hysteresis_of(s)
+    let is_izar = s.has(.Izar)
+    let small = if s.has(.Electra) { s.min_activation_balance } else { s.max_effective_balance }
+    let large = if s.has(.Electra) { s.max_effective_balance_electra } else { s.max_effective_balance }
+    let next = Sum { balance: 0, count: 0 }
+    let places: Vec<u64> = []
+    for i in 0..n {
+        let mark = c.marks[i]
+        let old = c.effective[i]
+        let limit = if is_izar { c.limits[i] } else if mark & COMPOUNDS != 0 { large } else { small }
+        let new = follow(h, old, balances[i], limit)
+        if new != old {
+            c.effective[i] = new
+            places.push(i)
+        }
+        if mark & ACTIVE_NEXT != 0 {
+            next.balance = next.balance.saturating_add(new)
+            next.count += 1
+        }
+    }
+    state.validators.edit_at(places) { i, mut v => v.effective_balance = c.effective[i] }
+    next
+}
