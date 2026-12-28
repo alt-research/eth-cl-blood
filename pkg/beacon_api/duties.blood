@@ -1,0 +1,175 @@
+/// Who of some validators has to do what in an epoch.
+namespace beacon_api
+
+/// The epoch in the path.
+priv fn asked_epoch(call: Call) -> u64 fails { web.Refusal } {
+    let text = call.places[0]
+    let .Some(epoch) = number(text) else { fail bad("Invalid epoch: ${short(text)}") }
+    epoch
+}
+
+/// Refuses an epoch that isn't the last one, this one or the next, by the clock.
+priv fn expect_near(call: Call, epoch: u64) needs { Chain } fails { web.Refusal } {
+    let syncing = Chain.syncing()
+    let now = epoch_at(call, syncing.head_slot + syncing.distance)
+    if epoch > now + 1 { fail bad("the duties of the epoch aren't known yet") }
+    if epoch + 1 < now { fail bad("the epoch is over for too long") }
+}
+
+/// A state for the duties of an epoch.
+priv fn take_state_for(call: Call, epoch: u64, is_exact: bool) -> Known needs { Chain } fails { web.Refusal } {
+    let place = Chain.state_in(epoch, is_exact)?
+    take_state(call, place)?
+}
+
+/// Starts an answer with duties. `decision` is the block that they depend on.
+priv fn open_duties(mut a: web.Answer, decision: Option<[u8; 32]>, is_optimistic: bool) {
+    a.kind(JSON)
+    a.body.push_byte('{')
+    if decision is .Some(root) { put_hex(mut a.body, "dependent_root", root) }
+    put_flag(mut a.body, "execution_optimistic", is_optimistic)
+    name(mut a.body, "data")
+    a.body.push_byte('[')
+}
+
+/// Starts a duty with who has it.
+priv fn open_duty(mut a: web.Answer, known: Known, mut is_first: bool, index: u64) {
+    if !is_first { a.body.push_byte(',') }
+    is_first = false
+    a.body.push_byte('{')
+    known.state.validators.with(index) { validator => put_key(mut a.body, validator, known.s) }
+    put_number(mut a.body, "validator_index", index)
+}
+
+/// Refuses validators that aren't there.
+priv fn expect_known(known: Known, indices: Vec<u64>) fails { web.Refusal } {
+    let count = known.state.validators.len()
+    for index in indices { if index >= count { fail bad("there is no validator $index") } }
+}
+
+/// The votes that validators have to give, in the order in which they were asked for.
+priv fn tell_vote_duties(call: Call, mut a: web.Answer, desk: Shared<Mutex<Memory>>) needs { Chain, web.Out } fails { web.Refusal } {
+    let epoch = asked_epoch(call)?
+    let indices = listed_numbers(call)?
+    expect_near(call, epoch)?
+    let known = move take_state_for(call, epoch, false)?
+    defer release_known(move known)
+    expect_known(known, indices)?
+    let decision = decision_for(known.state, known.s, epoch)?
+    let (duties, per_slot) = votes_of(desk, known.state, known.s, epoch, decision, indices)?
+    open_duties(mut a, .Some(decision), known.place.is_optimistic)
+    let is_first = true
+    for duty in duties {
+        open_duty(mut a, known, mut is_first, duty.validator)
+        put_number(mut a.body, "committee_index", duty.committee)
+        put_number(mut a.body, "committee_length", duty.length)
+        put_number(mut a.body, "committees_at_slot", per_slot)
+        put_number(mut a.body, "validator_committee_index", duty.position)
+        put_number(mut a.body, "slot", duty.slot)
+        a.body.push_byte('}')
+        if !web.Out.flow(mut a) { return }
+    }
+    a.body.push_str("]}")
+}
+
+/// The proposers of an epoch from a state of it, or from Fulu on also of the one before.
+priv fn proposers_of(known: Known, epoch: u64) -> Vec<u64> fails { web.Refusal } {
+    let s = known.s
+    let now = transition.get_current_epoch(known.state, s)
+    if s.has(.Fulu) {
+        let from = (epoch - now) * s.slots_per_epoch
+        return known.state.proposer_lookahead.items[from..from + s.slots_per_epoch].to_vec()
+    }
+    try { transition.get_beacon_proposer_indices(known.state, s, epoch)? } catch { transition.Invalid { why } => fail bad(why) }
+}
+
+/// Who makes the blocks of an epoch. The root in version 2 is the one that the votes of the epoch
+/// depend on. In version 1, it is a later one before Fulu.
+priv fn tell_block_duties(call: Call, mut a: web.Answer, version: u64) needs { Chain } fails { web.Refusal } {
+    let epoch = asked_epoch(call)?
+    expect_near(call, epoch)?
+    // Before Fulu, only a state of the epoch itself knows them. Those of the first epoch of Fulu
+    // are worked out when it starts.
+    let is_exact = epoch <= call.s.start_of(.Fulu)
+    let known = move take_state_for(call, epoch, is_exact)?
+    defer release_known(move known)
+    let now = transition.get_current_epoch(known.state, known.s)
+    // An epoch that is over has to be asked about in a state of its own as well.
+    if now > epoch || now + 1 < epoch || (is_exact && now != epoch) { fail bad("the proposers of the epoch aren't known") }
+    let proposers = proposers_of(known, epoch)?
+    let decision = if version == 1 && is_exact { root_before(known.state, known.s, epoch)? } else { decision_for(known.state, known.s, epoch)? }
+    open_duties(mut a, .Some(decision), known.place.is_optimistic)
+    let is_first = true
+    for i in 0..proposers.len() {
+        open_duty(mut a, known, mut is_first, proposers[i])
+        put_number(mut a.body, "slot", epoch * known.s.slots_per_epoch + i)
+        a.body.push_byte('}')
+    }
+    a.body.push_str("]}")
+}
+
+/// Which places some validators have in the sync committee of an epoch.
+priv fn tell_sync_duties(call: Call, mut a: web.Answer) needs { Chain } fails { web.Refusal } {
+    let epoch = asked_epoch(call)?
+    let indices = listed_numbers(call)?
+    let place = Chain.find_state(.Head) ?? { fail unknown("State not found") }
+    let known = move take_state(call, place)?
+    defer release_known(move known)
+    expect_known(known, indices)?
+    let is_late = call.s.fork_at(epoch) >= .Izar
+    let seats: Vec<Vec<u64>> = []
+    for _ in 0..indices.len() { seats.push([]) }
+    if !is_late {
+        let keys: Vec<[u8; 48]> = Vec.with_capacity(indices.len())
+        for index in indices { keys.push(known.state.validators.with(index) { validator => validator.pubkey }) }
+        let finder = new_finder(move keys)
+        let members = sync_keys(known, is_next_period(known, epoch)?)
+        for i in 0..members.len() { find_key(finder, members[i]) { k => seats[k].push(i) } }
+    }
+    open_duties(mut a, .None, place.is_optimistic)
+    let is_first = true
+    for i in 0..indices.len() {
+        if seats[i].len() == 0 { continue }
+        open_duty(mut a, known, mut is_first, indices[i])
+        name(mut a.body, "validator_sync_committee_indices")
+        push_numbers(mut a.body, seats[i])
+        a.body.push_byte('}')
+    }
+    a.body.push_str("]}")
+}
+
+/// Who has to say whether payloads came in time, from Gloas on.
+priv fn tell_payload_duties(call: Call, mut a: web.Answer) needs { Chain } fails { web.Refusal } {
+    let epoch = asked_epoch(call)?
+    let indices = listed_numbers(call)?
+    expect_near(call, epoch)?
+    if call.s.fork_at(epoch) < .Gloas { fail bad("there are no payload committees before Gloas") }
+    // The first committees are only chosen when the fork begins.
+    let is_first_epoch = epoch == call.s.start_of(.Gloas)
+    let known = move take_state_for(call, epoch, is_first_epoch)?
+    defer release_known(move known)
+    if !known.s.has(.Gloas) { fail broken("the first payload committees aren't known yet") }
+    expect_known(known, indices)?
+    let decision = if is_first_epoch { root_before(known.state, known.s, epoch)? } else { decision_for(known.state, known.s, epoch)? }
+    let wanted: Vec<bool> = Vec.filled(known.state.validators.len(), false)
+    for index in indices { wanted[index] = true }
+    let duties: Vec<(u64, u64)> = []
+    for i in 0..known.s.slots_per_epoch {
+        let slot = epoch * known.s.slots_per_epoch + i
+        for member in try { transition.get_ptc(known.state, known.s, slot)? } catch { transition.Invalid { why } => fail bad(why) } {
+            // Someone can be in a committee more than once, but signs only one message.
+            if member < wanted.len() && wanted[member] {
+                wanted[member] = false
+                duties.push((member, slot))
+            }
+        }
+    }
+    open_duties(mut a, .Some(decision), known.place.is_optimistic)
+    let is_first = true
+    for (index, slot) in duties {
+        open_duty(mut a, known, mut is_first, index)
+        put_number(mut a.body, "slot", slot)
+        a.body.push_byte('}')
+    }
+    a.body.push_str("]}")
+}
