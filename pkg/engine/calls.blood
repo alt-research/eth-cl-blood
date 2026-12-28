@@ -1,0 +1,268 @@
+/// Calls that hand over payloads, choose the head and ask for new payloads.
+namespace engine
+
+/// A call that can be sent as it is.
+pub struct Call {
+    pub method: str
+    /// The number that the answer has to repeat.
+    pub id: u64
+    pub body: str
+    /// How long to wait for the whole answer.
+    pub timeout_ms: u64
+    /// The most bytes that a right answer has.
+    pub max_answer: u64
+}
+
+/// How long the Engine API says to wait, at least.
+priv const NEW_PAYLOAD_MS: u64 = 8_000
+/// The same from Amsterdam on.
+priv const NEW_PAYLOAD_GLOAS_MS: u64 = 6_000
+priv const FORKCHOICE_MS: u64 = 8_000
+priv const BODIES_MS: u64 = 10_000
+priv const SHORT_MS: u64 = 1_000
+/// Built payloads are answered "immediately", without a number. They can be large, and Lighthouse
+/// and Teku wait this long.
+priv const GET_PAYLOAD_MS: u64 = 2_000
+
+/// Room for an answer that holds a few names, hashes and an error's text.
+priv const SMALL_ANSWER: u64 = 1u64 << 20
+/// The most bytes that a payload or a whole block may have in gossip.
+priv const MOST_PAYLOAD: u64 = 10u64 << 20
+
+/// A call whose parameters are written next. `close` ends it.
+priv fn begin(method: str, id: u64, room: u64) -> str {
+    let out = std.text.with_capacity(room + 128)
+    out.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":[")
+    out
+}
+
+priv fn close(method: str, id: u64, move body: str, timeout_ms: u64, max_answer: u64) -> Call {
+    body.push("]}")
+    Call { method: method.clone(), id, body, timeout_ms, max_answer }
+}
+
+/// The version of `engine_newPayload` for a fork. Nothing before there were payloads.
+///
+/// Heze and Izar have the payloads of Gloas, and blocks without inclusion lists, so they stay at
+/// version 5.
+pub fn new_payload_version(fork: spec.Fork) -> Option<u64> {
+    match fork {
+        .Phase0 | .Altair => .None,
+        .Bellatrix => .Some(1),
+        .Capella => .Some(2),
+        .Deneb => .Some(3),
+        .Electra | .Fulu => .Some(4),
+        .Gloas | .Heze | .Izar => .Some(5),
+    }
+}
+
+pub fn get_payload_version(fork: spec.Fork) -> Option<u64> {
+    match fork {
+        .Phase0 | .Altair => .None,
+        .Bellatrix => .Some(1),
+        .Capella => .Some(2),
+        .Deneb => .Some(3),
+        .Electra => .Some(4),
+        .Fulu => .Some(5),
+        .Gloas | .Heze | .Izar => .Some(6),
+    }
+}
+
+/// Before Bellatrix, this is about blocks that don't come from the beacon chain.
+pub fn forkchoice_version(fork: spec.Fork) -> u64 {
+    match fork {
+        .Phase0 | .Altair | .Bellatrix => 1,
+        .Capella => 2,
+        .Deneb | .Electra | .Fulu => 3,
+        .Gloas | .Heze | .Izar => 4,
+    }
+}
+
+/// Asks whether a payload is valid. Nothing before there were payloads.
+///
+/// `read_payload_status` reads the answer.
+pub fn new_payload(s: spec.Spec, request: types.NewPayloadRequest, id: u64) -> Option<Call> {
+    let .Some(version) = new_payload_version(s.fork) else { return .None }
+    let timeout = if s.has(.Gloas) { NEW_PAYLOAD_GLOAS_MS } else { NEW_PAYLOAD_MS }
+    let method = "engine_newPayloadV$version"
+    let body = begin(method, id, room_for(request))
+    put_request(mut body, s, request)
+    .Some(close(method, id, move body, timeout, SMALL_ANSWER))
+}
+
+/// The same with the transactions of inclusion lists (EIP-7805), which the payload has to have.
+/// That is version 6, of Bogota. Nothing before Heze.
+pub fn new_payload_with_lists(
+    s: spec.Spec,
+    request: types.NewPayloadRequest,
+    listed: Vec<Vec<u8>>,
+    id: u64,
+) -> Option<Call> {
+    if !s.has(.Heze) { return .None }
+    let method = "engine_newPayloadV6"
+    let body = begin(method, id, room_for(request))
+    put_request(mut body, s, request)
+    put_all(mut body, listed)
+    .Some(close(method, id, move body, NEW_PAYLOAD_GLOAS_MS, SMALL_ANSWER))
+}
+
+/// About as many bytes as the call takes.
+priv fn room_for(request: types.NewPayloadRequest) -> u64 {
+    let payload = request.execution_payload
+    let sum = 4096 + 256 * payload.withdrawals.items.len() + 70 * request.versioned_hashes.items.len()
+    sum += 2 * payload.block_access_list.items.len()
+    for transaction in payload.transactions.items { sum += 2 * transaction.items.len() + 5 }
+    sum
+}
+
+priv fn put_request(mut out: str, s: spec.Spec, request: types.NewPayloadRequest) {
+    put_payload(mut out, s, request.execution_payload)
+    if s.has(.Deneb) {
+        put_hashes(mut out, request.versioned_hashes.items)
+        put_data(mut out, request.parent_beacon_block_root)
+    }
+    if s.has(.Electra) { put_requests(mut out, s, request.execution_requests) }
+}
+
+priv fn put_hashes(mut out: str, hashes: Vec<[u8; 32]>) {
+    open(mut out, "[")
+    for hash in hashes { put_data(mut out, hash) }
+    out.push("]")
+}
+
+priv fn put_all(mut out: str, all: Vec<Vec<u8>>) {
+    open(mut out, "[")
+    for bytes in all { put_data(mut out, bytes) }
+    out.push("]")
+}
+
+/// Which blocks of the execution layer count. Zeros stand for none yet.
+@derive(Eq)
+pub struct Forkchoice {
+    pub head: [u8; 32]
+    pub safe: [u8; 32]
+    pub finalized: [u8; 32]
+}
+
+/// What a payload that shall be built is for.
+pub struct PayloadAttributes {
+    pub timestamp: u64
+    pub prev_randao: [u8; 32]
+    pub suggested_fee_recipient: [u8; 20]
+    /// From Capella on.
+    pub withdrawals: Vec<types.Withdrawal>
+    /// From Deneb on.
+    pub parent_beacon_block_root: [u8; 32]
+    /// These two from Gloas on.
+    pub slot_number: u64
+    pub target_gas_limit: u64
+}
+
+/// The columns that a node keeps, one bit for each.
+pub fn custody_columns(columns: Vec<u64>) -> [u8; 16] {
+    let bits: [u8; 16] = [0; 16]
+    for column in columns {
+        if column < 128 { bits[column / 8] = bits[column / 8] | (1u8 << (column % 8).to_u8()) }
+    }
+    bits
+}
+
+/// Makes a block the head, and asks for a new payload on top of it if there are attributes. Those
+/// have to be for the same fork as `s`. Nothing if they are for one before Bellatrix.
+///
+/// From Gloas on, the execution client also hears which columns this node keeps. Calls have to
+/// arrive in the order of the changes that they describe. `read_forkchoice_answer` reads the
+/// answer.
+pub fn forkchoice_updated(
+    s: spec.Spec,
+    forkchoice: Forkchoice,
+    attributes: Option<PayloadAttributes>,
+    columns: Option<[u8; 16]>,
+    id: u64,
+) -> Option<Call> {
+    if attributes is .Some(_) && !s.has(.Bellatrix) { return .None }
+    let method = "engine_forkchoiceUpdatedV${forkchoice_version(s.fork)}"
+    let body = begin(method, id, 4096)
+    put_forkchoice(mut body, forkchoice)
+    match attributes {
+        .Some(asked) => {
+            put_attributes(mut body, s, asked)
+            body.push("}")
+        }
+        .None => put_null(mut body),
+    }
+    if s.has(.Gloas) { put_columns(mut body, columns) }
+    .Some(close(method, id, move body, FORKCHOICE_MS, SMALL_ANSWER))
+}
+
+/// The same with the transactions of inclusion lists that a new payload has to have. That is
+/// version 5, of Bogota. Nothing before Heze.
+pub fn forkchoice_updated_with_lists(
+    s: spec.Spec,
+    forkchoice: Forkchoice,
+    attributes: Option<PayloadAttributes>,
+    listed: Vec<Vec<u8>>,
+    columns: Option<[u8; 16]>,
+    id: u64,
+) -> Option<Call> {
+    if !s.has(.Heze) { return .None }
+    let method = "engine_forkchoiceUpdatedV5"
+    let body = begin(method, id, 4096)
+    put_forkchoice(mut body, forkchoice)
+    match attributes {
+        .Some(asked) => {
+            put_attributes(mut body, s, asked)
+            name(mut body, "inclusionListTransactions")
+            put_all(mut body, listed)
+            body.push("}")
+        }
+        .None => put_null(mut body),
+    }
+    put_columns(mut body, columns)
+    .Some(close(method, id, move body, FORKCHOICE_MS, SMALL_ANSWER))
+}
+
+priv fn put_forkchoice(mut out: str, forkchoice: Forkchoice) {
+    open(mut out, "{")
+    data_member(mut out, "headBlockHash", forkchoice.head)
+    data_member(mut out, "safeBlockHash", forkchoice.safe)
+    data_member(mut out, "finalizedBlockHash", forkchoice.finalized)
+    out.push("}")
+}
+
+/// All attributes of the fork, without the bracket at the end.
+priv fn put_attributes(mut out: str, s: spec.Spec, attributes: PayloadAttributes) {
+    open(mut out, "{")
+    quantity_member(mut out, "timestamp", attributes.timestamp)
+    data_member(mut out, "prevRandao", attributes.prev_randao)
+    data_member(mut out, "suggestedFeeRecipient", attributes.suggested_fee_recipient)
+    if s.has(.Capella) { put_withdrawals(mut out, attributes.withdrawals) }
+    if s.has(.Deneb) { data_member(mut out, "parentBeaconBlockRoot", attributes.parent_beacon_block_root) }
+    if s.has(.Gloas) {
+        quantity_member(mut out, "slotNumber", attributes.slot_number)
+        quantity_member(mut out, "targetGasLimit", attributes.target_gas_limit)
+    }
+}
+
+priv fn put_columns(mut out: str, columns: Option<[u8; 16]>) {
+    match columns {
+        .Some(bits) => put_data(mut out, bits),
+        .None => put_null(mut out),
+    }
+}
+
+/// Asks for the payload that `payload_id` from `read_forkchoice_answer` stands for. Nothing before
+/// there were payloads. `read_built_payload` reads the answer.
+pub fn get_payload(s: spec.Spec, payload_id: [u8; 8], id: u64) -> Option<Call> {
+    let .Some(version) = get_payload_version(s.fork) else { return .None }
+    let method = "engine_getPayloadV$version"
+    let body = begin(method, id, 64)
+    put_data(mut body, payload_id)
+    // Each blob comes with its commitment and its proofs. A full block of a later limit still
+    // fits, since the limit only guards the memory.
+    let blobs = if s.has(.Deneb) { 128 * (2 * blob_size(s) + 128 * 100) } else { 0 }
+    .Some(close(method, id, move body, GET_PAYLOAD_MS, 2 * MOST_PAYLOAD + blobs + SMALL_ANSWER))
+}
+
+/// The bytes of a blob.
+priv fn blob_size(s: spec.Spec) -> u64 { 32 * s.field_elements_per_blob }
