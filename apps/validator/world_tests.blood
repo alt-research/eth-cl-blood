@@ -65,6 +65,16 @@ fn Sent.root(one: Sent) -> [u8; 32] { root_of_bytes(one.signature, 48) }
 @derive(Copy, Eq, Show)
 enum Kind { Block, Payload, Vote, Sum, SyncMessage, SyncSum, PayloadVote, Preferences }
 
+/// What the key manager does to a validator's key, and when.
+struct Change { pub at: u64, pub who: u64, pub what: What }
+
+@derive(Copy)
+enum What { GoesAway, ComesIn, Gets([u8; 20]) }
+
+/// An exit that a node took.
+@derive(Copy)
+struct Exit { pub node: u64, pub time: u64, pub epoch: u64, pub who: u64, pub signature: [u8; 96] }
+
 struct World {
     pub spec: spec.Spec
     pub validators: u64
@@ -88,6 +98,23 @@ struct World {
     pub others: Slots = Slots {}
     /// What the program would say when it is started once more.
     pub ending: str = ""
+    /// Validators whose standing isn't that of an old hand.
+    pub odd: Vec<validator_core.Standing> = []
+    /// Of whom a part of the stake is being withdrawn.
+    pub withdrawing: Vec<u64> = []
+    /// Which node took whose exit, and when.
+    pub exits: Vec<Exit> = []
+    pub changes: Vec<Change> = []
+    /// In which epochs the chain knows each validator, if not always.
+    pub known: Vec<Slots> = []
+    /// By how much every run begins earlier than it was told, so that one can begin before the genesis.
+    pub early: u64 = 0
+    /// Who gets a validator's fees, as the nodes were told.
+    pub recipients: Vec<(u64, [u8; 20])> = []
+    /// Of each block that was made: its slot, and who gets its fees.
+    pub made: Vec<(u64, [u8; 20])> = []
+    /// The slots until an exit is in the chain.
+    pub exit_takes: u64 = 1
 }
 
 fn is_in(range: Slots, slot: u64) -> bool { slot >= range.from && slot < range.to }
@@ -123,6 +150,8 @@ fn root_in(slot: u64, branch: u8, split: Split, now_slot: u64) -> [u8; 32] {
 
 /// A node's answer in JSON.
 fn say(text: str) -> Answer { Answer { status: 200, body: std.bytes.of_str(text) } }
+
+fn refuse(why: str) -> Answer { Answer { status: 400, body: std.bytes.of_str("{\"code\":400,\"message\":\"$why\"}") } }
 
 fn hexed(bytes: [u8]) -> str { "\"0x${std.enc.hex_str(bytes)}\"" }
 
@@ -195,6 +224,26 @@ fn in_parts(parts: [Vec<u8>]) -> Vec<u8> {
     out
 }
 
+/// Keeps who is to get the fees, unless the node doesn't listen.
+fn note_recipients(mut w: World, node: Manner, request: validator_core.Request) {
+    if node.lie == "nobody told me" { return }
+    if request.path != "/eth/v1/validator/prepare_beacon_proposer" && request.path != "/eth/v1/validator/proposer_preferences" { return }
+    let list = std.json.Cursor.new(request.body)
+    while (list.next_elem() ?? .None) is .Some(item) {
+        let message = item.field("message") ?? item
+        let recipient: [u8; 20] = [0; 20]
+        let _ = std.slice.copy_bytes(mut recipient, bytes_in(message, "fee_recipient"))
+        w.recipients.push((number_in(message, "validator_index"), recipient))
+    }
+}
+
+/// Whom a node gives the fees of a validator's block.
+priv fn World.recipient(w: World, i: u64) -> [u8; 20] {
+    let recipient = RECIPIENT
+    for (who, wanted) in w.recipients { if who == i { recipient = wanted } }
+    recipient
+}
+
 /// A block that a node makes for a slot.
 fn block_of(w: World, node: Manner, slot: u64, reveal: [u8; 96], now_slot: u64) -> Answer {
     let s = chain_of(w.spec).spec_at(slot)
@@ -208,7 +257,7 @@ fn block_of(w: World, node: Manner, slot: u64, reveal: [u8; 96], now_slot: u64) 
     if s.has(.Gloas) {
         let envelope = ssz.Ssz.zero<types.ExecutionPayloadEnvelope>(s)
         envelope.payload.slot_number = slot
-        envelope.payload.fee_recipient = RECIPIENT
+        envelope.payload.fee_recipient = w.recipient(slot % w.validators)
         envelope.builder_index = std.u64.MAX
         envelope.parent_beacon_block_root = block.parent_root
         block.body.signed_execution_payload_bid.message.builder_index = std.u64.MAX
@@ -219,7 +268,7 @@ fn block_of(w: World, node: Manner, slot: u64, reveal: [u8; 96], now_slot: u64) 
         parts.push(ssz.encode(block, s))
         parts.push(ssz.encode(envelope, s))
     } else {
-        block.body.execution_payload.fee_recipient = if node.lie == "another recipient" { [6; 20] } else { RECIPIENT }
+        block.body.execution_payload.fee_recipient = if node.lie == "another recipient" { [6; 20] } else { w.recipient(slot % w.validators) }
         parts.push(ssz.encode(block, s))
     }
     parts.push([])
@@ -255,16 +304,29 @@ fn answer_of(mut w: World, node: Manner, now: u64, request: validator_core.Reque
         return say(text)
     }
     if path == "/eth/v1/node/syncing" {
-        return say("{\"data\":{\"head_slot\":\"$now_slot\",\"sync_distance\":\"${node.distance}\",\"is_syncing\":${node.distance > 0},\"is_optimistic\":${node.is_optimistic},\"el_offline\":false}}")
+        let head = if node.lie == "an old head" { now_slot.saturating_sub(9) } else { std.num.min(head_at(w, node, now_slot, now), now_slot.saturating_sub(node.distance)) }
+        let distance = if node.lie == "an old head" { 0 } else { now_slot - head }
+        return say("{\"data\":{\"head_slot\":\"$head\",\"sync_distance\":\"$distance\",\"is_syncing\":${node.distance > 0},\"is_optimistic\":${node.is_optimistic},\"el_offline\":false}}")
     }
     if path == "/eth/v1/beacon/blocks/head/root" {
         let root = root_in(head_at(w, node, now_slot, now), node.branch, w.split, now_slot)
         return say("{\"execution_optimistic\":${node.is_optimistic},\"data\":{\"root\":${hexed(root)}}}")
     }
+    if path == "/eth/v1/beacon/states/head/pending_partial_withdrawals" {
+        if node.lie == "no such question" { return Answer { status: 404 } }
+        return say("{\"data\":[${std.text.join(["{\"validator_index\":\"$i\",\"amount\":\"1\",\"withdrawable_epoch\":\"9\"}" for i in w.withdrawing], ",")}]}")
+    }
+    if path == "/eth/v1/beacon/pool/voluntary_exits" {
+        if node.lie == "no exits" { return refuse("not now") }
+        return Answer { status: 200 }
+    }
     let items: Vec<str> = []
     if path == "/eth/v1/beacon/states/head/validators" {
         for i in 0..w.validators {
-            items.push("{\"index\":\"$i\",\"status\":\"active_ongoing\",\"validator\":{\"pubkey\":${hexed(w.key(i))}}}")
+            if i < w.known.len() && !is_in(w.known[i], now_slot / EPOCH) { continue }
+            let one = w.standing(i, now)
+            let epochs = "\"activation_epoch\":\"${one.activation_epoch}\",\"exit_epoch\":\"${one.exit_epoch}\",\"withdrawable_epoch\":\"${one.withdrawable_epoch}\""
+            items.push("{\"index\":\"$i\",\"status\":\"active_ongoing\",\"validator\":{\"pubkey\":${hexed(w.key(i))},\"slashed\":${one.is_slashed},$epochs}}")
         }
         return say("{\"data\":[${std.text.join(items, ",")}]}")
     }
@@ -278,6 +340,11 @@ fn answer_of(mut w: World, node: Manner, now: u64, request: validator_core.Reque
     }
     for start in ["/eth/v1/validator/duties/proposer/", "/eth/v2/validator/duties/proposer/", "/eth/v1/validator/duties/ptc/"] {
         let .Some(epoch) = number_after(path, start) else { continue }
+        // The next epoch's proposers are fixed from Fulu on, and the first payload committees are drawn
+        // when Gloas begins. Before, a node can't tell.
+        let (first, known_from) = if start.ends_with("ptc/") { (spec.Fork.Gloas, spec.Fork.Gloas) } else { (spec.Fork.Phase0, spec.Fork.Fulu) }
+        let today = now_slot / EPOCH
+        if s.fork_at(epoch) < first || (epoch > today && s.fork_at(today) < known_from) { return refuse("nobody knows that yet") }
         for slot in epoch * EPOCH..(epoch + 1) * EPOCH {
             let i = slot % w.validators
             items.push("{\"pubkey\":${hexed(w.key(i))},\"validator_index\":\"$i\",\"slot\":\"$slot\"}")
@@ -292,6 +359,8 @@ fn answer_of(mut w: World, node: Manner, now: u64, request: validator_core.Reque
         for i in numbers_of(request.body) { items.push("{\"index\":\"$i\",\"is_live\":${i == 0 && is_in(w.others, epoch)}}") }
         return say("{\"data\":[${std.text.join(items, ",")}]}")
     }
+    // While it still has to catch up, it gives nothing to sign.
+    if node.distance > 8 && request.method == "GET" { return Answer { status: 503, body: std.bytes.of_str("{\"code\":503,\"message\":\"it is syncing\"}") } }
     let slot = std.num.parse_u64(asked_for(path, "slot")) ?? 0
     if path.starts_with("/eth/v1/validator/attestation_data") {
         let data = vote_of(w, node, slot, now)
@@ -316,6 +385,8 @@ fn answer_of(mut w: World, node: Manner, now: u64, request: validator_core.Reque
         let .Some(slot) = number_after(path, start) else { continue }
         let reveal: [u8; 96] = [0; 96]
         let _ = std.enc.hex_decode(asked_for(path, "randao_reveal")[2..], mut reveal) ?? 0
+        if slot == 0 { return Answer { status: 500, body: std.bytes.of_str("{\"code\":500,\"message\":\"the head isn't older than the block\"}") } }
+        w.made.push((slot, w.recipient(slot % w.validators)))
         return block_of(w, node, slot, reveal, now_slot)
     }
     if request.method == "POST" { Answer { status: 200 } } else { Answer { status: 404 } }
@@ -332,6 +403,32 @@ priv fn root_of_bytes(bytes: [u8], from: u64) -> [u8; 32] {
     let root: [u8; 32] = [0; 32]
     if bytes.len() >= from + 32 { let _ = std.slice.copy_bytes(mut root, bytes[from..from + 32]) }
     root
+}
+
+/// Reads the exit that a node was sent.
+fn exit_in(node: u64, time: u64, body: [u8]) -> Exit {
+    let whole = std.json.Cursor.new(body)
+    let message = whole.field("message") ?? whole
+    let signature: [u8; 96] = [0; 96]
+    let _ = std.slice.copy_bytes(mut signature, bytes_in(whole, "signature"))
+    Exit { node, time, epoch: number_in(message, "epoch"), who: number_in(message, "validator_index"), signature }
+}
+
+/// Keeps an exit, if a node was sent one and took it.
+fn note_exit(mut w: World, node: u64, time: u64, request: validator_core.Request) {
+    if request.path == "/eth/v1/beacon/pool/voluntary_exits" && w.nodes[node].lie != "no exits" { w.exits.push(exit_in(node, time, request.body)) }
+}
+
+/// How the chain sees a validator.
+fn World.standing(w: World, i: u64, now: u64) -> validator_core.Standing {
+    let standing = validator_core.Standing {
+        pubkey: w.key(i), index: i, is_slashed: false, activation_epoch: 0, exit_epoch: spec.FAR_FUTURE, withdrawable_epoch: spec.FAR_FUTURE
+    }
+    for one in w.odd { if one.index == i { standing = one } }
+    for exit in w.exits {
+        if exit.who == i && now >= exit.time + w.exit_takes * w.spec.slot_duration_ms { standing.exit_epoch = exit.epoch + 5; standing.withdrawable_epoch = exit.epoch + 261 }
+    }
+    standing
 }
 
 /// Reads what was signed out of a request, so that it doesn't have to be kept as a whole.
@@ -388,7 +485,7 @@ fn signed_in(w: World, node: u64, time: u64, request: validator_core.Request) ->
 
 /// What a node tells of a slot when its block comes.
 fn news_of(w: World, node: Manner, slot: u64) -> Vec<(str, str)> {
-    if is_in(node.empty, slot) { return [] }
+    if is_in(node.empty, slot) || node.distance > 0 { return [] }
     let first = slot / EPOCH * EPOCH
     let root = hexed(root_in(slot, node.branch, w.split, slot))
     let previous = hexed(root_in(first.saturating_sub(EPOCH + 1), 0, w.split, slot))
@@ -416,6 +513,8 @@ layer Nodes.StandIn(world: std.sync.Shared<std.sync.Mutex<World>>): Nodes needs 
         if !pause(manner.delay) { fail Silence { why: "nobody waits any more" } }
         std.sync.Shared.with_mutex(world) { mut w =>
             for one in signed_in(w, node, now_ms(), request) { w.sent.push(one) }
+            note_exit(mut w, node, now_ms(), request)
+            note_recipients(mut w, manner, request)
             answer_of(mut w, manner, now_ms(), request)
         }
     }
@@ -492,12 +591,26 @@ priv fn do_twice(desk: Desk) needs { Nodes, validator_core.Signer, Diary, std.sy
     }
 }
 
+/// Does to a key what the key manager would, when it's time.
+priv fn make_change(desk: Desk, options: Options, w: World, change: Change) needs { Diary, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if !wait_until(desk, w.start_of(0) + change.at) { return }
+    let pubkey = w.key(change.who)
+    match change.what {
+        .GoesAway => give_up_keys(desk, [pubkey]),
+        .ComesIn => take_in_keys(desk, [pubkey]),
+        .Gets(recipient) => {
+            let why = try { change_choice(desk, options.data, pubkey, validator_core.Choices { fee_recipient: .Some(recipient) })?; "" } catch { validator_core.Refused { why, .. } => why.clone() }
+            if why != "" { desk.stop(why) }
+        }
+    }
+}
+
 /// Runs the program from one time to another, both in milliseconds after the genesis. It's stopped
 /// then as if someone had pulled the plug, except that its record is closed. Gives why it ended.
 fn run_between(world: std.sync.Shared<std.sync.Mutex<World>>, options: Options, how: How, from: u64, to: u64) -> str
     needs { Nodes, validator_core.Signer, Diary, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let w = std.sync.Shared.with_mutex(world) { w => w.clone() }
-    let begin = w.start_of(0) + from
+    let begin = w.start_of(0) + from - w.early
     if begin > now_ms() { let _ = pause(begin - now_ms()) }
     let s: view spec.Spec = w.spec
     let chain = chain_of(s)
@@ -510,10 +623,11 @@ fn run_between(world: std.sync.Shared<std.sync.Mutex<World>>, options: Options, 
     defer validator_core.Keys.close(move keys)
     let pubkeys = [w.key(i) for i in 0..w.validators]
     let now = clock.slot_at(now_ms())
-    let plan = make_plan(options, chain, clock, pubkeys, now, was_cut)
+    let plan = make_plan(chain, clock, now, was_cut)
     let lookout = validator_core.Lookout.new(options.looks_out)
     lookout.add(pubkeys, if now is .Some(slot) { .Some(clock.epoch_of(slot)) } else { .None })
-    let book = std.sync.Mutex.new(Book.new(w.nodes.len(), move lookout))
+    let choices = try { read_choices(options)? } catch { Ending { why } => return why.clone() }
+    let book = std.sync.Mutex.new(Book.new(w.nodes.len(), pubkeys, choices, move lookout))
     defer { let _ = std.sync.Mutex.into_inner(move book) }
     let desk = Desk { plan, book, guard, keys }
     let end = w.start_of(0) + to
@@ -521,7 +635,12 @@ fn run_between(world: std.sync.Shared<std.sync.Mutex<World>>, options: Options, 
         if i == 1 {
             if how == .Twice { do_twice(desk) }
             if how == .Hurried { hurry(desk) }
-            return Result<str, str>.Ok(run(desk))
+            let endings = std.tasks.for_n_bounded(2, 2) { k =>
+                if k == 0 { return run(desk) }
+                for change in w.changes { make_change(desk, options, w, change) }
+                ""
+            }
+            return Result<str, str>.Ok(endings[0].clone())
         }
         let _ = pause(end - now_ms())
         .Ok("the plug was pulled")

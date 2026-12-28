@@ -665,7 +665,19 @@ The builder specs have 19 examples, each in SSZ and JSON. Answers read from both
 
 **Nobody waits for the slow one.** Each kind of duty has a task of its own, and each node two. A question goes to the best node. The next one is asked too once it has failed, or after 400 ms, and for blocks after 1.5 s. The first answer that passes the checks counts. What was signed goes to all nodes at the same time.
 
+**Duties that come late.** Who proposes in an epoch is only fixed ahead from Fulu on, and the first payload committees of Gloas are drawn when it begins. So the first slot of an epoch may be there before anybody can say who has to do something in it. Whoever does duties of that kind waits until it's known, or until the slot is over, and what may be due at once is asked for first. If a new head changes who proposes in the slot that is running, the new proposer still gets their turn. What nobody can know yet isn't asked for. The slot 0 has the block that the chain began with, so nobody proposes there.
+
+**When no blocks come.** A head a few slots old is no fault of the node if no other one knows of a newer block. If validators stopped then, no block would ever come again. So a node that lags behind another one is asked after it, and one that is more than 8 slots behind the clock is asked only if there is no better one. A node that still has to catch up refuses by itself.
+
 **Doppelgangers.** With `--doppelganger-detection`, a key signs nothing until the network was silent about it for the whole epoch after the one in which the program began. Only an answer of a node counts for that. If somebody else is heard of, the program ends, whichever of its keys it is.
+
+**Leaving.** `validator exit` lets named validators leave: all of them or none. It asks the chain first whether each may go: active for long enough, not slashed, not leaving already, and since Electra without a withdrawal that waits. Then it says who leaves which network, and signs only if the user types `Exit my validator`, or has said `--yes` for a script. All nodes that are up to date have to agree on the network, since an exit that was signed for another one would be good there. The epoch in the exit is that of the node's head, and from Deneb on its version is Capella's for good. It waits until the exits are in the chain, and says when each validator may be withdrawn. The program that does their duties can go on meanwhile, and has to until they have left.
+
+**Keys that come and go.** With `--http`, `validator run` has the [key manager API](https://ethereum.github.io/keymanager-APIs/): keystores with what they have signed, a fee recipient, gas limit and graffiti for each key, and exits that are signed and given back, but not sent. There are no remote keys. It listens on 127.0.0.1 unless `--http-address` says otherwise, and has no TLS. A request needs the token from `DATA/api-token.txt`, which is made at the first start and which nobody but the user may read. It also has to call the server by a name of its own, so a web page can't get at it by a name that leads here. Until both are right, nothing else of a request is looked at, and its body isn't even read.
+
+A new key signs only once all this is on disk, in this order: what it has signed elsewhere, its password, its keystore. If the file with the past isn't right, no key of that request is taken. So after a crash at any step, the program starts, and no key is there without its past. With `--doppelganger-detection`, a new key first waits like the others did. A key that is deleted signs nothing more from the first moment on. That waits for a signature that is being made. Only what `Keys.remove` gives opens the past of a key, so nobody can give that out too early. If its files can't be deleted, the answer says so and has no past, since the key would come back with the next start.
+
+Fee recipients and the like are on disk before they count, and the nodes hear of them at once. A node or a builder may still have the old recipient for a while, so a block with it is taken until the end of the next epoch. A key that is deleted takes its choices along.
 
 **Izar.** `pkg/xmss` makes keys and signs with them, `pkg/vrf` has the secrets that take the place of the RANDAO signature, and `Guard.take_leaves` hands out the leaves, each of which may sign only once. The disk has each as used before. The program itself doesn't use them yet, and does nothing in the epochs from Izar on.
 
@@ -874,7 +886,7 @@ One task looks after all connections, and none of them can hold it up, since it 
 
 What a stranger can send has limits, all of them in `Settings`:
 
-- **Room.** 256 connections, 64 of them listeners; 16 KiB for a head; 8 MiB for most bodies and 32 MiB for blocks with blobs; 256 MiB for all bodies that are on their way in, and 1 GiB for answers on their way out. If there are too many clients, those that have been silent for two seconds go first.
+- **Room.** 256 connections, 64 of them listeners; 16 KiB for a head; 8 MiB for most bodies and 32 MiB for blocks with blobs; 256 MiB for all bodies that are on their way in or whose requests have no answer yet, and 1 GiB for answers that are being collected or on their way out. If there are too many clients, those that have been silent for two seconds go first.
 - **Time.** 10 seconds for a head. Bodies and answers get 20 seconds and then have to move at 64 KiB per second, or at 512 KiB per second if they keep a worker.
 - **Form.** Two lengths, a length beside chunks, spaces in the names of fields, or a bare line feed end the connection, for these are how requests are smuggled past others. An answer that fails halfway is cut off, so nobody takes it for a whole one.
 - **Names.** The server listens on 127.0.0.1 unless told otherwise, and can be given the only names that it may be called by. That keeps out web pages whose own name leads to this machine. A page can also send plain forms anywhere without asking, so a body has to say that it is JSON or SSZ.
@@ -941,6 +953,19 @@ What keeps others from using or stopping a node:
 - **False nodes.** A node is named to others only after it has answered us. Nodes that others name count only at the distances that were asked for, with an address that the sender can know, and with a port above 1024. At most 2 nodes of one network (24 bits of IPv4, 64 of IPv6) are in a bucket and 10 in the table, except in private networks.
 
 A node sends the same packet again after a second without an answer. If that was a handshake, the message follows it in the new session, since the handshake may have come and only its answer may be lost.
+
+**Two addresses.** A record can name an IPv4 and an IPv6 address. A node that calls gets into the table if its packet came from the address of that kind in its record. A node with both is asked over IPv4 first, since a socket for both says nothing about whether the network behind it has IPv6 too. If it is silent there, the same question goes to its other address, and the table keeps the one that answered. So a question to a node that is gone takes four seconds and not two if it has both. The second address counts as named by the node at the first one: a record with a public and a private address doesn't make anybody send into their own network. The limits for networks also hold when a node gets another address, by a new record or by being silent.
+
+**Checks.** The table pings a node ten seconds after it answered a ping, then after 20, and so on up to five minutes. Only a pong puts that off, because only a pong says which record the node has: in a small network the nodes answer each other's lookups all the time. The ping carries the number of the own record. So a node whose record has changed is due to ping all others at once, four with each tick and none twice within ten seconds, and they then ask for the record. In simulated networks, this is the time until all others have a changed record, for ten changes, and the number of checks in an hour without changes, of all nodes together:
+
+| Nodes | Time, mean | Time, longest | Checks in an hour |
+|--:|--:|--:|--:|
+| 2 | 1.1 s | 9.1 s | 24 |
+| 5 | 1.1 s | 9.1 s | 240 |
+| 12 | 1.3 s | 9.1 s | 1,584 |
+| 24 | 1.5 s | 9.1 s | 6,624 |
+
+The longest times are those of changes that came within ten seconds of a check.
 
 The mask over the header isn't a secret, because everybody knows the node ID that is its key. So that part of AES uses a table. The messages are encrypted with `std.crypto`'s AES-GCM.
 
