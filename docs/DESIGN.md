@@ -236,3 +236,47 @@ Times, the best of five runs while other programs kept the machine busy (`speed 
 | Sign, verify, agree on a point | 38 to 48, 46 to 65, 45 to 54 µs |
 
 Not written: the topics that the specification sketches, whose messages are ignored.
+
+## Connections between nodes
+
+| Package | What it does | What it may do |
+|---|---|---|
+| `pkg/libp2p` | Addresses, names of peers, multistream-select, Noise, yamux, identify and ping: `Connection` is one whole connection | Nothing |
+| `pkg/libp2p_gossip` | Gossipsub 1.0 to 1.2: `Gossip` is the router of all topics and peers | Nothing |
+| `pkg/libp2p_reqresp` | The consensus layer's requests and responses as bytes, with a limit for each kind and fork | Nothing |
+| `pkg/libp2p_node` | `Host` brings these together for all connections. `Node` has the sockets, and `Service` runs a `Node` in a task of its own. | Network, clock, random numbers, tasks |
+
+All but `Node` and `Service` are values that get bytes and the time and give bytes and events, so the tests connect whole networks in one thread, cut their bytes at any place and say what time it is. The caller says which streams it wants and how much of a response it has used.
+
+**Encryption.** The library's X25519 and ChaCha20-Poly1305 say of themselves that secrets don't change how long they take. We haven't checked that. The key of the node signs the key for Noise once, at the start.
+
+**One slow or hostile peer can't hold up the others.** Everything that waits has a limit in bytes:
+
+- A stream has a window of 256 KiB, or 1 MiB for a response, and all streams of a connection may hold 32 MiB. A window grows again only when the caller has used the bytes. A peer that sends more than its window loses the connection.
+- 128 KiB are encrypted ahead for each connection. The rest waits as it is, so a small message can pass a large response, because the streams take turns.
+- A peer may have two requests of a kind open, and as many of ours. After ten seconds without progress a request has failed. A response has at most 32 MiB waiting for a slow reader, and then its caller hears that there is no room.
+- Gossip that waits for a peer is limited to 32 MiB and to two seconds, or five for our own messages. After that the peer has it from somebody else. Messages without a verdict and those that are kept for others have 128 MiB each.
+- What was announced as longer than its kind can be is refused before anything of it is unpacked.
+
+**One connection for each peer.** If two nodes dial each other at the same time, both keep the one that was dialed by the node with the smaller name. So they agree without a word.
+
+**Gossip.** Peers get scores with the formulas that Lighthouse has published and Teku uses too. Unlike in Teku, it costs nothing here if a peer delivers too few messages, since wrong numbers for that would punish good peers. Once a minute a mesh for blocks, payloads or columns swaps its slowest peer if that is 40 ms slower than the quickest, as in libp2p-rattle.
+
+**Time of the sockets.** Accepted sockets send small pieces at once too (`TCP_NODELAY`). `std.sys` does this only for those that dial. Without it a second small message could wait up to 40 ms for the confirmation of the first.
+
+Times, the best of five, from three runs on an AMD EPYC 7B12 with 32 threads and a load of 14 from other programs (`speed libp2p`, lowest priority):
+
+| | |
+|---|---|
+| Open a connection until streams can be opened, both nodes together | 0.54 ms |
+| One stream in memory, encrypted and decrypted by one thread | 870 to 960 MB/s |
+| Write, and read, a response of 8 MB that can't be compressed | 2.2 to 2.5 GB/s each |
+| A response of 32 MB between two nodes over loopback, one thread for each, until the caller has it | 400 to 425 MB/s |
+| Check a gossip message of 240 bytes, unpack it and pass it on to 7 peers | 1.2 to 1.3 µs |
+| Each further copy of it | 0.4 µs |
+| The same for 100 KB | 104 µs |
+| Each further copy | 68 µs |
+
+The times for gossip leave out encryption and the checks of the consensus layer. A long copy costs so much because its name is the hash of what is packed in it. IDONTWANT keeps most such copies away.
+
+Not written: mplex, QUIC, limits for how many requests a peer may send per minute, and exchange of peers through gossipsub, which the consensus layer doesn't use. No other libp2p program was at hand for a test together with ours.

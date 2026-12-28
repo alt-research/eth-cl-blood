@@ -23,6 +23,7 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | Block hashes of execution payloads, Bellatrix to Izar | 55,403 of 55,403 payloads that have their real hash |
 | Signatures and key agreement on secp256k1, on top of [libsecp256k1](https://github.com/bitcoin-core/secp256k1) | 959 of 1,215 cases of [Project Wycheproof](https://github.com/C2SP/wycheproof), 256 not run |
 | Node records and discovery v5.1 | 8 of 8 vectors on [its page](https://github.com/ethereum/devp2p/blob/master/discovery/discv5/discv5-wire-test-vectors.md) |
+| Connections (Noise, yamux), gossipsub and the requests between nodes | the vectors of cacophony and snow for Noise, and messages from the tests of Lodestar and Lighthouse. Not tested with another libp2p yet |
 | Fork choice of all forks, with late payloads and optimistic sync | 980 of 980 cases of `fork_choice`, 10 of 10 of `sync`, and 10,304 of 10,304 of the specs' compliance tests (minimal, Altair to Gloas) |
 | What a validator must not sign (EIP-3076), with a record on disk | 38 of 38 cases |
 | Keystores and keys from seeds (EIP-2333, 2334, 2335 and BIP-39) | the examples in these EIPs |
@@ -70,6 +71,10 @@ The program names each case that fails, and counts those that it can't run yet.
 | `pkg/secp256k1` | Signatures, recovery and key agreement for the network layer |
 | `pkg/discv5` | Node records and node discovery v5.1, without a socket |
 | `pkg/discv5_udp` | The socket and the clock for it |
+| `pkg/libp2p` | One connection of libp2p, without a socket: Noise, yamux, identify, ping |
+| `pkg/libp2p_gossip` | Gossipsub 1.2, without a socket |
+| `pkg/libp2p_reqresp` | Requests and responses between nodes as bytes, and their limits |
+| `pkg/libp2p_node` | All connections of a node with their sockets |
 | `pkg/fork_choice` | Blocks, votes and payloads as a node learns of them, and the head that follows |
 | `pkg/sidecars` | Which columns a node keeps, and whether blobs and columns are those of their block |
 | `pkg/slashing_protection` | What a validator has signed, on disk before it signs again |
