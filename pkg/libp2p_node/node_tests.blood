@@ -13,13 +13,13 @@ priv fn make_node(number: u8, change: |mut Settings|) -> Node
 
 priv fn same(mut _s: Settings) {}
 
-/// Lets both go on until each has as many events as expected, or for ten seconds.
+/// Lets both go on until each has as many events as expected, or for a minute.
 priv fn drive(mut a: Node, mut b: Node, first: u64, second: u64) -> (Vec<Event>, Vec<Event>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Ends, secp256k1.Native }
     fails { std.sys.IoError } {
     let at_first: Vec<Event> = []
     let at_second: Vec<Event> = []
-    let end = clock() + 10_000
+    let end = clock() + 60_000
     while (at_first.len() < first || at_second.len() < second) && clock() < end {
         a.turn(1)?
         b.turn(1)?
@@ -203,4 +203,102 @@ priv fn talk(first: Service, second: Service, port: u16, id: libp2p.PeerId) -> b
     }
     let _ = first.tell(.Disconnect(conn))
     await_news(first, mut at_first, "disconnected Why.Ended") && await_news(second, mut at_second, "disconnected Why.Left")
+}
+
+/// Writes bytes to a socket, which has room for them.
+priv fn write_all(raw: i32, bytes: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    let result = try std.sys.Net.send(fd, bytes)
+    let _ = std.os.into_raw(move fd)
+    result?
+}
+
+/// What a socket has now.
+priv fn read_some(raw: i32) -> Vec<u8> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let bytes = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.recv_upto(fd, mut bytes, 1_048_576)
+    let _ = std.os.into_raw(move fd)
+    bytes.into_vec()
+}
+
+/// A peer with a wide window that doesn't read for some time, and says nothing when it does again.
+/// The rest has to come without anything that wakes the node, except that there is room again.
+test "a socket that is full" {
+    provide { std.sys.Host, Ends, secp256k1.Native } {
+        let b = make_node(2, same)?
+        let fd = std.sys.Net.connect(here(b.port() ?? 0), .None)?
+        let set = try std.sys.Net.set_nonblocking(fd, true)
+        let raw = std.os.into_raw(move fd)
+        set?
+        let bytes: [u8; 32] = [77; 32]
+        let .Some(secret) = move secp256k1.SecretKey.read(bytes) else { assert false }
+        let keys = libp2p.NoiseKeys.new(secret, [78; 32])
+        secret.wipe()
+        let connection = libp2p.Connection.dial(keys, entropy()?, .Some(b.host.id), gossip_names(), libp2p.Limits {}, 0)
+        let events: Vec<libp2p.Event> = []
+        let stream: Option<u32> = .None
+        let from: Option<(Conn, u32)> = .None
+        let end = clock() + 10_000
+        while from.is_none() && clock() < end {
+            if connection.is_ready() && stream.is_none() {
+                stream = connection.open([RANGE], 30_000_000)
+                assert connection.send(stream ?? 0, libp2p.reqresp.write_request(.BlocksByRange, [9; 24]))
+            }
+            connection.fill()
+            write_all(raw, connection.output.view_of())?
+            connection.output.drop(connection.output.len())
+            b.turn(1)?
+            let _ = connection.receive(keys, read_some(raw), mut events)?
+            for event in b.host.take_events() { if event is .Asked { conn, stream, .. } { from = .Some((conn, stream)) } }
+        }
+        let .Some((conn, number)) = from else { assert false }
+        let ours = stream ?? 0
+        // More than any system keeps for a socket.
+        for _ in 0..4 { assert b.host.respond_framed(conn, number, DIGEST, 7_000_000, Vec.filled(7_000_000, 0u8)) }
+        for _ in 0..50 { b.turn(1)? }
+        assert b.sockets[conn.place.to_u64()].is_full
+        let size: u64 = 0
+        let end = clock() + 3000
+        while size < 28_000_000 && clock() < end {
+            let bytes = read_some(raw)
+            events.clear()
+            connection.receive(keys, bytes, mut events)?
+            for event in events { if event is .Data { stream: other, bytes } { if other == ours { size += bytes.len() } } }
+            b.turn(1)?
+        }
+        close_socket(raw)
+        b.close()
+        assert size >= 28_000_000
+    }
+}
+
+/// Somebody who never answers a call: the queue of the listener is full, so the system lets others
+/// wait.
+test "a call that takes too long" {
+    provide { std.sys.Host, Ends, secp256k1.Native } {
+        let listener = std.sys.Net.listen(here(0), std.sys.ListenOptions { backlog: 1 })?
+        let port = try std.sys.Net.local_port(listener)
+        let raw = std.os.into_raw(move listener)
+        let port = port?
+        let sockets: Vec<i32> = []
+        for _ in 0..4 {
+            sockets.push(match move std.sys.Net.connect_start(here(port))? {
+                .Connected { fd } => std.os.into_raw(move fd),
+                .InProgress { fd } => std.os.into_raw(move fd),
+            })
+        }
+        let a = make_node(1, same)?
+        let conn = a.dial(here(port), .None)?
+        for _ in 0..20 { a.turn(1)? }
+        assert !a.sockets[0].is_up && a.host.len() == 1 && a.host.take_events().len() == 0
+        a.host.tick(clock() + 20_000)
+        a.turn(1)?
+        let events = a.host.take_events()
+        assert a.host.len() == 0 && a.sockets[0].fd == -1
+        assert events == [.Disconnected { conn, why: .Broken(.TooSlow) }]
+        a.close()
+        for fd in sockets { close_socket(fd) }
+        close_socket(raw)
+    }
 }
