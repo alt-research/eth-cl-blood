@@ -1,0 +1,161 @@
+/// Starting from a state and a block that someone else gave.
+///
+/// A node that starts anew takes them from a source that its user trusts. Nothing in them shows
+/// that they are of the right chain, but much can show that they aren't: a source of another
+/// network, a block that isn't the state's, or a state that is too old to be safe.
+namespace sync
+
+/// What a node knows of its network before it starts.
+@derive(Copy)
+pub struct Network {
+    /// In seconds.
+    pub genesis_time: u64
+    pub genesis_validators_root: [u8; 32]
+}
+
+/// How much less than a third of the stake may have to misbehave before a start from an old state
+/// goes wrong, in percent: the specs' `SAFETY_DECAY`.
+const SAFETY_DECAY: u64 = 10
+
+const GWEI: u64 = 1_000_000_000
+
+/// Checks a state and its last block before a node starts from them, and gives the block's facts.
+/// `now_ms` is the time. With `is_old_ok` the state may be too old: the user takes that risk.
+///
+/// `trusted` is a block that the user knows to be in the chain. If it is later than the state, it
+/// can't be checked yet: call `is_trusted` again when its epoch is final.
+pub fn check_start(
+    mut state: types.BeaconState, block: types.BeaconBlock, s: spec.Spec, mut c: transition.Context,
+    network: Option<Network>, trusted: Option<types.Checkpoint>, now_ms: u64, is_old_ok: bool,
+) -> Facts fails { transition.Invalid } {
+    check_state(state, s)?
+    check_network(state, s, network)?
+    let rules = s.at(s.fork_at(state.slot / s.slots_per_epoch))
+    let root = check_block(mut state, block, rules)?
+    if trusted is .Some(checkpoint) { let _ = is_trusted(state, root, checkpoint, s)? }
+    let slot = now_ms.saturating_sub(state.genesis_time.saturating_mul(1000)) / s.slot_duration_ms
+    transition.check(state.slot <= slot + 1, "the state is of a time that hasn't come yet")?
+    if !is_old_ok { check_age(state, rules, mut c, slot)? }
+    Facts.of(block, root, s)
+}
+
+/// Whether blocks could have led to a state, as far as that can be seen quickly.
+pub fn check_state(state: types.BeaconState, s: spec.Spec) fails { transition.Invalid } {
+    let count = state.validators.len()
+    let is_even = state.balances.len() == count
+    if s.fork_at(state.slot / s.slots_per_epoch) >= .Altair {
+        is_even = is_even && state.previous_epoch_participation.len() == count
+            && state.current_epoch_participation.len() == count && state.inactivity_scores.len() == count
+    }
+    transition.check(is_even, "the state's lists don't have the same length")?
+    transition.check(count > 0, "the state has no validators")?
+    let most = transition.largest_effective_balance(s.at(s.fork_at(state.slot / s.slots_per_epoch)))
+    let is_small = true
+    state.validators.each { _, validator => if validator.effective_balance > most { is_small = false } }
+    transition.check(is_small, "a validator of the state has too large a balance")?
+    let epoch = state.slot / s.slots_per_epoch
+    transition.check(
+        state.latest_block_header.slot <= state.slot && state.current_justified_checkpoint.epoch <= epoch
+            && state.previous_justified_checkpoint.epoch <= epoch && state.finalized_checkpoint.epoch <= epoch,
+        "the state knows something from later than its slot",
+    )?
+}
+
+/// Whether a state is of the network that the node is set up for: the version of its fork is the one that the
+/// settings give the fork of that epoch, and no other fork has begun since.
+pub fn check_network(state: types.BeaconState, s: spec.Spec, network: Option<Network>) fails { transition.Invalid } {
+    let fork = s.fork_at(state.fork.epoch)
+    transition.check(state.fork.current_version == s.version_of(fork), "the state is of another network: its fork has another version")?
+    transition.check(s.fork_at(state.slot / s.slots_per_epoch) == fork, "the state is of another network: it is in another fork")?
+    if network is .Some(own) {
+        transition.check(state.genesis_time == own.genesis_time, "the state is of another network: it began at another time")?
+        transition.check(
+            state.genesis_validators_root == own.genesis_validators_root,
+            "the state is of another network: it began with other validators",
+        )?
+    }
+}
+
+/// Whether a block is the last one that a state has seen. Gives the block's root. `s` has the
+/// fork of the state.
+pub fn check_block(mut state: types.BeaconState, block: types.BeaconBlock, s: spec.Spec) -> [u8; 32] fails { transition.Invalid } {
+    let header = state.latest_block_header
+    transition.check(header.slot == block.slot, "the block isn't the last one of the state")?
+    if header.state_root == ssz.ZERO_ROOT {
+        // Nothing has come after the block, so the state is still the one that it names.
+        transition.check(state.slot == block.slot, "the state's last block has no state")?
+        header.state_root = ssz.Live.root(mut state, s)
+    }
+    transition.check(header.state_root == block.state_root, "the block is of another state")?
+    let root = ssz.Ssz.root(block, s.at(s.fork_at(block.slot / s.slots_per_epoch)))
+    transition.check(ssz.Ssz.root(header, s) == root, "the block isn't the last one of the state")?
+    root
+}
+
+/// Whether the chain that ends with a state has a block that the user trusts. It fails if the chain
+/// has another one there. False if the block is later than the state. `root` is that of the state's
+/// last block.
+pub fn is_trusted(state: types.BeaconState, root: [u8; 32], trusted: types.Checkpoint, s: spec.Spec) -> bool fails { transition.Invalid } {
+    if trusted.epoch > state.slot / s.slots_per_epoch { return false }
+    let slot = trusted.epoch * s.slots_per_epoch
+    let found = if slot >= state.latest_block_header.slot {
+        root
+    } else {
+        transition.check(state.slot - slot <= s.slots_per_historical_root, "the trusted block is too long before the state")?
+        state.block_roots.at(slot % s.slots_per_historical_root)
+    }
+    transition.check(found == trusted.root, "this isn't the chain of the trusted block")?
+    true
+}
+
+/// Whether it is still safe to start from a state at some slot.
+pub fn check_age(state: types.BeaconState, s: spec.Spec, mut c: transition.Context, slot: u64) fails { transition.Invalid } {
+    let safe_for = weak_subjectivity_period(state, s, mut c)?
+    let epoch = state.slot / s.slots_per_epoch
+    transition.check(
+        slot / s.slots_per_epoch <= epoch.saturating_add(safe_for),
+        "the state is too old: validators that have left since could have made another chain from it",
+    )?
+}
+
+/// For how many epochs it is safe to start from a state. After that, enough validators can have left that
+/// they could make up another chain from it without losing anything.
+pub fn weak_subjectivity_period(state: types.BeaconState, s: spec.Spec, mut c: transition.Context) -> u64 fails { transition.Invalid } {
+    let least = s.min_validator_withdrawability_delay
+    if !s.has(.Electra) { return least + epochs_of_churn(state, s, mut c)? }
+    let churn: u64 = 0
+    let balance = c.total_active_balance(state, s)?
+    if s.has(.Gloas) {
+        let exits = transition.get_exit_churn_limit(state, s, mut c)?
+        churn = 2 * exits / 3 + transition.get_activation_churn_limit(state, s, mut c)? / 3
+            + transition.get_consolidation_churn_limit(state, s, mut c)?
+        if s.has(.Izar) {
+            // Only the core makes epochs final, and it changes slowly.
+            churn += exits / 3
+            let place = transition.check_attesting_set(state, s, state.slot / s.slots_per_epoch)?
+            let core = state.attesting_sets.with(place) { set => set.core.items.clone() }
+            balance = transition.get_total_balance(state, s, core)?
+        }
+    } else {
+        churn = transition.get_activation_churn_limit(state, s, mut c)? + transition.get_consolidation_churn_limit(state, s, mut c)?
+    }
+    transition.check(churn > 0, "nobody can leave")?
+    least + SAFETY_DECAY * balance / (200 * churn)
+}
+
+/// The part that grows with the validators, before Electra. The names of the specs are N for the
+/// count, t for the mean, T for the most, and D for the decay.
+priv fn epochs_of_churn(state: types.BeaconState, s: spec.Spec, mut c: transition.Context) -> u64 fails { transition.Invalid } {
+    let active = c.active(state, s)?
+    transition.check(active.count > 0, "the state has no active validators")?
+    let mean = active.balance / active.count / GWEI
+    let most = s.max_effective_balance / GWEI
+    let deposits = s.max_deposits * s.slots_per_epoch
+    let low = 200 + 3 * SAFETY_DECAY
+    let high = mean * (200 + 12 * SAFETY_DECAY)
+    if high > most * low {
+        let leaving = active.count * (high - most * low) / (600 * transition.get_validator_churn_limit(state, s, mut c)? * (2 * mean + most))
+        return std.num.max<u64>(leaving, active.count * low / (600 * deposits))
+    }
+    3 * active.count * SAFETY_DECAY * mean / (200 * deposits * (most - mean))
+}

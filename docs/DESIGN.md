@@ -277,6 +277,10 @@ A block only waits if its proposer has signed it. What is missing is said once w
 
 If there is no room, what matters least goes: first what strangers have sent and nobody can place, then what was asked for and can't be placed, then blocks whose chain starts at a known one. Those that can be added now, and those from a search, stay. So nobody can push out a right block with made-up ones.
 
+One validator can sign as many blocks as it likes that build on nothing known. So only two of each validator wait. What builds on a wrong block is refused, but not remembered, since nobody has checked who made it. A column from the network whose block isn't here isn't checked before the block comes, because anyone can make up a header with cells that fit.
+
+A peer can write any number into a message. The program compares such numbers with its own before it adds anything to them, and tests put the largest ones into every place of every kind of message, request and answer.
+
 A wrong signature says nothing about a block's root, since anyone can put one there. Such a block only goes, and the right one may still come. A block that breaks another rule is remembered as wrong, with all that build on it. A second block of a proposer for the same slot isn't taken from the network, but it is once votes name it.
 
 Votes for a block's payload wait until the execution client has called that payload valid. Without a client they are lost after a slot. Then only the votes in blocks count for payloads.
@@ -306,7 +310,7 @@ After each change of the head, the chain puts a new `View` on the board: the blo
 
 When nothing else is to do, the chain works for blocks that are still to come. It adds up the keys of the committees that vote in this slot, since the next block has their votes. In the last quarter of an epoch's last slot, it makes the state of the next epoch. If the head is more than four epochs behind the clock, it does neither, since going through many epochs would hold up everything else for minutes.
 
-All public keys become points before the chain starts (`Context.learn_keys_parallel`), so no block waits for them.
+All public keys become points before the chain starts (`Context.learn_saved_keys_parallel`), so no block waits for them. Those that an earlier start has left on disk take almost no time.
 
 ### The execution client
 
@@ -324,6 +328,51 @@ A node that starts again takes the newest final state on disk, applies the final
 
 The state on disk is the one of the checkpoint: that at the first slot of its epoch, also if the checkpoint's block is older. With the block's own state, fork choice would call the epoch before final, and refuse the blocks after it. If the two are of different forks, the next checkpoint's state is taken.
 
+### The network, and a node that follows a chain
+
+`beacon follow` is a whole node without an API of its own. Three more tasks stand between the network and the chain:
+
+    libp2p.node (sockets) ──> Front ──> Inbox of the chain
+              ▲                 │ ▲
+              │                 │ └── Outbox of the chain
+              │                 ├──> Server: what peers ask for that is on disk
+              └── commands ─────┴──> Finder: discv5, which other nodes there are
+
+The `Front` has the peers, `sync.Sync` and the topics. It touches neither a socket nor a clock, so tests can be the network, the peers and the chain. It says hello with a status, asks for metadata, and leaves those who don't say theirs in 15 seconds, are on another network or chain, or have made too many mistakes. How long a node is left alone after that depends on the reason: a minute if it went without a word, five if it had no room or said nothing of use, ten if it was being stopped or asked for far too much, two hours if it is of another network or has banned this node, and a day if it is on another chain.
+
+| What | Most |
+|---|---|
+| Peers | the target and a quarter more |
+| Of these, peers that the node has chosen itself | at least a fifth of the target, as long as it knows enough nodes |
+| Connections that are being made | 16 |
+| Nodes that are remembered | 4,096: the one goes that was away most often |
+| Messages that wait for the chain's word | 32,768 |
+| Pings, statuses and metadata for one peer | four times the quota of `libp2p.reqresp`, then a refusal, and a goodbye once it is half a minute ahead |
+| Answers from the disk at the same time | 128 |
+| Bytes of one answer that are on their way | 256 KiB, or one chunk |
+| Lines about wrong messages | 3 in a slot |
+
+The `Server` sends the next chunks of an answer when the network says that the peer has taken the last ones. In a test, a peer that takes 150 KB in a second gets all of 128 blocks of 100 KB. The test fails if that takes a tenth and a second longer than the peer needs. How much a peer may ask for in a time follows the quotas of `libp2p.reqresp`. Each request counts, also one that finds nothing, and whoever is ahead by more than ten seconds is refused.
+
+A first start needs the state of a node that the user trusts (`--checkpoint-sync-url`). `sync.check_start` looks whether the state, its block, the network and the age fit. A block that the user names with `--wss-checkpoint` has to be in the state's past: one that is later can't be checked yet, so the node doesn't start. After that, the folder is enough. Its search begins at the last final block, not at the oldest one on disk: peers would seem to be on another chain otherwise, and the node had no peers at all until that was put right.
+
+A signal to stop ends the node in order. The program takes signals before it starts any thread, since the system may give a signal to any thread that hasn't put it off. A thread without that ends the program at once, which this one survives, but peers hear no goodbye.
+
+On Hoodi, with TCP and QUIC, a target of 40 peers and no execution client, on an EPYC 7B12 with six threads at the lowest priority beside other programs, at a load of 15 to 30:
+
+| | |
+|---|---|
+| First start: the state of 236 MiB comes / the node runs | 51 s / 94 s |
+| From 96 slots behind to the head | 7 slots |
+| Heads that were those of a public node at the end of the slot | in four runs 56 of 56, in a fifth 55 of 56: it began two slots behind |
+| From the arrival of a block to the event that names it as the new head, 63 slots | 59 ms, at most 187 |
+| Start from the disk, with the keys kept there and 256 blocks to go through | 20.5 s |
+| Peers a slot after that | 31 |
+| From the signal to the end | 2 s |
+| Most memory in twelve minutes | 2.9 GB |
+
+Payloads are unchecked in these runs, since there was no execution client. Nobody has measured yet how it does beside other clients on the same machine at the same time.
+
 ### Saved blocks through the queues
 
 `beacon replay` gives saved blocks of a network to the same chain, with its tasks and its disk. `live` moves the clock, so that each block comes in its own slot and the chain has had the time before that. `fast` gives them in parts of 16, like a search. Files of blocks don't have the payloads that come apart from them, so it takes those for there (`Settings.believes_payloads`, which nothing else sets), and asks no execution client.
@@ -333,12 +382,14 @@ One run each on an EPYC 7B12 with 32 threads on 16 cores, at the lowest priority
 | | Threads | A block | First of an epoch | `fast`, each block | Start | Most memory |
 |---|---|---|---|---|---|---|
 | Hoodi, 374 blocks | 6 | 40 | 159 | 76 | 21 s | 2.1 GB |
+| Hoodi, later version, load 22 | 6 | 47 | 129 | | 27 s | 2.1 GB |
 | Hoodi, 374 blocks | 1 | 54 | 205 | | 135 s | 2.1 GB |
 | Sepolia, 394 blocks | 6 | 8 | 9 | 8 | 0.1 s | 71 MB |
+| Sepolia, later version, load 21 | 6 | 8 | 8 | | 0.1 s | 71 MB |
 
 After the last block, the program had 1.4 GB for Hoodi. The start is that from a state in memory: it is written to disk, read again, and all keys become points. Votes from the network, columns and payloads are missing in these files, so this doesn't say what a node does under its usual load.
 
-`beacon apply` takes 41 ms for a block of Hoodi on one thread and 21 on six, so the way through the chain adds 13 and 19. Which part of it takes them hasn't been measured. It isn't only that `fork_choice.begin_block` checks signatures on one thread: with all threads there, one run gave 44 ms, at a load of 18. If the state of the next epoch were hashed when it is made ahead of time, the first block of an epoch would take 115 ms instead of 159.
+`beacon apply` takes 41 ms for a block of Hoodi on one thread and 21 on six, so the way through the chain adds 13 and 19. Which part of it takes them hasn't been measured. It isn't only that `fork_choice.begin_block` checks signatures on one thread: with all threads there, one run gave 44 ms, at a load of 18. The later version does the hashing for the next epoch on several threads. Its machine was busier, so only the first blocks of an epoch show a gain.
 
 ## Upgrades
 
@@ -631,6 +682,58 @@ Fee recipients and the like are on disk before they count, and the nodes hear of
 **Izar.** `pkg/xmss` makes keys and signs with them, `pkg/vrf` has the secrets that take the place of the RANDAO signature, and `Guard.take_leaves` hands out the leaves, each of which may sign only once. The disk has each as used before. The program itself doesn't use them yet, and does nothing in the epochs from Izar on.
 
 **Tests.** The program's effects are services, so a test gives it a made-up network, a disk in memory and a clock that jumps. Six seconds take no time then, and each test runs through many slots: nodes that are slow, hang, lie, contradict each other or are on another branch, a disk that refuses a write, a program that is stopped between writing and sending, and a fork in between. One test runs the whole program over real connections with real signatures. Another puts every question to our own `beacon_api`, for each fork from Electra to Heze, and compares both sides. `conformance validators` compares the signing roots and duties with the messages in the official tests of blocks and gossip.
+
+## Getting the chain from peers
+
+`pkg/sync` decides which blocks, payloads and columns to ask which peer for: from a checkpoint to the head, back to the oldest that a node has to keep, and single blocks that it hears of. It has no socket, no thread and no clock. A program tells it what happened and when, and does what `next` says. So a test can play a whole network in memory, and every run can be repeated from its seed.
+
+It never looks at a block. The program gives it a few facts of each (slot, root, parent, number of blobs, hashes of the payload) and the data as something that is only moved.
+
+### Peers
+
+Each peer has points for its faults: slow 1, nothing useful 5, wrong 10. They halve every ten minutes, and four good answers take one away. At 20 a peer has to go. The one to ask next is the one that should answer first, by its last times and by how much it has to do already. After twice its usual time, someone else is asked too.
+
+Somebody is only blamed for what is certain. A peer that says that slots are empty may be on another branch, so this is noted. It is blamed when a block in these slots turns out to be one that its own head or its own final block builds on.
+
+### Forward
+
+Up to 10 batches of 32 slots are under way at once. Their blocks can come in any order, but the program gets them in the order of the chain, and up to three parts at a time, so that it can check one while it applies another. If the first block of a batch builds on something unknown, its peer has to show where that branch leaves ours. If it can't, all that it gave is dropped.
+
+### Backward
+
+Every block names the one before it, so an older block is right for sure once the next one is, but for its signature. Four batches are under way, from new to old. All that a program has to store to go on later is a record of 121 bytes. The specs let a peer cut an answer short without saying so. So where a parent is missing, the slots between are asked for once more before anybody is blamed.
+
+### Single blocks
+
+A name costs nothing, and anyone can make up many. So a peer can begin 8 searches, all together 64, whoever named a block is asked first, and nobody is asked for a name again for 30 seconds after four peers didn't have it. A search goes back 32 blocks. A longer branch is looked for from the last final block on.
+
+### Limits
+
+Every request says how many bytes its answer may have, and these count as taken from the moment when it is sent. The chain may take 256 MiB and single blocks 128 MiB. Only what the program needs next may take more, and at most 80 MiB, so that a full memory can't stop everything. If it still does, what is needed last makes room. There are never more than 96 requests.
+
+### Checkpoints
+
+`check_start` compares a state and a block from someone else with each other, with the network's settings and with a block that the user trusts, and refuses a state that is older than the weak subjectivity period. The periods are those in the specs' tables from Phase0 to Gloas.
+
+### Tests and times
+
+The tests play networks with honest, slow, silent, lying and withholding peers, invalid blocks, branches, empty slots, blocks of megabytes and restarts at any point. Each run has to end with the whole chain and without a good peer lost, and may never go over a limit.
+
+| Benchmark, on one thread of an AMD EPYC 7B12 | Time | For each block |
+|---|---|---|
+| 4,095 blocks | 1.0 ms | 0.24 µs |
+| The same with 8 columns each | 3.2 ms | 0.79 µs |
+| The same with all 128 columns | 18.4 ms | 4.5 µs |
+| 4,095 older blocks with 8 columns each | 2.5 ms | 0.62 µs |
+| A vote for a known block | | 0.04 µs |
+
+This includes making the answers, which takes 0.6 ms with 8 columns. All 128 columns are 528,000 messages, so one takes 35 ns. To check a signature takes 1.19 ms, more than a thousand times what this part needs for a block.
+
+### What could be better
+
+- It was only tried in made up networks. How long a batch should be, and how many should be under way, has to be measured on real ones.
+- Memory is counted by the bytes that messages have, not by what the program needs for them after reading.
+- If half of the columns are there, no more are asked for, and the program makes the others. That takes 250 ms for each blob. Where bandwidth is cheap, it may be quicker to ask for all.
 
 ## What a node keeps on disk
 

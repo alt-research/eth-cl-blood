@@ -1,0 +1,217 @@
+/// What this node is on the network at some time: under which rules it speaks, which columns it keeps,
+/// and which topics it follows.
+namespace beacon
+
+/// A time under the same rules and with the same number of blobs. Its digest is in the name of each
+/// topic, and before each answer to a request.
+@derive(Copy, Eq)
+pub struct Era {
+    /// The first epoch.
+    pub epoch: u64
+    pub digest: [u8; 4]
+    pub fork: spec.Fork
+}
+
+/// So many epochs before an era begins, its topics are followed, and so many after its end.
+priv const EPOCHS_BEFORE: u64 = 1
+priv const EPOCHS_AFTER: u64 = 2
+
+pub struct Station {
+    pub network: spec.Spec
+    /// The rules of each fork, in the order of `spec.FORKS`.
+    pub rules: Vec<spec.Spec>
+    pub genesis_ms: u64
+    pub validators_root: [u8; 32]
+    /// All eras that are planned, from the first one on.
+    pub eras: Vec<Era>
+    /// The node's name in the network of records.
+    pub node: [u8; 32]
+    /// How many groups of columns it keeps. It says so to others.
+    pub groups: u64
+    /// The columns that it needs of each block: those of the groups, and as many more as it takes to
+    /// be sure that all of them are there.
+    pub columns: std.BitSet128
+}
+
+/// The columns that a node needs of each block if it promises to keep so many groups.
+pub fn needed_columns(network: spec.Spec, node: [u8; 32], groups: u64) -> std.BitSet128 {
+    let kept = std.num.max<u64>(groups, network.custody_requirement)
+    node_columns(network, node, std.num.max<u64>(kept, network.samples_per_slot))
+}
+
+/// `groups` is what the node promises to keep, at least what each has to.
+pub fn Station.new(network: spec.Spec, genesis_ms: u64, validators_root: [u8; 32], node: [u8; 32], groups: u64) -> Station {
+    let rules: Vec<spec.Spec> = []
+    for fork in spec.FORKS { rules.push(network.at(fork)) }
+    let kept = std.num.min<u64>(std.num.max<u64>(groups, network.custody_requirement), network.number_of_custody_groups)
+    let columns = needed_columns(network, node, groups)
+    Station { network: network.clone(), rules, genesis_ms, validators_root, eras: eras_of(network, validators_root), node, groups: kept, columns }
+}
+
+/// The columns that a node has if it keeps so many groups.
+pub fn node_columns(s: spec.Spec, node: [u8; 32], groups: u64) -> std.BitSet128 {
+    let columns = std.BitSet128.empty()
+    let found: Result<Vec<u64>, sidecars.NoGroup> = try sidecars.custody_groups(s, node, std.num.min<u64>(groups, s.number_of_custody_groups))
+    let .Ok(list) = found else { return columns }
+    for group in list {
+        let members: Result<Vec<u64>, sidecars.NoGroup> = try sidecars.columns_of_group(s, group)
+        if members is .Ok(all) { for column in all { if column < 128 { let _ = columns.set(column) } } }
+    }
+    columns
+}
+
+/// A new era begins with each fork, and since Fulu also with each change of how many blobs there may be.
+priv fn eras_of(network: spec.Spec, validators_root: [u8; 32]) -> Vec<Era> {
+    let starts: Vec<u64> = [0]
+    for start in network.epochs { if start != std.u64.MAX { starts.push(start) } }
+    for (start, _) in network.blob_schedule { if start != std.u64.MAX { starts.push(start) } }
+    starts.sort_by { a, b => a.cmp(b) }
+    let eras: Vec<Era> = []
+    for epoch in starts {
+        let digest = transition.compute_fork_digest(epoch, validators_root, network)
+        if eras.is_empty() || eras[eras.len() - 1].digest != digest { eras.push(Era { epoch, digest, fork: network.fork_at(epoch) }) }
+    }
+    eras
+}
+
+pub fn Station.slot_at(station: Station, now_ms: u64) -> u64 { now_ms.saturating_sub(station.genesis_ms) / station.network.slot_duration_ms }
+
+pub fn Station.epoch_of(station: Station, slot: u64) -> u64 { slot / station.network.slots_per_epoch }
+
+/// The rules of a fork.
+pub fn Station.rules_of(station: Station, fork: spec.Fork) -> view spec.Spec { station.rules[fork.index()] }
+
+/// Which era an epoch is in, by its place in the list.
+priv fn Station.place_of(station: Station, epoch: u64) -> u64 {
+    let place: u64 = 0
+    for i in 0..station.eras.len() { if station.eras[i].epoch <= epoch { place = i } }
+    place
+}
+
+pub fn Station.era(station: Station, epoch: u64) -> Era { station.eras[station.place_of(epoch)] }
+
+pub fn Station.era_at_slot(station: Station, slot: u64) -> Era { station.era(station.epoch_of(slot)) }
+
+pub fn Station.era_named(station: Station, digest: [u8; 4]) -> Option<Era> {
+    for era in station.eras { if era.digest == digest { return .Some(era) } }
+    .None
+}
+
+/// The eras whose topics are followed in an epoch, the oldest first.
+pub fn Station.followed(station: Station, epoch: u64) -> Vec<Era> {
+    let followed: Vec<Era> = []
+    for i in 0..station.eras.len() {
+        let end = if i + 1 < station.eras.len() { station.eras[i + 1].epoch } else { std.u64.MAX }
+        if station.eras[i].epoch <= epoch + EPOCHS_BEFORE && end.saturating_add(EPOCHS_AFTER) > epoch { followed.push(station.eras[i]) }
+    }
+    followed
+}
+
+/// The digests that answers to requests may have, the one of now at the end.
+pub fn Station.digests(station: Station, epoch: u64) -> Vec<([u8; 4], spec.Fork)> {
+    let digests: Vec<([u8; 4], spec.Fork)> = []
+    for era in station.eras { if era.epoch <= epoch || digests.is_empty() { digests.push((era.digest, era.fork)) } }
+    digests
+}
+
+/// The subnets of votes that this node stays in for many epochs, so that each has some nodes at any time:
+/// `compute_subscribed_subnets` of the specs. The node's name decides, so others can tell which ones they
+/// are. From Izar on there is only one for everybody.
+pub fn Station.subnets(station: Station, epoch: u64) -> Vec<u64> {
+    let s = station.rules[station.era(epoch).fork.index()]
+    if s.has(.Izar) { return [0] }
+    let count = s.attestation_subnet_count
+    let period = s.epochs_per_subnet_subscription
+    if count == 0 || period == 0 { return [] }
+    let offset: u64 = 0
+    for byte in station.node { offset = (offset * 256 + byte.to_u64()) % period }
+    let turn: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut turn, 0, (epoch + offset) / period)
+    // So many bits number all subnets.
+    let bits = s.attestation_subnet_extra_bits
+    let prefixes: u64 = 1
+    while prefixes < count {
+        prefixes *= 2
+        bits += 1
+    }
+    prefixes = 1 << bits
+    let prefix = std.bytes.load_u64_be(station.node, 0) >> (64 - bits)
+    let first: Result<u64, transition.Invalid> = try transition.compute_shuffled_index(prefix, prefixes, std.crypto.sha256(turn), s)
+    let .Ok(at) = first else { return [] }
+    let subnets: Vec<u64> = []
+    for i in 0..std.num.min<u64>(s.subnets_per_node, count) { subnets.push((at + i) % count) }
+    subnets.sort_by { a, b => a.cmp(b) }
+    subnets
+}
+
+/// The topics of an era that this node follows.
+pub fn Station.topics(station: Station, era: Era, epoch: u64) -> Vec<libp2p.gossip.Topic> {
+    let topics: Vec<libp2p.gossip.Topic> = [.Block, .ProposerSlashing, .AttesterSlashing]
+    let s = station.rules[era.fork.index()]
+    if era.fork < .Izar {
+        for topic in [libp2p.gossip.Topic.Aggregate, .Exit] { topics.push(topic) }
+        if era.fork >= .Altair { topics.push(.Contribution) }
+        if era.fork >= .Capella { topics.push(.CredentialsChange) }
+    }
+    if era.fork >= .Gloas { for topic in [libp2p.gossip.Topic.Payload, .PayloadVote, .Bid, .Preferences] { topics.push(topic) } }
+    for subnet in station.subnets(std.num.max<u64>(epoch, era.epoch)) { topics.push(.Vote(subnet)) }
+    if era.fork >= .Fulu {
+        let subnets = std.BitSet128.empty()
+        station.columns.for_each_set() { column => let _ = subnets.set(column % s.data_column_sidecar_subnet_count) }
+        subnets.for_each_set() { subnet => topics.push(.Column(subnet)) }
+    }
+    topics
+}
+
+/// A bit for each of the subnets of votes, as records and metadata have it.
+pub fn Station.vote_bits(station: Station, epoch: u64) -> Vec<u8> {
+    let bits: Vec<u8> = []
+    for _ in 0..(station.rules[station.era(epoch).fork.index()].attestation_subnet_count + 7) / 8 { bits.push(0) }
+    for subnet in station.subnets(epoch) { bits[subnet / 8] |= 1 << (subnet % 8).to_u8() }
+    bits
+}
+
+/// What a record says of the network: the digest of now, and the version and the epoch of the next fork.
+pub fn Station.fork_entry(station: Station, epoch: u64) -> Vec<u8> {
+    let era = station.era(epoch)
+    let version = station.network.version_of(era.fork)
+    let start = std.u64.MAX
+    for fork in spec.FORKS {
+        let its = station.network.start_of(fork)
+        if its > epoch && its < start {
+            start = its
+            version = station.network.version_of(fork)
+        }
+    }
+    let entry = era.digest.to_vec()
+    entry.push_bytes(version)
+    push_u64(mut entry, start)
+    entry
+}
+
+/// The digest of the next era, or zeros if none is planned.
+pub fn Station.next_digest(station: Station, epoch: u64) -> [u8; 4] {
+    let next = station.place_of(epoch) + 1
+    if next < station.eras.len() { station.eras[next].digest } else { [0; 4] }
+}
+
+/// Puts into the node's record what it says in an epoch, besides its addresses.
+pub fn Station.describe(station: Station, mut entries: discv5.Entries, epoch: u64) {
+    entries.set("eth2", station.fork_entry(epoch))
+    entries.set("attnets", station.vote_bits(epoch))
+    if station.era(epoch).fork < .Izar { entries.set("syncnets", [0]) } else { entries.remove("syncnets") }
+    if station.network.start_of(.Fulu) != std.u64.MAX {
+        entries.set_number("cgc", station.groups)
+        entries.set("nfd", station.next_digest(epoch))
+    }
+}
+
+/// The node's metadata in the form of one version.
+pub fn Station.metadata(station: Station, protocol: libp2p.reqresp.Protocol, epoch: u64, sequence: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u64(mut out, sequence)
+    out.push_bytes(station.vote_bits(epoch))
+    if protocol != .MetaDataV4 { out.push(0) }
+    if protocol != .MetaDataV2 { push_u64(mut out, station.groups) }
+    out
+}
