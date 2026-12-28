@@ -1,0 +1,187 @@
+/// Tests with damaged files: every byte of a small folder in turn. A store never gives out
+/// anything but what was stored, and says when something is missing. And tests with disks that
+/// refuse writes.
+namespace storage
+
+/// A folder with packs, with logs that can be packed next time, and with values.
+priv fn make_small(folder: str, mut told: Told) needs { std.sys.Fs } fails { Trouble } {
+    let store = open_test(folder)?
+    defer Store.close(move store)
+    for slot in 0..8 {
+        put_all(mut store, [test_part(.Column, slot, 0, 3), test_part(.Column, slot, 0, 4)], mut told)?
+        put_all(mut store, [test_block(slot, 0)], mut told)?
+        if slot % 3 == 1 { put_all(mut store, [test_block(slot, 1)], mut told)? }
+        set_value(mut store, slot, mut told)?
+        if slot == 4 { finalize_all(mut store, 4, KEEP_ALL, mut told)? }
+    }
+    store.finalize(7, test_root(7, 0), [])?
+    told.final_slot = 7
+}
+
+/// The paths of all files in the folder of a store.
+priv fn all_files(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths = ["$folder/format"]
+    for name in FOLDERS {
+        for entry in std.sys.Fs.list("$folder/$name")? { paths.push("$folder/$name/${entry.name}") }
+    }
+    paths
+}
+
+/// What a store with one damaged file does.
+priv enum Outcome {
+    /// Everything is there, and the store has noticed nothing.
+    Whole
+    /// The store says that something is wrong. Everything may still be there: a pack without its
+    /// index, for example.
+    Noticed
+    /// Something of the last batch of a log is missing, as after a stop.
+    Cut
+    Wrong { why: str }
+}
+
+/// `tidies` says whether the store tidies up before anything is read. What is damaged must not get
+/// a new check then. `is_short` says that the end of a file is missing. If it was cut between two batches, that
+/// looks like a file that was never longer, so older values are all that can be asked for.
+priv fn outcome(folder: str, told: Told, is_short: bool, tidies: bool) -> Outcome needs { std.sys.Fs } {
+    try {
+        let store = open_test(folder)?
+        defer Store.close(move store)
+        if tidies { for _ in 0..2 { store.tidy(KEEP_ALL)? } }
+        let missing: u64 = 0
+        let refused: u64 = 0
+        for item in told.items {
+            let name = "${item.kind} ${item.slot} ${item.index}"
+            let got = try { store.reader.get(item.kind, item.root, item.index)? } catch {
+                Trouble.Damaged { .. } => { refused += 1; .None }
+                trouble => return .Wrong { why: "$name: $trouble" }
+            }
+            let has_lost = item.root[2] == 1 && item.slot <= told.final_slot
+            match got {
+                .Some(bytes) => {
+                    if bytes != item.bytes { return .Wrong { why: "$name isn't what was stored" } }
+                }
+                .None => { if !has_lost { missing += 1 } }
+            }
+        }
+        let report = store.reader.report()
+        let head = store.reader.value("head")
+        let is_old = head != .Some(number_bytes(told.value))
+        let number: u64 = match head { .Some(bytes) => std.bytes.load_u64_le(bytes, 0), .None => 0 }
+        if number > told.value || (!is_short && number + 1 < told.value) { return .Wrong { why: "the value is $number" } }
+        if missing == 0 && !is_old { return if report.damaged > 0 { .Noticed } else { .Whole } }
+        if report.damaged > 0 || refused > 0 {
+            // What is damaged can be stored again.
+            if refused > 0 && store.reader.damaged().is_empty() { return .Wrong { why: "nothing to mend" } }
+            let _ = store.put(told.items)?
+            for item in told.items {
+                let has_lost = item.root[2] == 1 && item.slot <= told.final_slot
+                if !has_lost && store.reader.get(item.kind, item.root, item.index)? != .Some(item.bytes.clone()) {
+                    return .Wrong { why: "${item.kind} ${item.slot} can't be mended" }
+                }
+            }
+            // And then all of it can be packed.
+            for _ in 0..3 { store.tidy(KEEP_ALL)? }
+            if store.reader.damaged().len() > 0 { return .Wrong { why: "it stays damaged" } }
+            return .Noticed
+        }
+        .Cut
+    } catch {
+        Trouble.Damaged { .. } | Trouble.Foreign { .. } | Trouble.Newer { .. } => .Noticed
+        trouble => .Wrong { why: "$trouble" }
+    }
+}
+
+/// Where the last batch of a log begins. Only there may something be missing without a word, since
+/// that looks like a stop. `make_small` stores what has the same root at once, and one record of
+/// values at a time. So this doesn't ask the records what they say of it.
+priv fn last_batch(bytes: [u8], has_values: bool) -> u64 {
+    let start = HEADER_SIZE
+    let at = HEADER_SIZE
+    while at + HEAD_SIZE <= bytes.len {
+        if has_values || root_at(bytes, at + 40) != root_at(bytes, start + 40) { start = at }
+        at += record_size(std.bytes.load_u32_le(bytes, at + 32).to_u64())
+    }
+    start
+}
+
+/// How a file is damaged at a place.
+@derive(Copy)
+priv enum Harm { Flip, Swap, Short }
+
+/// Damages a small folder at every place of every file, one after the other, and says how many
+/// places there were, and at how many nothing was missing. `half` says which files it takes.
+priv fn harm_all(harm: Harm, step: u64, half: u64, tidies: bool) -> (u64, u64) needs { std.test.Asserts } fails { Trouble, std.sys.IoError } {
+    let told = new_told()
+    let copies: Vec<(str, Vec<u8>)> = []
+    provide { std.sys.MemFs } {
+        make_small("/s", mut told)?
+        for path in all_files("/s")? { copies.push((path.clone(), std.sys.Fs.read(path)?)) }
+        assert outcome("/s", told, false, tidies) is .Whole
+    }
+    let places: u64 = 0
+    let harmless: u64 = 0
+    for i in 0..copies.len() {
+        if i % 2 != half { continue }
+        let size = copies[i].1.len()
+        let at: u64 = 0
+        while at < size {
+            let bytes = copies[i].1.clone()
+            match harm {
+                .Flip => { bytes[at] ^= 1 }
+                .Swap => { bytes[at] = if bytes[at] == 0 { 255 } else { 0 } }
+                .Short => bytes.truncate(at)
+            }
+            let path = copies[i].0.clone()
+            // A file system for each place: one that is used again gets slower with each file.
+            let end = provide { std.sys.MemFs } {
+                for name in FOLDERS { std.sys.Fs.make_dir_all("/s/$name")? }
+                for k in 0..copies.len() { std.sys.Fs.write(copies[k].0, if k == i { bytes.clone() } else { copies[k].1.clone() })? }
+                outcome("/s", told, harm is .Short, tidies)
+            }
+            places += 1
+            match end {
+                .Whole => { harmless += 1 }
+                .Noticed => ()
+                .Cut => {
+                    let is_last = path.ends_with(".log") && (harm is .Short || at >= last_batch(copies[i].1, path.contains("/values/")))
+                    std.test.assert_eq("a missing record in $path at $at", is_last, true)
+                }
+                .Wrong { why } => std.test.assert_eq("$path at $at", why, "")
+            }
+            at += step
+        }
+    }
+    (places, harmless)
+}
+
+// Harmless are the zeros that fill up records, the headers of packs, whose name says the same, and
+// what belongs to blocks that lost.
+
+test "one bit that is wrong, at every place, in one half of the files" {
+    let (places, harmless) = harm_all(.Flip, 1, 0, false)?
+    std.test.assert_eq("$places places", places > 1500, true)
+    std.test.assert_eq("$harmless of $places places are harmless", harmless < places / 4, true)
+}
+
+test "one bit that is wrong, at every place, in the other half" {
+    let (places, harmless) = harm_all(.Flip, 1, 1, false)?
+    std.test.assert_eq("$places places", places > 1500, true)
+    std.test.assert_eq("$harmless of $places places are harmless", harmless < places / 4, true)
+}
+
+test "one byte that is wrong, in one half of the files, and then the store tidies up" {
+    let (places, harmless) = harm_all(.Swap, 1, 0, true)?
+    std.test.assert_eq("$harmless of $places places are harmless", harmless < places / 4, true)
+}
+
+test "one byte that is wrong, in the other half, and then the store tidies up" {
+    let (places, harmless) = harm_all(.Swap, 1, 1, true)?
+    std.test.assert_eq("$harmless of $places places are harmless", harmless < places / 4, true)
+}
+
+test "files that end early" {
+    for half in 0..2 {
+        let (places, harmless) = harm_all(.Short, 4, half, half == 1)?
+        std.test.assert_eq("$harmless of $places places are harmless", harmless < places / 8, true)
+    }
+}
