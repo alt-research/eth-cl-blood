@@ -1,0 +1,275 @@
+/// The nodes of a value's hash tree: where they are, and what they hold.
+///
+/// Nodes are named by the generalized indices of the specs: the root is 1, and the children of
+/// node n are 2n and 2n + 1. An index has 64 bits, so a node is at most 63 levels below the root.
+namespace ssz
+
+/// How the chunks of a value are arranged.
+@derive(Copy, Eq, Show)
+pub enum Form {
+    /// A tree that has room for this many chunks.
+    Full(u64)
+    /// The tree of EIP-7916, which grows with its chunks.
+    Progressive
+}
+
+/// The top of a value's hash tree, down to one chunk for each of its parts. The trees of these
+/// parts hang below.
+pub struct Tree {
+    pub chunks: Vec<[u8; 32]>
+    pub form: Form
+    /// What is hashed in at the end: the number of items, or which fields are in use.
+    pub word: Option<[u8; 32]>
+}
+
+/// Why a value has no node at an index.
+@derive(Copy, Eq, Show)
+pub enum NoNode {
+    /// Indices start at 1.
+    NotAnIndex
+    /// Below the length of a list, or below the word that says which fields are in use.
+    IntoWord
+    /// Below a chunk that holds numbers or bytes.
+    IntoPacked
+    /// Below a chunk that nothing fills.
+    IntoGap
+    /// Past the last subtree of a progressive tree.
+    PastSpine
+}
+
+/// A node that is asked for.
+@derive(Copy)
+pub struct Want {
+    pub index: u64
+    /// The place of the answer.
+    pub to: u64
+}
+
+/// A node that is asked for in the tree below chunk `place`, with its index there.
+@derive(Copy)
+pub struct Below {
+    pub place: u64
+    pub want: Want
+}
+
+/// The tree of a value that fits into one chunk.
+priv fn single_chunk(chunk: [u8; 32]) -> Tree { Tree { chunks: [chunk], form: .Full(1), word: .None } }
+
+pub fn Tree.root(move t: Tree) -> [u8; 32] {
+    let word = t.word
+    let body = match t.form {
+        .Full(limit) => merkleize(move t.chunks, limit),
+        .Progressive => merkleize_progressive(t.chunks),
+    }
+    if word is .Some(last) { hash_pair(body, last) } else { body }
+}
+
+/// The siblings on the way from the chunk at `place` up to the root.
+pub fn Tree.branch(t: Tree, place: u64) -> Vec<[u8; 32]> fails { NoNode } {
+    let index = try { chunk_index(t.form, t.word.is_some(), place)? } catch { _ => fail NoNode.IntoGap }
+    let siblings = siblings_of(index)
+    let branch: Vec<[u8; 32]> = Vec.filled(siblings.len(), ZERO_ROOT)
+    let below = t.answer(wants(siblings), mut branch)?
+    if below.len() > 0 { fail .IntoPacked }
+    branch
+}
+
+/// Puts the nodes that this part of the tree has into `found`, and gives back those that lie
+/// further down.
+pub fn Tree.answer(t: Tree, wanted: Vec<Want>, mut found: Vec<[u8; 32]>) -> Vec<Below> fails { NoNode } {
+    let below: Vec<Below> = []
+    for want in wanted {
+        match find_node(t, want.index)? {
+            .Here(node) => { found[want.to] = node }
+            .Under { place, index } => below.push(Below { place, want: Want { index, to: want.to } }),
+        }
+    }
+    below
+}
+
+/// Takes those out of a list that lie below one chunk.
+pub fn take_place(mut below: Vec<Below>, place: u64) -> Vec<Want> {
+    let taken: Vec<Want> = []
+    let rest: Vec<Below> = []
+    for b in below {
+        if b.place == place { taken.push(b.want) } else { rest.push(b) }
+    }
+    below = rest
+    taken
+}
+
+@derive(Copy)
+priv enum Found {
+    Here([u8; 32])
+    Under { place: u64, index: u64 }
+}
+
+/// The lowest `count` bits, of which there are at most 63.
+priv fn low_bits(index: u64, count: u64) -> u64 { index & ((1u64 << count) - 1) }
+
+/// Follows the bits of the index from the root down, as far as this part of the tree reaches.
+priv fn find_node(t: Tree, index: u64) -> Found fails { NoNode } {
+    if index == 0 { fail .NotAnIndex }
+    // How many bits are left. Each one says whether to go left or right.
+    let left = depth_of(index)
+    if t.word is .Some(word) {
+        if left == 0 { return .Here(t.clone().root()) }
+        left -= 1
+        if (index >> left) & 1 == 1 {
+            if left > 0 { fail .IntoWord }
+            return .Here(word)
+        }
+    }
+
+    // The subtree of chunks to look into: where it starts, and how deep it is.
+    let first: u64 = 0
+    let height: u64 = 0
+    match t.form {
+        .Full(limit) => { height = depth_for(limit) }
+        .Progressive => {
+            // Go down the spine until the index turns left.
+            while true {
+                if left == 0 { return .Here(spine(t.chunks, first, height)) }
+                if first >= t.chunks.len() { fail .PastSpine }
+                left -= 1
+                if (index >> left) & 1 == 0 { break }
+                first += 1u64 << height
+                height += 2
+            }
+        }
+    }
+
+    if left <= height {
+        let start = if left == 0 { first } else { first + (low_bits(index, left) << (height - left)) }
+        return .Here(part_root(t.chunks, start, height - left))
+    }
+    let below = left - height
+    let place = first + low_bits(index >> below, height)
+    if place >= t.chunks.len() { fail .IntoGap }
+    .Under { place, index: (1u64 << below) | low_bits(index, below) }
+}
+
+/// The nodes of a value's hash tree at these indices. No part of the tree is hashed again for a
+/// second node.
+pub fn nodes_at<T: Ssz>(x: T, s: spec.Spec, indices: Vec<u64>) -> Vec<[u8; 32]> fails { NoNode } {
+    let found: Vec<[u8; 32]> = Vec.filled(indices.len(), ZERO_ROOT)
+    Ssz.nodes(x, s, wants(indices), mut found)?
+    found
+}
+
+/// One place in the answer for each index.
+pub fn wants(indices: Vec<u64>) -> Vec<Want> {
+    let wanted: Vec<Want> = Vec.with_capacity(indices.len())
+    for i in 0..indices.len() { wanted.push(Want { index: indices[i], to: i }) }
+    wanted
+}
+
+// ── From a type to an index ──
+
+/// One step of the way from a type to a part of it.
+pub enum Step {
+    /// The field with this name.
+    Field(str)
+    /// The item, the byte or the bit with this number.
+    Item(u64)
+    /// The number of items of a list.
+    Length
+    /// The word that says which fields of a progressive container are in use.
+    ActiveFields
+}
+
+/// Why a path leads nowhere.
+@derive(Copy, Eq, Show)
+pub enum NoPath {
+    /// The container doesn't have this field in this fork, or the step isn't a field at all.
+    NoField
+    /// The sequence can't have an item with this number.
+    NoItem
+    /// A field of something that has items.
+    NotAnItem
+    /// A length or active fields of something that has none.
+    NoWord
+    /// Further down from a number, or from a byte or bit.
+    NoParts
+    /// Further down from a length or from active fields.
+    NoPartsOfWord
+    /// More than 63 levels below the root.
+    TooDeep
+}
+
+/// How far below the root a node is.
+pub fn depth_of(index: u64) -> u64 {
+    if index == 0 { 0 } else { 63 - index.leading_zeros() }
+}
+
+/// The index of a node of a subtree in the whole tree. `outer` is where the subtree's root is, and
+/// `inner` the node's index in the subtree.
+pub fn join_index(outer: u64, inner: u64) -> Option<u64> {
+    let depth = depth_of(inner)
+    if outer == 0 || inner == 0 || depth_of(outer) + depth > 63 { return .None }
+    if depth == 0 { return .Some(outer) }
+    .Some((outer << depth) | low_bits(inner, depth))
+}
+
+/// The index of the chunk at `place`.
+pub fn chunk_index(form: Form, has_word: bool, place: u64) -> u64 fails { NoPath } {
+    let index: u64 = match form {
+        .Full(limit) => {
+            if place >= limit { fail .NoItem }
+            let depth = depth_for(limit)
+            if depth > 63 { fail .TooDeep }
+            (1u64 << depth) + place
+        }
+        .Progressive => {
+            // The subtree of each level is the left child of a node of the spine.
+            let left = place
+            let spine: u64 = 2
+            let depth: u64 = 0
+            while left >= 1u64 << depth {
+                left -= 1u64 << depth
+                spine = 2 * spine + 2
+                depth += 2
+                if depth_of(spine) + depth > 63 { fail .TooDeep }
+            }
+            (spine << depth) | left
+        }
+    }
+    if !has_word { return index }
+    let .Some(joined) = join_index(2, index) else { fail .TooDeep }
+    joined
+}
+
+/// The index of the chunk with an item, or that of the length. `path` isn't empty, and only its
+/// first step counts.
+pub fn item_index(kind: Kind, per_chunk: u64, path: [Step]) -> u64 fails { NoPath } {
+    match path[0] {
+        .Item(i) => {
+            let limit: Option<u64> = match kind {
+                .Vector(length) => .Some(length),
+                .List(most) => .Some(most),
+                .Progressive(most) => most,
+            }
+            if limit is .Some(end) && i >= end { fail .NoItem }
+            chunk_index(form_of(kind, per_chunk), has_length(kind), i / per_chunk)?
+        }
+        .Field(_) => fail .NotAnItem,
+        .Length if has_length(kind) => word_index(path)?,
+        _ => fail .NoWord,
+    }
+}
+
+/// The index of the word that a root is hashed with, which has to be the end of the path.
+pub fn word_index(path: [Step]) -> u64 fails { NoPath } {
+    if path.len() > 1 { fail .NoPartsOfWord }
+    3
+}
+
+/// The index of the part that `path` leads to. The inner one is asked for only if the path goes on
+/// from an item.
+priv fn index_through<T: Ssz>(s: spec.Spec, kind: Kind, per_chunk: u64, path: [Step]) -> u64 fails { NoPath } {
+    if path.len() == 0 { return 1 }
+    let outer = item_index(kind, per_chunk, path)?
+    if path.len() == 1 { return outer }
+    let .Some(index) = join_index(outer, Ssz.index<T>(s, path[1..])?) else { fail .TooDeep }
+    index
+}
