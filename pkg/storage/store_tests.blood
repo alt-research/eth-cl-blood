@@ -1,0 +1,275 @@
+/// Tests of what a store does when nothing goes wrong, and of the folders that it refuses.
+namespace storage
+
+/// The names in a folder, with spaces between them.
+priv fn names_in(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [entry.name.clone() for entry in std.sys.Fs.list(folder)?]
+    std.slice.sort(mut names)
+    std.text.join(names, " ")
+}
+
+priv const KEEP_ALL: Keep = Keep { blocks: 0, blobs: 0, columns: 0 }
+
+test "what is stored is there, once" {
+    provide { std.sys.MemFs } {
+        let store = open_test("/s")?
+        defer Store.close(move store)
+        let block = test_block(5, 0)
+        let column = test_part(.Column, 5, 0, 127)
+        let envelope = test_part(.Envelope, 5, 0, 0)
+        let blob = test_part(.Blob, 5, 0, 2)
+        assert store.reader.get(.Block, block.root, 0)?.is_none()
+        assert store.reader.slot_of(block.root).is_none()
+        assert store.put([block.clone(), column.clone(), envelope.clone(), blob.clone()])? == 4
+        for item in [block.clone(), column.clone(), envelope, blob] {
+            assert store.reader.get(item.kind, item.root, item.index)? == .Some(item.bytes.clone())
+        }
+        assert store.reader.get(.Column, block.root, 126)?.is_none()
+        assert store.reader.get(.Column, block.root, 128)?.is_none()
+        assert store.reader.indices(.Column, block.root) == [127]
+        assert store.reader.indices(.Block, block.root) == [0]
+        assert store.reader.slot_of(block.root) == .Some(5)
+        assert store.reader.roots_at(5) == [block.root]
+        assert store.reader.roots_at(4).is_empty()
+        // The same again is nothing to write.
+        let size = std.sys.Fs.read("/s/blocks/000000000004-000001.log")?.len()
+        assert store.put([block, column])? == 0
+        assert store.put([])? == 0
+        assert std.sys.Fs.read("/s/blocks/000000000004-000001.log")?.len() == size
+        // Two blocks for one slot.
+        assert store.put([test_block(5, 1)])? == 1
+        assert store.reader.roots_at(5) == [test_root(5, 0), test_root(5, 1)]
+    }
+}
+
+test "items that can't be" {
+    provide { std.sys.MemFs } {
+        let store = open_test("/s")?
+        defer Store.close(move store)
+        assert (try store.put([Item.of(.Column, test_root(1, 0), 1, 128, [1])])) is .Err(.Refused { .. })
+        assert (try store.put([Item.of(.Block, test_root(1, 0), 1, 1, [1])])) is .Err(.Refused { .. })
+        assert (try store.put([Item.of(.Envelope, test_root(1, 0), 1, 1, [1])])) is .Err(.Refused { .. })
+        assert (try store.put([Item.of(.Column, test_root(1, 0), 1 << 48, 1, [1])])) is .Err(.Refused { .. })
+        for size in [0u64, 3, 4, 100, 147] {
+            let bytes: Vec<u8> = []
+            for i in 0..size { bytes.push(if i == 0 { 100 } else { 0 }) }
+            assert (try Item.block(test_root(1, 0), bytes)) is .Err(.Refused { .. })
+        }
+        assert (try store.set([("", [1])])) is .Err(.Refused { .. })
+        assert (try store.set([(".finalized", [1])])) is .Err(.Refused { .. })
+        assert (try store.finalize(1, test_root(1, 0), [(".x", [1])])) is .Err(.Refused { .. })
+        assert (try store.set([("long", std.bytes.Bytes.zeroed(MOST_VALUES).into_vec())])) is .Err(.Refused { .. })
+        // None of that has stopped it. An empty value is a value.
+        store.set([("empty", [])])?
+        assert store.reader.value("empty") == .Some([])
+        assert store.put([Item.of(.Column, test_root(1, 0), 1, 1, [])])? == 1
+        assert store.reader.get(.Column, test_root(1, 0), 1)? == .Some([])
+    }
+}
+
+test "final blocks move into packs, and the others go" {
+    provide { std.sys.MemFs } {
+        let told = new_told()
+        {
+            let store = open_test("/s")?
+            defer Store.close(move store)
+            live(0, 10, mut store, mut told)?
+            finalize_all(mut store, 8, KEEP_ALL, mut told)?
+            // Slots 8 to 11 aren't all final yet.
+            assert names_in("/s/blocks")? == "000000000000-000002.pack 000000000004-000002.pack 000000000008-000001.log"
+            assert names_in("/s/envelopes")? == "000000000000-000002.pack 000000000004-000002.pack 000000000008-000001.log"
+            assert look(store.reader, told, KEEP_ALL)? == ""
+            assert store.reader.report().first_slot == 0
+            for slot in 0..9 { assert store.reader.roots_at(slot) == [test_root(slot, 0)] }
+            assert store.reader.get(.Block, test_root(7, 1), 0)?.is_none()
+            assert store.reader.get(.Column, test_root(7, 1), 5)?.is_none()
+            assert store.reader.indices(.Column, test_root(3, 0)) == [0, 127]
+            // A block that has lost isn't taken again, and one that is there isn't either.
+            assert store.put([test_block(7, 1), test_part(.Column, 7, 1, 5), test_block(6, 0)])? == 0
+            // A late column for a slot that is in a pack.
+            assert store.put([test_part(.Column, 3, 0, 9)])? == 1
+            assert store.reader.indices(.Column, test_root(3, 0)) == [0, 9, 127]
+            assert names_in("/s/columns")?.contains("000000000002-000002.pack 000000000002-000003.log")
+            store.tidy(KEEP_ALL)?
+            store.tidy(KEEP_ALL)?
+            assert names_in("/s/columns")?.contains("000000000002-000004.pack 000000000004")
+            assert store.reader.indices(.Column, test_root(3, 0)) == [0, 9, 127]
+            assert store.reader.get(.Column, test_root(3, 0), 9)? == .Some(test_part(.Column, 3, 0, 9).bytes)
+            assert (try store.finalize(7, test_root(7, 0), [])) is .Err(.Refused { .. })
+        }
+        let store = open_test("/s")?
+        defer Store.close(move store)
+        assert look(store.reader, told, KEEP_ALL)? == ""
+        assert store.reader.indices(.Column, test_root(3, 0)) == [0, 9, 127]
+        assert store.reader.report().finalized == .Some((8, test_root(8, 0)))
+    }
+}
+
+test "what is too old goes, with its whole file" {
+    provide { std.sys.MemFs } {
+        let told = new_told()
+        let store = open_test("/s")?
+        defer Store.close(move store)
+        live(0, 14, mut store, mut told)?
+        // Columns of blocks that are gone wouldn't be packed, so blocks are kept for longer.
+        let keep = Keep { blocks: 5, blobs: 0, columns: 7 }
+        // Nothing is final yet, so all blocks stay.
+        store.tidy(keep)?
+        assert store.reader.roots_at(0) == [test_root(0, 0)]
+        assert store.reader.indices(.Column, test_root(5, 0)).is_empty()
+        assert store.reader.indices(.Column, test_root(6, 0)) == [0, 127]
+        told.keep = keep
+        finalize_all(mut store, 13, keep, mut told)?
+        assert look(store.reader, told, keep)? == ""
+        assert names_in("/s/blocks")? == "000000000004-000002.pack 000000000008-000002.pack 000000000012-000001.log"
+        assert names_in("/s/columns")? == "000000000006-000002.pack 000000000008-000002.pack 000000000010-000002.pack 000000000012-000002.pack"
+        assert store.reader.roots_at(3).is_empty() && store.reader.slot_of(test_root(3, 0)).is_none()
+        assert store.reader.report().first_slot == 4
+        // What is too old isn't taken.
+        assert store.put([test_block(3, 0), test_part(.Column, 5, 0, 1)])? == 0
+    }
+}
+
+test "a chain that is filled from above" {
+    provide { std.sys.MemFs } {
+        let told = new_told()
+        {
+            let store = open_test("/s")?
+            defer Store.close(move store)
+            // A node starts at slot 10, which is final. The block may come later than that.
+            finalize_all(mut store, 10, KEEP_ALL, mut told)?
+            assert store.reader.report().first_slot == 10
+            live(10, 13, mut store, mut told)?
+            for slot in [9u64, 8, 7, 6] {
+                put_all(mut store, [test_block(slot, 0)], mut told)?
+                store.tidy(KEEP_ALL)?
+                store.tidy(KEEP_ALL)?
+                assert look(store.reader, told, KEEP_ALL)? == ""
+            }
+            assert store.reader.report().first_slot == 6
+            assert names_in("/s/blocks")? == "000000000004-000004.pack 000000000008-000001.log 000000000012-000001.log"
+            finalize_all(mut store, 12, KEEP_ALL, mut told)?
+            assert store.reader.report().first_slot == 6
+            assert names_in("/s/blocks")? == "000000000004-000004.pack 000000000008-000002.pack 000000000012-000001.log"
+            // A gap at slot 4. Nobody knows about slot 3 then.
+            put_all(mut store, [test_block(5, 0), test_block(3, 0)], mut told)?
+            finalize_all(mut store, 12, KEEP_ALL, mut told)?
+            assert store.reader.report().first_slot == 5
+            assert names_in("/s/blocks")?.starts_with("000000000000-000001.log 000000000004-000006.pack")
+            assert look(store.reader, told, KEEP_ALL)? == ""
+        }
+        let store = open_test("/s")?
+        defer Store.close(move store)
+        assert store.reader.report().first_slot == 5
+        put_all(mut store, [test_block(slot, 0) for slot in [4u64, 2, 1, 0]], mut told)?
+        finalize_all(mut store, 12, KEEP_ALL, mut told)?
+        assert store.reader.report().first_slot == 0
+        assert look(store.reader, told, KEEP_ALL)? == ""
+        assert names_in("/s/blocks")? == "000000000000-000002.pack 000000000004-000008.pack 000000000008-000002.pack 000000000012-000001.log"
+    }
+}
+
+test "values stay, and their file doesn't grow for ever" {
+    provide { std.sys.MemFs } {
+        {
+            let store = open_test("/s")?
+            defer Store.close(move store)
+            let long = std.bytes.Bytes.zeroed(300_000).into_vec()
+            for i in 0..40 { store.set([("long", long.clone()), ("i", number_bytes(i))])? }
+            assert store.reader.value("i") == .Some(number_bytes(39))
+            assert store.reader.value("j").is_none()
+        }
+        let names = std.sys.Fs.list("/s/values")?
+        assert names.len() == 1 && names[0].name > "000000000000-000002.log"
+        assert std.sys.Fs.read("/s/values/${names[0].name}")?.len() < 5_000_000
+        let store = open_test("/s")?
+        defer Store.close(move store)
+        assert store.reader.value("i") == .Some(number_bytes(39))
+        assert (store.reader.value("long") ?? []).len() == 300_000
+    }
+}
+
+/// The name of the trouble with opening a folder. Nothing if it opens.
+priv fn trouble_with(folder: str, network: [u8; 32]) -> str needs { std.sys.Fs } {
+    try {
+        let store = provide { std.sys.Random.Fixed } { Store.open(folder, network, TEST_WINDOWS)? }
+        Store.close(move store)
+        ""
+    } catch {
+        Trouble.Locked => "locked"
+        Trouble.Foreign { path } => "foreign: $path"
+        Trouble.Newer { version } => "newer: $version"
+        Trouble.OtherNetwork => "network"
+        Trouble.Damaged { path, .. } => "damaged: $path"
+        trouble => "$trouble"
+    }
+}
+
+test "folders that aren't ours, or not for us" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/f")?
+        std.sys.Fs.write("/f/holiday.jpg", [1, 2])?
+        assert trouble_with("/f", TEST_NETWORK) == "foreign: /f/holiday.jpg"
+        // Nothing was changed there.
+        assert names_in("/f")? == "holiday.jpg"
+        assert trouble_with("/s", TEST_NETWORK) == ""
+        assert trouble_with("/s", TEST_NETWORK) == ""
+        assert trouble_with("/s", [8; 32]) == "network"
+        let format = std.sys.Fs.read_text("/s/format")?
+        assert format.starts_with("beacon storage, version 1\nnetwork 0707")
+        std.sys.Fs.write("/s/format", std.bytes.of_str(format.replace("version 1", "version 2")))?
+        assert trouble_with("/s", TEST_NETWORK) == "newer: 2"
+        std.sys.Fs.write("/s/format", std.bytes.of_str("another program's file\n"))?
+        assert trouble_with("/s", TEST_NETWORK) == "foreign: /s/format"
+        std.sys.Fs.write("/s/format", [])?
+        assert trouble_with("/s", TEST_NETWORK) == "foreign: /s/format"
+        // A change anywhere is noticed.
+        for (old, new) in [("0707", "0708"), ("tag ", "tag 1"), ("windows 4", "windows 5"), ("windows 4 2", "windows 4 0"), ("check", "chekc")] {
+            std.sys.Fs.write("/s/format", std.bytes.of_str(format.replace(old, new)))?
+            assert trouble_with("/s", TEST_NETWORK) == "damaged: /s/format"
+        }
+        std.sys.Fs.write("/s/format", std.bytes.of_str(format))?
+        assert trouble_with("/s", TEST_NETWORK) == ""
+        // A start that was stopped before the folder was made is no hindrance.
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.Fs.write("/h/lock", [])?
+        std.sys.Fs.write("/h/format.part", [1])?
+        assert trouble_with("/h", TEST_NETWORK) == ""
+    }
+}
+
+test "a file of another folder doesn't fit in" {
+    provide { std.sys.MemFs } {
+        for folder in ["/a", "/b"] {
+            let store = provide { std.sys.Random.Fixed } { Store.open(folder, TEST_NETWORK, TEST_WINDOWS)? }
+            defer Store.close(move store)
+            let _ = store.put([test_block(1, 0)])?
+        }
+        // The same random number in both, which only a test has. So give one of them another.
+        let format = read_format(std.sys.Fs.read("/b/format")?, "")?
+        std.sys.Fs.write("/b/format", std.bytes.of_str(format_text(Format { tag: format.tag + 1, ..format })))?
+        assert trouble_with("/b", TEST_NETWORK).starts_with("damaged: /b/values/")
+    }
+}
+
+test "on a real disk, for one program at a time, with other readers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let folder = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let place = folder.join("node")?
+        let told = new_told()
+        {
+            let store = open_test(place)?
+            defer Store.close(move store)
+            assert trouble_with(place, TEST_NETWORK) == "locked"
+            let other = store.reader.share()
+            defer Reader.release(move other)
+            live(0, 10, mut store, mut told)?
+            finalize_all(mut store, 8, KEEP_ALL, mut told)?
+            assert look(other, told, KEEP_ALL)? == ""
+        }
+        let store = open_test(place)?
+        defer Store.close(move store)
+        assert look(store.reader, told, KEEP_ALL)? == ""
+    }
+}
