@@ -155,6 +155,28 @@ Made up states are small, so `conformance replay` also applies the blocks of a r
 
 These are the middle and the range, without the first 32 blocks, which read public keys for the first time. Other programs ran on the machine, fewer of them while the Rattle client had its turn. Its times also have the reading of the block, which ours leave out. So on Hoodi ours is slower, unless the sums are made ahead.
 
+## The program
+
+`beacon apply` takes a real state and the blocks after it from files. It checks all of a block but what its transactions do: the transition, the signatures, the state's root, and before Gloas the payload's hash. Each block names its parent by a root that contains the state's, so a chain of valid blocks also says that every state between them is right, across epochs too.
+
+With more than one thread, the state's root is worked out beside the signatures. Neither needs the other, and the copy that is hashed shares its memory with the state that the signatures are looked up in.
+
+Medians in milliseconds, without the first 32 blocks, one number for each run. The programs ran one after the other on an EPYC 7B12 with 32 threads on 16 cores, at the lowest priority beside other programs. The load average was between 10 and 27 where it was noted, so runs differ a lot:
+
+| 403 blocks of Hoodi, 423 of Sepolia, all valid | Threads | Hoodi, a block | Hoodi, first of an epoch | Sepolia, a block | Sepolia, first of an epoch |
+|---|---|---|---|---|---|
+| `beacon apply` | 6 | 57, 82, 81 | 270, 387, 501 | 6, 8, 8 | 41, 49, 52 |
+| `beacon apply` | 1 | 66, 73 | 338, 407 | 6, 10 | 40, 61 |
+| Our Rattle client v0.5.1, `beacon blocks` | 1 | 66, 60 | 490, 461 | 11, 10 | 149, 125 |
+
+So the first block of an epoch is faster here. Other blocks take less time on Sepolia, but as long or longer on Hoodi, which has 1.74 million validators. The Rattle client's command applies each block on one thread, however many it may use, so there is no row for six.
+
+The first 32 blocks of Hoodi are much slower here: 81 to 108 seconds, where the Rattle client takes 43 to 44 on one thread, and 16 to 20 if six read the public keys. Ours reads each key when a block first needs it, on one thread.
+
+Of a block of Hoodi on one thread, adding up public keys takes 48 to 51 ms, the root 8, the signatures 6 to 8, and the block itself 4. Six threads don't help with the keys yet.
+
+All these blocks are of Gloas, where payloads come apart from the blocks. So the payload's hash is only tested on a small chain that the tests make.
+
 ## Upgrades
 
 The state has one type, so an upgrade changes it in place and says only what is new. Fields with a fixed number of entries are empty before their fork, so the upgrade has to make them. It has to give them their length too, which the encoding doesn't show: `fork` tests passed without it, and one of `transition` failed.
