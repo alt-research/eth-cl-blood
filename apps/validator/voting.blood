@@ -1,0 +1,169 @@
+/// Votes, and their sums: each active validator votes once in every epoch.
+namespace validator
+
+/// How long to wait for one node before the next one is asked as well, in milliseconds.
+pub const PATIENCE: u64 = 400
+/// For how many slots the votes are remembered.
+priv const SLOTS: u64 = 4
+/// How many sums are asked for at the same time.
+priv const SUMS_AT_ONCE: u64 = 4
+
+/// Waits until a slot's block is the head of a node, but not longer than `until`. False if the
+/// program ends.
+pub fn wait_for_head(desk: Desk, slot: u64, until: u64) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    while !desk.is_over() {
+        let now = now_ms()
+        if now >= until || desk.head_of(slot) is .Some(_) { return true }
+        if !pause(std.num.min(until - now, LOOK)) { return false }
+    }
+    false
+}
+
+/// The duties of a slot whose keys may sign now, and which weren't taken before.
+priv fn take_votes(desk: Desk, slot: u64) -> Vec<validator_core.VoteDuty> {
+    desk.book.with { mut book =>
+        let taken: Vec<validator_core.VoteDuty> = []
+        for duty in book.duties.votes_at(slot) {
+            if book.lookout.may_sign(duty.pubkey) && book.done.first(.Vote, slot, duty.validator_index) { taken.push(duty) }
+        }
+        taken
+    }
+}
+
+priv fn has_votes(desk: Desk, slot: u64) -> bool {
+    desk.book.with { book =>
+        let has_any = false
+        for duty in book.duties.votes_at(slot) {
+            if book.lookout.may_sign(duty.pubkey) { has_any = true }
+        }
+        has_any
+    }
+}
+
+/// Gives the votes of a slot.
+pub fn vote_in(desk: Desk, slot: u64)
+    needs { Nodes, validator_core.Signer, Diary, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let chain: view validator_core.Chain = desk.plan.chain
+    let clock = desk.plan.clock
+    let end = clock.end_of(slot)
+    if chain.key_kind(chain.epoch_of(slot)) != .Bls { return }
+    if !wait_for_head(desk, slot, clock.due(chain.spec, slot, .Vote)) || !has_votes(desk, slot) { return }
+
+    let s = chain.spec_at(slot)
+    let heads = desk.book.with { book => book.heads.clone() }
+    let answer = ask_any<types.AttestationData>(desk, validator_core.ask_vote(slot, 0), PATIENCE, end) { answer =>
+        try {
+            let data = validator_core.read_vote(answer.body)?
+            validator_core.check_vote(s, clock, data, slot, 0, heads)?
+            .Ok(data)
+        } catch {
+            validator_core.BadAnswer { why } => .Err(why),
+            validator_core.Unfit { why } => .Err(why),
+        }
+    }
+    let data = match answer {
+        .Ok(data) => data,
+        .Err(why) => { Diary.write("slot $slot: no votes: $why"); return }
+    }
+
+    // From here on it's done, whatever happens: a second try could only say something else.
+    let duties = take_votes(desk, slot)
+    let asked: Vec<([u8; 48], validator_core.Slashable)> = []
+    for duty in duties { asked.push((duty.pubkey, chain.vote(data))) }
+    let signatures = sign_slashable(desk, slot, asked)
+    let votes: Vec<validator_core.SignedVote> = []
+    for i in 0..duties.len() {
+        if signatures[i] is .Some(signature) { votes.push(validator_core.SignedVote { duty: duties[i], data, signature }) }
+    }
+    if votes.is_empty() { return }
+    desk.book.with { mut book =>
+        book.votes.retain { old => old.slot + SLOTS > slot }
+        book.votes.push(data)
+    }
+    let told = tell_all(desk, validator_core.send_votes(s.fork, votes), end)
+    say_told(desk, slot, "${votes.len()} votes for ${short_root(data.beacon_block_root)}", told)
+}
+
+pub fn short_root(root: [u8; 32]) -> str { "0x${std.enc.hex_str(root[..6])}" }
+
+/// Says what became of something that was sent.
+pub fn say_told(desk: Desk, slot: u64, what: str, told: Told) needs { Diary } {
+    if told.count == 0 {
+        Diary.write("slot $slot: no node took $what: ${told.why}")
+        return
+    }
+    let late = told.at.saturating_sub(desk.plan.clock.start_of(slot))
+    let more = if told.why == "" { "" } else { ", but ${told.why}" }
+    Diary.write("slot $slot: $what, $late ms after its start$more")
+}
+
+/// Who adds up which committee's votes in a slot, one after another by their committee.
+priv fn take_sums(desk: Desk, slot: u64) -> Vec<(u64, Vec<Aggregator>)> {
+    desk.book.with { mut book =>
+        let sums: Vec<(u64, Vec<Aggregator>)> = []
+        for one in book.aggregators.clone() {
+            let duty = one.duty
+            if duty.slot != slot || !book.lookout.may_sign(duty.pubkey) { continue }
+            if !book.done.first(.Aggregate, slot, duty.validator_index) { continue }
+            let is_new = true
+            for i in 0..sums.len() {
+                if sums[i].0 == duty.committee_index { sums[i].1.push(one); is_new = false }
+            }
+            if is_new { sums.push((duty.committee_index, [one])) }
+        }
+        sums
+    }
+}
+
+/// Gives the sums of a slot's votes.
+pub fn aggregate_in(desk: Desk, slot: u64) needs { Nodes, validator_core.Signer, Diary, std.sys.Clock, std.tasks.Tasks } {
+    let chain: view validator_core.Chain = desk.plan.chain
+    let clock = desk.plan.clock
+    // Izar has no sums of votes.
+    if chain.key_kind(chain.epoch_of(slot)) != .Bls { return }
+    if !wait_until(desk, clock.due(chain.spec, slot, .Aggregate)) { return }
+    let .Some(data) = desk.book.with { book => book.vote_of(slot) } else { return }
+    let sums = take_sums(desk, slot)
+    if sums.is_empty() { return }
+
+    let s = chain.spec_at(slot)
+    let end = clock.end_of(slot)
+    let root = ssz.Ssz.root(data, s)
+    let found = std.tasks.for_n_bounded(sums.len(), SUMS_AT_ONCE) { i =>
+        let (committee, members) = (sums[i].0, sums[i].1.clone())
+        ask_any<types.Attestation>(desk, validator_core.ask_aggregate(root, slot, committee), PATIENCE, end) { answer =>
+            try {
+                let aggregate = validator_core.read_aggregate(s, answer.body)?
+                validator_core.check_aggregate(s, aggregate, data, members[0].duty)?
+                .Ok(aggregate)
+            } catch {
+                validator_core.BadAnswer { why } => .Err(why),
+                validator_core.Unfit { why } => .Err(why),
+            }
+        }
+    }
+    let messages: Vec<types.AggregateAndProof> = []
+    let asked: Vec<([u8; 48], validator_core.Harmless)> = []
+    for i in 0..sums.len() {
+        match found[i] {
+            .Ok(aggregate) => {
+                for one in sums[i].1 {
+                    let message = types.AggregateAndProof {
+                        aggregator_index: one.duty.validator_index, aggregate: aggregate.clone(), selection_proof: one.proof
+                    }
+                    asked.push((one.duty.pubkey, chain.aggregate(message)))
+                    messages.push(message)
+                }
+            }
+            .Err(why) => Diary.write("slot $slot: no sum of the votes of committee ${sums[i].0}: $why")
+        }
+    }
+    let signatures = sign_harmless(desk, asked)
+    let signed: Vec<types.SignedAggregateAndProof> = []
+    for i in 0..messages.len() {
+        if signatures[i] is .Some(signature) { signed.push(types.SignedAggregateAndProof { message: messages[i].clone(), signature }) }
+    }
+    if signed.is_empty() { return }
+    let told = tell_all(desk, validator_core.send_aggregates(s, signed), end)
+    say_told(desk, slot, "${signed.len()} sums of votes", told)
+}

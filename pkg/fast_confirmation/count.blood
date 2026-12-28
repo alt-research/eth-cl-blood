@@ -1,0 +1,270 @@
+/// What votes and committees add up to for one decision.
+///
+/// The specs go through the committees of some slots, and through all votes, again for each block.
+/// Here one pass over the validators makes all sums that a decision can ask for.
+namespace fast_confirmation
+
+/// The part of the balance that is assumed to be dishonest, in percent.
+priv const DISHONEST: u64 = 25
+
+/// Whose balances a sum is made of: those at the checkpoint that everyone knew as justified when this
+/// epoch started, those at the one from an epoch before, and those of the head's chain now.
+priv const CURRENT: u64 = 0
+priv const PREVIOUS: u64 = 1
+priv const OWN: u64 = 2
+
+/// The sums that belong to empty slots before a block have the block's place in the chain as their
+/// name. This one is for all other slots.
+priv const NO_GAP: u8 = 255
+
+/// A block that could be confirmed, or has to be confirmed again.
+@derive(Copy)
+priv struct Link {
+    place: u64
+    slot: u64
+    /// The node that it builds on.
+    parent: fork_choice.Node
+    parent_slot: u64
+}
+
+/// What a decision is about.
+priv struct View {
+    head: u64
+    now: u64
+    epoch: u64
+    slots_per_epoch: u64
+    counts_core: bool
+    increment: u64
+    /// The first slot whose committees are counted. There is one epoch before the last slot's at most.
+    first: u64
+    /// The blocks of the head's chain that matter, the oldest first.
+    chain: Vec<Link>
+}
+
+/// Sums for the empty slots before a block.
+@derive(Copy)
+priv struct Gap {
+    /// Those who attest in these slots, and those of them who are known to be dishonest.
+    weight: [u64; 3]
+    known: [u64; 3]
+    /// Those of them who voted for the block before the empty slots.
+    support: [u64; 2]
+}
+
+priv struct Count {
+    /// For each block the votes for it and all that builds on it.
+    scores: Vec<[u64; 2]>
+    /// For each slot from the start of the epoch before the last slot's on: those who attest in it or
+    /// later, but before now.
+    since: Vec<[u64; 3]>
+    /// Those of them who are known to be dishonest.
+    known_since: Vec<[u64; 3]>
+    /// In the order of the chain.
+    gaps: Vec<Gap>
+    /// The votes of the current epoch for the target that the head's chain has.
+    target_votes: u64
+    totals: [u64; 3]
+    boosts: [u64; 3]
+}
+
+/// The first slot of the epoch of the last slot.
+priv fn newer_start(view: View) -> u64 { view.now.saturating_sub(1) / view.slots_per_epoch * view.slots_per_epoch }
+
+/// Where a slot is in `Count.since`.
+priv fn since_place(view: View, slot: u64) -> u64 { slot + view.slots_per_epoch - newer_start(view) }
+
+priv fn balance_in(balances: [u64], validator: u64) -> u64 { if validator < balances.len() { balances[validator] } else { 0 } }
+
+priv fn seat_in(seats: [u8], validator: u64) -> u8 { if validator < seats.len() { seats[validator] } else { NO_SEAT } }
+
+/// What a balance adds to votes.
+priv fn voting(balance: u64) -> u64 { if balance < SLASHED { balance } else { 0 } }
+
+priv fn add_each(mut sums: [u64; 3], more: [u64; 3]) {
+    for q in 0..3 { sums[q] = sums[q].saturating_add(more[q]) }
+}
+
+/// Goes over all validators. The first three lists have balances of `Source`s, or nothing if that one
+/// isn't asked for. `older` and `newer` are the seats of the last slot's epoch and of the one before.
+priv fn count_all(view: View, store: fork_choice.Store, current: [u64], previous: [u64], own: [u64], older: [u8], newer: [u8]) -> Count {
+    let per_epoch = view.slots_per_epoch
+    let start = newer_start(view)
+    // Seats of the last slot's epoch that aren't before now don't count.
+    let until = view.now - start
+    let count = Count {
+        scores: Vec.filled(store.blocks.len(), [0; 2])
+        since: Vec.filled(2 * per_epoch + 1, [0; 3])
+        known_since: Vec.filled(2 * per_epoch + 1, [0; 3])
+        gaps: Vec.filled(view.chain.len(), Gap { weight: [0; 3], known: [0; 3], support: [0; 2] })
+        target_votes: 0
+        totals: [0; 3]
+        boosts: [0; 3]
+    }
+    // The gap that each seat belongs to, and the one after each block.
+    let older_gaps: Vec<u8> = Vec.filled(256, NO_GAP)
+    let newer_gaps: Vec<u8> = Vec.filled(256, NO_GAP)
+    let gap_after: Vec<u8> = Vec.filled(store.blocks.len(), NO_GAP)
+    for i in 0..view.chain.len() {
+        let link = view.chain[i]
+        if link.parent_slot + 1 == link.slot { continue }
+        gap_after[link.parent.place] = i.to_u8()
+        for slot in std.num.max<u64>(link.parent_slot + 1, view.first)..link.slot {
+            if slot >= start { newer_gaps[slot - start] = i.to_u8() } else { older_gaps[slot + per_epoch - start] = i.to_u8() }
+        }
+    }
+    let on_target = mark_target(view, store)
+    // No vote is from a later slot than now.
+    let epoch_start = view.epoch * per_epoch
+
+    let validators = std.num.max<u64>(std.num.max<u64>(current.len(), previous.len()), own.len())
+    for i in 0..validators {
+        let marked: [u64; 3] = [balance_in(current, i), balance_in(previous, i), balance_in(own, i)]
+        if marked[0] | marked[1] | marked[2] == 0 { continue }
+        let weight: [u64; 3] = [marked[0] & ~SLASHED, marked[1] & ~SLASHED, marked[2] & ~SLASHED]
+        let is_known = store.is_equivocating(i)
+        let new = seat_in(newer, i)
+        let old = seat_in(older, i)
+        // Whoever attests twice counts in the later slot. Those without a seat go to the end.
+        let last = if new.to_u64() < until { per_epoch + new.to_u64() } else if old != NO_SEAT { old.to_u64() } else { 2 * per_epoch }
+        add_each(mut count.since[last], weight)
+        if is_known { add_each(mut count.known_since[last], weight) }
+        let new_gap = newer_gaps[new.to_u64()]
+        let old_gap = older_gaps[old.to_u64()]
+        if new_gap != NO_GAP { add_gap(mut count.gaps[new_gap.to_u64()], weight, is_known) }
+        if old_gap != NO_GAP && old_gap != new_gap { add_gap(mut count.gaps[old_gap.to_u64()], weight, is_known) }
+
+        if is_known { continue }
+        let .Some(vote) = store.last_vote(i) else { continue }
+        let place = vote.node.place
+        let one = voting(marked[0])
+        let two = voting(marked[1])
+        count.scores[place][0] = count.scores[place][0].saturating_add(one)
+        count.scores[place][1] = count.scores[place][1].saturating_add(two)
+        let gap = gap_after[place]
+        if gap != NO_GAP && (gap == new_gap || gap == old_gap) {
+            let g = gap.to_u64()
+            if vote.node.status == .Pending || vote.node.status == view.chain[g].parent.status {
+                count.gaps[g].support[0] = count.gaps[g].support[0].saturating_add(one)
+                count.gaps[g].support[1] = count.gaps[g].support[1].saturating_add(two)
+            }
+        }
+        if marked[2] != 0 && vote.slot >= epoch_start && on_target[place] { count.target_votes = count.target_votes.saturating_add(voting(marked[2])) }
+    }
+
+    // Votes for a block are votes for all before it, too.
+    let place = store.blocks.len()
+    while place > 0 {
+        place -= 1
+        let own_score = count.scores[place]
+        let .Some(parent) = store.blocks[place].parent else { continue }
+        for q in 0..2 { count.scores[parent][q] = count.scores[parent][q].saturating_add(own_score[q]) }
+    }
+    count.since[2 * per_epoch] = [0; 3]
+    count.known_since[2 * per_epoch] = [0; 3]
+    let slot = 2 * per_epoch
+    while slot > 0 {
+        slot -= 1
+        let later = count.since[slot + 1]
+        let known_later = count.known_since[slot + 1]
+        add_each(mut count.since[slot], later)
+        add_each(mut count.known_since[slot], known_later)
+    }
+    count
+}
+
+priv fn add_gap(mut gap: Gap, weight: [u64; 3], is_known: bool) {
+    add_each(mut gap.weight, weight)
+    if is_known { add_each(mut gap.known, weight) }
+}
+
+/// Which blocks have the same block at the start of the current epoch as the head.
+priv fn mark_target(view: View, store: fork_choice.Store) -> Vec<bool> {
+    let start = view.epoch * view.slots_per_epoch
+    let target = store.checkpoint_block(view.head, view.epoch)
+    let marks: Vec<bool> = Vec.with_capacity(store.blocks.len())
+    for i in 0..store.blocks.len() {
+        let block = store.blocks[i]
+        marks.push(if block.slot <= start { target == .Some(i) } else { block.parent is .Some(parent) && marks[parent] })
+    }
+    marks
+}
+
+/// Whether some slots, the last of them just before `until`, have a whole epoch, in which everyone
+/// attests. From Izar on, not even that has everyone.
+priv fn covers_epoch(view: View, from: u64, until: u64) -> bool {
+    !view.counts_core && (from + view.slots_per_epoch - 1) / view.slots_per_epoch < until / view.slots_per_epoch
+}
+
+/// The balance of all who attest from a slot on until now.
+///
+/// If the slot is so long ago that its committees aren't counted, everyone's. That can only make the
+/// rule more careful.
+priv fn weight_since(count: Count, view: View, from: u64, q: u64) -> u64 {
+    if from >= view.now { return 0 }
+    if covers_epoch(view, from, view.now) || from < view.first { return count.totals[q] }
+    std.num.max<u64>(count.since[since_place(view, from)][q], view.increment)
+}
+
+/// How much of a balance could be dishonest, if some of it is known to be. These don't count any more.
+priv fn dishonest_part(weight: u64, known: u64) -> u64 { (weight / 100 * DISHONEST).saturating_sub(known) }
+
+/// The balance that could be dishonest among all who attest from a slot on until now.
+priv fn dishonest_since(count: Count, view: View, from: u64, q: u64) -> u64 {
+    if from >= view.now { return 0 }
+    let known = count.known_since[since_place(view, std.num.max<u64>(from, view.first))][q]
+    dishonest_part(weight_since(count, view, from, q), known)
+}
+
+/// The votes for the block before some empty slots, from those who attest in these. They can't be
+/// votes for another block in the place of the next one.
+priv fn empty_slot_discount(count: Count, view: View, i: u64, q: u64) -> u64 {
+    let link = view.chain[i]
+    let from = link.parent_slot + 1
+    if from == link.slot { return 0 }
+    let gap = count.gaps[i]
+    let weight = if covers_epoch(view, from, link.slot) || from < view.first { count.totals[q] } else { std.num.max<u64>(gap.weight[q], view.increment) }
+    gap.support[q].saturating_sub(dishonest_part(weight, gap.known[q]))
+}
+
+/// The dishonest balance that could still turn against a block. If the block starts an epoch, so could
+/// those who attested in the epoch before the block came.
+priv fn dishonest_against(count: Count, view: View, i: u64, q: u64) -> u64 {
+    let link = view.chain[i]
+    let epoch = link.slot / view.slots_per_epoch
+    let from = if epoch > link.parent_slot / view.slots_per_epoch { epoch * view.slots_per_epoch } else { link.slot }
+    dishonest_since(count, view, from, q)
+}
+
+/// Whether so many vote for a block that no other in its place can win against it.
+priv fn is_confirmed(count: Count, view: View, store: fork_choice.Store, i: u64, q: u64) -> bool {
+    let link = view.chain[i]
+    // It may still turn out to be invalid.
+    if store.is_optimistic(block_at(link.place)) { return false }
+    let most = weight_since(count, view, link.parent_slot + 1, q)
+    let against = most.saturating_sub(empty_slot_discount(count, view, i, q))
+    let threshold = against.saturating_add(count.boosts[q]).saturating_add(dishonest_against(count, view, i, q).saturating_mul(2)) / 2
+    count.scores[link.place][q] > threshold
+}
+
+/// At least how much honest balance is going to vote for the target of the current epoch.
+priv fn honest_target_votes(count: Count, view: View) -> u64 {
+    let start = view.epoch * view.slots_per_epoch
+    let left = count.totals[OWN].saturating_sub(weight_since(count, view, start, OWN))
+    count.target_votes
+        .saturating_sub(dishonest_since(count, view, start, OWN))
+        .saturating_add(left / 100 * (100 - DISHONEST))
+}
+
+/// Whether the target of the head's chain is going to be justified.
+priv fn will_target_be_justified(count: Count, view: View) -> bool {
+    honest_target_votes(count, view).saturating_mul(3) >= count.totals[OWN].saturating_mul(2)
+}
+
+/// Whether no other target can be justified in this epoch.
+priv fn has_no_rival_target(count: Count, view: View, store: fork_choice.Store) -> bool {
+    let justified = store.unrealized_justified
+    if store.checkpoint_block(view.head, view.epoch) is .Some(target) {
+        if justified.epoch == view.epoch && justified.root == store.blocks[target].root { return true }
+    }
+    honest_target_votes(count, view).saturating_mul(3) > count.totals[OWN]
+}

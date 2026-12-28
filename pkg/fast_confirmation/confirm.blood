@@ -1,0 +1,276 @@
+/// The fast confirmation rule: which block can no longer be replaced, if the network is well.
+///
+/// A block is confirmed if so many have voted for it that it wins against any other in its place,
+/// whatever dishonest validators do, and if its chain is going to be justified. That takes about a
+/// slot, and finality takes two epochs. It holds as long as votes arrive within their slot, and at
+/// most a quarter of the balance is dishonest. If a node sees that this isn't so, it goes back to the
+/// last final block.
+///
+/// A node makes a `FastConfirmation` together with its store. In each slot, it calls `on_slot`
+/// once the votes of the slots before are in the store, and before attesters have to vote.
+/// `confirmed_root` is the answer then, and `safe_block_hash` that for the execution layer.
+namespace fast_confirmation
+
+/// What the rule remembers from slot to slot.
+pub struct FastConfirmation {
+    /// The last block that is confirmed.
+    pub confirmed_root: [u8; 32]
+    /// What all honest nodes knew to be justified when the epoch before this one started, and when
+    /// this one did.
+    pub previous_observed: types.Checkpoint
+    pub current_observed: types.Checkpoint
+    /// What would have been justified at the start of the last slot of an epoch.
+    pub greatest_unrealized: types.Checkpoint
+    /// The head at the start of the last slot, and of this one.
+    pub previous_slot_head: [u8; 32]
+    pub current_slot_head: [u8; 32]
+    /// The slot that the values above are for.
+    priv slot: Option<u64>
+    priv kept: Kept
+}
+
+/// Starts with what is final. The first block after it can be confirmed when an epoch starts.
+pub fn FastConfirmation.new(store: fork_choice.Store) -> FastConfirmation {
+    FastConfirmation {
+        confirmed_root: store.finalized.root
+        previous_observed: store.finalized
+        current_observed: store.finalized
+        greatest_unrealized: store.finalized
+        previous_slot_head: store.finalized.root
+        current_slot_head: store.finalized.root
+        slot: .None
+        kept: Kept { sources: [], seats: [] }
+    }
+}
+
+/// Finds out what is confirmed now. More calls in the same slot are fine, and take new blocks into
+/// account. If it fails, only what is final counts as confirmed.
+pub fn FastConfirmation.on_slot(mut rule: FastConfirmation, mut store: fork_choice.Store) needs { bls.Blst } fails { transition.Invalid } {
+    let is_new = rule.slot != .Some(store.current_slot())
+    if is_new { observe(mut rule, store) }
+    try {
+        let head = store.head()?.place
+        if is_new {
+            rule.previous_slot_head = rule.current_slot_head
+            rule.current_slot_head = store.blocks[head].root
+        }
+        rule.confirmed_root = store.blocks[latest_confirmed(mut rule, mut store, head)?].root
+    } catch {
+        transition.Invalid { why } => {
+            rule.confirmed_root = store.finalized.root
+            fail transition.Invalid { why }
+        }
+    }
+}
+
+/// The hash of the last payload that is sure to stay, for the execution layer. A block's own payload
+/// is only sure once the next block has built on it, if it comes apart from the block.
+pub fn FastConfirmation.safe_block_hash(rule: FastConfirmation, store: fork_choice.Store) -> Option<[u8; 32]> {
+    let .Some(place) = store.find(rule.confirmed_root) else { return .None }
+    let block = store.blocks[place]
+    .Some(if block.has_late_payload() { block.parent_hash } else { block.block_hash })
+}
+
+/// Takes over a block that was confirmed before the node was off for a while, if that is safe. Call it
+/// once the node has all blocks and `on_slot` was called. The network must have been well for three
+/// epochs. Says whether the block is the confirmed one now.
+pub fn FastConfirmation.resume(mut rule: FastConfirmation, mut store: fork_choice.Store, root: [u8; 32]) -> bool
+    needs { bls.Blst } fails { transition.Invalid } {
+    let .Some(before) = store.find(root) else { return false }
+    let .Some(now) = store.find(rule.confirmed_root) else { return false }
+    let slot = store.blocks[before].slot
+    if slot <= store.blocks[now].slot { return before == now }
+    // It should be final by then. If it isn't, something was wrong.
+    let next_epoch = store.epoch_of(slot + slots_per_epoch(store) - 1)
+    if first_slot(store, next_epoch + 2) <= store.current_slot() { return false }
+    if !store.is_in_chain(store.head()?, block_at(before)) || store.is_optimistic(block_at(before)) { return false }
+    rule.confirmed_root = root
+    true
+}
+
+priv fn is_epoch_start(store: fork_choice.Store, slot: u64) -> bool { slot % slots_per_epoch(store) == 0 }
+
+/// Notes what is justified, at the two slots around the start of an epoch. Not each slot has a call:
+/// a node can be paused, or late.
+priv fn observe(mut rule: FastConfirmation, store: fork_choice.Store) {
+    let now = store.current_slot()
+    let is_start = is_epoch_start(store, now)
+    let is_late = rule.slot is .Some(before) && store.epoch_of(before) < store.current_epoch() && !is_start
+    rule.slot = .Some(now)
+    // The confirmed chain had to be confirmed again when the epoch started, and now it is too late.
+    if is_late { rule.confirmed_root = store.finalized.root }
+    if is_start || is_late {
+        rule.previous_observed = rule.current_observed
+        rule.current_observed = rule.greatest_unrealized
+    }
+    if is_epoch_start(store, now + 1) { rule.greatest_unrealized = store.unrealized_justified }
+}
+
+/// The epoch of a block.
+priv fn epoch_at(store: fork_choice.Store, place: u64) -> u64 { store.epoch_of(store.blocks[place].slot) }
+
+/// Whether an epoch is this one or the one before.
+priv fn is_recent(store: fork_choice.Store, epoch: u64) -> bool { epoch.saturating_add(1) >= store.current_epoch() }
+
+/// The block after which the confirmed chain has to be confirmed again when an epoch starts. `None`
+/// if the chain can't be safe.
+priv fn start_again(rule: FastConfirmation, store: fork_choice.Store, confirmed: u64) -> Option<u64> {
+    let observed = rule.current_observed
+    if !store.has_checkpoint(confirmed, observed) { return .None }
+    // Everyone keeps what the last epoch has justified.
+    if is_recent(store, observed.epoch) { return store.find(observed.root) }
+    // If the first block of the last epoch is safe, so are all before it.
+    let last = store.current_epoch().saturating_sub(1)
+    let .Some(first) = store.checkpoint_block(confirmed, last) else { return .None }
+    if epoch_at(store, first) == last { store.blocks[first].parent } else { .Some(first) }
+}
+
+/// What the last epoch has justified, if the head's chain agrees. It is safe when an epoch starts.
+priv fn new_start(rule: FastConfirmation, store: fork_choice.Store, head: u64) -> Option<u64> {
+    let .Some(place) = store.find(rule.current_observed.root) else { return .None }
+    let is_from_last = epoch_at(store, place).saturating_add(1) == store.current_epoch()
+    if is_from_last && store.blocks[head].unrealized_justified == rule.current_observed { .Some(place) } else { .None }
+}
+
+priv fn latest_confirmed(mut rule: FastConfirmation, mut store: fork_choice.Store, head: u64) -> u64 needs { bls.Blst } fails { transition.Invalid } {
+    let .Some(final_block) = store.find(store.finalized.root) else { fail transition.Invalid { why: "the final block isn't known" } }
+    let is_start = is_epoch_start(store, store.current_slot())
+    // Not even a block that once was confirmed stays in the store for ever.
+    let kept = store.find(rule.confirmed_root)
+    if kept is .Some(place) {
+        if !is_recent(store, epoch_at(store, place)) || !store.is_in_chain(block_at(head), block_at(place)) { kept = .None }
+    }
+    let again: Option<u64> = .None
+    let fresh: Option<u64> = .None
+    if is_start {
+        if kept is .Some(place) { again = start_again(rule, store, place) }
+        if again is .None { kept = .None }
+        fresh = new_start(rule, store, head)
+    }
+
+    // All that is looked at comes after the oldest of these.
+    let starts: Vec<u64> = []
+    if again is .Some(place) { starts.push(place) }
+    if kept is .Some(place) { starts.push(place) }
+    if fresh is .Some(place) { starts.push(place) }
+    if (is_start || kept is .None) && is_recent(store, epoch_at(store, final_block)) { starts.push(final_block) }
+    if starts.is_empty() { return final_block }
+    let oldest = starts[0]
+    for place in starts { if place < oldest { oldest = place } }
+    let view = make_view(store, head, oldest)
+    if view.chain.is_empty() { return if oldest == head { head } else { final_block } }
+
+    let count = count_for(mut rule, mut store, view, again is .Some(_), epoch_at(store, oldest))?
+    let confirmed = final_block
+    if kept is .Some(place) && (!is_start || is_still_safe(count, view, store, again ?? place, place)) { confirmed = place }
+    if fresh is .Some(place) && store.blocks[confirmed].slot < store.blocks[place].slot { confirmed = place }
+    if !is_recent(store, epoch_at(store, confirmed)) { return confirmed }
+    advance(rule, store, view, count, confirmed)
+}
+
+/// The blocks after `oldest` up to the head, and which committees matter for them.
+priv fn make_view(store: fork_choice.Store, head: u64, oldest: u64) -> View {
+    let s = store.rules_of(store.blocks[head].fork)
+    let chain: Vec<Link> = []
+    let at = head
+    while at > oldest && store.parent_node(at) is .Some(parent) {
+        chain.push(Link { place: at, slot: store.blocks[at].slot, parent, parent_slot: store.blocks[parent.place].slot })
+        at = parent.place
+    }
+    // It isn't in the head's chain.
+    if at != oldest { chain.clear() }
+    chain.reverse()
+    let now = store.current_slot()
+    let view = View {
+        head
+        now
+        epoch: store.current_epoch()
+        slots_per_epoch: s.slots_per_epoch
+        counts_core: store.counts_core()
+        increment: s.effective_balance_increment
+        first: 0
+        chain
+    }
+    let start = newer_start(view)
+    view.first = if store.blocks[oldest].slot + 1 >= start { start } else { start.saturating_sub(s.slots_per_epoch) }
+    view
+}
+
+/// Counts what a decision needs. `is_again` says whether blocks have to be confirmed again, and
+/// `from` is the oldest epoch that the confirmed block can be from.
+priv fn count_for(mut rule: FastConfirmation, mut store: fork_choice.Store, view: View, is_again: bool, from: u64) -> Count
+    needs { bls.Blst } fails { transition.Invalid } {
+    // Only a block of a new epoch asks for the new epoch's target. When the epoch starts, there are
+    // no votes for that yet.
+    let asks_target = if is_epoch_start(store, view.now) { epoch_at(store, view.head) == view.epoch } else { from < view.epoch }
+    let newer_epoch = store.epoch_of(newer_start(view))
+    let needs_older = view.first < newer_start(view)
+    let current = find_source(mut rule.kept, mut store, store.counted(rule.current_observed))?
+    let previous = if is_again { find_source(mut rule.kept, mut store, store.counted(rule.previous_observed))? } else { current }
+    let own = if asks_target { find_head_source(mut rule.kept, mut store, view.head)? } else { current }
+    let newer = find_seats(mut rule.kept, mut store, view.head, newer_epoch)?
+    let older = if needs_older { find_seats(mut rule.kept, mut store, view.head, newer_epoch - 1)? } else { newer }
+
+    let sources = rule.kept.sources
+    let count = count_all(
+        view, store,
+        sources[current].balances,
+        if is_again { sources[previous].balances[..] } else { sources[previous].balances[..0] },
+        if asks_target { sources[own].balances[..] } else { sources[own].balances[..0] },
+        if needs_older { rule.kept.seats[older].slots[..] } else { rule.kept.seats[older].slots[..0] },
+        rule.kept.seats[newer].slots,
+    )
+    count.totals = [sources[current].total, sources[previous].total, sources[own].total]
+    count.boosts = [sources[current].boost, sources[previous].boost, sources[own].boost]
+    let used: [types.Checkpoint; 3] = [sources[current].checkpoint, sources[previous].checkpoint, sources[own].checkpoint]
+    forget(mut rule.kept, used, newer_epoch.saturating_sub(1))
+    count
+}
+
+/// Whether all blocks after `start` up to the confirmed one would be confirmed again with the balances
+/// from an epoch ago.
+priv fn is_still_safe(count: Count, view: View, store: fork_choice.Store, start: u64, confirmed: u64) -> bool {
+    for i in 0..view.chain.len() {
+        let place = view.chain[i].place
+        if place > start && place <= confirmed && !is_confirmed(count, view, store, i, PREVIOUS) { return false }
+    }
+    true
+}
+
+/// Moves on from a confirmed block towards the head, as far as blocks are confirmed.
+priv fn advance(rule: FastConfirmation, store: fork_choice.Store, view: View, count: Count, start: u64) -> u64 {
+    let confirmed = start
+    let is_start = is_epoch_start(store, view.now)
+    let is_head_recent = is_recent(store, store.blocks[view.head].unrealized_justified.epoch)
+    let next: u64 = 0
+    while next < view.chain.len() && view.chain[next].place <= confirmed { next += 1 }
+
+    // First, blocks of the last epoch. Others may still build on the head of the last slot.
+    if epoch_at(store, confirmed) < view.epoch && store.find(rule.previous_slot_head) is .Some(before) {
+        let is_justified = is_start
+            || (is_head_recent || is_recent(store, store.blocks[before].unrealized_justified.epoch)) && has_no_rival_target(count, view, store)
+        if store.voting_source(before) + 2 >= view.epoch && is_justified {
+            while next < view.chain.len() {
+                let link = view.chain[next]
+                if store.epoch_of(link.slot) == view.epoch
+                    || !store.is_in_chain(block_at(before), block_at(link.place))
+                    || !is_confirmed(count, view, store, next, CURRENT) { break }
+                confirmed = link.place
+                next += 1
+            }
+        }
+    }
+
+    // Then all others, also those of this epoch if that is going to be justified.
+    if !is_start && !is_head_recent { return confirmed }
+    let last = confirmed
+    for i in next..view.chain.len() {
+        let link = view.chain[i]
+        if store.epoch_of(link.slot) > epoch_at(store, last) && !will_target_be_justified(count, view) { break }
+        if !is_confirmed(count, view, store, i, CURRENT) { break }
+        last = link.place
+    }
+    let stays = epoch_at(store, last) == view.epoch
+        || store.voting_source(last) + 2 >= view.epoch && (is_start || has_no_rival_target(count, view, store))
+    if stays { last } else { confirmed }
+}

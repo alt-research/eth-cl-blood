@@ -1,0 +1,153 @@
+/// What belongs to networks: the snapshots of the deposit contract's tree (EIP-4881), and the
+/// files that public networks publish.
+namespace conformance
+
+// ── Deposits ──
+
+/// One case. The map is an item of the list in `test_cases.yaml`.
+priv struct DepositCase {
+    data: types.DepositData
+    data_root: [u8; 32]
+    root: [u8; 32]
+    count: u64
+    snapshot: produce.DepositSnapshot
+}
+
+priv fn deposit_part(doc: yaml.Doc, map: yaml.NodeId, key: str) -> yaml.NodeId fails { BadInput } {
+    let .Some(node) = doc.get(map, key) else { fail BadInput { what: key.clone() } }
+    node
+}
+
+priv fn deposit_number(doc: yaml.Doc, map: yaml.NodeId, key: str) -> u64 fails { BadInput } {
+    std.num.parse_u64(text_at(doc, map, key) ?? "") catch { _ => fail BadInput { what: "$key is no number" } }
+}
+
+priv fn deposit_root(doc: yaml.Doc, map: yaml.NodeId, key: str) -> [u8; 32] fails { BadInput } {
+    let .Some(root) = array_32(bytes_at(doc, map, key) ?? []) else { fail BadInput { what: "$key isn't 32 bytes" } }
+    root
+}
+
+priv fn read_deposit_case(doc: yaml.Doc, it: yaml.NodeId) -> DepositCase fails { BadInput } {
+    let data = deposit_part(doc, it, "deposit_data")?
+    let vote = deposit_part(doc, it, "eth1_data")?
+    let shot = deposit_part(doc, it, "snapshot")?
+    let .Some(pubkey) = array_48(bytes_at(doc, data, "pubkey") ?? []) else { fail BadInput { what: "pubkey isn't 48 bytes" } }
+    let .Some(signature) = array_96(bytes_at(doc, data, "signature") ?? []) else { fail BadInput { what: "signature isn't 96 bytes" } }
+    let finalized: Vec<[u8; 32]> = []
+    let list = deposit_part(doc, shot, "finalized")?
+    let .Some(roots) = all_bytes(doc, list) else { fail BadInput { what: "finalized" } }
+    for bytes in roots {
+        let .Some(root) = array_32(bytes) else { fail BadInput { what: "a root in finalized isn't 32 bytes" } }
+        finalized.push(root)
+    }
+    DepositCase {
+        data: types.DepositData {
+            pubkey, signature
+            withdrawal_credentials: deposit_root(doc, data, "withdrawal_credentials")?
+            amount: deposit_number(doc, data, "amount")?
+        }
+        data_root: deposit_root(doc, it, "deposit_data_root")?
+        root: deposit_root(doc, vote, "deposit_root")?
+        count: deposit_number(doc, vote, "deposit_count")?
+        snapshot: produce.DepositSnapshot {
+            finalized
+            deposit_root: deposit_root(doc, shot, "deposit_root")?
+            deposit_count: deposit_number(doc, shot, "deposit_count")?
+            execution_block_hash: deposit_root(doc, shot, "execution_block_hash")?
+            execution_block_height: deposit_number(doc, shot, "execution_block_height")?
+        }
+    }
+}
+
+/// Adds the case's deposit to the tree, and compares all that the case knows. `rest` has every
+/// deposit of the file already, and forgets the finalized ones.
+priv fn check_deposit(c: DepositCase, mut tree: produce.DepositTree, mut rest: produce.DepositTree) -> Option<str>
+    fails { produce.BadDeposits } {
+    let s = spec.Spec.mainnet(.Phase0)
+    if ssz.Ssz.root(c.data, s) != c.data_root { return .Some("the deposit has another root") }
+    tree.push(c.data_root)?
+    if tree.count != c.count { return .Some("the tree has ${tree.count} deposits, not ${c.count}") }
+    if tree.root(c.count)? != c.root { return .Some("the tree has another root") }
+    let of_all = rest.root(rest.count)?
+    rest.finalize(c.count, c.snapshot.execution_block_hash, c.snapshot.execution_block_height)?
+    if rest.snapshot()? != c.snapshot { return .Some("another snapshot") }
+    if rest.root(rest.count)? != of_all { return .Some("the end of old deposits changed the tree's root") }
+    // Whoever starts with the snapshot has to come to the same tree.
+    let again = produce.DepositTree.from_snapshot(c.snapshot)?
+    if again.root(c.count)? != c.root { return .Some("the snapshot gives another root") }
+    .None
+}
+
+/// The cases of EIP-4881 in the folder's `test_cases.yaml`.
+priv fn run_deposits(folder: str) -> Tally needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let tally = Tally {}
+    let place = "$folder/test_cases.yaml"
+    let text = std.sys.Fs.read(place)?
+    let doc = try { yaml.parse_bytes(text)? } catch {
+        yaml.Error { line, .. } => {
+            tally.note(place, .Some("no YAML in line $line"))?
+            return tally
+        }
+    }
+    let top = doc.root_id() ?? {
+        tally.note(place, .Some("the file is empty"))?
+        return tally
+    }
+    let cases: Vec<DepositCase> = []
+    let rest = produce.DepositTree.new()
+    let tree = produce.DepositTree.new()
+    for i in 0..doc.child_count(top) {
+        let .Some(it) = doc.at(top, i) else { continue }
+        let why = try {
+            let c = read_deposit_case(doc, it)?
+            rest.push(c.data_root)?
+            cases.push(c)
+            ""
+        } catch {
+            BadInput { what } => "in the file: $what"
+            produce.BadDeposits { why } => why
+        }
+        if why != "" { tally.note("$place, case $i", .Some(why))? }
+    }
+    for i in 0..cases.len() {
+        let wrong = try { check_deposit(cases[i], mut tree, mut rest)? } catch { produce.BadDeposits { why } => .Some(why) }
+        tally.note("$place, case $i", wrong)?
+    }
+    tally
+}
+
+// ── Settings ──
+
+/// Reads a network's folder, and puts what a node would tell its user into `lines`.
+priv fn check_network(place: str, mut lines: Vec<str>) -> Option<str>
+    needs { std.sys.Fs } fails { network_config.BadConfig } {
+    let n = network_config.read_folder(place)?
+    let has_state = match n.read_genesis_file(place)? {
+        .Some(state) => {
+            ssz.Live.release(move state)
+            true
+        }
+        .None => false
+    }
+    for note in n.notes { lines.push(note.clone()) }
+    let start = if has_state { "with its first state" } else { "without its first state" }
+    lines.push("${n.boot_nodes.len()} nodes to start from, $start")
+    let .Some(known) = network_config.built_in(n.name) else { return .None }
+    if known.s == n.s { .None } else { .Some("not what this client has built in") }
+}
+
+/// Reads each network's folder in `folder`. Those of networks that need no files have to say the
+/// same as what this client has built in.
+priv fn run_networks(folder: str) -> Tally needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let tally = Tally {}
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(folder)? { names.push(entry.name.clone()) }
+    std.slice.sort(mut names)
+    for name in names {
+        let lines: Vec<str> = []
+        let wrong = try { check_network("$folder/$name", mut lines)? } catch { network_config.BadConfig { why } => .Some(why) }
+        for line in lines { std.sys.Stdio.write_out("$name: $line\n")? }
+        tally.note("$folder/$name", wrong)?
+    }
+    tally
+}

@@ -1,0 +1,420 @@
+/// What the rule does besides confirming, on a chain where everyone votes for the head.
+namespace fast_confirmation
+
+/// One slot in which all goes well. Calls the rule if `is_on`, at its time in the slot.
+priv fn quiet_slot(mut store: fork_choice.Store, mut rule: FastConfirmation, secrets: Secrets, mut waiting: Vec<Ballot>, slot: u64, is_on: bool)
+    needs { bls.Blst } fails { transition.Invalid } {
+    store.on_tick(slot * SLOT_MS)
+    let known: Vec<types.Attestation> = []
+    for ballot in waiting {
+        store.on_checked_attestation(ballot.attestation)?
+        known.push(ballot.attestation.clone())
+    }
+    if is_on { rule.on_slot(mut store)? }
+    let head = store.head()?.place
+    let is_full = head > 0 && store.blocks[head].has_late_payload()
+    let wish = Wish { parent: head, slot, is_full, attestations: known, slashings: [], exposed: [], mark: 0 }
+    let place = add_block(mut store, make_block(store, secrets, wish)?)?
+    if store.blocks[place].has_late_payload() { store.blocks[place].payload = .Valid }
+    waiting = cast(mut store, place, slot, false, Vec.filled(96, true))?
+}
+
+priv fn slot_of(store: fork_choice.Store, root: [u8; 32]) -> u64 { if store.find(root) is .Some(place) { store.blocks[place].slot } else { 1_000_000 } }
+
+/// The root of the head's chain at a slot.
+priv fn root_at(mut store: fork_choice.Store, slot: u64) -> [u8; 32] needs { bls.Blst } fails { transition.Invalid } {
+    let head = store.head()?
+    let .Some(found) = store.ancestor(head, slot) else { fail transition.Invalid { why: "no block" } }
+    store.blocks[found.place].root
+}
+
+priv fn expect(is_so: bool, what: str) fails { transition.Invalid } { if !is_so { fail transition.Invalid { why: what.clone() } } }
+
+/// A node with the rule is on all the time, and confirms each block in the slot after it.
+priv fn check_steady(mut store: fork_choice.Store, secrets: Secrets) needs { bls.Blst } fails { transition.Invalid } {
+    let rule = FastConfirmation.new(store)
+    let waiting: Vec<Ballot> = []
+    for slot in 1..40 {
+        quiet_slot(mut store, mut rule, secrets, mut waiting, slot, true)?
+        expect(slot_of(store, rule.confirmed_root) == slot - 1, "slot $slot: slot ${slot_of(store, rule.confirmed_root)} is confirmed")?
+        // It keeps no more than it needs.
+        expect(rule.kept.sources.len() <= 3 && rule.kept.seats.len() <= 3, "slot $slot: it keeps too much")?
+        let hash = rule.safe_block_hash(store)
+        let block = store.blocks[store.find(rule.confirmed_root) ?? 0]
+        expect(hash == .Some(if block.has_late_payload() { block.parent_hash } else { block.block_hash }), "another safe hash")?
+    }
+    expect(store.finalized.epoch == 2, "nothing is final")?
+}
+
+/// A second call in a slot sees new blocks, and doesn't take the slot for a new one.
+priv fn check_again(mut store: fork_choice.Store, secrets: Secrets) needs { bls.Blst } fails { transition.Invalid } {
+    let rule = FastConfirmation.new(store)
+    let waiting: Vec<Ballot> = []
+    for slot in 1..25 { quiet_slot(mut store, mut rule, secrets, mut waiting, slot, true)? }
+    // The first slot of an epoch, and one in the middle.
+    for slot in 24..27 {
+        if slot > 24 { quiet_slot(mut store, mut rule, secrets, mut waiting, slot, true)? }
+        let heads = (rule.previous_slot_head, rule.current_slot_head)
+        let observed = (rule.previous_observed, rule.current_observed, rule.greatest_unrealized)
+        let confirmed = rule.confirmed_root
+        rule.on_slot(mut store)?
+        expect(heads == (rule.previous_slot_head, rule.current_slot_head), "the heads moved on twice")?
+        expect(observed == (rule.previous_observed, rule.current_observed, rule.greatest_unrealized), "the checkpoints moved on twice")?
+        expect(rule.confirmed_root == confirmed, "slot $slot: something else is confirmed")?
+    }
+    // What is confirmed can also become more, if a vote or a verdict comes late.
+    let last = store.blocks.len() - 1
+    store.on_tick(27 * SLOT_MS)
+    for ballot in waiting { store.on_checked_attestation(ballot.attestation)? }
+    store.blocks[last].payload = .Optimistic
+    if store.blocks[last].has_late_payload() { return }
+    rule.on_slot(mut store)?
+    expect(slot_of(store, rule.confirmed_root) == 25, "an optimistic block is confirmed")?
+    store.blocks[last].payload = .Valid
+    rule.on_slot(mut store)?
+    expect(slot_of(store, rule.confirmed_root) == 26, "a valid block isn't confirmed")?
+}
+
+/// Nobody confirmed the chain again if the node was off when an epoch started.
+priv fn check_pause(mut store: fork_choice.Store, secrets: Secrets, first_on: u64) needs { bls.Blst } fails { transition.Invalid } {
+    let rule = FastConfirmation.new(store)
+    let waiting: Vec<Ballot> = []
+    for slot in 1..21 { quiet_slot(mut store, mut rule, secrets, mut waiting, slot, true)? }
+    expect(slot_of(store, rule.confirmed_root) == 19, "slot 19 isn't confirmed")?
+    let old = rule.current_observed
+    let greatest = rule.greatest_unrealized
+    for slot in 21..first_on { quiet_slot(mut store, mut rule, secrets, mut waiting, slot, false)? }
+    quiet_slot(mut store, mut rule, secrets, mut waiting, first_on, true)?
+    if first_on < 24 || first_on == 24 {
+        expect(slot_of(store, rule.confirmed_root) == first_on - 1, "a short pause did harm")?
+        return
+    }
+    expect(rule.confirmed_root == store.finalized.root, "slot $first_on: slot ${slot_of(store, rule.confirmed_root)} is still confirmed")?
+    // What everyone knew when the epoch started is older than what the node knows now.
+    expect(rule.previous_observed == old && rule.current_observed == greatest, "other checkpoints")?
+    // All is well again when the next epoch starts.
+    for slot in first_on + 1..33 {
+        quiet_slot(mut store, mut rule, secrets, mut waiting, slot, true)?
+        if slot < 32 { expect(rule.confirmed_root == store.finalized.root, "slot $slot: too early")? }
+    }
+    expect(slot_of(store, rule.confirmed_root) == 31, "slot ${slot_of(store, rule.confirmed_root)} is confirmed after a pause")?
+}
+
+/// A block next to the chain, on the block of another slot.
+priv fn block_beside(mut store: fork_choice.Store, secrets: Secrets, parent_slot: u64, slot: u64) -> u64 needs { bls.Blst } fails { transition.Invalid } {
+    let parent = store.find(root_at(mut store, parent_slot)?) ?? 0
+    add_block(mut store, make_block(store, secrets, Wish { parent, slot, is_full: false, attestations: [], slashings: [], exposed: [], mark: 5 })?)?
+}
+
+/// If something is wrong, only what is final counts.
+priv fn check_failure(mut store: fork_choice.Store, secrets: Secrets) needs { bls.Blst } fails { transition.Invalid } {
+    let rule = FastConfirmation.new(store)
+    let waiting: Vec<Ballot> = []
+    for slot in 1..21 { quiet_slot(mut store, mut rule, secrets, mut waiting, slot, true)? }
+    // The confirmed block isn't known any more.
+    let lost = rule.clone()
+    lost.confirmed_root = [9; 32]
+    expect(lost.safe_block_hash(store) == .None, "an unknown block has a payload")?
+    lost.on_slot(mut store)?
+    expect(lost.confirmed_root == store.finalized.root, "a lost block is confirmed")?
+    // Or it is in another chain, though no older than what the last epoch justified.
+    let aside = block_beside(mut store, secrets, 19, 20)?
+    let wrong = rule.clone()
+    wrong.confirmed_root = store.blocks[aside].root
+    wrong.on_slot(mut store)?
+    expect(wrong.confirmed_root == store.finalized.root, "a block next to the chain stays confirmed")?
+    // Nor what tells who counts. What was remembered about it still does.
+    let blind = rule.clone()
+    blind.current_observed.root = [9; 32]
+    blind.kept.sources.clear()
+    let has_failed = try { blind.on_slot(mut store)?; false } catch { transition.Invalid { .. } => true }
+    expect(has_failed && blind.confirmed_root == store.finalized.root, "it goes on without balances")?
+    // There is nothing to do if the head is confirmed.
+    let done = rule.clone()
+    done.confirmed_root = store.blocks[store.head()?.place].root
+    let all = done.confirmed_root
+    done.on_slot(mut store)?
+    expect(done.confirmed_root == all, "the head isn't confirmed any more")?
+}
+
+/// After a restart, the block from before counts if it can't be wrong.
+priv fn check_resume(mut store: fork_choice.Store, secrets: Secrets) needs { bls.Blst } fails { transition.Invalid } {
+    let none = FastConfirmation.new(store)
+    let waiting: Vec<Ballot> = []
+    for slot in 1..28 { quiet_slot(mut store, mut none, secrets, mut waiting, slot, false)? }
+    let rule = FastConfirmation.new(store)
+    let start = rule.confirmed_root
+    rule.on_slot(mut store)?
+    let before = rule.confirmed_root
+    expect(before == store.finalized.root, "it confirms from nothing")?
+    expect(!rule.resume(mut store, [9; 32])? && rule.confirmed_root == before, "an unknown block counts")?
+    expect(rule.resume(mut store, before)?, "the same block doesn't count")?
+    // The one of slot 8 should be final since slot 24, that of slot 9 only in slot 32.
+    let old = root_at(mut store, 8)?
+    expect(!rule.resume(mut store, old)? && rule.confirmed_root == before, "an old block counts")?
+    let new = root_at(mut store, 9)?
+    let other = rule.clone()
+    expect(other.resume(mut store, new)? && other.confirmed_root == new, "a block doesn't count that can't be final yet")?
+
+    // A block next to the chain, one that nobody could check, and then one that is right.
+    let aside = block_beside(mut store, secrets, 24, 27)?
+    let aside_root = store.blocks[aside].root
+    expect(!rule.resume(mut store, aside_root)? && rule.confirmed_root == before, "a block next to the chain counts")?
+    let right = root_at(mut store, 25)?
+    let place = store.find(right) ?? 0
+    if !store.blocks[place].has_late_payload() {
+        store.blocks[place].payload = .Optimistic
+        expect(!rule.resume(mut store, right)? && rule.confirmed_root == before, "an optimistic block counts")?
+        store.blocks[place].payload = .Valid
+    }
+    expect(rule.resume(mut store, right)? && rule.confirmed_root == right, "a right block doesn't count")?
+    expect(!rule.resume(mut store, new)? && rule.confirmed_root == right, "an older block counts again")?
+    expect(start != right, "nothing happened")?
+    // It goes on from there.
+    quiet_slot(mut store, mut rule, secrets, mut waiting, 28, true)?
+    expect(slot_of(store, rule.confirmed_root) == 27, "slot ${slot_of(store, rule.confirmed_root)} is confirmed after a restart")?
+}
+
+/// Shows what is wrong.
+priv fn assert_ok(fork: spec.Fork, wrong: Option<str>) {
+    if wrong is .Some(why) { dbg("$fork: $why") }
+    assert wrong == .None
+}
+
+/// Exactly as much as a limit isn't always enough. Everything here is in units of 1 ETH.
+priv fn check_limits(mut store: fork_choice.Store, secrets: Secrets) needs { bls.Blst } fails { transition.Invalid } {
+    let rule = FastConfirmation.new(store)
+    let waiting: Vec<Ballot> = []
+    for slot in 1..12 { quiet_slot(mut store, mut rule, secrets, mut waiting, slot, false)? }
+    store.on_tick(12 * SLOT_MS)
+    let head = store.head()?.place
+    let view = make_view(store, head, store.blocks[head].parent ?? 0)
+    let count = Count {
+        scores: Vec.filled(store.blocks.len(), [0; 2])
+        since: Vec.filled(17, [0; 3])
+        known_since: Vec.filled(17, [0; 3])
+        gaps: Vec.filled(1, Gap { weight: [0; 3], known: [0; 3], support: [0; 2] })
+        target_votes: 0
+        totals: [800 * ETH; 3]
+        boosts: [40 * ETH; 3]
+    }
+    // The last slot has 100, of which 25 could be dishonest. (100 + 40 + 2 * 25) / 2 is 95.
+    count.since[since_place(view, 11)] = [100 * ETH; 3]
+    count.scores[head] = [95 * ETH, 95 * ETH + 1]
+    expect(!is_confirmed(count, view, store, 0, CURRENT), "as much as the others is enough")?
+    expect(is_confirmed(count, view, store, 0, PREVIOUS), "more than the others isn't enough")?
+
+    // In this epoch 300 of 300 have voted, of which 75 could be dishonest.
+    count.totals = [300 * ETH; 3]
+    count.since[since_place(view, 8)] = [300 * ETH; 3]
+    count.target_votes = 275 * ETH
+    expect(will_target_be_justified(count, view), "two thirds don't justify")?
+    count.target_votes = 275 * ETH - 1
+    expect(!will_target_be_justified(count, view), "less than two thirds justify")?
+    count.target_votes = 175 * ETH
+    expect(!has_no_rival_target(count, view, store), "two thirds are left for a rival, and it can't be justified")?
+    count.target_votes = 175 * ETH + 1
+    expect(has_no_rival_target(count, view, store), "a rival can be justified with less than two thirds")?
+
+    // It has none if it is justified already.
+    let target = types.Checkpoint { epoch: 1, root: root_at(mut store, 8)? }
+    count.target_votes = 0
+    expect(!has_no_rival_target(count, view, store), "no votes are enough")?
+    let justified = std.mem.replace(mut store.unrealized_justified, target)
+    expect(has_no_rival_target(count, view, store), "a justified target has rivals")?
+    store.unrealized_justified = justified
+
+    // The chain is confirmed again with the balances from an epoch ago.
+    let parent = store.blocks[head].parent ?? 0
+    count.since[since_place(view, 11)] = [100 * ETH; 3]
+    count.totals = [800 * ETH; 3]
+    count.scores[head] = [0, 95 * ETH + 1]
+    expect(is_still_safe(count, view, store, parent, head), "it looks at the new balances")?
+    count.scores[head] = [800 * ETH, 95 * ETH]
+    expect(!is_still_safe(count, view, store, parent, head), "it doesn't look at the old balances")?
+    expect(is_still_safe(count, view, store, head, head), "nothing isn't safe")?
+    count.totals = [300 * ETH; 3]
+
+    // Everyone attests in a whole epoch, also those without a seat by now. From Izar on, that isn't so.
+    count.totals = [800 * ETH; 3]
+    expect(weight_since(count, view, 8, CURRENT) == 300 * ETH, "half an epoch has everyone")?
+    let later = view.clone()
+    later.now = 16
+    expect(weight_since(count, later, 8, CURRENT) == 800 * ETH, "a whole epoch doesn't have everyone")?
+    later.counts_core = true
+    expect(weight_since(count, later, 8, CURRENT) == 300 * ETH, "a whole epoch has everyone from Izar on")?
+}
+
+/// One slot more, in which everyone votes for another block than the new one.
+priv fn late_slot(mut store: fork_choice.Store, secrets: Secrets, mut waiting: Vec<Ballot>, place: u64, slot: u64) needs { bls.Blst } fails { transition.Invalid } {
+    store.on_tick(slot * SLOT_MS)
+    for ballot in waiting { store.on_checked_attestation(ballot.attestation)? }
+    let head = store.head()?.place
+    let _ = add_block(mut store, make_block(store, secrets, Wish { parent: head, slot, is_full: false, attestations: [], slashings: [], exposed: [], mark: 0 })?)?
+    waiting = cast(mut store, place, slot, false, Vec.filled(96, true))?
+}
+
+/// The slot of what is confirmed next, by a copy of the rule.
+priv fn next_confirmed(mut store: fork_choice.Store, rule: FastConfirmation, last_head: u64) -> u64 needs { bls.Blst } fails { transition.Invalid } {
+    let copy = rule.clone()
+    copy.current_slot_head = store.blocks[last_head].root
+    copy.on_slot(mut store)?
+    slot_of(store, copy.confirmed_root)
+}
+
+/// Each condition of the rule for itself. There is a block in each slot, so slots are places.
+priv fn check_conditions(mut store: fork_choice.Store, secrets: Secrets) needs { bls.Blst } fails { transition.Invalid } {
+    let rule = FastConfirmation.new(store)
+    let waiting: Vec<Ballot> = []
+    for slot in 1..24 { quiet_slot(mut store, mut rule, secrets, mut waiting, slot, false)? }
+    // When an epoch starts, what the last one has justified is safe, but only in the chain of the head.
+    store.on_tick(24 * SLOT_MS)
+    for ballot in waiting { store.on_checked_attestation(ballot.attestation)? }
+    rule.current_observed = store.justified
+    rule.previous_observed = store.justified
+    expect(store.justified.epoch == 2 && new_start(rule, store, 23) == .Some(16), "there is no new start")?
+    let old = store.blocks[9].unrealized_justified
+    let new = std.mem.replace(mut store.blocks[23].unrealized_justified, old)
+    expect(new_start(rule, store, 23) == .None, "a new start doesn't need the head")?
+    store.blocks[23].unrealized_justified = new
+    expect(start_again(rule, store, 20) == .Some(16), "the chain is confirmed again from elsewhere")?
+    let other = rule.clone()
+    other.current_observed.root = store.blocks[15].root
+    expect(start_again(other, store, 20) == .None, "the chain can be safe without what is justified")?
+
+    // Now everyone votes for the last block of the epoch before, as if the new ones were late. So
+    // these can't be confirmed, and the new target isn't going to be justified.
+    for slot in 24..27 { late_slot(mut store, secrets, mut waiting, 23, slot)? }
+    store.on_tick(27 * SLOT_MS)
+    for ballot in waiting { store.on_checked_attestation(ballot.attestation)? }
+    waiting.clear()
+    rule.confirmed_root = store.blocks[20].root
+    expect(next_confirmed(mut store, rule, 25)? == 23, "the last epoch isn't confirmed")?
+    // If the head's justification is old, only what the last head has can be confirmed.
+    let head_new = std.mem.replace(mut store.blocks[26].unrealized_justified, old)
+    expect(next_confirmed(mut store, rule, 25)? == 23, "the last head's justification doesn't matter")?
+    expect(next_confirmed(mut store, rule, 22)? == 22, "blocks are confirmed that the last head didn't have")?
+    let before_new = std.mem.replace(mut store.blocks[25].justified, store.blocks[1].justified)
+    expect(next_confirmed(mut store, rule, 25)? == 20, "votes with an old source are enough")?
+    store.blocks[26].unrealized_justified = head_new
+    // Without the last head, it depends on the confirmed block's own source.
+    expect(next_confirmed(mut store, rule, 25)? == 23, "the head's justification doesn't matter")?
+    let own_new = std.mem.replace(mut store.blocks[23].unrealized_justified, store.blocks[1].unrealized_justified)
+    expect(next_confirmed(mut store, rule, 25)? == 20, "votes with an old source are enough at the end")?
+    store.blocks[23].unrealized_justified = own_new
+    store.blocks[25].justified = before_new
+    // With fewer votes to come, another target could be justified.
+    for slot in 27..29 { late_slot(mut store, secrets, mut waiting, 23, slot)? }
+    store.on_tick(29 * SLOT_MS)
+    for ballot in waiting { store.on_checked_attestation(ballot.attestation)? }
+    expect(next_confirmed(mut store, rule, 25)? == 20, "rival targets don't matter")?
+    let _ = std.mem.replace(mut store.blocks[25].justified, store.blocks[1].justified)
+    expect(next_confirmed(mut store, rule, 25)? == 20, "rival targets don't matter at the end")?
+}
+
+/// Seats differ between branches that came apart long ago.
+priv fn check_branches(mut store: fork_choice.Store, secrets: Secrets) needs { bls.Blst } fails { transition.Invalid } {
+    let tips: [u64; 2] = [0, 0]
+    for slot in 1..26 {
+        store.on_tick(slot * SLOT_MS)
+        if slot == 24 {
+            // Nobody voted, so nothing is final. But the block of slot 8 should be by now.
+            let rule = FastConfirmation.new(store)
+            let old = root_at(mut store, 8)?
+            let new = root_at(mut store, 9)?
+            expect(!rule.resume(mut store, old)? && rule.confirmed_root == store.finalized.root, "a block counts that should be final")?
+            expect(rule.resume(mut store, new)? && rule.confirmed_root == new, "a block doesn't count that can't be final yet")?
+        }
+        for i in 0..2u64 {
+            // One of them has no block in slot 3, so its randomness is another.
+            if i == 1 && slot == 3 { continue }
+            let wish = Wish { parent: tips[i], slot, is_full: false, attestations: [], slashings: [], exposed: [], mark: i.to_u8() }
+            tips[i] = add_block(mut store, make_block(store, secrets, wish)?)?
+        }
+    }
+    let kept = Kept { sources: [], seats: [] }
+    let places: Vec<u64> = []
+    // From Izar on, the state after the last block no longer knows who attested in epoch 1.
+    for epoch in 1..3u64 {
+        for tip in tips {
+            let place = find_seats(mut kept, mut store, tip, epoch)?
+            places.push(place)
+            let then = store.ancestor(block_at(tip), epoch * SLOTS + SLOTS - 1) ?? block_at(0)
+            for slot in epoch * SLOTS..(epoch + 1) * SLOTS {
+                let seated: Vec<u64> = []
+                for i in 0..96 { if kept.seats[place].slots[i].to_u64() == slot % SLOTS { seated.push(i) } }
+                let members: Vec<u64> = []
+                for committee in members_at(mut store, then.place, slot)? { members.append_copy(committee) }
+                members.sort_u64()
+                expect(seated == members, "slot $slot has other seats")?
+            }
+        }
+    }
+    expect(places[2] != places[3] && kept.seats[places[2]].slots != kept.seats[places[3]].slots, "both branches have the same seats")?
+    expect(find_seats(mut kept, mut store, tips[0], 2)? == places[2] && kept.seats.len() == 4, "seats are read twice")?
+}
+
+priv const ETH: u64 = 1_000_000_000
+
+priv enum Case { Steady, Again, Pause(u64), Failure, Resume, Limits, Conditions, Branches }
+
+priv fn check_case(fork: spec.Fork, case: Case) -> Option<str> needs { bls.Blst } {
+    let secrets = make_secrets()
+    let dice = Dice { state: 5 }
+    // From Izar on, a slot in which few of the core attest needs the votes of the next one as well.
+    let s = network(fork)
+    s.core_size = 96
+    s.orbit_size = 0
+    match (try first_store(s, 96, false, mut dice, secrets)) {
+        .Err(transition.Invalid { why }) => .Some("no start: $why"),
+        .Ok(store) => {
+            let wrong: Option<str> = try {
+                match case {
+                    .Steady => check_steady(mut store, secrets)?,
+                    .Again => check_again(mut store, secrets)?,
+                    .Pause(first_on) => check_pause(mut store, secrets, first_on)?,
+                    .Failure => check_failure(mut store, secrets)?,
+                    .Resume => check_resume(mut store, secrets)?,
+                    .Limits => check_limits(mut store, secrets)?,
+                    .Conditions => check_conditions(mut store, secrets)?,
+                    .Branches => check_branches(mut store, secrets)?,
+                }
+                .None
+            } catch { transition.Invalid { why } => .Some(why) }
+            store.release()
+            wrong
+        }
+    }
+}
+
+test "if all goes well, each block is confirmed in the next slot" {
+    provide { bls.Blst } { for fork in [spec.Fork.Phase0, .Altair, .Fulu, .Gloas, .Izar] { assert_ok(fork, check_case(fork, .Steady)) } }
+}
+
+test "a second call in a slot" {
+    provide { bls.Blst } { for fork in [spec.Fork.Electra, .Gloas] { assert_ok(fork, check_case(fork, .Again)) } }
+}
+
+test "a node that was off when an epoch started waits for the next one" {
+    provide { bls.Blst } { for first_on in [23u64, 24, 25, 28, 31] { assert_ok(.Electra, check_case(.Electra, .Pause(first_on))) } }
+}
+
+test "only what is final counts if something is wrong" {
+    provide { bls.Blst } { for fork in [spec.Fork.Electra, .Gloas] { assert_ok(fork, check_case(fork, .Failure)) } }
+}
+
+test "a restart" {
+    provide { bls.Blst } { for fork in [spec.Fork.Electra, .Gloas] { assert_ok(fork, check_case(fork, .Resume)) } }
+}
+
+test "exactly at the limits" {
+    provide { bls.Blst } { for fork in [spec.Fork.Electra, .Gloas] { assert_ok(fork, check_case(fork, .Limits)) } }
+}
+
+test "each condition for itself" {
+    provide { bls.Blst } { assert_ok(.Electra, check_case(.Electra, .Conditions)) }
+}
+
+test "branches with other committees" {
+    provide { bls.Blst } { for fork in [spec.Fork.Electra, .Izar] { assert_ok(fork, check_case(fork, .Branches)) } }
+}
