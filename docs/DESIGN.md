@@ -120,6 +120,18 @@ A whole state in the form of Fulu:
 
 The participation takes most of the root after a block: so many random votes touch about 63% of its chunks, and a new tree for it takes 2.9 ms.
 
+### Memory on a real network
+
+`conformance replay … keep` also keeps a copy of the state after each block, as fork choice does. `List.own_bytes` counts the pages that only one copy has. Medians for Hoodi with 1,737,025 validators, in MiB, for the items and for their hash tree:
+
+| | Validators | Balances | Scores | Participation, epoch before | Participation, this epoch |
+|---|---|---|---|---|---|
+| The first state | 386 + 53 | 13 + 3.3 | 13 + 3.3 | 1.7 + 0.4 | 1.7 + 0.4 |
+| Added by a usual block | 0 | 0.9 + 1.3 | 0 | 0 | 1.3 + 0.4 |
+| Added by the first of an epoch | 0.04 | 13 + 3.3 | 0 | 1.3 + 0.4 | 1.7 + 0.4 |
+
+So a state takes about 480 MiB, each further one after a usual block about 4, and one at the start of an epoch about 21. A block changes few balances, but they lie anywhere, so each has a page of 2 KB for itself, and more in the tree. All 403 states together, over 12 epochs, added 1,971 MiB to the program. With one state it had 796 MiB after its start, of which the points of all public keys are 159, and at most 1,151 MiB later, since the end of an epoch needs room to work in.
+
 ### What could be better
 
 - A validator takes 232 bytes in memory, because the type has the keys of both of its forms. Until Izar, only 121 bytes of that are in use. A registry with one form at a time would need about half of the 252 MB. If keys and addresses were also apart from the numbers, a change of an epoch or balance would leave them shared. Neither is built or measured.
