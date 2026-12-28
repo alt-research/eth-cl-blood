@@ -1,0 +1,154 @@
+/// Committees that were worked out already, for all requests that need them.
+namespace beacon_api
+
+/// How many epochs' committees are kept.
+priv const MOST_PLANS: u64 = 4
+
+/// Who attests when in an epoch.
+pub struct Plan {
+    epoch: u64
+    /// The block that decided it.
+    decision: [u8; 32]
+    /// Whether it is one of Izar, where others attest.
+    is_late: bool
+    per_slot: u64
+    slots: u64
+    /// All who attest, one committee after the other.
+    members: Vec<u32>
+    /// Where each validator is in `members`, or `NOWHERE`.
+    places: Vec<u32>
+}
+
+priv const NOWHERE: u32 = std.u32.MAX
+
+/// What the API remembers between requests. The node keeps it and has to release it.
+pub struct Memory { priv plans: Vec<Plan> }
+
+pub fn Memory.new() -> Shared<Mutex<Memory>> { Shared.new(Mutex.new(Memory { plans: [] })) }
+
+/// Which members the committee at a place has. Committees are counted through the epoch.
+priv fn span_of(plan: Plan, committee: u64) -> (u64, u64) {
+    let count = plan.per_slot * plan.slots
+    let length = plan.members.len()
+    (length * committee / count, length * (committee + 1) / count)
+}
+
+/// The committee that a place is in.
+priv fn committee_at(plan: Plan, place: u64) -> u64 { ((place + 1) * plan.per_slot * plan.slots - 1) / plan.members.len() }
+
+priv fn make_plan(state: types.BeaconState, s: spec.Spec, epoch: u64, decision: [u8; 32]) -> Plan fails { transition.Invalid } {
+    let committees = transition.compute_committees(state, s, epoch)?
+    let plan = Plan { epoch, decision, is_late: s.has(.Izar), per_slot: committees.per_slot, slots: s.slots_per_epoch, members: [], places: Vec.filled(state.validators.len(), NOWHERE) }
+    let some: Vec<u64> = []
+    for slot in 0..s.slots_per_epoch {
+        for index in 0..committees.per_slot {
+            some.clear()
+            committees.add_members(slot, index, s, mut some)
+            for member in some {
+                plan.places[member] = plan.members.len().to_u32()
+                plan.members.push(member.to_u32())
+            }
+        }
+    }
+    plan
+}
+
+/// The last block before an epoch, or the first one of the chain. Fails if the state has
+/// forgotten it.
+priv fn root_before(state: types.BeaconState, s: spec.Spec, epoch: u64) -> [u8; 32] needs { Chain } fails { web.Refusal } {
+    let start = epoch.saturating_mul(s.slots_per_epoch)
+    if start == 0 {
+        let .Some(place) = Chain.find_block(.Genesis) else { fail broken("the first block isn't known") }
+        return place.root
+    }
+    try { transition.get_block_root_at_slot(state, s, start - 1)? } catch { transition.Invalid { why } => fail bad(why) }
+}
+
+/// The block that decides who attests in an epoch: the last one before the epoch ahead of it.
+priv fn decision_for(state: types.BeaconState, s: spec.Spec, epoch: u64) -> [u8; 32] needs { Chain } fails { web.Refusal } {
+    root_before(state, s, epoch.saturating_sub(s.min_seed_lookahead))?
+}
+
+/// Where the committees of an epoch are among those that are kept, which may be after making them.
+priv fn plan_place(mut memory: Memory, state: types.BeaconState, s: spec.Spec, epoch: u64, decision: Option<[u8; 32]>) -> u64 fails { web.Refusal } {
+    if decision is .Some(root) {
+        for i in 0..memory.plans.len() {
+            if memory.plans[i].epoch == epoch && memory.plans[i].decision == root && memory.plans[i].is_late == s.has(.Izar) { return i }
+        }
+    }
+    let plan = try { make_plan(state, s, epoch, decision ?? [0; 32])? } catch { transition.Invalid { why } => fail bad(why) }
+    // The oldest goes.
+    if memory.plans.len() == MOST_PLANS { let _ = try memory.plans.remove(0) }
+    memory.plans.push(plan)
+    memory.plans.len() - 1
+}
+
+/// A vote that a validator has to give.
+@derive(Copy)
+priv struct VoteDuty {
+    validator: u64
+    slot: u64
+    /// Which committee of the slot, how long it is, and the validator's place in it.
+    committee: u64
+    length: u64
+    position: u64
+}
+
+/// The votes of some validators in an epoch, in the order of `indices`, and how many committees
+/// each slot has. Those that aren't active have none.
+///
+/// `state` knows the epoch, and `decision` is what `decision_for` says, or nothing if the state has
+/// forgotten that. Whoever else needs committees waits meanwhile, mostly for the same ones.
+priv fn votes_of(desk: Shared<Mutex<Memory>>, state: types.BeaconState, s: spec.Spec, epoch: u64, decision: [u8; 32], indices: Vec<u64>) -> (Vec<VoteDuty>, u64) fails { web.Refusal } {
+    desk.with_mutex { mut memory =>
+        let place = plan_place(mut memory, state, s, epoch, .Some(decision))?
+        votes_in(memory.plans[place], indices)
+    }
+}
+
+priv fn votes_in(plan: Plan, indices: Vec<u64>) -> (Vec<VoteDuty>, u64) {
+    let votes: Vec<VoteDuty> = Vec.with_capacity(indices.len())
+    for index in indices {
+        if index >= plan.places.len() || plan.places[index] == NOWHERE { continue }
+        let place = plan.places[index].to_u64()
+        let committee = committee_at(plan, place)
+        let (from, to) = span_of(plan, committee)
+        votes.push(VoteDuty { validator: index, slot: plan.epoch * plan.slots + committee / plan.per_slot, committee: committee % plan.per_slot, length: to - from, position: place - from })
+    }
+    (votes, plan.per_slot)
+}
+
+/// Writes the committees of an epoch, or those of one slot or with one number, with commas between
+/// them. Gives how many there are.
+priv fn push_committees(desk: Shared<Mutex<Memory>>, state: types.BeaconState, s: spec.Spec, epoch: u64, decision: Option<[u8; 32]>, slot: Option<u64>, index: Option<u64>, mut out: std.bytes.Bytes) -> u64 fails { web.Refusal } {
+    desk.with_mutex { mut memory =>
+        let place = plan_place(mut memory, state, s, epoch, decision)?
+        let count = push_plan(memory.plans[place], slot, index, mut out)
+        // Nobody could find these again.
+        if decision.is_none() { memory.plans.truncate(place) }
+        count
+    }
+}
+
+priv fn push_plan(plan: Plan, slot: Option<u64>, index: Option<u64>, mut out: std.bytes.Bytes) -> u64 {
+    let count: u64 = 0
+    for i in 0..plan.per_slot * plan.slots {
+        let at = plan.epoch * plan.slots + i / plan.per_slot
+        let committee = i % plan.per_slot
+        if (slot ?? at) != at || (index ?? committee) != committee { continue }
+        if count > 0 { out.push_byte(',') }
+        count += 1
+        out.push_byte('{')
+        put_number(mut out, "index", committee)
+        put_number(mut out, "slot", at)
+        name(mut out, "validators")
+        out.push_byte('[')
+        let (from, to) = span_of(plan, i)
+        for k in from..to {
+            if k > from { out.push_byte(',') }
+            ssz.push_number(mut out, plan.members[k].to_u64())
+        }
+        out.push_str("]}")
+    }
+    count
+}

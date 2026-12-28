@@ -155,6 +155,28 @@ Made up states are small, so `conformance replay` also applies the blocks of a r
 
 These are the middle and the range, without the first 32 blocks, which read public keys for the first time. Other programs ran on the machine, fewer of them while the Rattle client had its turn. Its times also have the reading of the block, which ours leave out. So on Hoodi ours is slower, unless the sums are made ahead.
 
+## The program
+
+`beacon apply` takes a real state and the blocks after it from files. It checks all of a block but what its transactions do: the transition, the signatures, the state's root, and before Gloas the payload's hash. Each block names its parent by a root that contains the state's, so a chain of valid blocks also says that every state between them is right, across epochs too.
+
+With more than one thread, the state's root is worked out beside the signatures. Neither needs the other, and the copy that is hashed shares its memory with the state that the signatures are looked up in.
+
+Medians in milliseconds, without the first 32 blocks, one number for each run. The programs ran one after the other on an EPYC 7B12 with 32 threads on 16 cores, at the lowest priority beside other programs. The load average was between 10 and 27 where it was noted, so runs differ a lot:
+
+| 403 blocks of Hoodi, 423 of Sepolia, all valid | Threads | Hoodi, a block | Hoodi, first of an epoch | Sepolia, a block | Sepolia, first of an epoch |
+|---|---|---|---|---|---|
+| `beacon apply` | 6 | 57, 82, 81 | 270, 387, 501 | 6, 8, 8 | 41, 49, 52 |
+| `beacon apply` | 1 | 66, 73 | 338, 407 | 6, 10 | 40, 61 |
+| Our Rattle client v0.5.1, `beacon blocks` | 1 | 66, 60 | 490, 461 | 11, 10 | 149, 125 |
+
+So the first block of an epoch is faster here. Other blocks take less time on Sepolia, but as long or longer on Hoodi, which has 1.74 million validators. The Rattle client's command applies each block on one thread, however many it may use, so there is no row for six.
+
+The first 32 blocks of Hoodi are much slower here: 81 to 108 seconds, where the Rattle client takes 43 to 44 on one thread, and 16 to 20 if six read the public keys. Ours reads each key when a block first needs it, on one thread.
+
+Of a block of Hoodi on one thread, adding up public keys takes 48 to 51 ms, the root 8, the signatures 6 to 8, and the block itself 4. Six threads don't help with the keys yet.
+
+All these blocks are of Gloas, where payloads come apart from the blocks. So the payload's hash is only tested on a small chain that the tests make.
+
 ## Upgrades
 
 The state has one type, so an upgrade changes it in place and says only what is new. Fields with a fixed number of entries are empty before their fork, so the upgrade has to make them. It has to give them their length too, which the encoding doesn't show: `fork` tests passed without it, and one of `transition` failed.
@@ -324,6 +346,141 @@ The link makes a new connection for each call. Blood's client with connections t
 | Read it from an answer with 6 blobs | 0.49 ms | 1.9 ms |
 
 Both payloads have a block access list of 64 KiB. The machine was busy with other work.
+
+## What a node keeps on disk
+
+`storage` keeps signed blocks, payload envelopes, blobs, data columns, states and small named values in files of its own. Blood has two databases, `kv` and `bsqlite`. Both write a large value at least twice, free the space of old ones only by writing the rest anew, and have one user at a time. What a node stores is mostly large, never changes, and gets old all at once. So files that only grow, and that go as a whole, are simpler and write less.
+
+### Files
+
+    format                              version, network, a random number, how many slots a file has
+    lock                                held by the program that has the folder open
+    values/000000000000-000003.log      named values, and which block is final
+    blocks/000015924224-000001.log      the newest blocks, in the order in which they came
+    blocks/000015923200-000002.pack     final blocks, in the order of their slots, with an index
+    envelopes/ blobs/ columns/          the same
+    states/000015924256-52ad84…60.state one state
+
+A name has the first slot of the file, and then how often its slots were written anew. Blocks have 1,024 slots in a file and columns 64.
+
+Each record has a head with a check of its own, a check of its body, its root, and its place. The checks (XXH64) start from the folder's random number, the file and the place. So a record that lands in the wrong place, or a file from another folder, is never taken for a good one. These checks find damage. They don't stop somebody who writes to the disk on purpose.
+
+### What is final
+
+Only one thing on disk says so: the finalized checkpoint, which is a named value. A node may set other values with it, such as the justified checkpoint, and they change together. Everything else follows from the parents that the blocks name, so no list of the chain can contradict the blocks. Blocks beside the chain are gone for readers at once. Their bytes go when their slots are packed.
+
+A node that starts from a checkpoint fills in the blocks before it from above. As long as there is a gap, nobody knows which blocks below it are final, and they stay in logs.
+
+### The order of writes
+
+Each step is on disk before the next one begins:
+
+1. A new file gets its content under a name that ends with `.part`, then `fsync`, then `rename`, then `fsync` of its folder. Only then is it used.
+2. A batch goes to the end of its log, then `fsync`, then it is reported as stored.
+3. The finalized checkpoint is on disk before anything goes because of it.
+4. A pack is on disk before the log goes that it was made from. If a crash brings the log back, the pack's higher number says that it isn't needed.
+5. States that are stored as a difference go first, then `fsync` of the folder, then the whole states that they needed.
+
+After a crash only the last batch of a log can be torn. Each record says how much of the file was on disk before its batch. So if something is wrong before that place, it is damage, and it is counted. Behind it, it is a torn tail, and it is cut off. Two things can't be told apart: a last batch that was damaged later looks torn, and a log that was cut exactly between two batches looks like one that was never longer.
+
+After an `fsync` that failed, nobody knows what the disk has, and trying again may answer that all is well. So the store then takes nothing more until it is opened again, and opening writes the last batch of each log once more. A write that the disk refuses, because it is full for example, is cut off, and the store goes on.
+
+Damaged records are never packed, since that would give them a new check. `Reader.damaged` names them, and storing them again mends the file.
+
+### States
+
+A state is stored whole if there is no whole one of its fork in the 8,192 slots before it. Else its file has only what differs from that one: differences of balances, changed bits of participation, and changed stretches of the rest. So getting any state back takes two files and no chain of differences, and then the blocks up to the slot that is wanted.
+
+Where the lists are in a state follows from the encoding of a state of zeros, in which only offsets aren't zero. A new fork needs nothing here. If this ever finds a wrong place, the difference gets longer and not wrong, and the check of the whole state is compared in any case.
+
+Making a file for a large state takes a second. So a `Reader` does that, in a task of its own, while the store goes on with blocks. `Store.put_state` then only gives the file its name.
+
+Of the final states, the two newest stay, and older ones if the node asks for them. Of those after the finalized block, the newest 64 and all whole ones stay.
+
+### Several tasks at once
+
+One program has the folder, and one task writes. Any number of tasks read meanwhile, each through a `Reader`. What a reader looks for may move into a pack just before it opens the file. Then the file has gone, and it looks once more where the record is now. An open file stays readable until it is closed, so nothing changes under a reader.
+
+### Times and sizes
+
+Measured with real blocks of mainnet, 450 in 452 slots, and with states of 2,425,613 validators (341 MB in SSZ). One thread on a shared cloud machine (AMD EPYC 7B12) with lowest priority and other work on it. The disk is a network disk with ext4. What was read had been written just before, so the system still had it in memory.
+
+| `conformance storage-times` and `storage-start` | In memory | On the disk |
+|---|---|---|
+| Store a block of 211 KB on average, with its `fsync` | 0.39 ms | 3.4 ms |
+| Read it | 0.09 ms | 0.08 ms |
+| Store 8 columns of a block, 103 KB in all, with one `fsync` | 0.09 ms | 3.0 ms |
+| Read a column | 0.006 ms | 0.013 ms |
+| Store the first state, whole | 1.0 s | 1.6 s |
+| Store a state as a difference | 0.86 to 1.4 s | 0.6 to 2.0 s |
+| Give its file the name, which is all that the store waits for | 0.05 to 0.2 ms | 1.5 to 5.0 ms |
+| Get a state back | 0.4 to 0.8 s | 0.4 to 0.9 s |
+| Make a block final, with 450 blocks before it | 13 ms | 19 ms |
+| Pack 450 blocks and 960 columns | 16 ms | 45 ms |
+| Open a folder with 1,056,768 blocks and the columns of 131,072 | 0.2 s | 0.2 to 0.3 s |
+
+| What | Size |
+|---|---|
+| Blocks of a day, from these 452 slots | 0.58 GB, 1.51 GB without compression |
+| 8 columns of a day, if each block has as many blobs as these 120 | 0.69 GB |
+| A whole state | 157 MB |
+| Difference to a state one epoch before | 0.5 MB |
+| 14 epochs before | 0.8 MB |
+| 32 epochs before | 1.2 MB |
+
+Differences grow with the distance to the whole state. Up to 256 epochs may lie between them, and more than 32 weren't measured. The blocks of the large folder have 148 bytes and were made up for this. Opening reads only the index of a pack, so their size matters little. The program for the states needed 3.2 GB of memory at most, since a difference needs both states in memory; opening the large folder needed 0.2 GB.
+
+## The HTTP server
+
+`web` is a server and a small client for HTTP/1.1, on Blood's `std` alone. Blood has a package `http`, which `engine_link` uses. It keeps a whole answer in memory before it sends the first byte, and brings TLS and its cryptography along. A state has 248 MB on Hoodi as SSZ and 749 MB as JSON, so this server sends an answer while it is made.
+
+One task looks after all connections, and none of them can hold it up, since it never waits for a single client. A request goes to one of 8 workers when all of it has come. The worker gives the connection back with whatever the client has not taken yet. Only an answer that is sent while it is made keeps its worker, and at most half of the workers do that at a time. Past that, a long answer is collected in memory first. So small questions are answered while others fetch states.
+
+What a stranger can send has limits, all of them in `Settings`:
+
+- **Room.** 256 connections, 64 of them listeners; 16 KiB for a head; 8 MiB for most bodies and 32 MiB for blocks with blobs; 256 MiB for all bodies that are on their way in, and 1 GiB for answers on their way out. If there are too many clients, those that have been silent for two seconds go first.
+- **Time.** 10 seconds for a head. Bodies and answers get 20 seconds and then have to move at 64 KiB per second, or at 512 KiB per second if they keep a worker.
+- **Form.** Two lengths, a length beside chunks, spaces in the names of fields, or a bare line feed end the connection, for these are how requests are smuggled past others. An answer that fails halfway is cut off, so nobody takes it for a whole one.
+- **Names.** The server listens on 127.0.0.1 unless told otherwise, and can be given the only names that it may be called by. That keeps out web pages whose own name leads to this machine. A page can also send plain forms anywhere without asking, so a body has to say that it is JSON or SSZ.
+
+Listeners get each event once it is there, and a comment every 15 seconds. One for whom 4 MiB wait is cut off, and the others notice nothing. `Remote.stop` lets the answers that are being made go out, for at most 5 seconds.
+
+The client keeps one connection and has limits of the same kind. It asks again on a new connection only if the old one ended before any of the answer came, and only what may be asked twice.
+
+## The Beacon API
+
+`beacon_api` answers 98 kinds of requests of the [Beacon API](https://github.com/ethereum/beacon-APIs). It doesn't know where a node has its blocks and states. What it asks is in three services: `Chain` for blocks, states and the node itself, `Work` for whatever validators ask for and hand in, and `Records` for what explorers and light clients want. A node can start with `Chain` alone: the others have layers without anything, which answer 501.
+
+The JSON of every container comes from the same derive as its SSZ. Fields, their order and the forks they belong to are written once. Two marks are for names or numbers that the API has in another way than the specs. Numbers are text in this JSON, and the reader takes nothing else.
+
+Long answers are never whole in memory. A `Walk` remembers how far a state has been written, in JSON or in SSZ, and the writer goes on from there once the last part is sent. The offsets in SSZ stand before the data that they lead to, so the length of each list is worked out first. With Hoodi's state, SSZ in one piece took 666 and 714 ms and in parts 294 ms. Even copying it once into new memory takes half a second on that machine.
+
+`conformance api-speed` asks over real connections for a state of Hoodi with 1,737,025 validators. The server and the client were in one program, on a shared cloud machine (AMD EPYC 7B12, 32 threads) with other work on it, with 6 threads and the lowest priority. The times are medians of five, from the question to the last byte.
+
+| | Size | Time |
+|---|---|---|
+| All validators, JSON | 833 MB | 841 ms |
+| All active validators, JSON | 519 MB | 579 ms |
+| One validator in 1,000, JSON | 0.8 MB | 4.5 ms |
+| All balances, JSON | 73 MB | 191 ms |
+| All balances, SSZ | 28 MB | 103 ms |
+| The state, SSZ | 248 MB | 294 ms |
+| The state, JSON | 749 MB | 735 ms |
+| Committees of an epoch, the first time | 10 MB | 140 ms |
+| The same again | 10 MB | 35 ms |
+| Attester duties of one validator in 1,000 | 0.3 MB | 1.6 ms |
+| Proposer duties | 5 KB | 0.3 ms |
+| Sync committee duties of one validator in 1,000 | | 1.1 ms |
+| Whether the node is synced | | 0.3 ms, 99 of 100 within 0.5 ms |
+| The same while all validators or the state are sent | | 0.3 ms, 99 of 100 within 0.5 ms |
+
+The machine's other work matters a lot: in two earlier runs, all validators took 1.2 and 2.8 seconds. Nothing here computes roots or blocks beside the API, as a real node does, so these times can't be compared with those of whole clients.
+
+The description leaves some things open, and clients differ in them. Here, a validator whose balance is gone is `withdrawal_done` if its effective balance is zero, as in Lighthouse and Nimbus. Duties leave out validators that the state doesn't know, so one new validator doesn't cost the others their duties. If some things in a list are refused, the rest is taken, and the answer names each that failed. A block that was published but can't be imported gets 202.
+
+`conformance api` asks for the states, blocks and duties of 751 chains from the official tests (`sanity` and others of the minimal preset, all forks), and compares the answers with the files: SSZ byte for byte, JSON by reading it back, and votes and proposers with what the blocks say.
+
+Not there yet: the selections for committees and sync committees, which are for validators with split keys, answer 501. Of old versions of a route, only those are there that programs still use.
 
 ## Keys of the network
 

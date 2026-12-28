@@ -1,0 +1,266 @@
+/// The client, with our server and with others that answer slowly or wrongly.
+namespace web
+
+/// What the clients do, since a task can't be given a closure.
+@derive(Copy)
+priv enum Call {
+    Often
+    News
+}
+
+priv fn calls_to(settings: Settings, call: Call) -> Vec<str>
+    needs { Handler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { std.sys.IoError } {
+    let server = move Server.open(0, settings)?
+    let address = "http://127.0.0.1:${server.port()}/"
+    let remote = server.remote()
+    defer remote.release()
+    scope {
+        let calls = fork {
+            let all: Vec<str> = try {
+                match call { .Often => call_often(address)?, .News => call_for_news(address, remote)? }
+            } catch { why => ["$why"] }
+            remote.stop()
+            all
+        }
+        server.run()
+        calls.join_ok()
+    }
+}
+
+/// An answer in one line.
+priv fn told(r: Result<Reply, Failure>) -> str {
+    match r {
+        .Ok(reply) => "${reply.status} ${reply.body.to_str() ?? "?"}",
+        .Err(why) => "$why",
+    }
+}
+
+priv fn call_often(address: str) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { Failure } {
+    let client = move Client.open(address, Limits {})?
+    defer client.close()
+    let all: Vec<str> = []
+    all.push(told(try client.call("GET", "/echo?1", [], "", 1000)))
+    all.push("${client.link.is_some()}")
+    all.push(told(try client.call("POST", "/echo?2", [Field { name: "X", value: "y" }], "body", 1000)))
+    let long = std.text.repeat("x", 5_000_000)
+    all.push(told(try client.call("POST", "/echo?3", [], long, 5000)))
+    all.push(told(try client.call("GET", "/empty", [], "", 1000)))
+    all.push(told(try client.call("HEAD", "/echo", [], "", 1000)))
+    all.push("${(client.call("GET", "/long?100000", [], "", 5000)?).body.len()}")
+    all.push(told(try client.call("GET", "/none", [], "", 1000)))
+    // Refused before all of it was sent, and right again after that.
+    all.push(told(try client.call("POST", "/small", [], long, 5000)))
+    all.push(told(try client.call("GET", "/slow?500", [], "", 100)))
+    all.push(told(try client.call("GET", "/echo?4", [], "", 1000)))
+    // Meanwhile, the server closes the silent connection.
+    std.sys.Clock.sleep(std.time.Duration { ns: 900_000_000 })
+    all.push(told(try client.call("POST", "/echo?5", [], "", 1000)))
+    all
+}
+
+test "calls to our own server" {
+    let all = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Out.Socket, Handler.Trial } { calls_to(quick(), .Often)? }
+    let expected: Vec<str> = [
+        "200 Method.Get 1 0 ", "true", "200 Method.Post 2 4 body", "200 Method.Post 3 5000000 ", "204 ", "200 ", "6500000",
+        "404 {\"code\":404,\"message\":\"there is \\\"nothing\\\" here\"}", "413 {\"code\":413,\"message\":\"the body is too long\"}",
+        "Failure.TooLate", "200 Method.Get 4 0 ", "200 Method.Post 5 0 ",
+    ]
+    assert all.len() == expected.len()
+    for i in 0..all.len() { assert all[i] == expected[i] }
+}
+
+priv fn call_for_news(address: str, remote: Remote) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { Failure } {
+    let client = move Client.open(address, Limits {})?
+    defer client.close()
+    let refused = try client.listen("/none", 1000)
+    let why = match move refused {
+        .Ok(other) => { other.close(); "heard" }
+        .Err(failure) => "$failure",
+    }
+    let ear = move client.listen("/news?1", 1000)?
+    defer ear.close()
+    let all: Vec<str> = [why]
+    while !remote.wants(1) { wait_ms(2) }
+    remote.tell(1, "one", "a\nb")
+    let long = std.text.repeat("x", 1_000_000)
+    remote.tell(1, "two", long)
+    let first = ear.next(1000)?
+    if first is .Some(word) { all.push("${word.name} ${word.data}") }
+    let second = ear.next(1000)?
+    if second is .Some(word) { all.push("${word.name} ${word.data.len()}") }
+    all.push("${ear.next(50)?.is_none()}")
+    remote.stop()
+    all.push(match try ear.next(2000) { .Ok(_) => "more", .Err(failure) => "$failure" })
+    all
+}
+
+test "news from our own server" {
+    let all = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Out.Socket, Handler.Trial } { calls_to(quick(), .News)? }
+    assert all == ["Failure.Refused { status: 404 }", "one a\nb", "two 1000000", "true", "Failure.Broken"]
+}
+
+/// What a server on its own socket does with one connection after another.
+@derive(Eq, Show)
+priv enum Manner {
+    /// Sends this and closes.
+    Say(str)
+    /// Sends it a byte at a time.
+    Drip(str)
+    /// Sends it and then nothing more.
+    Stop(str)
+    /// Sends the first line of it once and the rest again and again.
+    Flood(str, str)
+    /// Sends it, and closes when one more request has come, without a word to that.
+    Leave(str)
+    /// Closes without a word.
+    Close
+}
+
+priv fn behave(door: std.os.Fd, manners: Vec<Manner>) needs { std.sys.Net, std.sys.Clock } {
+    for manner in manners {
+        let came: Result<std.os.Fd, std.sys.IoError> = move try std.sys.Net.accept(door)
+        let fd = match move came { .Ok(open) => move open, .Err(_) => return }
+        let _ = read_until(fd, "\r\n\r\n")
+        match manner {
+            .Say(text) => { let _ = try std.sys.Net.send(fd, text) }
+            .Drip(text) => {
+                for i in 0..text.len() {
+                    if (try std.sys.Net.send(fd, text[i..i + 1])).is_err() { break }
+                    wait_ms(1)
+                }
+            }
+            .Stop(text) => {
+                let _ = try std.sys.Net.send(fd, text)
+                let _ = read_to_end(fd)
+            }
+            .Flood(head, text) => {
+                let _ = try std.sys.Net.send(fd, head)
+                while (try std.sys.Net.send(fd, text)).is_ok() {}
+            }
+            .Leave(text) => {
+                let _ = try std.sys.Net.send(fd, text)
+                let _ = read_until(fd, "\r\n\r\n")
+            }
+            .Close => {}
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Calls a server with these manners once for each `method`, and gives what came of it.
+/// "until closed" isn't a call: the server closes a moment after its answer, and this waits
+/// until the client can see it.
+priv fn meet(manners: Vec<Manner>, methods: Vec<str>) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { std.sys.IoError, Failure } {
+    let door = move std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move door)
+    let client = move Client.open("http://127.0.0.1:${std.sys.Net.local_port(door)?}", Limits { most_body: 1000, most_head: 1000 })?
+    let all: Vec<str> = []
+    scope {
+        let server = fork { behave(door, manners) }
+        for method in methods {
+            if method == "until closed" {
+                while client.link is .Some(link) && is_fresh(link) { wait_ms(1) }
+                continue
+            }
+            all.push(told(try client.call(method, "/x", [], "", 300)))
+        }
+        client.close()
+        server.join_ok()
+    }
+    all
+}
+
+test "servers that answer in other ways" {
+    let long = std.text.repeat("x", 990)
+    let cases: Vec<(Manner, str)> = [
+        (.Say("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"), "200 hi"),
+        (.Drip("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n1\r\n!\r\n0\r\n\r\n"), "200 hi!"),
+        (.Say("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early\r\nLink: x\r\n\r\nHTTP/1.1 200\r\n\r\nto the end"), "200 to the end"),
+        (.Say("HTTP/1.0 503 Busy\r\n\r\n"), "503 "),
+        (.Say("HTTP/1.1 307 Moved\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\n\r\n"), "307 "),
+        (.Close, "Failure.Broken"),
+        (.Say("HTTP/1.1 200 OK\r\nContent-Le"), "Failure.Broken"),
+        (.Say("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nhi"), "Failure.Broken"),
+        (.Say("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n"), "Failure.Broken"),
+        (.Stop(""), "Failure.TooLate"),
+        (.Stop("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nhi"), "Failure.TooLate"),
+        (.Stop("HTTP/1.1 200 OK\r\n\r\nhi"), "Failure.TooLate"),
+        (.Say("HTTP/1.1 200 OK\r\nContent-Length: 1001\r\n\r\n"), "Failure.TooLong"),
+        (.Flood("HTTP/1.1 200 OK\r\n\r\n", long), "Failure.TooLong"),
+        (.Flood("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", "2\r\nhi\r\n"), "Failure.TooLong"),
+        (.Flood("HTTP/1.1 200 OK\r\n", "a: b\r\n"), "Failure.Strange { why: the head is too long }"),
+        (.Flood("", "HTTP/1.1 100 Continue\r\n\r\n"), "Failure.Strange { why: the server answers something else }"),
+        (.Say("SSH-2.0-OpenSSH_9.9\r\n\r\n"), "Failure.Strange { why: the first line isn't one of an answer }"),
+        (.Say("HTTP/1.1 20 OK\r\n\r\n"), "Failure.Strange { why: the status isn't a number of three digits }"),
+        (.Say("HTTP/1.1 2000 OK\r\n\r\n"), "Failure.Strange { why: the status isn't a number of three digits }"),
+        (.Say("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na"), "Failure.Strange { why: content-length was said twice }"),
+        (.Say("HTTP/1.1 200 OK\r\nTransfer-Encoding: br\r\n\r\na"), "Failure.Strange { why: the body comes in an encoding that isn't known here }"),
+    ]
+    for (manner, expected) in cases {
+        let all = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { meet([manner.clone()], ["POST"])? }
+        assert all[0] == expected
+    }
+}
+
+test "a connection that ends between two calls" {
+    let good = Manner.Say("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+    let calls: Vec<str> = ["GET", "until closed", "POST", "until closed", "GET"]
+    let all = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { meet([good.clone(), good.clone(), good], calls)? }
+    assert all == ["200 hi", "200 hi", "200 hi"]
+}
+
+test "a connection that ends during a call" {
+    let good = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let read = meet([.Leave(good.clone()), .Say(good.clone())], ["GET", "GET"])?
+        assert read == ["200 hi", "200 hi"]
+        // Nobody knows whether the server has done what it was asked for.
+        let sent = meet([.Leave(good.clone())], ["GET", "POST"])?
+        assert sent == ["200 hi", "Failure.Broken"]
+    }
+}
+
+test "addresses" {
+    let cases: Vec<(str, str)> = [
+        ("http://localhost:5052", "localhost:5052 localhost 5052 "), ("http://10.0.0.1/a/b/", "10.0.0.1 10.0.0.1 80 /a/b"),
+        ("http://[::1]:7", "[::1]:7 ::1 7 "), ("http://[::1]/", "[::1] ::1 80 "), ("https://a", "TLS isn't possible here"),
+        ("a:80", "the address doesn't begin with http://"), ("http://", "the address has no proper host and port"),
+        ("http://a:0", "the address has no proper host and port"), ("http://a:65536", "the address has no proper host and port"),
+        ("http://a:x", "the address has no proper host and port"), ("http://[::1]x:7", "the address has no proper host and port"),
+        ("http://[::1", "a bracket is missing in the address"), ("http://u:p@a", "the address has signs that it can't have"),
+        ("http://a?b", "the address has signs that it can't have"), ("http://a b", "the address has signs that it can't have"),
+    ]
+    for (address, expected) in cases {
+        let opened: Result<Client, Failure> = move try Client.open(address, Limits {})
+        let said = match move opened {
+            .Ok(c) => {
+                let text = "${c.host} ${c.name} ${c.port} ${c.prefix}"
+                provide { std.sys.Host } { c.close() }
+                text
+            }
+            .Err(.Unusable { why }) => why,
+            .Err(other) => "$other",
+        }
+        assert said == expected
+    }
+}
+
+test "nobody listens, and what can't be sent" {
+    let (away, target, field) = provide { std.sys.Host } {
+        let door = move std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        let port = std.sys.Net.local_port(door) ?? 1
+        std.sys.Net.close_quiet(move door)
+        let client = move Client.open("http://127.0.0.1:$port", Limits {})?
+        defer client.close()
+        (
+            told(try client.call("GET", "/", [], "", 1000)),
+            told(try client.call("GET", "/a b", [], "", 1000)),
+            told(try client.call("GET", "/", [Field { name: "a", value: "b\r\nc: d" }], "", 1000)),
+        )
+    }
+    assert away.starts_with("Failure.Away { why: ")
+    assert target.starts_with("Failure.Unusable { ") && field.starts_with("Failure.Unusable { ")
+}
