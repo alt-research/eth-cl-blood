@@ -1,0 +1,203 @@
+/// The nodes that are known, sorted by their distance from this one.
+///
+/// Each distance has a bucket with at most 16 nodes, and a few spare ones for when one of those
+/// goes away. Nodes that keep answering stay, so newcomers can't push them out.
+namespace discv5
+
+priv const BUCKET_SIZE: u64 = 16
+priv const SPARES: u64 = 10
+/// The most nodes from one network, so that nobody with a few machines can fill the table.
+priv const SAME_NETWORK_IN_BUCKET: u64 = 2
+priv const SAME_NETWORK: u64 = 10
+/// A node is asked again after this time, and the time doubles with each answer.
+priv const FIRST_CHECK: u64 = 10000
+priv const LAST_CHECK: u64 = 300000
+
+/// A node in the table.
+pub struct Known {
+    pub record: Record
+    pub at: std.sys.SocketAddr
+    /// How many answers it has given. Only nodes with some are named to others. When it doesn't
+    /// answer, two thirds of them are lost, and a node that has none left goes.
+    priv answers: u64
+    /// When it is asked the next time, and how long it was left alone before.
+    priv next: u64
+    priv pause: u64
+}
+
+priv struct Bucket {
+    nodes: Vec<Known>
+    /// The newest is the last.
+    spares: Vec<Known>
+}
+
+pub struct Table {
+    priv own: NodeId
+    priv buckets: Vec<Bucket>
+}
+
+pub fn Table.new(own: NodeId) -> Table {
+    let buckets: Vec<Bucket> = Vec.with_capacity(256)
+    for _ in 0..256 { buckets.push(Bucket { nodes: [], spares: [] }) }
+    Table { own, buckets }
+}
+
+/// The part of an address that belongs to one network: 24 bits of IPv4 and 64 of IPv6.
+priv fn same_network(a: std.sys.SocketAddr, b: std.sys.SocketAddr) -> bool {
+    let a_bytes = ip_bytes(a.ip())
+    let b_bytes = ip_bytes(b.ip())
+    let len: u64 = if a is .V4 { .. } && b is .V4 { .. } { 15 } else { 8 }
+    a_bytes[..len] == b_bytes[..len]
+}
+
+/// Whether one more node may come from this network. Addresses that only a private network or this
+/// machine has aren't counted, since all nodes there look alike.
+priv fn has_room_for(table: Table, bucket: u64, at: std.sys.SocketAddr) -> bool {
+    if reach(at.ip()) != .World { return true }
+    let all: u64 = 0
+    for i in 0..table.buckets.len() {
+        let here: u64 = 0
+        for node in table.buckets[i].nodes { if same_network(node.at, at) { here += 1 } }
+        if i == bucket && here >= SAME_NETWORK_IN_BUCKET { return false }
+        all += here
+    }
+    all < SAME_NETWORK
+}
+
+priv fn place_of(nodes: Vec<Known>, id: NodeId) -> Option<u64> {
+    for i in 0..nodes.len() { if nodes[i].record.id() == id { return .Some(i) } }
+    .None
+}
+
+/// Adds a node, or notes a newer record of one that is there. It is asked soon whether it answers.
+/// Says whether it is in the table now.
+pub fn Table.add(mut table: Table, now: u64, record: Record, at: std.sys.SocketAddr) -> bool {
+    let distance = table.own.distance(record.id())
+    if distance == 0 || reach(at.ip()) == .Nowhere { return false }
+    let bucket = distance - 1
+    let new = Known { record: record.clone(), at, answers: 0, next: now, pause: FIRST_CHECK }
+    if place_of(table.buckets[bucket].nodes, record.id()) is .Some(i) {
+        let old = table.buckets[bucket].nodes[i]
+        if record.sequence() <= old.record.sequence() { return true }
+        if old.at == at {
+            table.buckets[bucket].nodes[i].record = record.clone()
+        } else {
+            // Nobody has answered from there yet.
+            table.buckets[bucket].nodes[i] = new
+        }
+        return true
+    }
+    if place_of(table.buckets[bucket].spares, record.id()) is .Some(i) {
+        if record.sequence() < table.buckets[bucket].spares[i].record.sequence() { return false }
+        let _ = try table.buckets[bucket].spares.remove(i)
+    }
+    if table.buckets[bucket].nodes.len() < BUCKET_SIZE && has_room_for(table, bucket, at) {
+        table.buckets[bucket].nodes.push(new)
+        return true
+    }
+    if table.buckets[bucket].spares.len() >= SPARES { let _ = try table.buckets[bucket].spares.remove(0) }
+    table.buckets[bucket].spares.push(new)
+    false
+}
+
+/// Notes that the node has answered from this address.
+pub fn Table.answered(mut table: Table, now: u64, peer: Peer) {
+    let distance = table.own.distance(peer.id)
+    if distance == 0 { return }
+    let .Some(i) = place_of(table.buckets[distance - 1].nodes, peer.id) else { return }
+    let node = table.buckets[distance - 1].nodes[i].clone()
+    if node.at != peer.at { return }
+    node.answers += 1
+    node.next = now + node.pause
+    node.pause = std.num.min(node.pause * 2, LAST_CHECK)
+    table.buckets[distance - 1].nodes[i] = node
+}
+
+/// Notes that the node hasn't answered. The newest spare node gets the place of one that goes.
+pub fn Table.failed(mut table: Table, now: u64, peer: Peer) {
+    let distance = table.own.distance(peer.id)
+    if distance == 0 { return }
+    let bucket = distance - 1
+    let .Some(i) = place_of(table.buckets[bucket].nodes, peer.id) else { return }
+    let node = table.buckets[bucket].nodes[i].clone()
+    if node.at != peer.at { return }
+    node.answers /= 3
+    node.pause = FIRST_CHECK
+    node.next = now + FIRST_CHECK
+    if node.answers > 0 {
+        table.buckets[bucket].nodes[i] = node
+        return
+    }
+    let _ = try table.buckets[bucket].nodes.remove(i)
+    let next = table.buckets[bucket].spares.len()
+    while next > 0 {
+        next -= 1
+        if has_room_for(table, bucket, table.buckets[bucket].spares[next].at) {
+            let spare = table.buckets[bucket].spares[next].clone()
+            let _ = try table.buckets[bucket].spares.remove(next)
+            spare.next = now
+            table.buckets[bucket].nodes.push(spare)
+            return
+        }
+    }
+}
+
+/// Up to `limit` nodes that should be asked now whether they still answer. The next call doesn't
+/// give them again.
+pub fn Table.due(mut table: Table, now: u64, limit: u64) -> Vec<Known> {
+    let due: Vec<Known> = []
+    for i in 0..table.buckets.len() {
+        for j in 0..table.buckets[i].nodes.len() {
+            if due.len() >= limit { return due }
+            if table.buckets[i].nodes[j].next > now { continue }
+            table.buckets[i].nodes[j].next = now + FIRST_CHECK
+            due.push(table.buckets[i].nodes[j].clone())
+        }
+    }
+    due
+}
+
+pub fn Table.get(table: Table, id: NodeId) -> Option<Known> {
+    let distance = table.own.distance(id)
+    if distance == 0 { return .None }
+    let nodes = table.buckets[distance - 1].nodes
+    let .Some(i) = place_of(nodes, id) else { return .None }
+    .Some(nodes[i].clone())
+}
+
+/// The nodes at one distance that have answered.
+pub fn Table.live_at(table: Table, distance: u64) -> Vec<Known> {
+    if distance == 0 || distance > 256 { return [] }
+    let live: Vec<Known> = []
+    for node in table.buckets[distance - 1].nodes { if node.answers > 0 { live.push(node.clone()) } }
+    live
+}
+
+/// How many nodes there are that have answered.
+pub fn Table.live(table: Table) -> u64 {
+    let live: u64 = 0
+    for bucket in table.buckets { for node in bucket.nodes { if node.answers > 0 { live += 1 } } }
+    live
+}
+
+/// All nodes that have answered.
+pub fn Table.nodes(table: Table) -> Vec<Known> {
+    let all: Vec<Known> = []
+    for distance in 1..257 { for node in table.live_at(distance) { all.push(node.clone()) } }
+    all
+}
+
+/// The nodes closest to `target`, whether or not they have answered yet.
+pub fn Table.closest(table: Table, target: NodeId, limit: u64) -> Vec<Known> {
+    let closest: Vec<Known> = []
+    for bucket in table.buckets {
+        for node in bucket.nodes {
+            let place = closest.len()
+            while place > 0 && is_closer(target, node.record.id(), closest[place - 1].record.id()) { place -= 1 }
+            if place >= limit { continue }
+            let _ = try closest.insert(place, node.clone())
+            closest.truncate(limit)
+        }
+    }
+    closest
+}

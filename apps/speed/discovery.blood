@@ -1,0 +1,124 @@
+/// Times of node discovery and of the curve under it.
+namespace speed
+
+priv fn local(port: u64) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port.to_u16())
+}
+
+/// A node that takes as many packets as come.
+priv fn node(number: u8, port: u64) -> Option<discv5.Discovery> needs { secp256k1.Native } {
+    let .Some(key) = move secp256k1.SecretKey.read([number; 32]) else { return .None }
+    let entries = discv5.Entries.new()
+    entries.set_address("udp", local(port))
+    let config = discv5.Config { burst: 1000000000, per_second: 1000 }
+    move discv5.Discovery.new(move key, config, entries, 1, [number; 32])
+}
+
+/// Carries packets between both nodes until none is left. Says how many there were.
+priv fn carry(mut a: discv5.Discovery, mut b: discv5.Discovery, at_a: std.sys.SocketAddr, at_b: std.sys.SocketAddr) -> u64
+    needs { secp256k1.Native } {
+    let count: u64 = 0
+    loop {
+        let before = count
+        for packet in a.take_packets() {
+            b.receive(1000, at_a, packet.bytes)
+            count += 1
+        }
+        for packet in b.take_packets() {
+            a.receive(1000, at_b, packet.bytes)
+            count += 1
+        }
+        if count == before { return count }
+    }
+}
+
+priv fn show(name: str, best: u64, is_right: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let note = if is_right { "" } else { " WRONG" }
+    std.sys.Stdio.write_out("$name: ${best / 1000}.${(best % 1000) / 100} µs$note\n")?
+}
+
+pub fn report_discovery() needs { std.sys.Stdio, secp256k1.Native } fails { std.sys.IoError } {
+    let .Some(secret) = move secp256k1.SecretKey.read([5; 32]) else { return }
+    defer secret.wipe()
+    let public = secret.public_key()
+    let key_bytes = public.write()
+    let hash: [u8; 32] = [6; 32]
+    let signature = secret.sign(hash)
+    report("secp256k1: sign", 200) { secret.sign(hash) == signature }?
+    report("secp256k1: verify", 200) { public.verify(hash, signature) }?
+    report("secp256k1: read a public key", 200) { secp256k1.PublicKey.read(key_bytes) == .Some(public) }?
+    report("secp256k1: agree on a point", 200) {
+        let point: [u8; 33] = [0; 33]
+        secret.shared_point(public, mut point)
+        point[0] != 0
+    }?
+    let .Some(a) = move node(1, 9000) else { return }
+    defer a.close()
+    let .Some(b) = move node(2, 9001) else { return }
+    defer b.close()
+    let record = b.record()
+    report("read a node record", 200) { (try discv5.Record.read(record.bytes())).is_ok() }?
+
+    // The same node at many ports, so each ping to it needs a new session.
+    let records: Vec<discv5.Record> = []
+    for i in 0..500 {
+        let .Some(key) = move secp256k1.SecretKey.read([2; 32]) else { return }
+        let entries = discv5.Entries.new()
+        entries.set_address("udp", local(10000 + i))
+        if entries.sign(key, 1) is .Some(other) { records.push(other) }
+        key.wipe()
+    }
+    let best: u64 = 0
+    let is_right = true
+    for run in 0..5 {
+        let start = std.perf.now_ns()
+        for i in 0..100 {
+            let port = run * 100 + i
+            is_right = a.ping(1000, records[port]).is_some() && carry(mut a, mut b, local(9000), local(10000 + port)) == 4 && is_right
+        }
+        let time = (std.perf.now_ns() - start) / 100
+        if run == 0 || time < best { best = time }
+        is_right = a.take_events().len() == 100 && is_right
+    }
+    show("ping with a handshake, both nodes together", best, is_right)?
+
+    let _ = a.ping(1000, record)
+    let _ = carry(mut a, mut b, local(9000), local(9001))
+    let _ = a.take_events()
+    for run in 0..5 {
+        let start = std.perf.now_ns()
+        for _ in 0..1000 {
+            is_right = a.ping(1000, record).is_some() && carry(mut a, mut b, local(9000), local(9001)) == 2 && is_right
+        }
+        let time = (std.perf.now_ns() - start) / 1000
+        if run == 0 || time < best { best = time }
+        is_right = a.take_events().len() == 1000 && is_right
+    }
+    show("ping in a session, both nodes together", best, is_right)?
+
+    // One packet by itself: a ping, and one with the most that fits.
+    let mask = discv5.mask_for(b.id())
+    let .Some(key) = (try std.crypto.AesGcmKey.new([3u8; 16])).ok() else { return }
+    let start = discv5.Start { iv: [1; 16], nonce: [2; 12] }
+    let ping = discv5.Message.Ping { id: discv5.RequestId.of(7), sequence: 1 }.write()
+    let long: Vec<u8> = Vec.filled(discv5.MAX_PACKET - 87, 1u8)
+    for (name, message) in [("ping", ping), ("1280 bytes", long)] {
+        report("write a packet, $name", 2000) { discv5.write_message(mask, start, a.id(), key, message).len() > 0 }?
+        let packet = discv5.write_message(mask, start, a.id(), key, message)
+        report("read a packet, $name", 2000) {
+            try {
+                discv5.Packet.read(mask, packet)?.open(key)?.len() == message.len()
+            } catch { _ => false }
+        }?
+    }
+    // What each packet of a flood costs that comes from a node without a session.
+    let noise = discv5.write_random(mask, start, a.id(), [1; 32])
+    for run in 0..5 {
+        let start = std.perf.now_ns()
+        for i in 0..1000 { b.receive(1000, local(20000 + i), noise) }
+        let time = (std.perf.now_ns() - start) / 1000
+        if run == 0 || time < best { best = time }
+        is_right = b.take_packets().len() == 1000 && is_right
+    }
+    show("challenge an unknown node", best, is_right)?
+}
