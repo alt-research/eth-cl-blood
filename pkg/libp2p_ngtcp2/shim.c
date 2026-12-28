@@ -976,9 +976,12 @@ int64_t lq_push(connection *c, int64_t id, const uint8_t *bytes, size_t size, ui
 /* How many bytes of a stream are in no packet yet, and how many more the other side takes on it. */
 uint64_t lq_waiting(connection *c, int64_t id, uint64_t *room) {
     stream *s = ngtcp2_conn_get_stream_user_data2(c->quic, id);
+    uint64_t all;
     *room = 0;
     if (s == NULL || s->is_over) return 0;
     *room = ngtcp2_conn_get_max_stream_data_left2(c->quic, id);
+    all = ngtcp2_conn_get_max_data_left2(c->quic);
+    if (all < *room) *room = all;
     return s->pushed - s->sent;
 }
 
