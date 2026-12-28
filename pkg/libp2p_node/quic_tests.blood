@@ -59,6 +59,12 @@ priv fn silent_port() -> (i32, u16) needs { std.sys.Net } {
     (std.os.into_raw(move fd), port)
 }
 
+priv fn is_free(port: u16) -> bool needs { std.sys.Net } {
+    let .Ok(fd) = move try std.sys.bind_udp(here(port)) else { return false }
+    std.sys.Net.close_quiet(fd)
+    true
+}
+
 test "two nodes over QUIC" {
     provide { std.sys.Host, Ends, libp2p.ngtcp2.Live, secp256k1.Native } {
         let a = make_both(1, same)
@@ -240,12 +246,17 @@ test "a node that closes tells its peers" {
         let b = make_both(2, same)
         let conn = dial_here(mut a, .None, b.quic_port(), .Some(b.host.id))
         until(mut a, mut b, have_met)
+        let port = b.quic_port() ?? 0
         b.close()
         let _ = a.host.take_events()
-        let end = clock() + 5000
+        let end = clock() + 60_000
         while a.host.len() > 0 && clock() < end { turn(mut a, 1) }
         let events = a.host.take_events()
         assert events[events.len() - 1] == .Disconnected { conn, why: .Left }
+        // Its port is free again. Another test may have it for a moment.
+        while !is_free(port) {
+            assert clock() < end
+        }
         a.close()
     }
 }
@@ -496,8 +507,13 @@ test "a full socket for packets" {
         let b = make_both(2, same)
         let conn = dial_here(mut a, .None, b.quic_port(), .Some(b.host.id))
         until(mut a, mut b, have_met)
-        // This machine takes everything for itself over UDP at once. A connection of TCP doesn't.
-        let far = connect(b.port() ?? 0)
+        // This machine takes everything for itself over UDP at once. A connection of TCP doesn't, if nobody
+        // reads at its other end.
+        let .Ok(listener) = move try std.sys.Net.listen(here(0), std.sys.ListenOptions { backlog: 1 }) else { assert false }
+        let far = connect((try std.sys.Net.local_port(listener)).ok() ?? 0)
+        let .Ok(near) = move try std.sys.Net.accept(listener) else { assert false }
+        std.sys.Net.close_quiet(listener)
+        assert (try std.sys.Net.set_nonblocking(near, true)).is_ok()
         be_quick(far)
         let noise: Vec<u8> = Vec.filled(1_000_000, 0u8)
         let fd = std.os.from_raw(far)
@@ -520,13 +536,15 @@ test "a full socket for packets" {
         let end = clock() + 60_000
         while !ready.any({ event => event.token == token && event.writable }) {
             assert clock() < end
-            turn(mut b, 1)
+            let read = std.bytes.Bytes.new()
+            while ((try std.sys.Net.recv_upto(near, mut read, 1_000_000)).ok() ?? 0) > 0 { read.clear() }
             assert (try std.sys.Poll.wait(mut a.poller, mut ready, .Some(0))).is_ok()
         }
         until(mut a, mut b, { a, _ => !a.quic[0].is_full })
         assert a.quic[0].endpoint.packets_waiting() == 0 && !a.host.is_over(conn)
         a.quic[0].port.fd = own
         close_socket(far)
+        std.sys.Net.close_quiet(near)
         until(mut a, mut b, { _, b => b.host.events.any({ event => event is .Subscribed { .. } }) })
         a.close()
         b.close()
@@ -601,6 +619,11 @@ test "a connection over QUIC that was there" {
         until(mut a, mut b, are_alone)
         let events = a.host.take_events()
         assert events[events.len() - 1] == .Disconnected { conn, why: .Left } && a.conn_of(number) == .None
+        // Nor is a peer that did answer remembered as one that doesn't.
+        a.attempts.clear()
+        a.attempts.push(Attempt { conn, tcp: here(b.port() ?? 0), id: .Some(b.host.id), until: 0 })
+        a.tick_quic(clock())
+        assert a.attempts.len() == 0 && !a.is_quiet(.Some(b.host.id), clock())
         // Bytes of a socket are nothing for one over QUIC.
         let conn = dial_here(mut a, .None, b.quic_port(), .Some(b.host.id))
         a.host.receive(conn, [1, 2, 3], clock())

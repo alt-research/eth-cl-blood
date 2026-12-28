@@ -593,7 +593,9 @@ Not written: the topics that the specification sketches, whose messages are igno
 | `pkg/libp2p` | Addresses, names of peers, multistream-select, Noise, yamux, identify and ping: `Connection` is one whole connection | Nothing |
 | `pkg/libp2p_gossip` | Gossipsub 1.0 to 1.2: `Gossip` is the router of all topics and peers | Nothing |
 | `pkg/libp2p_reqresp` | The consensus layer's requests and responses as bytes, with a limit for each kind and fork | Nothing |
-| `pkg/libp2p_node` | `Host` brings these together for all connections. `Node` has the sockets, and `Service` runs a `Node` in a task of its own. | Network, clock, random numbers, tasks |
+| `pkg/libp2p_node` | `Host` brings these together for all connections. `Node` has the sockets for TCP and QUIC, and `Service` runs a `Node` in a task of its own. | Network, clock, random numbers, tasks |
+| `pkg/libp2p_quic` | The same connections over QUIC, see below | Network, clock |
+| `pkg/libp2p_ngtcp2` | The C code for QUIC | Calls of ngtcp2 and OpenSSL |
 
 All but `Node` and `Service` are values that get bytes and the time and give bytes and events, so the tests connect whole networks in one thread, cut their bytes at any place and say what time it is. The caller says which streams it wants and how much of a response it has used.
 
@@ -609,7 +611,7 @@ All but `Node` and `Service` are values that get bytes and the time and give byt
 - Gossip that waits for a peer is limited to 32 MiB and to two seconds, or five for our own messages. After that the peer has it from somebody else. Messages without a verdict and those that are kept for others have 128 MiB each.
 - What was announced as longer than its kind can be is refused before anything of it is unpacked.
 
-**One connection for each peer.** If two nodes dial each other at the same time, both keep the one that was dialed by the node with the smaller name. So they agree without a word.
+**One connection for each peer.** If two nodes dial each other at the same time, both keep the one that was dialed by the node with the smaller name. So they agree without a word. A peer that comes a second time in the same direction is turned away, unless it comes over QUIC and was there over TCP.
 
 **Gossip.** Peers get scores with the formulas that Lighthouse has published and Teku uses too. Unlike in Teku, it costs nothing here if a peer delivers too few messages, since wrong numbers for that would punish good peers. Once a minute a mesh for blocks, payloads or columns swaps its slowest peer if that is 40 ms slower than the quickest, as in libp2p-rattle.
 
@@ -644,7 +646,7 @@ Not written: mplex, and exchange of peers through gossipsub, which the consensus
 | `Wire` | A connection over either transport, so that a node can treat all alike |
 | `read_certificate` | Who the peer is, or why its certificate is refused |
 
-**What is trusted.** [ngtcp2](https://github.com/ngtcp2/ngtcp2) 1.27.1 speaks QUIC, and [OpenSSL](https://github.com/openssl/openssl) 3.5.10 does TLS 1.3. `tools/get_quic.sh` builds both without what isn't used. Between them and Blood is `shim.c`, 1,250 lines of C. Bytes are copied at this border in both directions, so C never keeps an address of Blood's memory. Connections and keys are linear values there, and the compiler refuses a program that doesn't free them. The C code decides nothing: it takes any certificate, and Blood refuses it before the next packet goes out. ngtcp2 stops the whole program if one of its own checks fails, which is better than to go on with wrong memory. One such check is that time never goes back, so `shim.c` sees to that.
+**What is trusted.** [ngtcp2](https://github.com/ngtcp2/ngtcp2) 1.27.1 speaks QUIC, and [OpenSSL](https://github.com/openssl/openssl) 3.5.10 does TLS 1.3. `tools/get_quic.sh` builds both without what isn't used. Between them and Blood is `shim.c` in `pkg/libp2p_ngtcp2`, 1,250 lines of C. Bytes are copied at this border in both directions, so C never keeps an address of Blood's memory. Connections and keys are linear values there, and the compiler refuses a program that doesn't free them. The C code decides nothing: it takes any certificate, and Blood refuses it before the next packet goes out. ngtcp2 stops the whole program if one of its own checks fails, which is better than to go on with wrong memory. One such check is that time never goes back, so `shim.c` sees to that.
 
 **Certificates.** Each side shows one certificate that it has signed itself. An extension in it has the key of the node and its signature over the certificate's key. This is read in Blood: DER in its strict form, one certificate of at most 8 KiB, version 3, valid now, its own signature right, libp2p's extension there once and its signature right, no other critical extension, and only the algorithms of TLS 1.3. After that the peer has a name, which has to be the expected one. Peers with keys of other kinds than secp256k1 are named but not taken, since no Ethereum node has one.
 
@@ -657,21 +659,34 @@ Not written: mplex, and exchange of peers through gossipsub, which the consensus
 - A handshake may take ten seconds, and a peer that is silent for 30 seconds is gone.
 - A connection that has ended is remembered for a moment. Packets that still come are answered with the last one again, ever more seldom.
 
+**Both ways in one node.** `Node.open_quic` gives a node of `pkg/libp2p_node` its socket for QUIC, beside the one for TCP. From then on both kinds of connections are the same for the rest of the program, but for the address in `Connected`:
+
+- `Settings.most`, `most_unready` and `most_from_one` count both together. The endpoint knows how much room TCP has left, so a call that finds none costs no handshake.
+- There is one connection for each peer, whatever it runs over. If both nodes dial, the one with the smaller name has its way, as over TCP alone. If one of them dials both ways, QUIC stays.
+- `Node.dial` takes both addresses of a peer. It tries QUIC alone. If the peer isn't ready after two seconds, or the attempt fails before, it goes on over TCP, and the connection keeps its number, so the caller sees nothing of it. If somebody else than expected answers, it's over. 1,024 peers that took too long are remembered for an hour and dialed over TCP at once.
+- The node waits no longer for its sockets than until QUIC has something to do. When the UDP socket takes no more, it waits for the word that there is room.
+- What a node says just before it leaves goes out before the end. A node that closes tells its peers over QUIC, since the system does so only for TCP.
+
+The program puts the addresses that others may use into `Settings.addresses`, which identify gives out: `Multiaddr.from_tcp` and `libp2p.quic.quic_address` make them. The node record is for `pkg/discv5`: `Entries.set_address(name, address)` with the names `tcp` and `quic` writes the entries, `quic6` for an address of IPv6, and `Record.address_v4` and `address_v6` read those of others, as `Node.dial` takes them.
+
+**Without QUIC.** All that is C is behind the service `libp2p.quic.Engine`, and lies in a package of its own. A program that wants QUIC depends on `libp2p.ngtcp2` and provides `libp2p.ngtcp2.Live`. Any other provides `libp2p.quic.Engine.Missing`. Then `open_quic` fails, the rest works over TCP, and neither ngtcp2 nor OpenSSL is needed or linked. `apps/speed` is such a program.
+
 **After a restart** a node has the same secret for telling peers that it has forgotten them, so they don't wait until the connection is silent for too long. The secret is made from the node's key.
 
-**With others.** eth-cl-rattle v0.5.1, whose QUIC and TLS are its own, was dialed by `apps/quic_probe` and has dialed it, both on one machine. Each side found out who the other is, and the Rattle node asked for identify and got its answer. No other client was tried.
+**With others.** eth-cl-rattle v0.5.1, whose QUIC and TLS are its own, was dialed by `apps/quic_probe` and has dialed it, both on one machine. Each side found out who the other is, and the Rattle node asked for identify and got its answer. No other client was tried, and with others there were only single connections so far, not a whole node with gossip over QUIC.
 
 **How it is tested.** Whole networks run in one thread, and lose, repeat, reorder, cut and change packets. `check_shim.sh` runs the C code alone with sanitizers for addresses, leaks and undefined behavior, also with both libraries built like that; memory and random numbers fail there at each place in turn. For each of the checks and limits above, a mistake was put in on purpose, and a test has noticed it.
 
-Times, the best of five, from three runs on an AMD EPYC 7B12 with 32 threads and a load of 10 from other programs (`quic_probe speed`, lowest priority). The same program gave TCP the same work:
+Times, the best of five, from three runs on an AMD EPYC 7B12 with 32 threads and a load of 12 from other programs (`quic_probe speed`, lowest priority). The same program gave TCP the same work:
 
 | | QUIC | TCP with Noise and yamux |
 |---|---|---|
-| Open a connection until streams can be opened, both sides together | 1.5 ms | 0.54 to 0.55 ms |
-| One stream of 32 MB in memory, encrypted and decrypted by one thread | 401 to 436 MB/s | 746 to 771 MB/s |
-| The same over loopback, one thread for each side | 519 to 601 MB/s | 744 to 996 MB/s |
+| Open a connection until streams can be opened, both sides together | 1.5 to 1.6 ms | 0.56 ms |
+| One stream of 32 MB in memory, encrypted and decrypted by one thread | 405 to 435 MB/s | 744 to 772 MB/s |
+| The same over loopback, one thread for each side | 460 to 647 MB/s | 776 to 918 MB/s |
+| A response of 32 MB from one whole node to another over loopback, one thread for each | 355 to 379 MB/s | 408 to 440 MB/s |
 
-So QUIC costs more in all of this: one thread does about 660 handshakes in a second, both sides counted, and moves a little more than half as many bytes. What it saves is time on the way. OpenSSL and ngtcp2 take about 70% of a handshake, a fifth of that for a key exchange that quantum computers can't undo (X25519MLKEM768), and reading both certificates takes about 17%. Each packet of at most 1,452 bytes is encrypted by itself, while Noise has records of 64 KB. With a load of 19, QUIC took 2.1 to 2.4 ms for a handshake, and these shares are from then.
+So QUIC costs more in all of this: one thread does about 640 handshakes in a second, both sides counted, and moves a little more than half as many bytes. Between whole nodes less of that is left, since they also unpack the response and hand it on. What it saves is time on the way. OpenSSL and ngtcp2 take about 70% of a handshake, a fifth of that for a key exchange that quantum computers can't undo (X25519MLKEM768), and reading both certificates takes about 17%. Each packet of at most 1,452 bytes is encrypted by itself, while Noise has records of 64 KB. With a load of 19, QUIC took 2.1 to 2.4 ms for a handshake, and these shares are from then.
 
 Not written: moving a connection to another address of this side, QUIC version 2, and data in the first packet. A socket for all addresses of a machine that has several doesn't know at which of them a packet came in, so the answer may leave from another one. IPv6 was tested without a network.
 
