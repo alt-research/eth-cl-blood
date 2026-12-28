@@ -1,0 +1,300 @@
+/// What validators have to do, and when.
+///
+/// The duties of an epoch hang on blocks that can still change: those of votes on the last block of
+/// the epoch before the last, for example. A node names that block with its answer, and with each
+/// new head. If the two differ, the duties are asked for again.
+namespace validator_core
+
+/// A vote, and maybe the sum of its committee's votes, once in each epoch.
+@derive(Copy, Eq, Show)
+pub struct VoteDuty {
+    pub pubkey: [u8; 48]
+    pub validator_index: u64
+    pub slot: u64
+    pub committee_index: u64
+    pub committee_length: u64
+    pub committees_at_slot: u64
+    /// The validator's place in its committee.
+    pub position: u64
+}
+
+/// A block.
+@derive(Copy, Eq, Show)
+pub struct BlockDuty {
+    pub pubkey: [u8; 48]
+    pub validator_index: u64
+    pub slot: u64
+}
+
+/// To say whether a slot's payload came in time, from Gloas on.
+@derive(Copy, Eq, Show)
+pub struct PayloadDuty {
+    pub pubkey: [u8; 48]
+    pub validator_index: u64
+    pub slot: u64
+}
+
+/// To sign the head in every slot of a period, from Altair until Izar.
+@derive(Eq, Show)
+pub struct SyncDuty {
+    pub pubkey: [u8; 48]
+    pub validator_index: u64
+    /// The validator's places in the committee. It can have several.
+    pub positions: Vec<u64>
+}
+
+/// The quarters of the sync committee in which someone sits, each once.
+pub fn SyncDuty.subcommittees(duty: SyncDuty, s: spec.Spec) -> Vec<u64> {
+    let size = std.num.max<u64>(s.sync_committee_size / SUBCOMMITTEES, 1)
+    let found: Vec<u64> = []
+    for position in duty.positions {
+        let subcommittee = position / size
+        if !found.contains(subcommittee) { found.push(subcommittee) }
+    }
+    found
+}
+
+/// The duties of one kind in one epoch.
+priv struct Page<T> {
+    priv epoch: u64
+    /// The last block that had a say in them.
+    priv dependent_root: [u8; 32]
+    /// How many validators were asked for. With more of them, the answer is too short.
+    priv asked: u64
+    priv duties: Vec<T>
+}
+
+/// All duties that are known. A slot's duties are taken out only by `take_...`, once, so nothing is
+/// done twice even if the same duties come again.
+pub struct Duties {
+    priv votes: Vec<Page<VoteDuty>>
+    priv blocks: Vec<Page<BlockDuty>>
+    priv payloads: Vec<Page<PayloadDuty>>
+    /// By the period, not the epoch.
+    priv sync: Vec<Page<SyncDuty>>
+}
+
+pub fn Duties.new() -> Duties { Duties { votes: [], blocks: [], payloads: [], sync: [] } }
+
+priv fn place_of<T>(pages: Vec<Page<T>>, epoch: u64) -> Option<u64> {
+    for i in 0..pages.len() {
+        if pages[i].epoch == epoch { return .Some(i) }
+    }
+    .None
+}
+
+/// A newer answer takes the place of an older one.
+priv fn put_page<T>(mut pages: Vec<Page<T>>, move page: Page<T>) {
+    if place_of(pages, page.epoch) is .Some(i) {
+        pages[i] = page
+    } else {
+        pages.push(page)
+    }
+}
+
+priv fn has_page<T>(pages: Vec<Page<T>>, epoch: u64, asked: u64) -> bool {
+    let .Some(i) = place_of(pages, epoch) else { return false }
+    pages[i].asked >= asked
+}
+
+/// Forgets a page that hangs on another block than `root`. Says whether there was one.
+priv fn drop_stale<T>(mut pages: Vec<Page<T>>, epoch: u64, root: [u8; 32]) -> bool {
+    let .Some(i) = place_of(pages, epoch) else { return false }
+    if pages[i].dependent_root == root { return false }
+    pages.retain { page => page.epoch != epoch }
+    true
+}
+
+/// Whether the duties of an epoch are known for so many validators.
+pub fn Duties.has_votes(duties: Duties, epoch: u64, asked: u64) -> bool { has_page(duties.votes, epoch, asked) }
+pub fn Duties.has_blocks(duties: Duties, epoch: u64, asked: u64) -> bool { has_page(duties.blocks, epoch, asked) }
+pub fn Duties.has_payloads(duties: Duties, epoch: u64, asked: u64) -> bool { has_page(duties.payloads, epoch, asked) }
+pub fn Duties.has_sync(duties: Duties, period: u64, asked: u64) -> bool { has_page(duties.sync, period, asked) }
+
+/// A node says something that can't be. Nothing of its answer is taken.
+@derive(Eq, Show)
+pub struct BadDuties { pub why: str }
+
+/// Refuses duties outside their epoch: a vote for a later slot would keep the key from voting until
+/// then.
+priv fn in_epoch(clock: Clock, slot: u64, epoch: u64) fails { BadDuties } {
+    if clock.epoch_of(slot) != epoch { fail BadDuties { why: "a duty is in another epoch than was asked for" } }
+}
+
+/// Takes the votes of an epoch. Each validator has at most one.
+pub fn Duties.put_votes(
+    mut duties: Duties, clock: Clock, epoch: u64, dependent_root: [u8; 32], asked: u64, move votes: Vec<VoteDuty>,
+) fails { BadDuties } {
+    let seen: Set<u64> = Set.new()
+    for duty in votes {
+        in_epoch(clock, duty.slot, epoch)?
+        if !seen.insert(duty.validator_index) { fail BadDuties { why: "a validator votes twice in an epoch" } }
+        if duty.position >= duty.committee_length || duty.committee_index >= duty.committees_at_slot {
+            fail BadDuties { why: "a validator isn't in its own committee" }
+        }
+    }
+    put_page(mut duties.votes, Page { epoch, dependent_root, asked, duties: votes })
+}
+
+/// Takes the blocks of an epoch. A slot has one proposer.
+pub fn Duties.put_blocks(
+    mut duties: Duties, clock: Clock, epoch: u64, dependent_root: [u8; 32], asked: u64, move blocks: Vec<BlockDuty>,
+) fails { BadDuties } {
+    let seen: Set<u64> = Set.new()
+    for duty in blocks {
+        in_epoch(clock, duty.slot, epoch)?
+        if !seen.insert(duty.slot) { fail BadDuties { why: "a slot has two proposers" } }
+    }
+    put_page(mut duties.blocks, Page { epoch, dependent_root, asked, duties: blocks })
+}
+
+/// Takes the seats in payload committees of an epoch. Someone who has several in a slot still says
+/// it once.
+pub fn Duties.put_payloads(
+    mut duties: Duties, clock: Clock, epoch: u64, dependent_root: [u8; 32], asked: u64, payloads: Vec<PayloadDuty>,
+) fails { BadDuties } {
+    let kept: Vec<PayloadDuty> = []
+    let seen: Set<(u64, u64)> = Set.new()
+    for duty in payloads {
+        in_epoch(clock, duty.slot, epoch)?
+        if seen.insert((duty.slot, duty.validator_index)) { kept.push(duty) }
+    }
+    put_page(mut duties.payloads, Page { epoch, dependent_root, asked, duties: kept })
+}
+
+/// Takes the members of the sync committee of a period, which nothing can change any more.
+pub fn Duties.put_sync(mut duties: Duties, s: spec.Spec, period: u64, asked: u64, move sync: Vec<SyncDuty>) fails { BadDuties } {
+    let seen: Set<u64> = Set.new()
+    for duty in sync {
+        if !seen.insert(duty.validator_index) { fail BadDuties { why: "a member of the sync committee is there twice" } }
+        for position in duty.positions {
+            if position >= s.sync_committee_size { fail BadDuties { why: "the sync committee has no such place" } }
+        }
+    }
+    put_page(mut duties.sync, Page { epoch: period, dependent_root: [0; 32], asked, duties: sync })
+}
+
+/// Which blocks decide about the duties of an epoch and of the next, as a node says with its head.
+@derive(Copy, Eq, Show)
+pub struct Decisions {
+    pub epoch: u64
+    /// For the votes of `epoch`, and from Fulu on for its blocks.
+    pub previous: [u8; 32]
+    /// For the votes of the epoch after it, for its payload committees, and until Fulu for the
+    /// blocks of `epoch`.
+    pub current: [u8; 32]
+}
+
+/// Forgets the duties that a new head has changed. Says whether there were any.
+pub fn Duties.take_decisions(mut duties: Duties, s: spec.Spec, decisions: Decisions) -> bool {
+    let epoch = decisions.epoch
+    let next = epoch.saturating_add(1)
+    let changed = false
+    if drop_stale(mut duties.votes, epoch, decisions.previous) { changed = true }
+    if drop_stale(mut duties.votes, next, decisions.current) { changed = true }
+    if drop_stale(mut duties.payloads, epoch, decisions.previous) { changed = true }
+    if drop_stale(mut duties.payloads, next, decisions.current) { changed = true }
+    // From Fulu on, proposers are drawn an epoch earlier (EIP-7917).
+    if s.fork_at(epoch) >= spec.Fork.Fulu {
+        if drop_stale(mut duties.blocks, epoch, decisions.previous) { changed = true }
+    } else {
+        if drop_stale(mut duties.blocks, epoch, decisions.current) { changed = true }
+    }
+    if s.fork_at(next) >= spec.Fork.Fulu {
+        if drop_stale(mut duties.blocks, next, decisions.current) { changed = true }
+    }
+    changed
+}
+
+/// Forgets all duties of an epoch, so that they are asked for again. Izar draws those of its first
+/// epoch anew when it begins.
+pub fn Duties.forget_epoch(mut duties: Duties, epoch: u64) {
+    duties.votes.retain { page => page.epoch != epoch }
+    duties.blocks.retain { page => page.epoch != epoch }
+    duties.payloads.retain { page => page.epoch != epoch }
+}
+
+/// Forgets what is over.
+pub fn Duties.forget_before(mut duties: Duties, epoch: u64, period: u64) {
+    duties.votes.retain { page => page.epoch >= epoch }
+    duties.blocks.retain { page => page.epoch >= epoch }
+    duties.payloads.retain { page => page.epoch >= epoch }
+    duties.sync.retain { page => page.epoch >= period }
+}
+
+/// Forgets everything, for example since there are other keys.
+pub fn Duties.clear(mut duties: Duties) {
+    duties.votes.clear()
+    duties.blocks.clear()
+    duties.payloads.clear()
+    duties.sync.clear()
+}
+
+/// The votes that are due in a slot.
+pub fn Duties.votes_at(duties: Duties, slot: u64) -> Vec<VoteDuty> {
+    let found: Vec<VoteDuty> = []
+    for page in duties.votes {
+        for duty in page.duties {
+            if duty.slot == slot { found.push(duty) }
+        }
+    }
+    found
+}
+
+/// All votes of an epoch, for the subnets that their committees need.
+pub fn Duties.votes_of(duties: Duties, epoch: u64) -> Vec<VoteDuty> {
+    let .Some(i) = place_of(duties.votes, epoch) else { return [] }
+    duties.votes[i].duties.clone()
+}
+
+pub fn Duties.block_at(duties: Duties, slot: u64) -> Option<BlockDuty> {
+    for page in duties.blocks {
+        for duty in page.duties {
+            if duty.slot == slot { return .Some(duty) }
+        }
+    }
+    .None
+}
+
+/// All blocks of an epoch, and the block that decided about them.
+pub fn Duties.blocks_of(duties: Duties, epoch: u64) -> (Vec<BlockDuty>, [u8; 32]) {
+    let .Some(i) = place_of(duties.blocks, epoch) else { return ([], [0; 32]) }
+    (duties.blocks[i].duties.clone(), duties.blocks[i].dependent_root)
+}
+
+pub fn Duties.payloads_at(duties: Duties, slot: u64) -> Vec<PayloadDuty> {
+    let found: Vec<PayloadDuty> = []
+    for page in duties.payloads {
+        for duty in page.duties {
+            if duty.slot == slot { found.push(duty) }
+        }
+    }
+    found
+}
+
+pub fn Duties.sync_of(duties: Duties, period: u64) -> Vec<SyncDuty> {
+    let .Some(i) = place_of(duties.sync, period) else { return [] }
+    duties.sync[i].duties.clone()
+}
+
+// ── Once only ──
+
+/// What was done already in the last slots, so that nothing is done twice when the same slot, head
+/// or duty comes again. It doesn't take the place of slashing protection, which also outlasts a
+/// restart.
+pub struct Done { priv seen: Vec<(Moment, u64, u64)> }
+
+/// How many slots are remembered.
+priv const REMEMBERED: u64 = 64
+
+pub fn Done.new() -> Done { Done { seen: [] } }
+
+/// Whether this is the first time. `who` is the validator, or 0 if it's for all at once.
+pub fn Done.first(mut done: Done, moment: Moment, slot: u64, who: u64) -> bool {
+    let entry = (moment, slot, who)
+    if done.seen.contains(entry) { return false }
+    let oldest = slot.saturating_sub(REMEMBERED)
+    done.seen.retain { other => other.1 >= oldest }
+    done.seen.push(entry)
+    true
+}

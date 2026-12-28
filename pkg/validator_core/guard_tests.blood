@@ -1,0 +1,148 @@
+/// Tests of the one way to a signature. A simulated disk is stopped at every step: whatever the
+/// guard permits must be on it, and nothing against that may be permitted after a restart.
+namespace validator_core
+
+/// A made-up secret key. Nobody uses these.
+priv fn test_key(number: u64) -> Option<bls.SecretKey> needs { bls.Blst } {
+    let bytes: [u8; 32] = [0; 32]
+    bytes[0] = 1
+    bytes[31] = number.to_u8()
+    bls.SecretKey.read(bytes)
+}
+
+priv fn some_keys(count: u64) -> Keys needs { bls.Blst } {
+    let keys = Keys.new()
+    for i in 0..count {
+        let .Some(secret) = test_key(i) else { continue }
+        let _ = keys.add(move secret)
+    }
+    move keys
+}
+
+/// Votes and blocks of two keys, each a step further than the last. The keys' names are made up.
+priv fn slashables(chain: Chain, step: u64) -> Vec<([u8; 48], Slashable)> {
+    let block = ssz.Ssz.zero<types.BeaconBlock>(chain.spec)
+    block.slot = step * 7
+    [
+        ([1; 48], chain.vote(data_of(step * 32, step - 1, step))),
+        ([2; 48], chain.vote(data_of(step * 32, step - 1, step))),
+        ([1; 48], chain.block(block)),
+    ]
+}
+
+/// Another vote and another block at the same heights.
+priv fn contradictions(chain: Chain, step: u64) -> Vec<([u8; 48], Slashable)> {
+    let block = ssz.Ssz.zero<types.BeaconBlock>(chain.spec)
+    block.slot = step * 7
+    block.proposer_index = 1
+    let data = data_of(step * 32, step - 1, step)
+    data.beacon_block_root = [0xee; 32]
+    [([1; 48], chain.vote(data)), ([2; 48], chain.vote(data)), ([1; 48], chain.block(block))]
+}
+
+priv fn is_permitted(answer: Result<Permit, slashing_protection.Danger>) -> bool { answer is .Ok(_) }
+
+/// Asks for permits step by step. `steps` counts those whose permits were given out.
+priv fn guard_work(chain: Chain, mut steps: u64) needs { std.sys.Fs } fails { slashing_protection.Trouble } {
+    let guard = Guard.open("/data/record", chain, .OldOrNew)?
+    defer Guard.close(move guard)
+    for step in 1..5 {
+        let answers = guard.approve(slashables(chain, step))?
+        for answer in answers { assert is_permitted(answer) }
+        steps = step
+    }
+}
+
+test "every permit is on disk before it's given out" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let chain = chain_of_all_forks()
+        let crashes: u64 = 0
+        for at in 0..60 {
+            for before in [true, false] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let _ = std.sim.Disk.run(.Cut { at, before })?
+                let steps: u64 = 0
+                try { guard_work(chain, mut steps)? } catch { _ => crashes += 1 }
+                let _ = std.sim.Disk.run(.CutCrash { seed: at })?
+                let start: slashing_protection.Start = if steps == 0 { .OldOrNew } else { .Old }
+                let guard = Guard.open("/data/record", chain, start)?
+                defer Guard.close(move guard)
+                for step in 1..steps + 1 {
+                    for answer in guard.approve(contradictions(chain, step))? { assert !is_permitted(answer) }
+                }
+                // The next step was maybe written down, but nobody has seen it. It's still good.
+                for answer in guard.approve(slashables(chain, steps + 1))? { assert is_permitted(answer) }
+            }
+        }
+        assert crashes > 20
+    }
+}
+
+test "a permit holds what was asked for, in the same order" {
+    provide { std.sys.MemFs } {
+        let chain = chain_of_all_forks()
+        let guard = Guard.open("/data/record", chain, .OldOrNew)?
+        defer Guard.close(move guard)
+        let asked = slashables(chain, 3)
+        asked.push(contradictions(chain, 3)[1])
+        let answers = guard.approve(asked)?
+        assert answers.len() == 4
+        for i in 0..3 {
+            let .Ok(permit) = answers[i] else { continue }
+            assert permit.pubkey() == asked[i].0
+            assert permit.root() == root_of_message(asked[i].1.message())
+        }
+        assert is_permitted(answers[0]) && is_permitted(answers[1]) && is_permitted(answers[2])
+        assert answers[3] is .Err(.DoubleVote)
+    }
+}
+
+test "a second guard of the same folder is refused, and one without its record too" {
+    provide { std.sys.MemFs } {
+        let chain = chain_of_all_forks()
+        let is_missing = try { Guard.close(Guard.open("/data/record", chain, .Old)?); false } catch {
+            slashing_protection.Trouble.Missing | slashing_protection.Trouble.Disk { .. } => true,
+            _ => false,
+        }
+        assert is_missing
+        let guard = Guard.open("/data/record", chain, .OldOrNew)?
+        defer Guard.close(move guard)
+        let is_locked = try { Guard.close(Guard.open("/data/record", chain, .Old)?); false } catch {
+            slashing_protection.Trouble.Locked => true,
+            _ => false,
+        }
+        assert is_locked
+    }
+}
+
+test "a key signs what is permitted, and nothing of Izar's" {
+    provide { bls.Blst } {
+        let chain = chain_of_all_forks()
+        let keys = some_keys(3)
+        defer Keys.close(move keys)
+        assert keys.len() == 3
+        let pubkey = keys.pubkeys()[1]
+        let slot = first_slot_of(.Izar) - 1
+        let message = chain.selection(slot)
+        let .Some(signature) = keys.sign(message.by(pubkey)) else { return }
+        let .Some(point) = bls.Signature.read(signature) else { return }
+        let .Some(key) = bls.PublicKey.read(pubkey) else { return }
+        assert bls.verify(key, message.root(), point)
+        // Another root, another key, or an unknown one.
+        assert !bls.verify(key, chain.selection(slot - 1).root(), point)
+        assert keys.sign(message.by([9; 48])) is .None
+        assert keys.sign(chain.selection(slot + 1).by(pubkey)) is .None
+    }
+}
+
+test "the same key twice is refused" {
+    provide { bls.Blst } {
+        let keys = some_keys(2)
+        defer Keys.close(move keys)
+        let .Some(same) = test_key(1) else { return }
+        assert !keys.add(move same) && keys.len() == 2
+        let .Some(other) = test_key(5) else { return }
+        assert keys.add(move other) && keys.len() == 3
+        assert keys.has(keys.pubkeys()[2]) && !keys.has([9; 48])
+    }
+}
