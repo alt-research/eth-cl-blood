@@ -1,0 +1,222 @@
+/// Votes of validators for blocks, alone and put together.
+namespace gossip_rules
+
+/// How many validators of a committee should put its votes together.
+priv const TARGET_AGGREGATORS: u64 = 16
+
+/// Whether a signature, which nobody can predict, picks a validator as one of those who put votes
+/// together.
+priv fn is_picked(proof: [u8; 96], members: u64, target: u64) -> bool {
+    std.bytes.load_u64_le(std.crypto.sha256(proof), 0) % std.num.max<u64>(1, members / target) == 0
+}
+
+/// Checks what a vote is for. Gives the place of its block.
+priv fn check_vote(mut gate: Gate, mut store: fork_choice.Store, data: types.AttestationData) -> u64 needs { bls.Blst } fails { Refusal } {
+    let epoch = store.epoch_of(data.slot)
+    let fork = base(gate).fork_at(epoch)
+    let most: u64 = if fork >= .Gloas { 1 } else { 0 }
+    or_reject(fork < .Electra || data.index <= most, "an attestation's index is too large")?
+    or_ignore(is_time_for_attestation(gate, store, rules_at(gate, epoch), data.slot), "an attestation comes at the wrong time")?
+    let is_same_side = is_izar(gate, data.target.epoch) == is_izar(gate, store.current_epoch())
+    or_ignore(is_same_side, "an attestation is from the other side of Izar's start")?
+    or_reject(data.target.epoch == epoch, "an attestation's slot isn't in its epoch")?
+    if fork >= .Izar {
+        // A state has the attesters of three epochs, the one before its own first.
+        let newest = own_epoch(store, head_of(mut gate, mut store)?.place)
+        or_ignore(epoch.saturating_add(1) >= newest, "an epoch's attesters aren't known any more")?
+    }
+    let place = known(gate, store, data.beacon_block_root)?
+    or_reject(store.has_checkpoint(place, data.target), "an attestation's target isn't in its chain")?
+    or_ignore(is_after_finalized(store, place), "an attestation is for another chain than the final one")?
+    if fork >= .Gloas {
+        or_reject(data.index == 0 || store.blocks[place].slot != data.slot, "an attestation to a new block can't know its payload")?
+        if data.index == 1 {
+            or_reject(store.blocks[place].payload != .Invalid, "an attestation is for an invalid payload")?
+            or_ignore(store.blocks[place].payload == .Valid, "an attestation's payload isn't known")?
+        }
+    }
+    place
+}
+
+/// The last block that has a say in who attests in an epoch, in a block's chain.
+priv fn decider(gate: Gate, store: fork_choice.Store, place: u64, epoch: u64) -> Option<u64> {
+    // Izar draws the duties of its first epoch anew when it starts.
+    if epoch != base(gate).start_of(.Izar) { return store.dependent_block(place, epoch) }
+    let .Some(node) = store.ancestor(fork_choice.Node { place, status: .Pending }, start_of(gate, epoch).saturating_sub(1)) else { return .None }
+    .Some(node.place)
+}
+
+/// For how many blocks of other chains the duties of an epoch are found if that needs a new state,
+/// which takes long to make. Votes come before anyone knows who sent them.
+priv const STRANGERS: u64 = 4
+
+/// Lets only a few blocks through in each epoch.
+priv fn admit_stranger(mut gate: Gate, root: [u8; 32], epoch: u64) fails { Refusal } {
+    let count: u64 = 0
+    for one in gate.seen.strangers {
+        if one.0 == epoch && one.1 == root { return }
+        if one.0 == epoch { count += 1 }
+    }
+    or_ignore(count < STRANGERS, "too many votes are for old blocks of other chains")?
+    gate.seen.strangers.push((epoch, root))
+}
+
+/// A block and an epoch whose state knows the committees of an epoch in a block's chain, for
+/// `look_at`. The head's does, unless it is from another chain or blocks have been missing.
+priv fn find_duties(mut gate: Gate, mut store: fork_choice.Store, place: u64, epoch: u64) -> (u64, u64) needs { bls.Blst } fails { Refusal } {
+    let head = head_of(mut gate, mut store)?.place
+    let at = if decider(gate, store, head, epoch) == decider(gate, store, place, epoch) { head } else { place }
+    let own = own_epoch(store, at)
+    let has_other_keys = is_izar(gate, epoch) && store.blocks[at].fork < .Izar
+    let knows = !has_other_keys && epoch.saturating_add(1) >= own && epoch <= own.saturating_add(1)
+    if at != head && !knows { admit_stranger(mut gate, store.blocks[at].root, epoch)? }
+    (at, if knows { own } else { epoch })
+}
+
+/// The members of a committee of a slot, and what else is known of it. There are no voters yet.
+priv fn committee_of(state: types.BeaconState, s: spec.Spec, mut c: transition.Context, slot: u64, index: u64) -> (Vec<u64>, u64, Voters) fails { Refusal } {
+    let epoch = transition.compute_epoch_at_slot(slot, s)
+    let at = should(try c.find_committees(state, s, epoch))?
+    let per_slot = c.committees_per_slot(at)
+    or_reject(index < per_slot, "there is no such committee")?
+    let members: Vec<u64> = []
+    c.add_committee(at, slot, index, s, mut members)
+    let decision = transition.decision_root(state, s, epoch) ?? ssz.ZERO_ROOT
+    let voters = Voters { places: [], validators: [], committee: index, length: members.len(), decision, signature: .None, pq_key: .None }
+    (members, per_slot, voters)
+}
+
+priv fn check_subnet(s: spec.Spec, slot: u64, index: u64, per_slot: u64, subnet: u64) fails { Refusal } {
+    let subnets = if s.has(.Izar) { s.attestation_subnet_count_izar } else { s.attestation_subnet_count }
+    let number = per_slot.saturating_mul(slot % s.slots_per_epoch).saturating_add(index)
+    or_reject(subnets > 0 && number % subnets == subnet, "an attestation is on the wrong subnet")?
+}
+
+/// Notes who voted: the members at `places`.
+priv fn add_voters(mut voters: Voters, members: Vec<u64>, move places: Vec<u64>) {
+    for place in places { voters.validators.push(members[place]) }
+    voters.places = places
+}
+
+/// The places whose bit is set, of `count`.
+priv fn chosen<S>(bits: ssz.Bits<S>, count: u64) -> Vec<u64> {
+    let places: Vec<u64> = []
+    for i in 0..count { if bits.get(i) { places.push(i) } }
+    places
+}
+
+priv fn place_in(members: Vec<u64>, index: u64) -> Option<u64> {
+    for i in 0..members.len() { if members[i] == index { return .Some(i) } }
+    .None
+}
+
+/// What is left to check of the vote of one member of a committee.
+priv fn single_vote(
+    gate: Gate,
+    state: types.BeaconState,
+    s: spec.Spec,
+    mut c: transition.Context,
+    epoch: u64,
+    members: Vec<u64>,
+    place: u64,
+    move voters: Voters,
+    claim: Claim,
+) -> Found needs { bls.Blst } fails { Refusal } {
+    let attester = members[place]
+    or_known(!is_in_epoch(gate.seen.attesters, epoch, attester), "a validator has attested already")?
+    expect_claim(state, s, mut c, attester, is_izar(gate, epoch), claim)?
+    add_voters(mut voters, members, [place])
+    take_signatures(state, mut c, move voters)?
+}
+
+/// `beacon_attestation_{subnet}` until Deneb. Gives what is left to check, see `which_are_signed`.
+pub fn Gate.attestation(mut gate: Gate, mut store: fork_choice.Store, attestation: types.Attestation, subnet: u64) -> Unsettled needs { bls.Blst } fails { Refusal } {
+    let data = attestation.data
+    let bits = attestation.aggregation_bits
+    let place = check_vote(mut gate, mut store, data)?
+    let epoch = data.target.epoch
+    let claim = Claim {
+        message: message_for(gate, store, data, transition.DOMAIN_BEACON_ATTESTER, epoch)
+        signature: attestation.signature
+        pq_signature: []
+    }
+    let (at, when) = find_duties(mut gate, mut store, place, epoch)?
+    let found = look_at(mut store, at, when) { state, s, mut c =>
+        try {
+            let (members, per_slot, voters) = committee_of(state, s, mut c, data.slot, data.index)?
+            check_subnet(rules_at(gate, epoch), data.slot, data.index, per_slot, subnet)?
+            or_reject(bits.len == members.len(), "an attestation's bits don't fit its committee")?
+            let places = chosen(bits, members.len())
+            or_reject(places.len() == 1, "an attestation isn't from one validator")?
+            single_vote(gate, state, s, mut c, epoch, members, places[0], move voters, claim)?
+        }
+    }?
+    let attester = found.voters.validators[0]
+    unsettled(move found, Note.Vote { epoch, attester })
+}
+
+/// `beacon_attestation_{subnet}` from Electra on, in the same way.
+pub fn Gate.single_attestation(mut gate: Gate, mut store: fork_choice.Store, attestation: types.SingleAttestation, subnet: u64) -> Unsettled needs { bls.Blst } fails { Refusal } {
+    let data = attestation.data
+    let place = check_vote(mut gate, mut store, data)?
+    let epoch = data.target.epoch
+    let claim = Claim {
+        message: message_for(gate, store, data, transition.DOMAIN_BEACON_ATTESTER, epoch)
+        signature: attestation.signature
+        pq_signature: attestation.pq_signature.items.clone()
+    }
+    let (at, when) = find_duties(mut gate, mut store, place, epoch)?
+    let found = look_at(mut store, at, when) { state, s, mut c =>
+        try {
+            let (members, per_slot, voters) = committee_of(state, s, mut c, data.slot, attestation.committee_index)?
+            check_subnet(rules_at(gate, epoch), data.slot, attestation.committee_index, per_slot, subnet)?
+            let .Some(own) = place_in(members, attestation.attester_index) else { fail Refusal.Reject("an attester isn't in the committee") }
+            single_vote(gate, state, s, mut c, epoch, members, own, move voters, claim)?
+        }
+    }?
+    let attester = found.voters.validators[0]
+    unsettled(move found, Note.Vote { epoch, attester })
+}
+
+/// `beacon_aggregate_and_proof` until Izar. Gives what is left to check.
+pub fn Gate.aggregate(mut gate: Gate, mut store: fork_choice.Store, signed: types.SignedAggregateAndProof) -> Unsettled needs { bls.Blst } fails { Refusal } {
+    let proof = signed.message
+    let aggregate = proof.aggregate
+    let data = aggregate.data
+    let bits = aggregate.aggregation_bits
+    let epoch = data.target.epoch
+    or_ignore(!is_izar(gate, epoch) && !is_izar(gate, store.current_epoch()), "votes aren't put together from Izar on")?
+    let s = rules_at(gate, store.epoch_of(data.slot))
+    or_ignore(is_time_for_attestation(gate, store, s, data.slot), "an aggregate comes at the wrong time")?
+    let index = data.index
+    if s.has(.Electra) {
+        let committees = chosen(aggregate.committee_bits, aggregate.committee_bits.len)
+        or_reject(committees.len() == 1, "an aggregate isn't from one committee")?
+        index = committees[0]
+    }
+    let key = RootKey { slot: data.slot, root: ssz.Ssz.root(data, s), index }
+    let note = Note.Aggregate { epoch, aggregator: proof.aggregator_index, key, votes: votes_of(bits) }
+    check_new(gate, note)?
+    let place = check_vote(mut gate, mut store, data)?
+    let messages: [[u8; 32]; 3] = [
+        message_for(gate, store, data.slot, transition.DOMAIN_SELECTION_PROOF, epoch)
+        message_for(gate, store, proof, transition.DOMAIN_AGGREGATE_AND_PROOF, epoch)
+        message_for(gate, store, data, transition.DOMAIN_BEACON_ATTESTER, epoch)
+    ]
+    let (at, when) = find_duties(mut gate, mut store, place, epoch)?
+    let found = look_at(mut store, at, when) { state, rules, mut c =>
+        try {
+            let (members, _, voters) = committee_of(state, rules, mut c, data.slot, index)?
+            or_reject(bits.len == members.len(), "an aggregate's bits don't fit its committee")?
+            or_reject(members.contains(proof.aggregator_index), "an aggregator isn't in the committee")?
+            or_reject(is_picked(proof.selection_proof, members.len(), TARGET_AGGREGATORS), "a validator isn't an aggregator")?
+            add_voters(mut voters, members, chosen(bits, members.len()))
+            or_reject(!voters.places.is_empty(), "an aggregate has no votes")?
+            c.expect(rules, transition.Signers.Validators { indices: [proof.aggregator_index] }, messages[0], proof.selection_proof)
+            c.expect(rules, transition.Signers.Validators { indices: [proof.aggregator_index] }, messages[1], signed.signature)
+            c.expect(rules, transition.Signers.Validators { indices: voters.validators.clone() }, messages[2], aggregate.signature)
+            take_signatures(state, mut c, move voters)?
+        }
+    }?
+    unsettled(move found, move note)
+}

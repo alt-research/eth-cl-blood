@@ -1,0 +1,192 @@
+/// How workers send what they made.
+namespace web
+
+/// What an answer needs to get to a client.
+priv linear struct Wire {
+    line: Line
+    common: Shared<Common>
+}
+
+/// Lets go of a wire whose descriptor somebody else closes.
+priv fn release_wire(move w: Wire) -> std.os.Fd {
+    let Wire { line, common } = move w
+    common.release()
+    forget_line(move line)
+}
+
+/// For tests without a server: everything stays in the answer.
+pub layer Out.Kept: Out {
+    fn flow(mut _answer: Answer) -> bool { true }
+}
+
+/// For a server.
+pub layer Out.Socket: Out needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    fn flow(mut answer: Answer) -> bool {
+        if answer.way is .Broken { return false }
+        // Of an answer to HEAD, only the length is needed, which nobody knows before the end.
+        if answer.body.len() < FLOW || answer.is_head { return true }
+        let held = std.mem.replace(mut answer.wire, .None)
+        let .Some(wire) = move held else { return true }
+        let goes_on = flow_over(mut answer, mut wire)
+        put_back(mut answer, move wire)
+        goes_on
+    }
+}
+
+priv fn put_back(mut a: Answer, move wire: Wire) {
+    let none = std.mem.replace(mut a.wire, .Some(move wire))
+    if move none is .Some(other) { let _ = std.os.into_raw(release_wire(move other)) }
+}
+
+priv fn flow_over(mut a: Answer, mut wire: Wire) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let line_takes_chunks = a.takes_chunks
+    wire.line.front.clear()
+    if a.way is .Whole {
+        // Each such answer keeps a worker for as long as the client takes to read it, so some
+        // workers are left for others. Past that, the answer is collected as a whole.
+        let is_allowed = wire.common.with { c =>
+            let most = std.num.max(c.settings.workers / 2, 1)
+            let before = c.flows.fetch_add(1, .AcqRel)
+            if before >= most { let _ = c.flows.fetch_sub(1, .AcqRel) }
+            before < most
+        }
+        if !is_allowed {
+            let most = wire.common.with { c => c.settings.most_going }
+            if a.body.len() > most { a.way = .Broken }
+            return !(a.way is .Broken)
+        }
+        a.way = .Flowing
+        a.has_turn = true
+        if !line_takes_chunks { a.goes = true }
+        let measure: Measure = if line_takes_chunks { .Chunks } else { .UntilEnd }
+        push_head(mut wire.line.front, a.status, std.sys.Clock.wall(), a.lines, measure, a.goes)
+        wire.line.since = std.sys.Clock.now()
+        wire.line.before = 0
+    }
+    if line_takes_chunks {
+        push_size(mut wire.line.front, a.body.len())
+        a.body.push_str("\r\n")
+    }
+    std.mem.swap(mut wire.line.rest, mut a.body)
+    wire.line.sent = 0
+    let is_sent = send_all(mut wire.line, wire.common)
+    wire.line.before += wire.line.sent
+    std.mem.swap(mut wire.line.rest, mut a.body)
+    a.body.clear()
+    if !is_sent { a.way = .Broken }
+    is_sent
+}
+
+/// The line before a chunk.
+priv fn push_size(mut out: std.bytes.Bytes, size: u64) {
+    out.push_hex(size, 1, .Lower)
+    out.push_str("\r\n")
+}
+
+/// Sends what is in the line, and waits for the client if that is needed. Gives false if the
+/// client is gone or too slow, or the server has to stop.
+priv fn send_all(mut line: Line, common: Shared<Common>) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    match send_some(mut line) {
+        .All => return true,
+        .Gone => return false,
+        .Some => {}
+    }
+    try {
+        let poller = move std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        std.sys.Poll.register_fd(mut poller, line.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+        let events: Vec<std.sys.PollEvent> = []
+        let last = std.sys.Clock.now()
+        while true {
+            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(500_000_000))?
+            let before = line.sent
+            match send_some(mut line) {
+                .All => return true,
+                .Gone => return false,
+                .Some => {}
+            }
+            let now = std.sys.Clock.now()
+            if line.sent > before { last = now }
+            let is_over = common.with { c =>
+                let s = c.settings
+                c.stop.load(.Acquire) > 1
+                    || is_slow(now, last, 0, s.part_time, s.flow_rate)
+                    || is_slow(now, line.since, line.before + line.sent, s.part_time, s.flow_rate)
+            }
+            if is_over { return false }
+        }
+        false
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Ends an answer, and sends as much of it as goes at once. Gives the line back with the rest, or
+/// closes it if the client can't get the answer any more.
+priv fn finish(move a: Answer) -> Option<Line> needs { std.sys.Net, std.sys.Clock } {
+    let Answer { status, body, lines, is_head, takes_chunks, goes, topics, way, has_turn, wire } = move a
+    let .Some(held) = move wire else { return .None }
+    let Wire { line, common } = move held
+    defer common.release()
+    if has_turn { let _ = common.with { c => c.flows.fetch_sub(1, .AcqRel) } }
+    line.front.clear()
+    line.rest.clear()
+    line.sent = 0
+    line.goes = goes
+    line.topics = topics
+    match way {
+        .Broken => {
+            if line.before > 0 {
+                close_line(move line)
+                return .None
+            }
+            fill_refusal(mut line, 503, "too many long answers wait to be sent: ask again later", std.sys.Clock.wall())
+        }
+        .Flowing => {
+            if takes_chunks {
+                if body.len() > 0 {
+                    push_size(mut line.front, body.len())
+                    body.push_str("\r\n")
+                }
+                body.push_str("0\r\n\r\n")
+            }
+            line.rest = move body
+        }
+        .Whole => {
+            if status == 204 { body.clear() }
+            let size = body.len()
+            let is_too_much = common.with { c =>
+                size > c.settings.long && c.going.load(.Acquire) + size > c.settings.most_going
+            }
+            if is_too_much {
+                fill_refusal(mut line, 503, "too many long answers wait to be sent: ask again later", std.sys.Clock.wall())
+            } else {
+                let measure: Measure = if topics == 0 { .Sized(size) } else { .UntilEnd }
+                if topics != 0 { line.goes = true }
+                push_head(mut line.front, status, std.sys.Clock.wall(), lines, measure, line.goes)
+                if !is_head { line.rest = move body }
+            }
+            line.before = 0
+            line.since = std.sys.Clock.now()
+        }
+    }
+    line.going = line.rest.len()
+    let _ = common.with { c => c.going.fetch_add(line.going, .AcqRel) }
+    // Listeners get nothing before they are on the list, or they could miss the news just after.
+    if topics == 0 && send_some(mut line) is .Gone {
+        let _ = common.with { c => c.going.fetch_sub(line.going, .AcqRel) }
+        close_line(move line)
+        return .None
+    }
+    .Some(move line)
+}
+
+/// Makes this error the answer that is sent next, and the last one.
+priv fn fill_refusal(mut line: Line, status: u64, why: str, now: std.time.Timestamp) {
+    line.front.clear()
+    line.rest = std.bytes.Bytes.new()
+    line.sent = 0
+    line.before = 0
+    line.goes = true
+    line.topics = 0
+    push_refusal(mut line.rest, status, why)
+    push_head(mut line.front, status, now, "Content-Type: application/json\r\n", .Sized(line.rest.len()), true)
+}

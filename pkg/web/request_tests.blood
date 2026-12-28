@@ -1,0 +1,158 @@
+/// Requests in pieces, several at once, and broken ones.
+namespace web
+
+/// Gives all requests in this text if it comes in pieces of this size, each as one line, and the
+/// refusal at the end if there is one.
+priv fn requests_in(text: [u8], piece: u64) -> Vec<str> {
+    let intake = Intake.new(1024)
+    let seen: Vec<str> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let to = std.num.min(from + piece, text.len())
+        intake.add(text[from..to])
+        from = to
+        let refused: Option<Refusal> = try {
+            while true {
+                match intake.step()? {
+                    .Idle | .InHead | .InBody => break,
+                    .Asks => intake.allow(100)?,
+                    .Whole => {
+                        if intake.take() is .Some(request) { seen.push(show_request(request)) }
+                    }
+                }
+            }
+            Option<Refusal>.None
+        } catch { Refusal { status, why } => .Some(Refusal { status, why }) }
+        if refused is .Some(why) {
+            seen.push("${why.status} ${why.why}")
+            return seen
+        }
+    }
+    seen
+}
+
+priv fn show_request(r: Request) -> str {
+    let h = r.head
+    let stays = if h.stays { "stays" } else { "goes" }
+    "${h.method} ${h.path} ${h.query} ${h.fields.len()} $stays ${r.body.to_str() ?? "?"}"
+}
+
+test "a request in pieces of any size" {
+    let text = "POST /eth/v1/beacon/pool?a=1&b=2?3 HTTP/1.1\r\nHost: localhost:5052\r\nContent-Type:application/json\r\ncontent-LENGTH: 11\r\n\r\n[\"1\",\r\n\"2\"]"
+    for piece in 1..text.len() + 1 {
+        assert requests_in(text, piece) == ["Method.Post /eth/v1/beacon/pool a=1&b=2?3 3 stays [\"1\",\r\n\"2\"]"]
+    }
+}
+
+test "chunks in pieces of any size" {
+    let text = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: Chunked\r\n\r\n3\r\nabc\r\n0a;name=\"x\"\r\n0123456789\r\n00\r\nDigest: x\r\nMore: y\r\n\r\nGET /next HTTP/1.1\r\nHost: a\r\n\r\n"
+    for piece in 1..text.len() + 1 {
+        assert requests_in(text, piece) == [
+            "Method.Post /  2 stays abc0123456789", "Method.Get /next  1 stays ",
+        ]
+    }
+}
+
+test "several requests at once, with empty lines between them" {
+    let one = "GET /a HTTP/1.1\r\nHost: a\r\n\r\n"
+    let two = "\r\n\r\nPOST /b HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\nConnection: x, Close\r\n\r\nhi"
+    let old = "HEAD /c HTTP/1.0\r\n\r\nGET /d HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n"
+    let text = "$one$two$old"
+    for piece in 1..text.len() + 1 {
+        assert requests_in(text, piece) == [
+            "Method.Get /a  1 stays ", "Method.Post /b  3 goes hi", "Method.Head /c  0 goes ", "Method.Get /d  1 goes ",
+        ]
+    }
+}
+
+test "a target that names the host" {
+    let intake = Intake.new(1024)
+    intake.add("GET http://b:1/x?y HTTP/1.1\r\nHost: a\r\n\r\n")
+    assert intake.step()? is .Asks
+    let .Some(head) = intake.head() else { fail std.NotFound {} }
+    assert head.path == "/x" && head.query == "y" && (head.field("host") ?? "") == "b:1"
+
+    let bare = Intake.new(1024)
+    bare.add("GET http://b HTTP/1.1\r\nHost: a\r\n\r\n")
+    assert bare.step()? is .Asks
+    let .Some(other) = bare.head() else { fail std.NotFound {} }
+    assert other.path == "/" && other.query == "" && (other.field("host") ?? "") == "b"
+}
+
+test "broken requests are refused, in whatever pieces they come" {
+    let long = std.text.repeat("x", 1024)
+    let many = std.text.repeat("a: b\r\n", 101)
+    let digits = std.text.repeat("0", 300)
+    let cases: Vec<(str, str)> = [
+        ("\n", "400 a line that ends without a carriage return"),
+        ("GET / HTTP/1.1\nHost: a\n\n", "400 a line that ends without a carriage return"),
+        ("GET / HTTP/1.1\r\nHost: a\n\r\n", "400 a line that ends without a carriage return"),
+        ("GET /\r\n\r\n", "400 the first line isn't one of a request"),
+        ("GET  / HTTP/1.1\r\nHost: a\r\n\r\n", "400 the first line isn't one of a request"),
+        ("GET / HTTP/1.1 \r\nHost: a\r\n\r\n", "400 the first line isn't one of a request"),
+        ("G(T / HTTP/1.1\r\nHost: a\r\n\r\n", "400 the first line isn't one of a request"),
+        ("GET / SSH-2.0\r\nHost: a\r\n\r\n", "400 the first line isn't one of a request"),
+        ("GET / HTTP/2.0\r\nHost: a\r\n\r\n", "505 only HTTP/1.1 is spoken here"),
+        ("GET x HTTP/1.1\r\nHost: a\r\n\r\n", "400 the path doesn't begin with a slash"),
+        ("GET https://b/ HTTP/1.1\r\nHost: a\r\n\r\n", "400 the path doesn't begin with a slash"),
+        ("GET /# HTTP/1.1\r\nHost: a\r\n\r\n", "400 the path has a character that has to be written with a percent sign"),
+        ("GET /\u{e9} HTTP/1.1\r\nHost: a\r\n\r\n", "400 the path has a character that has to be written with a percent sign"),
+        ("GET /\t HTTP/1.1\r\nHost: a\r\n\r\n", "400 the path has a character that has to be written with a percent sign"),
+        ("GET / HTTP/1.1\r\n\r\n", "400 no host was said"),
+        ("GET / HTTP/1.1\r\nHost: a\r\nhost: a\r\n\r\n", "400 host was said twice"),
+        ("GET / HTTP/1.1\r\nHost: a\r\nx\r\n\r\n", "400 a line of the head without a colon"),
+        ("GET / HTTP/1.1\r\nHost: a\r\n: x\r\n\r\n", "400 a line of the head without a proper name"),
+        ("GET / HTTP/1.1\r\nHost : a\r\n\r\n", "400 a line of the head without a proper name"),
+        ("GET / HTTP/1.1\r\nHost: a\r\n more: b\r\n\r\n", "400 a line of the head without a proper name"),
+        ("GET / HTTP/1.1\r\nHost: a\r\nx: \u{1}\r\n\r\n", "400 a control character in the head"),
+        ("GET / HTTP/1.1\r\nHost: a\rb\r\n\r\n", "400 a control character in the head"),
+        ("GET / HTTP/1.1\r\nHost: a\r\nx: $long\r\n\r\n", "431 the head is too long"),
+        ("GET / HTTP/1.1\r\nHost: a\r\n$many\r\n", "431 too many fields in the head"),
+        ("GET /$long", "431 the head is too long"),
+        ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 101\r\n\r\n", "413 the body is too long"),
+        ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 18446744073709551615\r\n\r\n", "413 the body is too long"),
+        ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 18446744073709551616\r\n\r\n", "400 a length that isn't a number"),
+        ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: \r\n\r\n", "400 a length that isn't a number"),
+        ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +1\r\n\r\n", "400 a length that isn't a number"),
+        ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1, 1\r\n\r\n", "400 a length that isn't a number"),
+        ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n", "400 content-length was said twice"),
+        ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", "400 a length and an encoding at once"),
+        ("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", "501 the body comes in an encoding that isn't known here"),
+        ("POST / HTTP/1.0\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n", "400 chunks came with HTTP/1.0"),
+        ("POST / HTTP/1.1\r\nHost: a\r\nExpect: more\r\n\r\n", "417 only 100-continue can be expected"),
+        ("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nx\r\n", "400 the size of a chunk isn't a number"),
+        ("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n;a\r\n", "400 the size of a chunk isn't a number"),
+        ("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1\nab", "400 a line that ends without a carriage return"),
+        ("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nabc", "400 a chunk is longer than it said"),
+        ("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n40\r\n${long[..64]}\r\n25\r\n", "413 the body is too long"),
+        ("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n", "413 the body is too long"),
+        ("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n$digits", "400 a line of the body is too long"),
+        ("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n${std.text.repeat("abcdefg\r\n", 911)}", "400 too much behind the last chunk"),
+    ]
+    for (text, refusal) in cases {
+        for piece in [1u64, 7, 100, text.len()] { assert requests_in(text, piece) == [refusal.clone()] }
+    }
+}
+
+test "a head that isn't text" {
+    let intake = Intake.new(1024)
+    intake.add(b"GET / HTTP/1.1\r\nHost: \xff\r\n\r\n")
+    let said = try { intake.step()?; "taken" } catch { Refusal { why, .. } => why }
+    assert said == "the head isn't text"
+}
+
+test "random bytes never stop the program" {
+    let rng = std.rand.seeded(7)
+    let parts: Vec<str> = [
+        "GET ", "POST ", "/ ", "HTTP/1.1", "\r\n", "\r", "\n", "Host: a\r\n", "Content-Length: ", "Transfer-Encoding: chunked\r\n",
+        "7", "0", "\r\n\r\n", ":", " ", "ff", ";", "\u{0}", "\u{e9}",
+    ]
+    let refused: u64 = 0
+    for _ in 0..3000 {
+        let text = "GET / HTTP/1.1\r\nHost: a\r\n"
+        for _ in 0..rng.below(20) { text.push(parts[rng.below(parts.len())]) }
+        let all = requests_in(text, 1 + rng.below(9))
+        if all.len() > 0 && all[all.len() - 1].starts_with("4") { refused += 1 }
+    }
+    assert refused > 1000
+}
