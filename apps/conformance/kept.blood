@@ -1,0 +1,368 @@
+/// Stores the blocks, the states and what belongs to them of the official tests in a real folder,
+/// and looks whether all of it is still there after the folder was opened again and tidied.
+namespace conformance
+
+/// Blocks of many forks in few files, so that packing has something to do.
+priv const KEPT_WINDOWS: storage.Windows = storage.Windows { blocks: 16, columns: 4, states: 4096 }
+priv const KEEP_EVERYTHING: storage.Keep = storage.Keep { blocks: 0, blobs: 0, columns: 0, states: 0 }
+
+priv fn open_kept(folder: str) -> storage.Store needs { std.sys.Fs, std.sys.Random } fails { storage.Trouble } {
+    storage.Store.open(folder, [1; 32], KEPT_WINDOWS)?
+}
+
+/// Whether each item is there with the same bytes, or the name of the first one that isn't.
+priv fn find_missing(reader: storage.Reader, items: Vec<storage.Item>) -> Option<str> needs { std.sys.Fs } fails { storage.Trouble } {
+    for item in items {
+        let .Some(bytes) = reader.get(item.kind, item.root, item.index)? else { return .Some("${item.kind} ${item.slot} is missing") }
+        if bytes != item.bytes { return .Some("${item.kind} ${item.slot} is something else") }
+    }
+    .None
+}
+
+/// Stores a state and says what is wrong if it doesn't come back.
+priv fn keep_state(mut store: storage.Store, s: spec.Spec, bytes: Vec<u8>) -> Option<str>
+    needs { std.sys.Fs } fails { storage.Trouble, ssz.Fault } {
+    let state = ssz.Live.read<types.BeaconState>(s, bytes)?
+    defer ssz.Live.release(move state)
+    let root = ssz.Live.root(mut state, s)
+    if store.reader.write_state(s, ssz.Ssz.root(state.latest_block_header, s), root, state)? is .Some(draft) {
+        if !store.put_state(move draft)? { return .Some("the state wasn't stored") }
+    }
+    if store.reader.state_bytes(root)? != .Some(bytes.clone()) { return .Some("the state is something else") }
+    .None
+}
+
+/// One case with blocks: what is wrong, if anything.
+priv fn check_kept_case(network: spec.Spec, place: str, folder: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, snappy.Error, ssz.Fault, yaml.Error, BadInput, storage.Trouble } {
+    let s = read_network(network, place)?
+    let Yaml { doc, top } = read_yaml(place, "meta.yaml")?
+    let items: Vec<storage.Item> = []
+    let slots: Vec<(u64, [u8; 32], [u8; 32])> = []
+    for i in 0..number_at(doc, top, "blocks_count")? {
+        let bytes = read_packed(place, "blocks_$i")?
+        // Blocks are read by the rules of their slot, since a case may go through an upgrade.
+        let block = ssz.Ssz.read<types.SignedBeaconBlock>(s, bytes)?
+        let root = ssz.Ssz.root(block.message, s)
+        slots.push((block.message.slot, root, block.message.parent_root))
+        items.push(storage.Item.block(root, bytes)?)
+    }
+    let states: Vec<Vec<u8>> = [read_packed(place, "pre")?]
+    if std.sys.Fs.exists("$place/post.ssz_snappy")? { states.push(read_packed(place, "post")?) }
+    {
+        let store = open_kept(folder)?
+        defer storage.Store.close(move store)
+        for item in items { let _ = store.put([item.clone()])? }
+        for state in states { if keep_state(mut store, s, state)? is .Some(why) { return .Some(why) } }
+        if find_missing(store.reader, items)? is .Some(why) { return .Some(why) }
+    }
+    let store = open_kept(folder)?
+    defer storage.Store.close(move store)
+    if find_missing(store.reader, items)? is .Some(why) { return .Some("after a start, $why") }
+    if items.is_empty() { return .None }
+    // The last block is final. The others stay if they are before it on its chain.
+    let (slot, root, _) = slots[slots.len() - 1]
+    let next = root
+    let final_items: Vec<storage.Item> = []
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        if slots[i].1 == next && !final_items.any({ item => item.root == next }) {
+            final_items.push(items[i].clone())
+            next = slots[i].2
+        }
+    }
+    if store.reader.report().finalized is .None { store.finalize(slot, root, [])? }
+    store.tidy(KEEP_EVERYTHING)?
+    store.tidy(KEEP_EVERYTHING)?
+    if find_missing(store.reader, final_items)? is .Some(why) { return .Some("after finality, $why") }
+    // As our own type, by the fork of its slot.
+    let read = store.reader.read<types.SignedBeaconBlock>(s, .Block, root, 0)?
+    if read is .Some(block) && ssz.Ssz.root(block.message, s) == root { .None } else { .Some("the block has another root") }
+}
+
+/// Values of a type in `ssz_static`, each for a slot of its own.
+priv fn check_kept_values(kind: storage.Kind, place: str, folder: str, mut tally: Tally)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+    for suite in std.sys.Fs.list(place)? {
+        let outcome: Option<str> = try {
+            let items: Vec<storage.Item> = []
+            for case in std.sys.Fs.list("$place/${suite.name}")? {
+                let i = items.len()
+                let index = match kind { .Envelope => 0, _ => i % 128 }
+                items.push(storage.Item.of(kind, ssz.number_chunk(i + 1), i / 3, index, read_packed("$place/${suite.name}/${case.name}", "serialized")?))
+            }
+            let store = open_kept("$folder/${suite.name}")?
+            defer storage.Store.close(move store)
+            let _ = store.put(items)?
+            find_missing(store.reader, items)?
+        } catch {
+            storage.Trouble.Damaged { path, at } => .Some("damage in $path at $at")
+            e => .Some("one of its files doesn't read, or can't be stored")
+        }
+        tally.note("$place/${suite.name}", outcome)?
+    }
+}
+
+/// `args` are the folder with the tests, a folder that doesn't exist yet, and what narrows them down.
+pub fn run_storage(args: Vec<str>) -> Tally needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+    let (tests, folder) = (args[1].clone(), args[2].clone())
+    let sum = Tally {}
+    if std.sys.Fs.exists(folder)? {
+        sum.note(folder, .Some("this folder is there already"))?
+        return sum
+    }
+    for preset in wanted(tests, args, 3)? {
+        for name in wanted("$tests/$preset", args, 4)? {
+            let .Some(fork) = spec.Fork.from_name(name) else { continue }
+            let s = if preset == "mainnet" { spec.Spec.mainnet(fork) } else { spec.Spec.minimal(fork) }
+            let tally = Tally {}
+            for runner in ["sanity/blocks", "finality/finality", "random/random"] {
+                let place = "$tests/$preset/$name/$runner/pyspec_tests"
+                if !std.sys.Fs.exists(place)? { continue }
+                for case in std.sys.Fs.list(place)? {
+                    let outcome: Option<str> = try { check_kept_case(s, "$place/${case.name}", folder)? } catch {
+                        storage.Trouble.Refused { why } => .Some("refused: $why")
+                        storage.Trouble.Damaged { path, at } => .Some("damage in $path at $at")
+                        BadInput { what } => .Some("the test has no $what")
+                        ssz.Fault { at } => .Some("a file doesn't decode at $at")
+                        e => .Some("one of its files doesn't read, or can't be stored")
+                    }
+                    tally.note("$place/${case.name}", outcome)?
+                    let _ = std.sys.Fs.remove_tree(folder)?
+                }
+            }
+            for (type_name, kind) in [("BlobSidecar", storage.Kind.Blob), ("DataColumnSidecar", storage.Kind.Column), ("SignedExecutionPayloadEnvelope", storage.Kind.Envelope)] {
+                let place = "$tests/$preset/$name/ssz_static/$type_name"
+                if std.sys.Fs.exists(place)? { check_kept_values(kind, place, folder, mut tally)? }
+                if std.sys.Fs.exists(folder)? { let _ = std.sys.Fs.remove_tree(folder)? }
+            }
+            std.sys.Stdio.write_out("$preset $name storage: passed ${tally.passed}, failed ${tally.failed}, not run ${tally.not_run}\n")?
+            sum.add(tally)
+        }
+    }
+    sum
+}
+
+// ── Times and sizes ──
+
+/// Times of one thing that is done many times.
+priv struct StoreTimes { all: Vec<u64> }
+
+priv fn new_store_times() -> StoreTimes { StoreTimes { all: [] } }
+
+/// The mean, the median and the longest time, in microseconds.
+priv fn times_text(times: StoreTimes) -> str {
+    if times.all.is_empty() { return "none" }
+    let sorted = times.all.clone()
+    std.slice.sort(mut sorted)
+    let sum: u64 = 0
+    for time in sorted { sum += time }
+    "${sorted.len()} times, mean ${sum / sorted.len() / 1000} µs, median ${sorted[sorted.len() / 2] / 1000} µs, longest ${sorted[sorted.len() - 1] / 1000} µs"
+}
+
+/// The bytes of all files in a folder of a store.
+priv fn kept_size(folder: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sum: u64 = 0
+    for entry in std.sys.Fs.list(folder)? {
+        let file = std.sys.Fs.open("$folder/${entry.name}", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        sum += std.sys.Fs.size(file)?
+    }
+    sum
+}
+
+priv fn kept_names(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [entry.name.clone() for entry in std.sys.Fs.list(folder)?]
+    std.slice.sort(mut names)
+    names
+}
+
+priv fn say_line(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$text\n")? }
+
+/// The root of a block.
+priv fn kept_block(s: spec.Spec, bytes: Vec<u8>) -> ([u8; 32], types.SignedBeaconBlock) fails { ssz.Fault } {
+    let block = ssz.Ssz.read<types.SignedBeaconBlock>(s, bytes)?
+    (ssz.Ssz.root(block.message, s), block)
+}
+
+/// Stores a state, gets it back, and says how long that took and how large it is.
+priv fn time_kept_state(mut store: storage.Store, s: spec.Spec, folder: str, mut state: types.BeaconState, mut last: u64)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, storage.Trouble } {
+    let root = ssz.Live.root(mut state, s)
+    let start = std.perf.now_ns()
+    let written = start
+    if store.reader.write_state(s, ssz.Ssz.root(state.latest_block_header, s), root, state)? is .Some(draft) {
+        written = std.perf.now_ns()
+        let _ = store.put_state(move draft)?
+    }
+    let named = std.perf.now_ns()
+    let size = kept_size("$folder/states")?
+    let from = std.perf.now_ns()
+    let length = (store.reader.state_bytes(root)? ?? []).len()
+    let got = std.perf.now_ns()
+    let is_same = match store.reader.state(s, root)? {
+        .Some(copy) => {
+            let same = ssz.Live.root(mut copy, s) == root
+            ssz.Live.release(move copy)
+            same
+        }
+        .None => false
+    }
+    say_line("state ${state.slot}: ${length} bytes, ${size - last} on disk; written in ${(written - start) / 1000000} ms, named in ${(named - written) / 1000} µs, read in ${(got - from) / 1000000} ms; right: $is_same")?
+    last = size
+}
+
+/// `data` has `blocks`, `columns` and `states` of mainnet in SSZ, in files whose names begin with
+/// the slot. Stores all of them in a new folder and says how long that takes and how large it gets.
+pub fn time_storage(data: str, folder: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, bls.Blst }
+    fails { std.sys.IoError, storage.Trouble, ssz.Fault, transition.Invalid } {
+    let s = spec.Spec.mainnet(.Fulu)
+    let store = storage.Store.open(folder, [1; 32], storage.Windows {})?
+    defer storage.Store.close(move store)
+    let puts = new_store_times()
+    let gets = new_store_times()
+    let blocks: Vec<types.SignedBeaconBlock> = []
+    let roots: Vec<[u8; 32]> = []
+    let raw: u64 = 0
+    for name in kept_names("$data/blocks")? {
+        let bytes = std.sys.Fs.read("$data/blocks/$name")?
+        raw += bytes.len()
+        let (root, block) = kept_block(s, bytes)?
+        let start = std.perf.now_ns()
+        let _ = store.put([storage.Item.block(root, bytes)?])?
+        puts.all.push(std.perf.now_ns() - start)
+        roots.push(root)
+        blocks.push(block)
+    }
+    for root in roots {
+        let start = std.perf.now_ns()
+        let _ = store.reader.get(.Block, root, 0)?
+        gets.all.push(std.perf.now_ns() - start)
+    }
+    say_line("blocks: ${blocks.len()}, $raw bytes, ${kept_size("$folder/blocks")?} on disk")?
+    say_line("  stored one at a time: ${times_text(puts)}")?
+    say_line("  read: ${times_text(gets)}")?
+
+    // Eight columns for each block, together.
+    let puts = new_store_times()
+    let gets = new_store_times()
+    let names = kept_names("$data/columns")?
+    let raw: u64 = 0
+    let items: Vec<storage.Item> = []
+    let count: u64 = 0
+    for i in 0..names.len() {
+        let bytes = std.sys.Fs.read("$data/columns/${names[i]}")?
+        raw += bytes.len()
+        let root: [u8; 32] = [0; 32]
+        let _ = std.enc.hex_decode(names[i][13..77], mut root) ?? 0
+        items.push(storage.Item.of(.Column, root, std.num.parse_u64(names[i][..12]) ?? 0, std.num.parse_u64(names[i][78..81]) ?? 0, bytes))
+        if i + 1 < names.len() && names[i + 1][13..77] == names[i][13..77] { continue }
+        let start = std.perf.now_ns()
+        count += store.put(items)?
+        puts.all.push(std.perf.now_ns() - start)
+        for item in items {
+            let start = std.perf.now_ns()
+            let _ = store.reader.get(.Column, item.root, item.index)?
+            gets.all.push(std.perf.now_ns() - start)
+        }
+        items = []
+    }
+    say_line("columns: $count, $raw bytes, ${kept_size("$folder/columns")?} on disk")?
+    say_line("  stored with all of their block: ${times_text(puts)}")?
+    say_line("  read: ${times_text(gets)}")?
+
+    // The first state, then one after each epoch of blocks, then one that is far away.
+    let files = kept_names("$data/states")?
+    if files.is_empty() { return }
+    let state = ssz.Live.read<types.BeaconState>(s, std.sys.Fs.read("$data/states/${files[0]}")?)?
+    defer ssz.Live.release(move state)
+    say_line("validators: ${state.validators.len()}")?
+    let last: u64 = 0
+    time_kept_state(mut store, s, folder, mut state, mut last)?
+    let c = transition.Context.new(std.crypto.SipKey.from_bytes(FIXED_KEY))
+    let rules = s.clone()
+    let epoch = state.slot / s.slots_per_epoch
+    let first_slot = state.slot
+    for block in blocks {
+        if block.message.slot <= first_slot { continue }
+        transition.state_transition(mut state, mut rules, mut c, block)?
+        if state.slot / s.slots_per_epoch > epoch {
+            epoch = state.slot / s.slots_per_epoch
+            time_kept_state(mut store, s, folder, mut state, mut last)?
+        }
+    }
+    if files.len() > 1 {
+        let far = ssz.Live.read<types.BeaconState>(s, std.sys.Fs.read("$data/states/${files[1]}")?)?
+        defer ssz.Live.release(move far)
+        time_kept_state(mut store, s, folder, mut far, mut last)?
+    }
+    let start = std.perf.now_ns()
+    let final_block = roots[roots.len() - 1]
+    store.finalize(blocks[blocks.len() - 1].message.slot, final_block, [])?
+    say_line("finality: ${(std.perf.now_ns() - start) / 1000} µs")?
+    store.tidy(storage.Keep { blocks: 0, blobs: 0, columns: 0, states: 0 })?
+    let start = std.perf.now_ns()
+    store.tidy(storage.Keep { blocks: 0, blobs: 0, columns: 0, states: 0 })?
+    say_line("packing: ${(std.perf.now_ns() - start) / 1000000} ms; blocks ${kept_size("$folder/blocks")?}, columns ${kept_size("$folder/columns")?} on disk")?
+}
+
+/// Fills a new folder with as many small blocks as a node keeps, and with columns for the last of
+/// them, and says how long opening it takes.
+pub fn time_start(folder: str, blocks: u64, with_columns: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random }
+    fails { std.sys.IoError, storage.Trouble } {
+    {
+        let store = storage.Store.open(folder, [1; 32], storage.Windows {})?
+        defer storage.Store.close(move store)
+        let start = std.perf.now_ns()
+        let keep = storage.Keep { blocks: 0, blobs: 0, columns: 0, states: 0 }
+        let slot: u64 = 1
+        while slot <= blocks {
+            let items: Vec<storage.Item> = []
+            let end = std.num.min<u64>(slot + 1024, blocks + 1)
+            for i in slot..end {
+                let bytes: Vec<u8> = []
+                bytes.push_u32_le(100)
+                for _ in 0..12 { bytes.push_u64_le(0) }
+                bytes.push_u64_le(i)
+                bytes.push_u64_le(1)
+                bytes.push_bytes(kept_root(i - 1))
+                items.push(storage.Item.block(kept_root(i), bytes)?)
+                if i + with_columns > blocks {
+                    for index in 0..8 { items.push(storage.Item.of(.Column, kept_root(i), i, index * 16, [1, 2, 3])) }
+                }
+            }
+            let _ = store.put(items)?
+            slot = end
+            store.finalize(slot - 1, kept_root(slot - 1), [])?
+            store.tidy(keep)?
+        }
+        store.tidy(keep)?
+        say_line("$blocks blocks, and columns for $with_columns: made in ${(std.perf.now_ns() - start) / 1000000} ms")?
+        let start = std.perf.now_ns()
+        store.finalize(blocks, kept_root(blocks), [])?
+        say_line("finality: ${(std.perf.now_ns() - start) / 1000} µs")?
+        let start = std.perf.now_ns()
+        store.tidy(keep)?
+        say_line("tidying with nothing to do: ${(std.perf.now_ns() - start) / 1000} µs")?
+    }
+    for name in ["blocks", "columns"] { say_line("$name: ${std.sys.Fs.list("$folder/$name")?.len()} files, ${kept_size("$folder/$name")?} bytes")? }
+    for _ in 0..3 {
+        let start = std.perf.now_ns()
+        let store = storage.Store.open(folder, [1; 32], storage.Windows {})?
+        defer storage.Store.close(move store)
+        let opened = std.perf.now_ns()
+        let is_there = store.reader.get(.Block, kept_root(blocks / 2), 0)?.is_some()
+        say_line("opened in ${(opened - start) / 1000000} ms, first read in ${(std.perf.now_ns() - opened) / 1000} µs: $is_there, from slot ${store.reader.report().first_slot}")?
+    }
+}
+
+/// A root for a number, spread like a hash.
+priv fn kept_root(number: u64) -> [u8; 32] {
+    let root = ssz.number_chunk(number)
+    let mixed = std.hash.xxh64(root, 7)
+    for i in 0..8 { root[i] = (mixed >> (8 * i) & 255).to_u8() }
+    root[8] = (number & 255).to_u8()
+    root
+}

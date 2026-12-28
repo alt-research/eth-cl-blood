@@ -1,0 +1,240 @@
+namespace engine
+
+/// Whether two values are the same, with the members of objects in any order and digits in any case.
+priv fn same(a: std.json.DocNode, b: std.json.DocNode) -> bool {
+    if a.is_object() && b.is_object() {
+        if a.len() != b.len() { return false }
+        let fields = a.fields()
+        while fields.next(a) is .Some(field) {
+            let .Some(other) = b.get(std.text.from_utf8_slice(field.key()) ?? "") else { return false }
+            if !same(field.value, other) { return false }
+        }
+        return true
+    }
+    if a.is_array() && b.is_array() {
+        if a.len() != b.len() { return false }
+        let left = a.elems()
+        let right = b.elems()
+        while left.next(a) is .Some(x) {
+            let .Some(y) = right.next(b) else { return false }
+            if !same(x, y) { return false }
+        }
+        return true
+    }
+    if a.is_str() && b.is_str() { return (a.as_str() ?? "").lower() == (b.as_str() ?? "").lower() }
+    a.raw_bytes() == b.raw_bytes()
+}
+
+/// Whether the parameters of a call are the same as in `text`.
+priv fn has_params(call: Call, text: str) -> bool fails { Error } {
+    let left = parse(std.bytes.of_str(call.body))?
+    let right = parse(std.bytes.of_str(text))?
+    let root = left.root()
+    root.get("jsonrpc") is .Some(version) && version.as_str() == .Some("2.0")
+        && root.get("id") is .Some(id) && id.as_u64() == .Some(call.id)
+        && root.get("method") is .Some(method) && (method.as_str() ?? "") == call.method
+        && root.len() == 4
+        && root.get("params") is .Some(params) && same(params, right.root())
+}
+
+priv fn lines_of(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let kept: Vec<str> = []
+    for line in std.sys.Fs.read_text(path)?.lines() { if !line.is_empty() { kept.push(line.clone()) } }
+    kept
+}
+
+/// The fork of a network, by the name of its execution layer.
+priv fn fork_of(network: str) -> spec.Fork {
+    match network {
+        "Paris" => spec.Fork.Bellatrix,
+        "Shanghai" => spec.Fork.Capella,
+        "Cancun" => spec.Fork.Deneb,
+        "Prague" => spec.Fork.Electra,
+        "Osaka" => spec.Fork.Fulu,
+        "Amsterdam" => spec.Fork.Gloas,
+        "Bogota" => spec.Fork.Heze,
+        _ => assert false,
+    }
+}
+
+/// `calls.jsonl` has calls from the tests of the execution layer's specification, in the release
+/// tests-hegota-devnet@v0.1.0. Each payload in it has the hash that it says.
+test "calls of the execution layer's tests are written as they were" {
+    let seen: Vec<str> = []
+    let count: u64 = 0
+    let lines = provide { std.sys.SystemFs } { lines_of("pkg/engine/calls.jsonl")? }
+    for line in lines {
+        let doc = parse(std.bytes.of_str(line))?
+        let root = doc.root()
+        let network = member(root, "network")?.as_str() ?? ""
+        if !seen.contains(network) { seen.push(network.clone()) }
+        let s = spec.Spec.mainnet(fork_of(network))
+        let params = member(root, "params")?
+        let request = read_new_payload(s, params)?
+        let payload = request.execution_payload
+        assert payload_hash.block_hash(s, payload, request.parent_beacon_block_root, request.execution_requests)
+            == payload.block_hash
+        let .Some(call) = new_payload(s, request, 3) else { assert false }
+        let version = member(root, "version")?.as_str() ?? ""
+        assert call.method == "engine_newPayloadV$version"
+        assert has_params(call, std.text.from_utf8_slice(params.raw_bytes())?)?
+        count += 1
+    }
+    assert count == 46 && seen.len() == 7
+}
+
+/// Whether this side makes the same call from what it reads in an example, and can read the answer.
+priv fn agrees(method: str, params: std.json.DocNode, answer: str) -> bool fails { Error, std.Malformed } {
+    let id: u64 = 7
+    let bytes = std.bytes.of_str(answer)
+    let .Some(first) = params.at(0) else { return false }
+    let version = method.byte(method.len() - 1) - '0'
+    let kind: str = method[0..method.len() - 2].clone()
+    // The forks whose payloads, attributes and blobs these versions have.
+    let fork: spec.Fork = match (kind, version) {
+        ("engine_forkchoiceUpdated" | "engine_newPayload" | "engine_getPayload", 1) => .Bellatrix,
+        ("engine_forkchoiceUpdated" | "engine_newPayload" | "engine_getPayload", 2) => .Capella,
+        ("engine_getPayloadBodiesByHash" | "engine_getPayloadBodiesByRange", 1) => .Capella,
+        ("engine_forkchoiceUpdated" | "engine_newPayload" | "engine_getPayload", 3) => .Deneb,
+        ("engine_getBlobs", 1) => .Deneb,
+        ("engine_newPayload" | "engine_getPayload", 4) => .Electra,
+        ("engine_getPayload", 5) | ("engine_getBlobs", 2 | 3) => .Fulu,
+        ("engine_newPayload", 6) | ("engine_forkchoiceUpdated", 5) => .Heze,
+        _ => .Gloas,
+    }
+    let s = spec.Spec.mainnet(fork)
+    let call: Option<Call> = .None
+    match kind {
+        "engine_newPayload" => {
+            if version == 6 {
+                let listed: Vec<Vec<u8>> = []
+                let .Some(lists) = params.at(4) else { return false }
+                let rest = items(lists, "lists")?
+                while rest.next(lists) is .Some(item) { listed.push(data(item, "lists")?) }
+                // The rest is a call of version 5.
+                let text = std.text.from_utf8_slice(params.raw_bytes())?
+                let cut = std.text.from_utf8_slice(lists.raw_bytes())?
+                let short = parse(std.bytes.of_str(text.replace(",$cut]", "]")))?
+                call = new_payload_with_lists(s, read_new_payload(s, short.root())?, listed, id)
+            } else {
+                call = new_payload(s, read_new_payload(s, params)?, id)
+            }
+            let status = read_payload_status(id, bytes)?
+            let is_invalid = answer.contains("INVALID")
+            if (status.status == .Invalid) != is_invalid || status.latest_valid_hash is .None { return false }
+            if (status.error == .Some("New payload is invalid")) != is_invalid { return false }
+            if (status.has_listed == .Some(true)) != (version == 6) { return false }
+        }
+        "engine_forkchoiceUpdated" => {
+            let choice = Forkchoice {
+                head: hash_at(first, "headBlockHash")?,
+                safe: hash_at(first, "safeBlockHash")?,
+                finalized: hash_at(first, "finalizedBlockHash")?,
+            }
+            let .Some(asked) = params.at(1) else { return false }
+            let attributes = PayloadAttributes {
+                timestamp: quantity_at(asked, "timestamp")?,
+                prev_randao: hash_at(asked, "prevRandao")?,
+                suggested_fee_recipient: [0; 20],
+                withdrawals: if version >= 2 { read_withdrawals(s, member(asked, "withdrawals")?)? } else { [] },
+                parent_beacon_block_root: if version >= 3 { hash_at(asked, "parentBeaconBlockRoot")? } else { [0; 32] },
+                slot_number: if version >= 4 { quantity_at(asked, "slotNumber")? } else { 0 },
+                target_gas_limit: if version >= 4 { quantity_at(asked, "targetGasLimit")? } else { 0 },
+            }
+            fill(member(asked, "suggestedFeeRecipient")?, "fee", mut attributes.suggested_fee_recipient)?
+            let columns: Option<[u8; 16]> = .None
+            if params.at(2) is .Some(node) {
+                if !node.is_null() {
+                    let bits: [u8; 16] = [0; 16]
+                    fill(node, "columns", mut bits)?
+                    columns = .Some(bits)
+                }
+            }
+            if version == 5 {
+                let listed: Vec<Vec<u8>> = []
+                let lists = member(asked, "inclusionListTransactions")?
+                let rest = items(lists, "lists")?
+                while rest.next(lists) is .Some(item) { listed.push(data(item, "lists")?) }
+                call = forkchoice_updated_with_lists(s, choice, .Some(attributes), listed, columns, id)
+            } else {
+                call = forkchoice_updated(s, choice, .Some(attributes), columns, id)
+            }
+            let read = read_forkchoice_answer(id, bytes)?
+            if read.head.status != .Valid || read.payload_id != .Some([0, 0, 0, 0, 0x21, 0xf3, 0x2c, 0xc1]) { return false }
+        }
+        "engine_getPayload" => {
+            let payload_id: [u8; 8] = [0; 8]
+            fill(first, "payloadId", mut payload_id)?
+            call = get_payload(s, payload_id, id)
+            let built = read_built_payload(s, id, bytes)?
+            if s.has(.Deneb) && built.blobs.blobs.len() != 1 { return false }
+            if built.value == [0; 32] && s.has(.Capella) { return false }
+        }
+        "engine_getPayloadBodiesByHash" => {
+            let hashes: Vec<[u8; 32]> = []
+            let rest = items(first, "hashes")?
+            while rest.next(first) is .Some(item) { hashes.push(bytes_32(item, "hashes")?) }
+            call = .Some(get_bodies_by_hash(s, hashes, id))
+            if read_bodies(s, hashes.len(), id, bytes)?.is_empty() { return false }
+        }
+        "engine_getPayloadBodiesByRange" => {
+            let .Some(second) = params.at(1) else { return false }
+            let count = quantity(second, "count")?
+            call = .Some(get_bodies_by_range(s, quantity(first, "start")?, count, id))
+            if read_bodies_from(s, count, id, bytes)?.is_empty() { return false }
+        }
+        "engine_getBlobs" => {
+            let hashes: Vec<[u8; 32]> = []
+            let rest = items(first, "hashes")?
+            while rest.next(first) is .Some(item) { hashes.push(bytes_32(item, "hashes")?) }
+            let count = hashes.len()
+            if version == 4 {
+                let .Some(second) = params.at(1) else { return false }
+                let bits: [u8; 16] = [0; 16]
+                fill(second, "columns", mut bits)?
+                call = .Some(get_cells(s, hashes, bits, id))
+                if read_cells(s, count, bits, id, bytes)?.len() != count { return false }
+            } else {
+                call = .Some(get_blobs(s, hashes, version == 3, id))
+                let blobs = read_blobs(s, count, id, bytes)?
+                if blobs.len() != count || blobs[0] is .None { return false }
+            }
+        }
+        _ => return false,
+    }
+    let .Some(made) = call else { return false }
+    made.method == method && has_params(made, std.text.from_utf8_slice(params.raw_bytes())?)?
+}
+
+/// `examples.jsonl` has the examples in the Engine API's description of December 2026. Each blob
+/// of 131,072 bytes in it is written as `0xBLOB`. There, the requests of four examples lack the byte for their kind, which
+/// the text demands and this file has. The example of a method that no longer exists is left out.
+test "examples of the description" {
+    let blob = "0x${std.text.repeat("5a", 131_072)}"
+    let troubles = ""
+    let count: u64 = 0
+    let lines = provide { std.sys.SystemFs } { lines_of("pkg/engine/examples.jsonl")? }
+    for line in lines {
+        let full = line.replace("0xBLOB", blob)
+        let doc = parse(std.bytes.of_str(full))?
+        let root = doc.root()
+        let method = member(root, "method")?.as_str() ?? ""
+        let result = std.text.from_utf8_slice(member(root, "result")?.raw_bytes())?
+        let answer = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":$result}"
+        if method == "engine_exchangeCapabilities" {
+            let known = read_capabilities(7, std.bytes.of_str(answer))?
+            assert known.methods.len() == 12 && known.has("engine_newPayloadV2") && !known.has("engine_newPayloadV3")
+        } else {
+            let trouble = try {
+                if agrees(method, member(root, "params")?, answer)? { "" } else { "$method differs" }
+            } catch {
+                Error.BadAnswer { what } => "$method: $what",
+                _ => "$method",
+            }
+            troubles.push("$trouble ")
+        }
+        count += 1
+    }
+    assert troubles.trim() == ""
+    assert count == 27
+}

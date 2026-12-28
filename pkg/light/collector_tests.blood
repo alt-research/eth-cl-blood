@@ -1,0 +1,121 @@
+/// What the official tests of collected data don't notice: other branches, and what is dropped.
+///
+/// The blocks and states here only have what the collector looks at. In the minimal preset, an
+/// epoch has 8 slots and a period of a committee 64.
+namespace light
+
+priv const NOTHING: types.Checkpoint = types.Checkpoint { epoch: 0, root: [0; 32] }
+
+/// The state at a slot. Each period has a committee of its own.
+priv fn state_at(s: spec.Spec, slot: u64, finalized: types.Checkpoint) -> types.BeaconState {
+    let state = ssz.Live.zero<types.BeaconState>(s)
+    state.slot = slot
+    state.finalized_checkpoint = finalized
+    let committee = ssz.Ssz.zero<types.SyncCommittee>(s)
+    committee.aggregate_pubkey = [(period_of(s, slot) + 1).to_u8(); 48]
+    state.current_sync_committee.set(committee.clone())
+    committee.aggregate_pubkey = [(period_of(s, slot) + 2).to_u8(); 48]
+    state.next_sync_committee.set(move committee)
+    move state
+}
+
+priv fn block_at(s: spec.Spec, slot: u64, parent: [u8; 32], signers: u64) -> types.BeaconBlock {
+    let block = ssz.Ssz.zero<types.BeaconBlock>(s)
+    block.slot = slot
+    block.parent_root = parent
+    let bits = block.body.sync_aggregate.sync_committee_bits.bytes.clone()
+    for i in 0..signers { bits[i / 8] = bits[i / 8] | (1u8 << (i % 8).to_u8()) }
+    block.body.sync_aggregate.sync_committee_bits.bytes = bits
+    block
+}
+
+/// Gives the collector a block, and gives back its root.
+priv fn add_block(mut c: Collector, slot: u64, parent: [u8; 32], signers: u64, finalized: types.Checkpoint) -> [u8; 32] {
+    let s = c.s.clone()
+    let block = block_at(s, slot, parent, signers)
+    let state = state_at(s, slot, finalized)
+    c.on_block(s, block, mut state)
+    ssz.Live.release(move state)
+    ssz.Ssz.root(header_of(s, block).beacon, s)
+}
+
+/// A collector that knows the first block, and the root of that.
+priv fn new_collector() -> (Collector, [u8; 32]) {
+    let s = spec.Spec.minimal(.Altair)
+    let block = block_at(s, 0, ssz.ZERO_ROOT, 0)
+    let state = state_at(s, 0, NOTHING)
+    let c = Collector.start(s, block, mut state)
+    ssz.Live.release(move state)
+    let root = ssz.Ssz.root(header_of(s, block).beacon, s)
+    (c, root)
+}
+
+/// How many signed the best update of a period. Zero without one.
+priv fn best_signers(c: Collector, period: u64) -> u64 {
+    if c.best_update(period) is .Some(update) { signers_of(update.data) } else { 0 }
+}
+
+priv fn is_kept(c: Collector, root: [u8; 32]) -> bool { c.entries.find_index({ it => it.root == root }).is_some() }
+
+test "each branch has its own best update" {
+    let (c, first) = new_collector()
+    let a1 = add_block(mut c, 1, first, 5, NOTHING)
+    let a2 = add_block(mut c, 2, a1, 10, NOTHING)
+    let b2 = add_block(mut c, 3, a1, 20, NOTHING)
+    let c1 = add_block(mut c, 4, first, 0, NOTHING)
+    assert c.on_head(b2) && best_signers(c, 0) == 20
+    assert c.on_head(a2) && best_signers(c, 0) == 10
+    assert c.finality_update() is .Some(latest) && latest.data.attested_header.beacon.slot == 1
+    // Nobody has signed anything on this one.
+    assert c.on_head(c1) && c.best_update(0).is_none() && c.optimistic_update().is_none()
+    assert c.on_head(a2) && best_signers(c, 0) == 10
+    // A block that comes twice changes nothing, and one that never came can't be the head.
+    let count = c.entries.len()
+    assert add_block(mut c, 2, a1, 10, NOTHING) == a2 && c.entries.len() == count
+    assert !c.on_head([1; 32]) && c.head == 2
+}
+
+test "once a block is final, only what builds on it stays" {
+    let (c, first) = new_collector()
+    let lost = add_block(mut c, 1, first, 31, NOTHING)
+    let parent = first
+    let roots: Vec<[u8; 32]> = [first]
+    for slot in [8u64, 16, 24] {
+        parent = add_block(mut c, slot, parent, 7, NOTHING)
+        roots.push(parent)
+    }
+    let last = roots[3]
+    let lost_later = add_block(mut c, 25, roots[2], 30, NOTHING)
+    let other = add_block(mut c, 26, last, 25, NOTHING)
+    let head = add_block(mut c, 27, last, 12, types.Checkpoint { epoch: 3, root: last })
+    assert c.on_head(head) && c.finalized.epoch == 3 && c.finalized.root == last
+    assert c.entries.len() == 3 && !is_kept(c, lost) && !is_kept(c, lost_later) && !is_kept(c, first)
+    // One starting point for each epoch, the oldest first.
+    assert c.bootstraps.len() == 4
+    for i in 0..4 { assert c.bootstraps[i].0 == roots[i] && c.bootstraps[i].1.data.header.beacon.slot == 8 * i }
+
+    // The other branch still has its best update, and those of lost branches are gone.
+    assert best_signers(c, 0) == 12 && c.updates.len() == 3
+    assert c.on_head(other) && best_signers(c, 0) == 25
+    assert c.on_head(head) && best_signers(c, 0) == 12
+    let next = add_block(mut c, 28, head, 32, types.Checkpoint { epoch: 3, root: last })
+    assert c.on_head(next)
+    let .Some(best) = c.best_update(0) else { fail std.NotFound {} }
+    assert best.data.next_sync_committee.aggregate_pubkey == [2; 48] && best.data.finalized_header.beacon.slot == 24
+}
+
+test "a period keeps its best update when the next one starts" {
+    let (c, first) = new_collector()
+    let old = add_block(mut c, 62, first, 9, NOTHING)
+    // Signed by the next committee, so it helps nobody to get there.
+    let new = add_block(mut c, 64, old, 32, NOTHING)
+    assert c.on_head(new) && best_signers(c, 0) == 9 && c.best_update(1).is_none()
+    let more = add_block(mut c, 72, new, 11, NOTHING)
+    let end = add_block(mut c, 73, more, 10, types.Checkpoint { epoch: 9, root: more })
+    assert c.on_head(end) && best_signers(c, 0) == 9 && best_signers(c, 1) == 11
+    // Only the committees of the later period are still needed.
+    assert c.committees.len() == 2
+    for committee in c.committees { assert committee.1.aggregate_pubkey == [2; 48] || committee.1.aggregate_pubkey == [3; 48] }
+    let .Some(best) = c.best_update(1) else { fail std.NotFound {} }
+    assert best.data.next_sync_committee.aggregate_pubkey == [3; 48]
+}
