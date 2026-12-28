@@ -1,0 +1,207 @@
+/// Payloads, the blocks of the execution layer.
+namespace transition
+
+/// The name of a blob on the execution layer (EIP-4844).
+pub fn kzg_commitment_to_versioned_hash(commitment: [u8; 48]) -> [u8; 32] {
+    let hash = std.crypto.sha256(commitment)
+    hash[0] = VERSIONED_HASH_VERSION_KZG
+    hash
+}
+
+/// Whether the chain of payloads has started (EIP-3675).
+pub fn is_merge_transition_complete(state: types.BeaconState, s: spec.Spec) -> bool {
+    if s.has(.Capella) { return true }
+    let none = ssz.Ssz.zero<types.ExecutionPayloadHeader>(s)
+    ssz.encode(state.latest_execution_payload_header, s) != ssz.encode(none, s)
+}
+
+/// Whether a block has to have a payload.
+pub fn is_execution_enabled(state: types.BeaconState, s: spec.Spec, body: types.BeaconBlockBody) -> bool {
+    if is_merge_transition_complete(state, s) { return true }
+    let none = ssz.Ssz.zero<types.ExecutionPayload>(s)
+    ssz.encode(body.execution_payload, s) != ssz.encode(none, s)
+}
+
+/// The header of a payload before Gloas.
+pub fn header_of(payload: types.ExecutionPayload, s: spec.Spec) -> types.ExecutionPayloadHeader {
+    types.ExecutionPayloadHeader {
+        parent_hash: payload.parent_hash
+        fee_recipient: payload.fee_recipient
+        state_root: payload.state_root
+        receipts_root: payload.receipts_root
+        logs_bloom: payload.logs_bloom
+        prev_randao: payload.prev_randao
+        block_number: payload.block_number
+        gas_limit: payload.gas_limit
+        gas_used: payload.gas_used
+        timestamp: payload.timestamp
+        extra_data: payload.extra_data.clone()
+        base_fee_per_gas: payload.base_fee_per_gas
+        block_hash: payload.block_hash
+        transactions_root: ssz.Ssz.root(payload.transactions, s)
+        withdrawals_root: if s.has(.Capella) { ssz.Ssz.root(payload.withdrawals, s) } else { ssz.ZERO_ROOT }
+        blob_gas_used: payload.blob_gas_used
+        excess_blob_gas: payload.excess_blob_gas
+    }
+}
+
+/// Checks a block's payload as far as the consensus layer can. The execution layer has to do the
+/// rest, by `make_payload_request`.
+pub fn process_execution_payload(mut state: types.BeaconState, s: spec.Spec, body: types.BeaconBlockBody) fails { Invalid } {
+    let payload = body.execution_payload
+    let epoch = get_current_epoch(state, s)
+    if is_merge_transition_complete(state, s) {
+        let parent_hash = state.latest_execution_payload_header.block_hash
+        check(payload.parent_hash == parent_hash, "a payload builds on another one")?
+    }
+    check(payload.prev_randao == get_randao_mix(state, s, epoch), "a payload has the wrong randomness")?
+    check(payload.timestamp == compute_time_at_slot(state.genesis_time, state.slot, s)?, "a payload has the wrong time")?
+    if s.has(.Deneb) { check(body.blob_kzg_commitments.items.len() <= s.max_blobs(epoch), "a block has too many blobs")? }
+    state.latest_execution_payload_header = header_of(payload, s)
+}
+
+/// What the execution layer has to check for a block before Gloas. Nothing if it has no payload,
+/// as before the merge.
+pub fn make_payload_request(block: types.BeaconBlock, s: spec.Spec) -> Option<types.NewPayloadRequest> {
+    let payload = block.body.execution_payload
+    if payload.block_hash == ssz.ZERO_ROOT { return .None }
+    let versioned_hashes: Vec<[u8; 32]> = []
+    if s.has(.Deneb) {
+        for commitment in block.body.blob_kzg_commitments.items { versioned_hashes.push(kzg_commitment_to_versioned_hash(commitment)) }
+    }
+    .Some(types.NewPayloadRequest {
+        execution_payload: payload.clone()
+        versioned_hashes: ssz.Seq { items: versioned_hashes }
+        parent_beacon_block_root: if s.has(.Deneb) { block.parent_root } else { ssz.ZERO_ROOT }
+        execution_requests: block.body.execution_requests.clone()
+    })
+}
+
+/// Whether a payload has no empty transaction. One that has can't be valid, and doesn't have to be
+/// sent to the execution layer.
+pub fn has_whole_transactions(payload: types.ExecutionPayload) -> bool {
+    for transaction in payload.transactions.items { if transaction.items.is_empty() { return false } }
+    true
+}
+
+// ── Payloads that come apart from their blocks (EIP-7732) ──
+
+priv fn has_no_requests(requests: types.ExecutionRequests) -> bool {
+    requests.deposits.items.is_empty()
+        && requests.withdrawals.items.is_empty()
+        && requests.consolidations.items.is_empty()
+        && requests.builder_deposits.items.is_empty()
+        && requests.builder_exits.items.is_empty()
+        && has_no_registrations(requests)
+}
+
+priv fn has_no_registrations(requests: types.ExecutionRequests) -> bool {
+    requests.validator_pq_registrations.items.is_empty() && requests.builder_pq_registrations.items.is_empty()
+}
+
+/// Takes over what the parent block's payload did, now that this block says that it was there.
+pub fn process_parent_execution_payload(mut state: types.BeaconState, s: spec.Spec, mut c: Context, block: types.BeaconBlock) needs { bls.Blst } fails { Invalid } {
+    let requests = block.body.parent_execution_requests
+    let parent_hash = state.latest_execution_payload_bid.block_hash
+    if block.body.signed_execution_payload_bid.message.parent_block_hash != parent_hash {
+        check(has_no_requests(requests), "a missing payload can't have requests")?
+        return
+    }
+    // Heze added requests, which older payloads don't have. Izar has the same as Heze.
+    let parent_epoch = compute_epoch_at_slot(state.latest_execution_payload_bid.slot, s)
+    let root = if s.fork == .Heze && parent_epoch < s.start_of(.Heze) {
+        check(has_no_registrations(requests), "an older payload can't have new requests")?
+        ssz.Ssz.root(requests, s.at(.Gloas))
+    } else {
+        ssz.Ssz.root(requests, s)
+    }
+    check(root == state.latest_execution_payload_bid.execution_requests_root, "a payload's requests aren't those of its bid")?
+    apply_parent_execution_payload(mut state, s, mut c, requests)?
+}
+
+/// Pays the parent block's builder, and does what its payload requests.
+pub fn apply_parent_execution_payload(mut state: types.BeaconState, s: spec.Spec, mut c: Context, requests: types.ExecutionRequests) needs { bls.Blst } fails { Invalid } {
+    let slot = state.latest_block_header.slot
+    let epoch = compute_epoch_at_slot(slot, s)
+    let block_hash = state.latest_execution_payload_bid.block_hash
+    if epoch == get_current_epoch(state, s) {
+        settle_builder_payment(mut state, s, s.slots_per_epoch + slot % s.slots_per_epoch)
+    } else if epoch == get_previous_epoch(state, s) {
+        settle_builder_payment(mut state, s, slot % s.slots_per_epoch)
+    } else if state.latest_execution_payload_bid.value > 0 {
+        state.builder_pending_withdrawals.push(owed_for(state.latest_execution_payload_bid))
+    }
+    process_requests(mut state, s, mut c, requests)?
+    set_bit(mut state.execution_payload_availability, slot % s.slots_per_historical_root, true)
+    state.latest_block_hash = block_hash
+}
+
+/// What the execution layer asks for in a payload.
+priv fn process_requests(mut state: types.BeaconState, s: spec.Spec, mut c: Context, requests: types.ExecutionRequests) needs { bls.Blst } fails { Invalid } {
+    for request in requests.deposits.items { process_deposit_request(mut state, s, request) }
+    // Each could name a validator that doesn't exist, and all are looked for at once.
+    let named: Vec<[u8; 48]> = []
+    for request in requests.withdrawals.items { named.push(request.validator_pubkey) }
+    for request in requests.consolidations.items {
+        named.push(request.source_pubkey)
+        named.push(request.target_pubkey)
+    }
+    if !s.has(.Izar) {
+        for request in requests.validator_pq_registrations.items {
+            named.push(request.validator_pubkey)
+            named.push(target_named_by(request))
+        }
+    }
+    c.look_for(state, s, named)
+    for request in requests.withdrawals.items { process_withdrawal_request(mut state, s, mut c, request)? }
+    for request in requests.consolidations.items { process_consolidation_request(mut state, s, mut c, request)? }
+    for request in requests.builder_deposits.items { process_builder_deposit_request(mut state, s, request)? }
+    for request in requests.builder_exits.items { process_builder_exit_request(mut state, s, request)? }
+    // Only a payload from before Izar can have registrations then, and they come too late.
+    if s.has(.Izar) { return }
+    for request in requests.validator_pq_registrations.items { process_validator_pq_registration(mut state, s, mut c, request)? }
+    for request in requests.builder_pq_registrations.items { process_builder_pq_registration(mut state, s, request) }
+}
+
+/// Checks a payload that came for a block, except for its signature, which is left in the context.
+/// `state` is the one after that block. Gives what the execution layer has to check. The payload
+/// changes nothing until the next block builds on it.
+pub fn verify_execution_payload_envelope(
+    state: types.BeaconState,
+    s: spec.Spec,
+    mut c: Context,
+    signed: types.SignedExecutionPayloadEnvelope,
+    block_root: [u8; 32],
+    parent_root: [u8; 32],
+    slot: u64,
+) -> types.NewPayloadRequest fails { Invalid } {
+    let envelope = signed.message
+    let payload = envelope.payload
+    check(envelope.beacon_block_root == block_root, "a payload belongs to another block")?
+    let is_as_promised = envelope.builder_index == state.latest_execution_payload_bid.builder_index
+        && payload.gas_limit == state.latest_execution_payload_bid.gas_limit
+        && payload.prev_randao == state.latest_execution_payload_bid.prev_randao
+        && payload.block_hash == state.latest_execution_payload_bid.block_hash
+    check(is_as_promised, "a payload isn't what its bid says")?
+    let is_here = payload.slot_number == slot
+        && payload.parent_hash == state.latest_block_hash
+        && envelope.parent_beacon_block_root == parent_root
+    check(is_here, "a payload is for another place")?
+    let requests_root = ssz.Ssz.root(envelope.execution_requests, s)
+    check(requests_root == state.latest_execution_payload_bid.execution_requests_root, "a payload's requests aren't those of its bid")?
+    check(payload.timestamp == compute_time_at_slot(state.genesis_time, slot, s)?, "a payload has the wrong time")?
+    let withdrawals_root = ssz.Ssz.root(payload.withdrawals, s)
+    check(withdrawals_root == ssz.Ssz.root(state.payload_expected_withdrawals, s), "a payload has the wrong withdrawals")?
+    check(has_whole_transactions(payload), "a payload has an empty transaction")?
+    expect_envelope_signature(state, s, mut c, signed)?
+    let versioned_hashes: Vec<[u8; 32]> = []
+    for commitment in state.latest_execution_payload_bid.blob_kzg_commitments.items {
+        versioned_hashes.push(kzg_commitment_to_versioned_hash(commitment))
+    }
+    types.NewPayloadRequest {
+        execution_payload: payload.clone()
+        versioned_hashes: ssz.Seq { items: versioned_hashes }
+        parent_beacon_block_root: envelope.parent_beacon_block_root
+        execution_requests: envelope.execution_requests.clone()
+    }
+}
