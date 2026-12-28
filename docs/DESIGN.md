@@ -723,19 +723,31 @@ Somebody is only blamed for what is certain. A peer that says that slots are emp
 
 ### Forward
 
-Up to 10 batches of 32 slots are under way at once. Their blocks can come in any order, but the program gets them in the order of the chain, and up to three parts at a time, so that it can check one while it applies another. If the first block of a batch builds on something unknown, its peer has to show where that branch leaves ours. If it can't, all that it gave is dropped.
+Up to 10 batches of 32 slots are under way at once. Their blocks can come in any order, but the program gets them in the order of the chain, and up to three parts at a time, so that it can check one while it applies another. If the first block of a batch builds on something unknown, its peer has to show where that branch leaves ours. If it can't, all that it gave is dropped. The same goes for a branch whose payloads or columns nobody has, and then its peer isn't asked for blocks for five minutes if there are others, on this node's branch or ahead on another one. When all who are ahead are on other branches, the node starts again from the last final block, which all share, and first asks those whose head it doesn't have.
+
+Whoever gave a block has to have what belongs to it. So with each peer that doesn't have it, that one counts for more, and its blocks are only given back after it was asked itself. If it keeps other columns than this node, any half of them will do.
 
 ### Backward
 
-Every block names the one before it, so an older block is right for sure once the next one is, but for its signature. Four batches are under way, from new to old. All that a program has to store to go on later is a record of 121 bytes. The specs let a peer cut an answer short without saying so. So where a parent is missing, the slots between are asked for once more before anybody is blamed.
+Every block names the one before it, so an older block is right for sure once the next one is, but for its signature. Four batches are under way, from new to old. All that a program has to store to go on later is a record of 121 bytes. The specs let a peer cut an answer short without saying so. So where a parent is missing, the slots between are asked for once more before anybody is blamed. A peer whose blocks didn't fit four times in a row is only asked again when the others are no better: which side is wrong isn't known at that point, but a quick peer of another chain would answer first each time.
+
+The slots before the oldest block that anyone gave may be empty, or somebody hides what is in them. So four peers have to say that there is nothing older, each about all of these slots at once. After a minute, one is enough.
 
 ### Single blocks
 
 A name costs nothing, and anyone can make up many. So a peer can begin 8 searches, all together 64, whoever named a block is asked first, and nobody is asked for a name again for 30 seconds after four peers didn't have it. A search goes back 32 blocks. A longer branch is looked for from the last final block on.
 
+### If it stands still
+
+Something may still be wrong in all this. So if anything is left to do and somebody could be asked, but nothing was asked or applied for two minutes, the search begins again from the last block and the record, and counts that as `standstills` in the report. Every wait that has a reason is shorter. In the tests, one standstill is a failure.
+
 ### Limits
 
-Every request says how many bytes its answer may have, and these count as taken from the moment when it is sent. The chain may take 256 MiB and single blocks 128 MiB. Only what the program needs next may take more, and at most 80 MiB, so that a full memory can't stop everything. If it still does, what is needed last makes room. There are never more than 96 requests.
+Every request says how many bytes its answer may have, and these count as taken from the moment when it is sent. The chain may take 256 MiB and single blocks 128 MiB. Only what the program needs next may take more, and at most 80 MiB, so that a full memory can't stop everything. If it still does, what is needed last makes room. Of the searches for single blocks, the first that doesn't wait for another one may take more, and each ends after a minute. There are never more than 96 requests.
+
+### Numbers that make no sense
+
+Peers and checkpoint servers can send any number, and in Blood a sum that wraps stops the program. So slots, blobs and places of columns are checked where they come in: a block of a slot that hasn't come yet, with more blobs than any fork plans, or not later than the block that it builds on is refused. If it came as an answer, that costs its peer 10 points. One slot more than the clock says is fine, since clocks differ. The oldest slot of a peer counts as at most the next one. After that, all sums over slots and bytes here stay small. The tests give the largest numbers to each function that takes some, and play 1,500 rounds of random answers with odd numbers in them.
 
 ### Checkpoints
 
@@ -745,6 +757,8 @@ Every request says how many bytes its answer may have, and these count as taken 
 
 The tests play networks with honest, slow, silent, lying and withholding peers, invalid blocks, branches, empty slots, blocks of megabytes and restarts at any point. Each run has to end with the whole chain and without a good peer lost, and may never go over a limit.
 
+Rare faults only show in many of them. Of 1.76 million networks with random seeds, one stood still for two minutes: a branch left in the middle of a batch, and the peers that gave the batch were doubted for a payload that only the branch had. That is corrected and has a test. Earlier rounds found others, each of which has a test too.
+
 | Benchmark, on one thread of an AMD EPYC 7B12 | Time | For each block |
 |---|---|---|
 | 4,095 blocks | 1.0 ms | 0.24 µs |
@@ -753,7 +767,7 @@ The tests play networks with honest, slow, silent, lying and withholding peers, 
 | 4,095 older blocks with 8 columns each | 2.5 ms | 0.62 µs |
 | A vote for a known block | | 0.04 µs |
 
-This includes making the answers, which takes 0.6 ms with 8 columns. All 128 columns are 528,000 messages, so one takes 35 ns. To check a signature takes 1.19 ms, more than a thousand times what this part needs for a block.
+The machine was quiet for this table. When it was measured again next to a later version, in turns and with other work on the machine, both took the same but for the noise. This includes making the answers, which takes 0.6 ms with 8 columns. All 128 columns are 528,000 messages, so one takes 35 ns. To check a signature takes 1.19 ms, more than a thousand times what this part needs for a block.
 
 ### What could be better
 
