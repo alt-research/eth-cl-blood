@@ -40,7 +40,7 @@ def rattle_beacon(net, node, files, friends):
             "--http-address", HOST, "--api-port", str(node.api),
             "--execution-endpoint", f"http://{HOST}:{node.proxy if net.stall else node.engine}", "--execution-jwt-secret", node.jwt]
     if net.stall:
-        line += ["--builder", f"http://{HOST}:{node.shop}", "--allow-private-builder-urls", "true"]
+        line += ["--builder", f"http://{HOST}:{node.shop}", "--allow-private-builder-urls"]
     return line + (["--bootnodes", ",".join(friends)] if friends else [])
 
 
@@ -73,7 +73,7 @@ def stall(net, node, files):
 def rattle_validator(net, node, files):
     return [files["rattle-validator"], "run", "--beacon-nodes", f"http://{HOST}:{node.api}", "--data-dir", node.folder("validator"),
             "--validators-dir", node.file("keys"), "--secrets-dir", node.file("secrets"),
-            "--suggested-fee-recipient", FEE_RECIPIENT, "--init-slashing-protection", "--graffiti", f"node {node.number}"]
+            "--suggested-fee-recipient", FEE_RECIPIENT, "--init-slashing-protection", "--graffiti", f"node {node.number}"] + (["--builder-proposals"] if net.stall else [])
 
 
 def blood_validator(net, node, files):

@@ -158,6 +158,7 @@ The program names each case that fails, and counts those that it can't run yet. 
 | `pkg/validator_core` | What validators do in a slot and what they may sign, without a network |
 | `apps/validator` | The validator client |
 | `apps/genesis` | Makes the files and keys that a private network starts from |
+| `apps/stall` | Stands in for a relay and a builder that are good, slow, silent or lying, for tests of a node |
 | `tools/private_net` | Runs two nodes in a private network, and checks what they do |
 | `pkg/web` | A server and a small client for HTTP/1.1 |
 | `pkg/beacon_api` | What the Beacon API answers, whatever keeps the blocks and states |
