@@ -62,19 +62,23 @@ priv struct Page<T> {
     /// How many validators were asked for. With more of them, the answer is too short.
     priv asked: u64
     priv duties: Vec<T>
+    /// Whether the chain has changed since. They are asked for again, but stay until then: most
+    /// likely they are still right, and a vote in a wrong committee only doesn't count.
+    priv is_stale: bool
 }
 
-/// All duties that are known. A slot's duties are taken out only by `take_...`, once, so nothing is
-/// done twice even if the same duties come again.
+/// All duties that are known. `Done` sees to it that none is done twice, even if they come again.
 pub struct Duties {
     priv votes: Vec<Page<VoteDuty>>
     priv blocks: Vec<Page<BlockDuty>>
     priv payloads: Vec<Page<PayloadDuty>>
     /// By the period, not the epoch.
     priv sync: Vec<Page<SyncDuty>>
+    /// What the last head said.
+    priv last: Option<Decisions>
 }
 
-pub fn Duties.new() -> Duties { Duties { votes: [], blocks: [], payloads: [], sync: [] } }
+pub fn Duties.new() -> Duties { Duties { votes: [], blocks: [], payloads: [], sync: [], last: .None } }
 
 priv fn place_of<T>(pages: Vec<Page<T>>, epoch: u64) -> Option<u64> {
     for i in 0..pages.len() {
@@ -94,15 +98,37 @@ priv fn put_page<T>(mut pages: Vec<Page<T>>, move page: Page<T>) {
 
 priv fn has_page<T>(pages: Vec<Page<T>>, epoch: u64, asked: u64) -> bool {
     let .Some(i) = place_of(pages, epoch) else { return false }
-    pages[i].asked >= asked
+    pages[i].asked >= asked && !pages[i].is_stale
 }
 
-/// Forgets a page that hangs on another block than `root`. Says whether there was one.
-priv fn drop_stale<T>(mut pages: Vec<Page<T>>, epoch: u64, root: [u8; 32]) -> bool {
+/// Marks a page that hangs on another block than `root`. Says whether that is new. Some nodes don't
+/// know the block, and give zeros.
+priv fn compare_page<T>(mut pages: Vec<Page<T>>, epoch: u64, root: [u8; 32]) -> bool {
     let .Some(i) = place_of(pages, epoch) else { return false }
-    if pages[i].dependent_root == root { return false }
-    pages.retain { page => page.epoch != epoch }
+    if pages[i].dependent_root == root || root == [0; 32] || pages[i].is_stale { return false }
+    pages[i].is_stale = true
     true
+}
+
+priv fn mark_page<T>(mut pages: Vec<Page<T>>, epoch: u64) -> bool {
+    let .Some(i) = place_of(pages, epoch) else { return false }
+    if pages[i].is_stale { return false }
+    pages[i].is_stale = true
+    true
+}
+
+/// Whether an answer about an epoch hangs on another block than the last head named. Then the chain
+/// has changed while it was on its way.
+priv fn is_outdated(duties: Duties, epoch: u64, root: [u8; 32]) -> bool {
+    let .Some(last) = duties.last else { return false }
+    let expected = if last.epoch == epoch {
+        last.previous
+    } else if last.epoch.saturating_add(1) == epoch {
+        last.current
+    } else {
+        return false
+    }
+    expected != [0; 32] && expected != root
 }
 
 /// Whether the duties of an epoch are known for so many validators.
@@ -133,7 +159,8 @@ pub fn Duties.put_votes(
             fail BadDuties { why: "a validator isn't in its own committee" }
         }
     }
-    put_page(mut duties.votes, Page { epoch, dependent_root, asked, duties: votes })
+    let is_stale = is_outdated(duties, epoch, dependent_root)
+    put_page(mut duties.votes, Page { epoch, dependent_root, asked, duties: votes, is_stale })
 }
 
 /// Takes the blocks of an epoch. A slot has one proposer.
@@ -145,7 +172,7 @@ pub fn Duties.put_blocks(
         in_epoch(clock, duty.slot, epoch)?
         if !seen.insert(duty.slot) { fail BadDuties { why: "a slot has two proposers" } }
     }
-    put_page(mut duties.blocks, Page { epoch, dependent_root, asked, duties: blocks })
+    put_page(mut duties.blocks, Page { epoch, dependent_root, asked, duties: blocks, is_stale: false })
 }
 
 /// Takes the seats in payload committees of an epoch. Someone who has several in a slot still says
@@ -159,7 +186,8 @@ pub fn Duties.put_payloads(
         in_epoch(clock, duty.slot, epoch)?
         if seen.insert((duty.slot, duty.validator_index)) { kept.push(duty) }
     }
-    put_page(mut duties.payloads, Page { epoch, dependent_root, asked, duties: kept })
+    let is_stale = is_outdated(duties, epoch, dependent_root)
+    put_page(mut duties.payloads, Page { epoch, dependent_root, asked, duties: kept, is_stale })
 }
 
 /// Takes the members of the sync committee of a period, which nothing can change any more.
@@ -171,47 +199,54 @@ pub fn Duties.put_sync(mut duties: Duties, s: spec.Spec, period: u64, asked: u64
             if position >= s.sync_committee_size { fail BadDuties { why: "the sync committee has no such place" } }
         }
     }
-    put_page(mut duties.sync, Page { epoch: period, dependent_root: [0; 32], asked, duties: sync })
+    put_page(mut duties.sync, Page { epoch: period, dependent_root: [0; 32], asked, duties: sync, is_stale: false })
 }
 
 /// Which blocks decide about the duties of an epoch and of the next, as a node says with its head.
 @derive(Copy, Eq, Show)
 pub struct Decisions {
     pub epoch: u64
-    /// For the votes of `epoch`, and from Fulu on for its blocks.
+    /// The last block before the epoch that is before `epoch`. The votes of `epoch` hang on it, and
+    /// from Fulu on also its blocks.
     pub previous: [u8; 32]
-    /// For the votes of the epoch after it, for its payload committees, and until Fulu for the
+    /// The last block before `epoch`. The votes of the epoch after it hang on it, and until Fulu the
     /// blocks of `epoch`.
     pub current: [u8; 32]
 }
 
-/// Forgets the duties that a new head has changed. Says whether there were any.
-pub fn Duties.take_decisions(mut duties: Duties, s: spec.Spec, decisions: Decisions) -> bool {
+/// Compares the duties with a new head. Says whether some have to be asked for again.
+///
+/// The block that a node names with the proposers of an epoch is another one in each version of the
+/// API. So these are asked for again whenever one of the two blocks changes.
+pub fn Duties.take_decisions(mut duties: Duties, decisions: Decisions) -> bool {
     let epoch = decisions.epoch
     let next = epoch.saturating_add(1)
-    let changed = false
-    if drop_stale(mut duties.votes, epoch, decisions.previous) { changed = true }
-    if drop_stale(mut duties.votes, next, decisions.current) { changed = true }
-    if drop_stale(mut duties.payloads, epoch, decisions.previous) { changed = true }
-    if drop_stale(mut duties.payloads, next, decisions.current) { changed = true }
-    // From Fulu on, proposers are drawn an epoch earlier (EIP-7917).
-    if s.fork_at(epoch) >= spec.Fork.Fulu {
-        if drop_stale(mut duties.blocks, epoch, decisions.previous) { changed = true }
-    } else {
-        if drop_stale(mut duties.blocks, epoch, decisions.current) { changed = true }
+    let has_changed = compare_page(mut duties.votes, epoch, decisions.previous)
+    if compare_page(mut duties.votes, next, decisions.current) { has_changed = true }
+    if compare_page(mut duties.payloads, epoch, decisions.previous) { has_changed = true }
+    if compare_page(mut duties.payloads, next, decisions.current) { has_changed = true }
+    if duties.last is .Some(last) {
+        let is_other = if last.epoch == epoch {
+            last != decisions
+        } else {
+            last.epoch + 1 == epoch && last.current != decisions.previous
+        }
+        if is_other {
+            if mark_page(mut duties.blocks, epoch) { has_changed = true }
+            if mark_page(mut duties.blocks, next) { has_changed = true }
+        }
     }
-    if s.fork_at(next) >= spec.Fork.Fulu {
-        if drop_stale(mut duties.blocks, next, decisions.current) { changed = true }
-    }
-    changed
+    let is_older = duties.last is .Some(last) && last.epoch > epoch
+    if !is_older { duties.last = .Some(decisions) }
+    has_changed
 }
 
-/// Forgets all duties of an epoch, so that they are asked for again. Izar draws those of its first
-/// epoch anew when it begins.
-pub fn Duties.forget_epoch(mut duties: Duties, epoch: u64) {
-    duties.votes.retain { page => page.epoch != epoch }
-    duties.blocks.retain { page => page.epoch != epoch }
-    duties.payloads.retain { page => page.epoch != epoch }
+/// Has all duties of an epoch asked for again. Izar draws those of its first epoch anew when it
+/// begins.
+pub fn Duties.mark_epoch(mut duties: Duties, epoch: u64) {
+    let _ = mark_page(mut duties.votes, epoch)
+    let _ = mark_page(mut duties.blocks, epoch)
+    let _ = mark_page(mut duties.payloads, epoch)
 }
 
 /// Forgets what is over.
