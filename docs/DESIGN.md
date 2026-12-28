@@ -140,7 +140,14 @@ The official tests only have updates that are right. The refusals are tested on 
 
 Processing doesn't check signatures. It leaves claims in the context, each with who signed what, and `Context.verify_claims` checks all of them in one batch. A caller that refuses a block drops them.
 
-Most of that check goes into adding up public keys, since a block of a large network has votes of more than 30,000 validators. The sum of a whole committee is kept, and the keys of those who didn't vote are taken off it. `Context.learn_committees` makes the sums of a slot while a client waits for the block.
+Most of that check goes into adding up public keys, since a block of a large network has votes of more than 30,000 validators. What makes it faster:
+
+- **Whole committees.** The sum of a whole committee is kept, and the keys of those who didn't vote are taken off it. `Context.learn_committees` makes the sums of a slot while a client waits for the block.
+- **All sums of a block together.** Adding two points takes a division, and many divisions can share one. `bls.KeyTable.sums` adds up all committees of a block at once, so that all of them share it.
+- **One table of points, by the place of the validator.** On another branch, someone else can have that place. Comparing each key with the state's takes as long as adding it. But a validator never changes its place or its key, so the comparison is made once for a block, and holds for all states that come after it and all validators who had joined by then. Lighthouse only keeps keys of validators who are final. Here the table also has the newest ones, and compares them each time.
+- **Keys that are read before they are needed.** Reading a key takes as long as adding more than a hundred. `Context.learn_keys_parallel` reads those of all validators once, when a client starts. The table takes 96 bytes for each, so 167 MB on Hoodi.
+
+A function whose name ends in `_parallel` needs `std.tasks.Tasks`, and splits its work over as many threads as that has. Its twin without the ending does the same on one thread, with the same code. So the caller decides, and the result can't depend on the number of threads. `verify_batch_parallel` has one product for all threads, whose last step is only done once.
 
 Made up states are small, so `conformance replay` also applies the blocks of a real network and compares each state root. It found two mistakes in what the context keeps from one epoch to the next, before the official tests ran again on that version. They notice the first one, with old effective balances, in 20 cases. The second one, in `learn_committees`, only shows when a client works ahead.
 
