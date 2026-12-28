@@ -1,0 +1,245 @@
+/// Builders' bids from Gloas on. Some come through the network, and others because this node asks the builders
+/// that the proposer names. A block that takes a bid has no payload: its builder publishes that once it has seen
+/// the block.
+namespace beacon
+
+/// How many bids are tried before the own payload is taken.
+priv const MOST_TRIED: u64 = 3
+/// How many clients can tell builders at once what proposers want, how many builders are told at once, and how long all of it may take, in
+/// milliseconds.
+priv const MOST_BATCHES: u64 = 2
+priv const TOLD_AT_ONCE: u64 = 64
+priv const TELL_MS: u64 = 8_000
+/// How long the search for a builder's host may take when a proposer names it for the first time, in milliseconds.
+priv const HOST_MS: u64 = 1_500
+
+/// A bid that a block could take.
+priv struct Bid {
+    signed: types.SignedExecutionPayloadBid
+    offer: builder_link.Offer
+    /// The builder that this node has asked itself.
+    url: Option<str>
+}
+
+/// What builders have offered while the node fetched its own payload.
+priv struct Offers {
+    /// Until Fulu.
+    header: Option<builder_link.GoodBid>
+    /// From Gloas on.
+    direct: Vec<builder_link.DirectBid>
+}
+
+/// Asks those whom the proposer lets bid for its block: the relay until Fulu, and the builders that it names from Gloas on.
+/// Nobody is asked if there is no state for it on the desk.
+priv fn ask_builders(
+    chain: Chain, hall: Hall, slot: u64, base: Base, proposer: u64, desk: std.sync.Channel<types.BeaconState>, s: spec.Spec, requests: Option<types.ExecutionRequests>
+    wishes: beacon_api.Wishes
+) -> Offers
+    needs { Relay, Builders, bls.Blst, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let none = Offers { header: .None, direct: [] }
+    let .Ok(state) = move desk.try_recv() else { return none }
+    defer ssz.Live.release(move state)
+    if s.has(.Gloas) {
+        if wishes.builders.is_empty() { return none }
+        return Offers { header: .None, direct: direct_bids(chain, hall, slot, base, proposer, mut state, s, requests, wishes.builders) }
+    }
+    if wishes.boost_factor == 0 { return none }
+    Offers { header: header_bid(chain, hall, slot, proposer, state, s), direct: [] }
+}
+
+/// The gas limit of a payload that a block in the chain has or names.
+priv fn gas_limit_of(chain: Chain, hall: Hall, payload: [u8; 32]) -> Option<u64> {
+    let view = chain.board.view()
+    let i = view.places.find_index({ place => place.payload == payload }) ?? { return .None }
+    let .Some(state) = move chain.board.state(view.places[i].root) else { return .None }
+    let bid = state.latest_execution_payload_bid
+    let limit = if bid.block_hash == payload { bid.gas_limit } else { state.latest_execution_payload_header.gas_limit }
+    ssz.Live.release(move state)
+    .Some(limit)
+}
+
+/// Asks the builders that a proposer names, and gives the bids that its block could take. `state` is the one that the block builds on, moved on
+/// to its slot, and `requests` are what comes with the payload before.
+priv fn direct_bids(
+    chain: Chain, hall: Hall, slot: u64, base: Base, proposer: u64, mut state: types.BeaconState, s: spec.Spec, requests: Option<types.ExecutionRequests>
+    named: Vec<types.BuilderEntry>
+) -> Vec<builder_link.DirectBid>
+    needs { Builders, bls.Blst, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    // Nobody has said yet how a post-quantum key signs for a builder.
+    if s.has(.Izar) || proposer >= state.validators.len() { return [] }
+    let entries: Vec<types.BuilderEntry> = []
+    for entry in named {
+        let message = entry.auth.message
+        if message.slot != slot || message.data.items.is_empty() || entries.any({ other => other.url.text == entry.url.text }) { continue }
+        let address: Result<builder_link.Address, builder_link.BadAddress> = try builder_link.Address.of_builder(entry.url.text)
+        if address is .Ok(one) {
+            hall.market.want_host(one)
+            entries.push(entry.clone())
+        }
+    }
+    let (recipient, wanted) = Shared.with_mutex(hall.wishes) { mut wishes => wishes.of_proposer(slot, proposer) }
+    let time = time_for_bid(chain, hall, slot, builder_link.DIRECT_BID_MS)
+    if entries.is_empty() || time == 0 { return [] }
+    let .Some(fee_recipient) = recipient else { return [] }
+    let .Some(parent_gas_limit) = gas_limit_of(chain, hall, base.payload) else { return [] }
+    let question = builder_link.Question {
+        slot, proposer: state.validators.with(proposer) { one => one.pubkey }, parent_hash: base.payload, parent_gas_limit, parent_root: base.root
+        fee_recipient, gas_limit: wanted ?? s.scheduled_gas_limit(slot / s.slots_per_epoch) ?? parent_gas_limit
+    }
+    let until_ms = wall_after(time)
+    let seed: [u8; 32] = try { new_seed()? } catch { transition.Invalid { .. } => return [] }
+    let grudges = Shared.with_mutex(hall.market.ledger) { mut all => all.grudges.clone() }
+    // A builder may leave with the parent's payload, and then can't pay.
+    if requests is .Some(all) {
+        let c = transition.Context.new(sip_key(seed, 2))
+        c.start()
+        if (try transition.apply_parent_execution_payload(mut state, s, mut c, all)) is .Err(_) { return [] }
+    }
+    let builder_link.DirectBids { good, others } = Builders.find_bids(state, s, ssz.hash_pair(seed, [3; 32]), question, entries, grudges, until_ms)
+    for (url, why) in others { say("slot $slot: no bid of ${host_of(url)}: ${words_of_no_bid(why)}") }
+    good.retain { one => hall.market.trusts(builder_name(one.signed.message.builder_index), slot) }
+    good
+}
+
+/// The host in an address, for the log. The rest may have a secret in it.
+priv fn host_of(url: str) -> str {
+    let address: Result<builder_link.Address, builder_link.BadAddress> = try builder_link.Address.of_builder(url)
+    match address {
+        .Ok(one) => one.host.clone(),
+        .Err(_) => "a builder",
+    }
+}
+
+/// The bids from the network that a block could take, as the validator counts them, the highest first.
+priv fn heard_bids(hall: Hall, slot: u64, base: Base, proposer: u64, wishes: beacon_api.Wishes) -> Vec<Bid> {
+    let (recipient, _) = Shared.with_mutex(hall.wishes) { mut all => all.of_proposer(slot, proposer) }
+    let bids: Vec<Bid> = []
+    let heard = Shared.with_mutex(hall.pools) { mut waiting => waiting.bids.list(slot, base.payload, base.root) }
+    for signed in heard {
+        let bid = signed.message
+        if bid.value < wishes.min_bid || recipient != .Some(bid.fee_recipient) || !hall.market.trusts(builder_name(bid.builder_index), slot) { continue }
+        bids.push(Bid { signed: signed.clone(), offer: builder_link.Offer { total: bid.value, boost: wishes.boost_factor }, url: .None })
+    }
+    bids.sort_by { a, b => b.offer.total.cmp(a.offer.total) }
+    bids
+}
+
+/// Makes the block with the bid that is worth most, if one is worth more than the own payload. Nothing if none is, or if no
+/// block can be made with the best ones.
+priv fn sell(hall: Hall, slot: u64, dish: Dish, contents: pools.Contents, own: Option<builder_link.Own>, move bids: Vec<Bid>, is_sample: bool) -> Option<beacon_api.NewBlock>
+    needs { bls.Blst, std.sys.Random, std.sys.Stdio } {
+    for _ in 0..MOST_TRIED {
+        let offers: Vec<builder_link.Offer> = [one.offer for one in bids]
+        let .Some(i) = builder_link.choose(own, offers) else { return .None }
+        let Bid { signed, offer, url } = bids.try_remove(i) ?? { return .None }
+        let made: Result<produce.Made, web.Refusal> = try put_together(hall, dish, contents, .Bid { signed: signed.clone() })
+        match move made {
+            .Ok(one) => {
+                if !is_sample {
+                    let builders: Vec<str> = [builder_name(signed.message.builder_index)]
+                    if url is .Some(address) { builders.push(address.clone()) }
+                    hall.market.note_deal(Deal { slot, root: one.root, builders, url: url.clone(), form: .Ssz, is_signed: false })
+                }
+                let value = builder_link.Wei.of_gwei(offer.total).to_bytes()
+                return .Some(beacon_api.NewBlock { block: .Whole { block: one.block, blobs: beacon_api.Blobs.none(), envelope: .None }, payload_value: value, reward: 0, builder_url: url })
+            }
+            .Err(refusal) => say("slot $slot: the bid of builder ${signed.message.builder_index} isn't taken: ${refusal.why}"),
+        }
+    }
+    .None
+}
+
+// ── The signed block ──
+
+/// What tells a builder of the signed block with its bid, if this node has asked it or the client names it.
+priv fn letter_for(hall: Hall, signed: types.SignedBeaconBlock, root: [u8; 32], named: Option<str>, s: spec.Spec) -> Option<builder_link.Call> {
+    if !s.has(.Gloas) || signed.message.body.signed_execution_payload_bid.message.builder_index == transition.BUILDER_INDEX_SELF_BUILD { return .None }
+    let deal = hall.market.find_deal(root)
+    let asked: Option<str> = if deal is .Some(one) { one.url.clone() } else { .None }
+    let .Some(url) = (if asked is .Some(_) { asked } else { named }) else { return .None }
+    let address: Result<builder_link.Address, builder_link.BadAddress> = try builder_link.Address.of_builder(url)
+    let .Ok(builder) = address else { return .None }
+    hall.market.want_host(builder)
+    .Some(builder_link.tell_block(builder, s, signed))
+}
+
+/// Has a builder told. Nobody waits for it, and the builder can hear of the block from the network as well.
+pub fn Market.post(market: Market, letter: Option<builder_link.Call>) { if letter is .Some(call) { let _ = market.letters.try_send(call.clone()) } }
+
+// ── What proposers want ──
+
+/// Hands what proposers want to builders, each entry to the one that it names. Gives those that failed.
+priv fn tell_wishes(chain: Chain, hall: Hall, move entries: Vec<types.BuilderPreferencesEntry>) -> Vec<(u64, web.Refusal)>
+    needs { Builders, std.sys.Clock, std.tasks.Tasks } fails { web.Refusal } {
+    expect_ready(chain, hall)?
+    if hall.market.batches.fetch_add(1, .AcqRel) >= MOST_BATCHES {
+        let _ = hall.market.batches.fetch_sub(1, .AcqRel)
+        fail web.Refusal { status: 503, why: "others are telling builders at the moment" }
+    }
+    let done: Result<Vec<(u64, web.Refusal)>, web.Refusal> = try tell_all_wishes(chain, hall, entries)
+    let _ = hall.market.batches.fetch_sub(1, .AcqRel)
+    done?
+}
+
+priv fn tell_all_wishes(chain: Chain, hall: Hall, entries: Vec<types.BuilderPreferencesEntry>) -> Vec<(u64, web.Refusal)>
+    needs { Builders, std.sys.Clock, std.tasks.Tasks } fails { web.Refusal } {
+    let refused: Vec<(u64, web.Refusal)> = []
+    let good: Vec<(u64, builder_link.Address)> = []
+    let state = move head_state(chain)?
+    let now = hall.station.slot_at(chain.now_ms())
+    for i in 0..entries.len() {
+        match (try check_entry(hall, state, now, entries[i])) {
+            .Ok(address) => {
+                hall.market.want_host(address)
+                good.push((i, address.clone()))
+            }
+            .Err(refusal) => refused.push((i, refusal.clone())),
+        }
+    }
+    ssz.Live.release(move state)
+    let begun = std.sys.Clock.now() / 1_000_000
+    // Another task looks up the hosts.
+    while good.any({ one => !hall.market.knows_host(one.1) }) && std.sys.Clock.now() / 1_000_000 < begun + HOST_MS { nap_for(FIRST_PAUSE_MS) }
+    let from: u64 = 0
+    while from < good.len() {
+        let end = std.num.min<u64>(good.len(), from + TOLD_AT_ONCE)
+        if std.sys.Clock.now() / 1_000_000 > begun + TELL_MS {
+            for i in from..good.len() { refused.push((good[i].0, failed("there was no time left to tell the builder"))) }
+            break
+        }
+        let calls: Vec<builder_link.Call> = []
+        for i in from..end {
+            let entry = entries[good[i].0]
+            let s = hall.station.rules_of(hall.station.era_at_slot(entry.auth.message.slot).fork)
+            calls.push(builder_link.tell_preferences(good[i].1, s, entry))
+        }
+        let answers = Builders.send(calls)
+        for i in 0..answers.len() {
+            let taken: Result<(), builder_link.Trouble> = match answers[i] {
+                .Ok(one) => try builder_link.read_done(one),
+                .Err(trouble) => .Err(trouble.clone()),
+            }
+            if taken is .Err(trouble) { refused.push((good[from + i].0, failed("the builder didn't take it: ${words_of_trouble(trouble)}"))) }
+        }
+        from = end
+    }
+    refused.sort_by { a, b => a.0.cmp(b.0) }
+    refused
+}
+
+/// Whether a proposer can want something of a builder for this slot, and where that builder is.
+priv fn check_entry(hall: Hall, state: types.BeaconState, now: u64, entry: types.BuilderPreferencesEntry) -> builder_link.Address fails { web.Refusal } {
+    let slot = entry.auth.message.slot
+    if slot < now { fail wrong("the slot is over") }
+    let fork = hall.station.era_at_slot(slot).fork
+    if fork < .Gloas { fail wrong("builders take preferences this way only from Gloas on") }
+    if fork >= .Izar { fail wrong("nobody has said yet how a post-quantum key signs for a builder") }
+    if entry.auth.message.data.items.is_empty() { fail wrong("the data for the builder is empty") }
+    let network = hall.station.network
+    let first = state.slot / network.slots_per_epoch * network.slots_per_epoch
+    // The state knows the proposers of its epoch and of the next one.
+    if slot < first || slot - first >= state.proposer_lookahead.items.len() { fail wrong("nobody knows the slot's proposer yet") }
+    let proposer = state.proposer_lookahead.items[slot - first]
+    if proposer >= state.validators.len() || state.validators.with(proposer, { one => one.pubkey }) != entry.proposer_pubkey { fail wrong("the validator isn't the slot's proposer") }
+    try { builder_link.Address.of_builder(entry.url.text)? } catch { builder_link.BadAddress { why } => fail wrong(why.clone()) }
+}

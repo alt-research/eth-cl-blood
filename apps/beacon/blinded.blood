@@ -1,0 +1,114 @@
+/// Blocks until Fulu whose payload a relay has. Their proposer signs them with only the payload's header, and
+/// then the relay gives the payload, or from Fulu on publishes the whole block itself.
+///
+/// Once such a block is signed, the relay may have published it. So whatever goes wrong after that, no other
+/// block of its slot leaves this node, for its proposer could be slashed for two.
+namespace beacon
+
+/// How long a block may take to come back from the network once the relay has it, in milliseconds.
+priv const MOST_WAY_MS: u64 = 2_000
+
+/// Asks the relay for a bid, if there is one that can bid and the proposer has told it what it wants.
+priv fn header_bid(chain: Chain, hall: Hall, slot: u64, proposer: u64, state: types.BeaconState, s: spec.Spec) -> Option<builder_link.GoodBid> needs { Relay, std.sys.Clock, std.sys.Stdio } {
+    let .Some(relay) = hall.market.relay else { return .None }
+    if !hall.market.is_relay_up.load(.Acquire) || proposer >= state.validators.len() { return .None }
+    let key = state.validators.with(proposer) { one => one.pubkey }
+    let .Some(registration) = Shared.with_mutex(hall.market.ledger, { mut all => all.registry.find(key) }) else { return .None }
+    if !hall.market.trusts(relay.text, slot) { return .None }
+    let time = time_for_bid(chain, hall, slot, builder_link.HEADER_MS)
+    if time == 0 { return .None }
+    let wanted: Result<Option<builder_link.Wanted>, transition.Invalid> = try builder_link.Wanted.of(state, s, registration, relay.key, builder_link.Wei.of_gwei(0))
+    let .Ok(.Some(some)) = wanted else { return .None }
+    let found: Result<builder_link.GoodBid, builder_link.NoBid> = try Relay.find_bid(s, slot, some, wall_after(time))
+    match move found {
+        .Ok(good) => {
+            if s.has(.Fulu) || good.signed.message.blob_kzg_commitments.items.is_empty() { return .Some(good) }
+            say("slot $slot: the relay's bid isn't taken: this node can't hand on blobs before Fulu")
+        }
+        .Err(why) => say("slot $slot: no bid of the relay: ${words_of_no_bid(why)}"),
+    }
+    .None
+}
+
+/// Makes the block that takes the relay's payload.
+priv fn blind_block(hall: Hall, slot: u64, dish: Dish, contents: pools.Contents, good: builder_link.GoodBid) -> beacon_api.NewBlock needs { bls.Blst, std.sys.Random } fails { web.Refusal } {
+    let .Some(relay) = hall.market.relay else { fail failed("there is no relay") }
+    let seed: [u8; 32] = try { new_seed()? } catch { transition.Invalid { why } => fail failed(why.clone()) }
+    let bid = good.signed.message
+    let offer = produce.Offer { header: bid.header.clone(), commitments: bid.blob_kzg_commitments.items.clone(), requests: bid.execution_requests.clone() }
+    let state = move share_state(dish.state)
+    let made: Result<produce.MadeBlinded, transition.Invalid> = Shared.with_mutex(hall.kitchen) { mut k =>
+        k.c.start()
+        try produce.make_blinded_block(mut state, dish.s, mut k.c, dish.wish, contents, offer, seed)
+    }
+    ssz.Live.release(move state)
+    match move made {
+        .Ok(one) => {
+            hall.market.note_deal(Deal { slot, root: one.root, builders: [relay.text.clone()], url: .None, form: good.form, is_signed: false })
+            beacon_api.NewBlock { block: .Blinded { block: one.block }, payload_value: bid.value, reward: 0, builder_url: .None }
+        }
+        .Err(transition.Invalid { why }) => fail failed("the block can't be made: $why"),
+    }
+}
+
+/// Checks that the proposer of its slot has signed a blinded block. The rest is up to the relay.
+priv fn check_blinded(chain: Chain, hall: Hall, signed: types.SignedBlindedBeaconBlock, root: [u8; 32], s: spec.Spec) needs { bls.Blst, std.tasks.Tasks } fails { web.Refusal } {
+    let block = signed.message
+    let .Some(one) = move Moved.find(hall.moved, chain.board, hall.station.network, block.parent_root, block.slot) else { fail wrong("the block before it isn't in the chain here") }
+    defer StateOf.release(move one)
+    let proposer: Result<u64, transition.Invalid> = Shared.with_mutex(hall.kitchen) { mut k =>
+        k.c.start()
+        try k.c.proposer(one.state, s)
+    }
+    if proposer != .Ok(block.proposer_index) || block.proposer_index >= one.state.validators.len() { fail wrong("it isn't by the proposer of its slot") }
+    let key = one.state.validators.with(block.proposer_index) { validator => validator.pubkey }
+    let domain = transition.get_domain(one.state, s, transition.DOMAIN_BEACON_PROPOSER, block.slot / s.slots_per_epoch)
+    if !transition.is_signed(key, transition.signing_root_of(root, domain), signed.signature) { fail wrong("its signature is wrong") }
+}
+
+/// Has the relay give or publish the payload of a signed blinded block. False if this node hasn't seen the whole
+/// block afterwards.
+priv fn deliver_blinded(chain: Chain, hall: Hall, service: libp2p.node.Service, move signed: types.SignedBlindedBeaconBlock, level: beacon_api.Level) -> bool
+    needs { Relay, bls.Blst, kzg.Ckzg, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { web.Refusal } {
+    let slot = signed.message.slot
+    let now = hall.station.slot_at(chain.now_ms())
+    if slot > now + 1 { fail wrong("its slot hasn't started") }
+    if slot + 1 < now { fail wrong("its slot is over") }
+    let s = hall.station.rules_of(hall.station.era_at_slot(slot).fork)
+    let root = ssz.Ssz.root(signed.message, s)
+    // Whoever sends it again got no answer the first time.
+    if chain.board.view().find(root) is .Some(_) { return true }
+    check_blinded(chain, hall, signed, root, s)?
+    if !hall.market.promise(slot, root) { fail wrong("another blinded block of the slot is signed") }
+    hall.market.note_signed(root)
+    let .Some(relay) = hall.market.relay else { fail wrong("this node has no relay that could give the payload") }
+    let deal = hall.market.find_deal(root)
+    let form = if deal is .Some(one) { one.form } else { builder_link.Form.Json }
+    let time = std.num.min<u64>(builder_link.REVEAL_MS, hall.station.start_ms(slot + 1).saturating_sub(chain.now_ms()))
+    if time == 0 { fail wrong("its slot is over") }
+    let outcome: Result<builder_link.Outcome, builder_link.Trouble> = try Relay.reveal(s, signed, form, wall_after(time))
+    match move outcome {
+        .Ok(.Published) => {
+            say("slot $slot: the relay publishes the signed block")
+            let end = std.num.min<u64>(chain.now_ms() + MOST_WAY_MS, hall.station.start_ms(slot + 1))
+            while chain.board.view().find(root) is .None {
+                if chain.now_ms() >= end { return false }
+                nap_for(FIRST_PAUSE_MS)
+            }
+            true
+        }
+        .Ok(.Payload(revealed)) => {
+            let builder_link.Revealed { block, proofs, blobs } = revealed
+            say("slot $slot: the relay has given the payload of the signed block")
+            let done: Result<bool, web.Refusal> = try deliver_block(chain, hall, service, beacon_api.SignedBlock { signed: block, blobs: beacon_api.Blobs { proofs, blobs }, builder_url: .None }, level)
+            if done is .Err(_) { hall.market.blame(relay.text, slot) }
+            done?
+        }
+        .Err(trouble) => {
+            hall.market.blame(relay.text, slot)
+            let why = words_of_trouble(trouble)
+            say("slot $slot: the relay hasn't given the payload of the signed block, and there can be no other: $why")
+            fail failed("the relay hasn't given the payload: $why")
+        }
+    }
+}
