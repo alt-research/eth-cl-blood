@@ -1,0 +1,212 @@
+"""Watches a network over some epochs, and says whether all is well.
+
+It takes no node's word for its own work: votes and sync messages are counted from the bits in the
+blocks and the lists of who had to vote.
+"""
+
+import time
+
+from network import Trouble
+
+# What has to be reached for the validators of nodes that were there all the time.
+LEAST = {"blocks": 0.95, "votes": 0.95, "target": 0.95, "head": 0.90, "sync": 0.90, "same head": 0.90, "payloads": 0.95}
+
+
+def bits(text, is_list=False):
+    """The places of the bits that are set. The last one of a list only marks its end."""
+    data = bytes.fromhex(text[2:])
+    places = [i for i in range(8 * len(data)) if data[i // 8] >> (i % 8) & 1]
+    return places[:-1] if is_list else places
+
+
+class Watch:
+    def __init__(self, net):
+        self.net = net
+        first = net.nodes[0]
+        spec = first.beacon("/eth/v1/config/spec")["data"]
+        self.per_epoch = int(spec["SLOTS_PER_EPOCH"])
+        self.slot_time = int(spec["SLOT_DURATION_MS"]) / 1000
+        self.start = int(first.beacon("/eth/v1/beacon/genesis")["data"]["genesis_time"])
+        self.count = [len(net_keys(node)) for node in net.nodes]
+        self.heads = {}
+        self.final = {}
+        self.committees, self.duties, self.sync = {}, {}, {}
+        self.away = {}
+
+    # ── Time ──
+
+    def slot(self):
+        return int((time.time() - self.start) // self.slot_time)
+
+    def wait_until(self, slot, part=0.0):
+        rest = self.start + (slot + part) * self.slot_time - time.time()
+        if rest > 0:
+            time.sleep(rest)
+
+    def owner(self, validator):
+        for i, count in enumerate(self.count):
+            if validator < count:
+                return i
+            validator -= count
+        raise Trouble(f"there is a validator more than those of the nodes: {validator}")
+
+    # ── Looking ──
+
+    def look(self, slot):
+        """What all nodes say near the end of a slot, and once in each epoch who has which duty."""
+        self.wait_until(slot, 0.85)
+        epoch = slot // self.per_epoch
+        self.heads[slot], self.final[slot] = {}, {}
+        for i, node in enumerate(self.net.nodes):
+            if i in self.away:
+                continue
+            dead = node.dead()
+            if dead:
+                raise Trouble(f"node {node.number}: the {dead[0]} program has ended:\n{node.last_lines(dead[0])}")
+            try:
+                head = node.beacon("/eth/v1/beacon/headers/head", timeout=2)["data"]
+                self.heads[slot][i] = (int(head["header"]["message"]["slot"]), head["root"])
+                points = node.beacon("/eth/v1/beacon/states/head/finality_checkpoints", timeout=2)["data"]
+                self.final[slot][i] = (int(points["finalized"]["epoch"]), points["finalized"]["root"])
+                # Later, nodes don't keep the states that say this.
+                if epoch not in self.sync:
+                    lists = node.beacon(f"/eth/v1/beacon/states/head/committees?epoch={epoch}")["data"]
+                    self.committees[epoch] = {(int(c["slot"]), int(c["index"])): [int(v) for v in c["validators"]] for c in lists}
+                    lists = node.beacon(f"/eth/v1/validator/duties/proposer/{epoch}")["data"]
+                    self.duties[epoch] = {int(duty["slot"]): int(duty["validator_index"]) for duty in lists}
+                    seats = node.beacon(f"/eth/v1/beacon/states/head/sync_committees?epoch={epoch}")["data"]["validators"]
+                    self.sync[epoch] = [int(v) for v in seats]
+            except (Trouble, TypeError) as error:
+                print(f"slot {slot}: node {node.number} doesn't answer: {error}")
+
+    def looks(self, first, last):
+        for slot in range(max(first, self.slot()), last + 1):
+            self.look(slot)
+
+    # ── Counting ──
+
+    def chain(self, node, first, last):
+        """The node's blocks by their slots."""
+        blocks = {}
+        for slot in range(first, last + 1):
+            answer = node.beacon(f"/eth/v2/beacon/blocks/{slot}")
+            if answer:
+                root = node.beacon(f"/eth/v1/beacon/blocks/{slot}/root")["data"]["root"]
+                blocks[slot] = (root, answer["version"], answer["data"]["message"])
+        return blocks
+
+    def report(self, first, last, now, apart=()):
+        """Counts the epochs `first` to `last`, and gives back what isn't well. `now` is the last slot
+        that was looked at. Epochs in `apart` are those in which a node was away or came back."""
+        nodes = self.net.nodes
+        per = self.per_epoch
+        begin, end = max(first * per, 1), (last + 1) * per - 1
+        here = [i for i in range(len(nodes)) if i not in self.away]
+        chains = {i: self.chain(nodes[i], 0, now) for i in here}
+        blocks = chains[here[0]]
+        bad = []
+        for i in here[1:]:
+            different = [slot for slot in range(0, now) if (blocks.get(slot) or [None])[0] != (chains[i].get(slot) or [None])[0]]
+            if different:
+                bad.append(f"nodes {here[0] + 1} and {i + 1} have other blocks in the slots {different}")
+
+        def root_at(slot):
+            while slot not in blocks:
+                slot -= 1
+            return blocks[slot][0]
+
+        tally = {name: [[0, 0] for _ in nodes] for name in ("blocks", "votes", "target", "head", "sync")}
+        delays, forks = {}, []
+        calm = [epoch for epoch in range(first, last + 1) if epoch not in apart]
+        voted = {}
+        for slot in sorted(blocks):
+            root, version, message = blocks[slot]
+            if not forks or forks[-1][0] != version:
+                forks.append((version, slot))
+            for vote in message["body"].get("attestations", []):
+                data = vote["data"]
+                made = int(data["slot"])
+                if made // per not in self.committees:
+                    continue
+                members = []
+                for index in bits(vote["committee_bits"]):
+                    members += self.committees[made // per].get((made, index), [])
+                for place in bits(vote["aggregation_bits"], is_list=True):
+                    who = (made // per, members[place])
+                    if who not in voted:
+                        voted[who] = (data["target"]["root"] == root_at(made // per * per), data["beacon_block_root"] == root_at(made), slot - made)
+        missing = []
+        for epoch in calm:
+            if epoch not in self.sync:
+                bad.append(f"no node said who has which duty in epoch {epoch}")
+                continue
+            for slot in range(max(epoch * per, 1), (epoch + 1) * per):
+                owner = self.owner(self.duties[epoch][slot])
+                tally["blocks"][owner][1] += 1
+                tally["blocks"][owner][0] += slot in blocks
+                if slot not in blocks:
+                    missing.append(f"{slot} (node {owner + 1})")
+                    continue
+                message = blocks[slot][2]
+                if int(message["proposer_index"]) != self.duties[epoch][slot]:
+                    bad.append(f"slot {slot} has a block of validator {message['proposer_index']} instead of {self.duties[epoch][slot]}")
+                given = set(bits(message["body"]["sync_aggregate"]["sync_committee_bits"]))
+                for place, validator in enumerate(self.sync[epoch]):
+                    tally["sync"][self.owner(validator)][0] += place in given
+                    tally["sync"][self.owner(validator)][1] += 1
+            for members in self.committees[epoch].values():
+                for validator in members:
+                    owner = self.owner(validator)
+                    vote = voted.get((epoch, validator))
+                    for name, is_good in (("votes", vote is not None), ("target", vote and vote[0]), ("head", vote and vote[1])):
+                        tally[name][owner][0] += bool(is_good)
+                        tally[name][owner][1] += 1
+                    if vote:
+                        delays[vote[2]] = delays.get(vote[2], 0) + 1
+
+        print(f"\nepochs {calm[0]} to {calm[-1]}{' without ' + ', '.join(map(str, sorted(apart))) if apart else ''}, slots of {self.slot_time:g} s,"
+              f" forks: {', '.join(f'{name} from slot {slot}' for name, slot in forks)}")
+        print("%-24s" % "" + "".join("%-28s" % f"node {node.number}: {node.kinds['beacon']}, {node.kinds['validator']}" for node in nodes))
+        names = {"blocks": "blocks of its turns", "votes": "votes in blocks", "target": "  for the right target", "head": "  for the right head", "sync": "sync messages in blocks"}
+        for name, title in names.items():
+            print("%-24s" % title + "".join("%-28s" % ("%d of %d (%.1f %%)" % (got, due, 100 * got / due) if due else "-") for got, due in tally[name]))
+            for i, (got, due) in enumerate(tally[name]):
+                if due and got / due < LEAST[name]:
+                    bad.append(f"node {i + 1}: only {got} of {due}: {title.strip()}")
+        if missing:
+            print(f"slots without a block: {', '.join(missing)}")
+        print("votes by slots until they were in a block: " + ", ".join(f"{delay}: {delays[delay]}" for delay in sorted(delays)))
+        self.report_heads(calm, bad)
+        self.report_payloads(blocks, begin, end, bad)
+        return bad
+
+    def report_heads(self, calm, bad):
+        looks = [slot for slot in self.heads if slot // self.per_epoch in calm and len(self.net.nodes) == len(self.heads[slot])]
+        same = sum(len(set(self.heads[slot].values())) == 1 for slot in looks)
+        print(f"same head on all nodes: {same} of {len(looks)} looks near the end of a slot")
+        if not looks or same / len(looks) < LEAST["same head"]:
+            bad.append(f"the nodes had the same head in only {same} of {len(looks)} slots")
+        now = max(self.final)
+        points = self.final[now]
+        epoch = now // self.per_epoch
+        print(f"final in epoch {epoch}: " + ", ".join(f"epoch {points[i][0]} by node {i + 1}" for i in sorted(points)))
+        if len(points) < len(self.net.nodes) - len(self.away):
+            bad.append("not all nodes say what is final")
+        if len(set(points.values())) != 1:
+            bad.append("the nodes don't agree on what is final")
+        # A chain where most vote has everything final but the last two epochs.
+        if not points or min(point[0] for point in points.values()) < epoch - 2:
+            bad.append(f"the chain should have epoch {epoch - 2} final")
+
+    def report_payloads(self, blocks, begin, end, bad):
+        """How far the execution chain got. From Gloas on, a block's payload comes later or not at all."""
+        numbers = [int(node.execution("eth_blockNumber")["result"], 16) for i, node in enumerate(self.net.nodes) if i not in self.away]
+        due = sum(slot > 0 for slot in blocks)
+        print(f"blocks of the execution chain: {', '.join(map(str, numbers))}, and {due} of the beacon chain")
+        if min(numbers) < LEAST["payloads"] * due - 2:
+            bad.append(f"only {min(numbers)} of {due} blocks brought a payload")
+
+
+def net_keys(node):
+    import os
+    return os.listdir(node.file("keys"))
