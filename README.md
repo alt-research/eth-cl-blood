@@ -68,7 +68,7 @@ On December 28, 2026 it visited 13 nodes of the public test network orb-devnet-1
 
 The judge applied the 104 blocks of slots 737 to 844, with all signatures and the ends of three epochs: 28 were made by Teku, 20 by Prysm, 19 by Lodestar, 18 by Lighthouse, 17 by Silver and 2 by Nimbus. Their states are those that the blocks name. We asked the network's public Beacon API for two of them and for one payload, which no visit had brought. Of 26,125 messages from gossip the judge could check 23,870, and found none of them wrong. The rest came too late, or their block or payload did, or never. When one byte of a signature or proof is changed on a tape, it says so. A payload counts as valid here if its hash is right, since there was no execution client.
 
-Before, eth-cl-rattle v0.5.1 ran on the same machine with real blocks of Hoodi, and everything but gossip worked both ways, over QUIC, yamux and mplex. Of twelve nodes of Hoodi that we dialed over TCP that day, two nodes of Lighthouse and one of Prysm answered everything, three of Teku were full and left at once, and one of Nimbus had no blocks yet.
+Before, eth-cl-rattle v0.5.1 ran on the same machine with real blocks of Hoodi, and all requests worked both ways, over QUIC, yamux and mplex, except for blocks by head, which it offers and then refuses. There was no gossip, since the blocks were old. Of twelve nodes of Hoodi that we dialed over TCP that day, two nodes of Lighthouse and one of Prysm answered everything, three of Teku were full and left at once, and one of Nimbus had no blocks yet.
 
 ## Try it
 
