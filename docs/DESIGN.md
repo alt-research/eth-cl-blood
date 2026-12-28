@@ -401,6 +401,11 @@ Peers join the topics of a fork an epoch before it, and each of them says that o
 - A peer was a few milliseconds earlier, so it named topics that this node didn't take for real yet. They were dropped. Nobody noticed at the time, but after the fork this node's messages went out on topics that seemed to have no followers. Now topics of all forks that are planned count (`Station.heard`).
 - The first status from after the fork came before this node's own clock had got there, and it left the peer as one of another network. Now all digests count whose topics are followed.
 
+Two more came up when a network started in Heze and went on to Izar:
+
+- The first block isn't empty in a network that starts in Gloas or later: the bid that the first state has is in it. The node left it out, so it had another first block than all others. Now the block has to fit the root in the state, and else the node doesn't start (`first_block_of`).
+- Izar draws the duties of its first epoch anew, and validators have other keys in it. The node gave out the duties by the state from before, as it may in all other epochs. Now they come from a state of Izar, and before Izar begins the node says that nobody knows them.
+
 ### Saved blocks through the queues
 
 `beacon replay` gives saved blocks of a network to the same chain, with its tasks and its disk. `live` moves the clock, so that each block comes in its own slot and the chain has had the time before that. `fast` gives them in parts of 16, like a search. Files of blocks don't have the payloads that come apart from them, so it takes those for there (`Settings.believes_payloads`, which nothing else sets), and asks no execution client.

@@ -63,6 +63,7 @@ private_net.py run NEW-FOLDER --nodes rattle/rattle/eth-rattle,blood/blood/eth-r
 
 ```sh
 private_net.py run NEW-FOLDER --gloas 0 --heze 0 --izar 1 --nodes rattle/rattle/eth-rattle,rattle/blood/eth-rattle
+private_net.py run NEW-FOLDER --gloas 0 --heze 0 --izar 1 --nodes rattle/rattle/eth-rattle,blood/blood/eth-rattle
 private_net.py run NEW-FOLDER --gloas 0 --heze 0 --izar 0 --epochs 7 --slot-ms 3000 --crash 2-4 --nodes rattle/rattle/eth-rattle,rattle/blood/eth-rattle
 ```
 
