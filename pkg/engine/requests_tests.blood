@@ -1,0 +1,211 @@
+/// Tests of what each version of a call has in it.
+namespace engine
+
+priv const FORKS: [spec.Fork; 8] = [.Bellatrix, .Capella, .Deneb, .Electra, .Fulu, .Gloas, .Heze, .Izar]
+
+priv fn some_request(s: spec.Spec) -> types.NewPayloadRequest {
+    let request = ssz.Ssz.zero<types.NewPayloadRequest>(s)
+    let payload = ssz.Ssz.zero<types.ExecutionPayload>(s)
+    payload.block_number = 255
+    payload.gas_limit = 0x10000
+    payload.base_fee_per_gas[0] = 7
+    payload.base_fee_per_gas[1] = 1
+    payload.extra_data.items = [0xab]
+    let transaction: ssz.Seq<u8, types.shape.Transaction> = ssz.Seq { items: [2, 0xcd] }
+    payload.transactions.items = [move transaction]
+    payload.withdrawals.items = [types.Withdrawal { index: 1, validator_index: 2, address: [3; 20], amount: 0 }]
+    request.execution_payload = move payload
+    request.versioned_hashes.items = [[1; 32]]
+    request
+}
+
+/// The value at the end of a path of names and places, as JSON. An empty text if there is none.
+priv fn at(call: Call, path: Vec<str>) -> str {
+    let doc = parse(std.bytes.of_str(call.body)) ?? return "broken"
+    let text = std.text.from_utf8_slice(doc.root().raw_bytes()) ?? ""
+    for step in path {
+        let part = parse(std.bytes.of_str(text)) ?? return "broken"
+        let root = part.root()
+        let found = if root.is_array() { root.at(step.parse_u64() ?? 99) } else { root.get(step) }
+        text = if found is .Some(node) { std.text.from_utf8_slice(node.raw_bytes()) ?? "" } else { return "" }
+    }
+    text
+}
+
+/// How many items or members the value there has.
+priv fn count_at(call: Call, path: Vec<str>) -> u64 {
+    let doc = parse(std.bytes.of_str(at(call, path))) ?? return 99
+    doc.root().len()
+}
+
+test "payloads for each fork" {
+    let versions: [u64; 8] = [1, 2, 3, 4, 4, 5, 5, 5]
+    let counts: [u64; 8] = [1, 1, 3, 4, 4, 4, 4, 4]
+    let members: [u64; 8] = [14, 15, 17, 17, 17, 19, 19, 19]
+    for i in 0..8 {
+        let fork = FORKS[i]
+        let s = spec.Spec.mainnet(fork)
+        let .Some(call) = new_payload(s, some_request(s), 7) else { assert false }
+        assert call.method == "engine_newPayloadV${versions[i]}"
+        assert at(call, ["method"]) == "\"${call.method}\"" && at(call, ["id"]) == "7" && call.id == 7
+        assert count_at(call, ["params"]) == counts[i] && count_at(call, ["params", "0"]) == members[i]
+        assert at(call, ["params", "0", "blockNumber"]) == "\"0xff\""
+        assert at(call, ["params", "0", "gasLimit"]) == "\"0x10000\""
+        assert at(call, ["params", "0", "gasUsed"]) == "\"0x0\""
+        // 0x0107, from the bytes with the lowest first.
+        assert at(call, ["params", "0", "baseFeePerGas"]) == "\"0x107\""
+        assert at(call, ["params", "0", "extraData"]) == "\"0xab\""
+        assert at(call, ["params", "0", "transactions"]) == "[\"0x02cd\"]"
+        let withdrawal = at(call, ["params", "0", "withdrawals", "0"])
+        let address = std.text.repeat("03", 20)
+        assert withdrawal == if s.has(.Capella) {
+            "{\"index\":\"0x1\",\"validatorIndex\":\"0x2\",\"address\":\"0x$address\",\"amount\":\"0x0\"}"
+        } else { "" }
+        assert at(call, ["params", "0", "blobGasUsed"]) == if s.has(.Deneb) { "\"0x0\"" } else { "" }
+        assert at(call, ["params", "0", "blockAccessList"]) == if s.has(.Gloas) { "\"0x\"" } else { "" }
+        assert at(call, ["params", "0", "slotNumber"]) == if s.has(.Gloas) { "\"0x0\"" } else { "" }
+        if s.has(.Deneb) {
+            assert at(call, ["params", "1"]) == "[\"0x${std.text.repeat("01", 32)}\"]"
+            assert at(call, ["params", "2"]) == "\"0x${std.text.repeat("00", 32)}\""
+        }
+        if s.has(.Electra) { assert at(call, ["params", "3"]) == "[]" }
+        // The Engine API gives eight seconds, and from Amsterdam on six.
+        assert call.timeout_ms == if s.has(.Gloas) { 6_000 } else { 8_000 }
+        let lists = new_payload_with_lists(s, some_request(s), [[7, 8], []], 1)
+        assert (lists is .Some(_)) == s.has(.Heze)
+        if lists is .Some(call) {
+            assert call.method == "engine_newPayloadV6" && at(call, ["params", "4"]) == "[\"0x0708\",\"0x\"]"
+        }
+    }
+    let altair = spec.Spec.mainnet(.Altair)
+    assert new_payload(altair, some_request(altair), 1) is .None
+}
+
+priv fn some_attributes() -> PayloadAttributes {
+    PayloadAttributes {
+        timestamp: 0x1234,
+        prev_randao: [5; 32],
+        suggested_fee_recipient: [6; 20],
+        withdrawals: [types.Withdrawal { index: 1, validator_index: 2, address: [3; 20], amount: 4 }],
+        parent_beacon_block_root: [7; 32],
+        slot_number: 0x99,
+        target_gas_limit: 60_000_000,
+    }
+}
+
+priv const CHOICE: Forkchoice = Forkchoice { head: [1; 32], safe: [2; 32], finalized: [3; 32] }
+
+test "the head, and what a new payload is for" {
+    let updated: [u64; 8] = [1, 2, 3, 3, 3, 4, 4, 4]
+    let got: [u64; 8] = [1, 2, 3, 4, 5, 6, 6, 6]
+    let members: [u64; 8] = [3, 4, 5, 5, 5, 7, 7, 7]
+    let columns = custody_columns([0, 9, 127, 128, 0xffff_ffff_ffff_ffff])
+    for i in 0..8 {
+        let s = spec.Spec.mainnet(FORKS[i])
+        let .Some(call) = forkchoice_updated(s, CHOICE, .Some(some_attributes()), .Some(columns), 9) else { assert false }
+        assert call.method == "engine_forkchoiceUpdatedV${updated[i]}" && call.timeout_ms == 8_000
+        assert count_at(call, ["params"]) == if s.has(.Gloas) { 3 } else { 2 }
+        assert at(call, ["params", "0", "headBlockHash"]) == "\"0x${std.text.repeat("01", 32)}\""
+        assert at(call, ["params", "0", "safeBlockHash"]) == "\"0x${std.text.repeat("02", 32)}\""
+        assert at(call, ["params", "0", "finalizedBlockHash"]) == "\"0x${std.text.repeat("03", 32)}\""
+        assert count_at(call, ["params", "1"]) == members[i]
+        assert at(call, ["params", "1", "timestamp"]) == "\"0x1234\""
+        assert at(call, ["params", "1", "prevRandao"]) == "\"0x${std.text.repeat("05", 32)}\""
+        assert at(call, ["params", "1", "suggestedFeeRecipient"]) == "\"0x${std.text.repeat("06", 20)}\""
+        let amount = at(call, ["params", "1", "withdrawals", "0", "amount"])
+        assert amount == if s.has(.Capella) { "\"0x4\"" } else { "" }
+        let root = at(call, ["params", "1", "parentBeaconBlockRoot"])
+        assert root == if s.has(.Deneb) { "\"0x${std.text.repeat("07", 32)}\"" } else { "" }
+        assert at(call, ["params", "1", "slotNumber"]) == if s.has(.Gloas) { "\"0x99\"" } else { "" }
+        assert at(call, ["params", "1", "targetGasLimit"]) == if s.has(.Gloas) { "\"0x3938700\"" } else { "" }
+        if s.has(.Gloas) { assert at(call, ["params", "2"]) == "\"0x01020000000000000000000000000080\"" }
+
+        let .Some(bare) = forkchoice_updated(s, CHOICE, .None, .None, 9) else { assert false }
+        assert at(bare, ["params", "1"]) == "null"
+        assert at(bare, ["params", "2"]) == if s.has(.Gloas) { "null" } else { "" }
+
+        let lists = forkchoice_updated_with_lists(s, CHOICE, .Some(some_attributes()), [[7]], .None, 9)
+        assert (lists is .Some(_)) == s.has(.Heze)
+        if lists is .Some(call) {
+            assert call.method == "engine_forkchoiceUpdatedV5" && count_at(call, ["params", "1"]) == 8
+            assert at(call, ["params", "1", "inclusionListTransactions"]) == "[\"0x07\"]"
+            assert at(call, ["params", "2"]) == "null"
+        }
+
+        let .Some(call) = get_payload(s, [8; 8], 1) else { assert false }
+        assert call.method == "engine_getPayloadV${got[i]}" && call.timeout_ms == 2_000
+        assert at(call, ["params"]) == "[\"0x0808080808080808\"]"
+    }
+    let altair = spec.Spec.mainnet(.Altair)
+    assert get_payload(altair, [8; 8], 1) is .None
+    assert forkchoice_updated(altair, CHOICE, .Some(some_attributes()), .None, 1) is .None
+    let .Some(call) = forkchoice_updated(altair, CHOICE, .None, .None, 1) else { assert false }
+    assert call.method == "engine_forkchoiceUpdatedV1"
+}
+
+test "calls without a payload" {
+    let s = spec.Spec.mainnet(.Fulu)
+    let two = "[\"0x${std.text.repeat("aa", 32)}\",\"0x${std.text.repeat("bb", 32)}\"]"
+    let hashes: Vec<[u8; 32]> = [[0xaa; 32], [0xbb; 32]]
+    let cases: Vec<(Call, str, str, u64)> = [
+        (get_blobs(spec.Spec.mainnet(.Electra), hashes, false, 5), "engine_getBlobsV1", "[$two]", 1_000),
+        (get_blobs(spec.Spec.mainnet(.Deneb), hashes, true, 5), "engine_getBlobsV1", "[$two]", 1_000),
+        (get_blobs(s, hashes, false, 5), "engine_getBlobsV2", "[$two]", 1_000),
+        (get_blobs(s, hashes, true, 5), "engine_getBlobsV3", "[$two]", 1_000),
+        (get_cells(s, hashes, [1; 16], 5), "engine_getBlobsV4", "[$two,\"0x${std.text.repeat("01", 16)}\"]", 1_000),
+        (get_bodies_by_hash(s, hashes, 5), "engine_getPayloadBodiesByHashV1", "[$two]", 10_000),
+        (get_bodies_by_range(s, 0x200, 32, 5), "engine_getPayloadBodiesByRangeV1", "[\"0x200\",\"0x20\"]", 10_000),
+        (get_inclusion_list(5), "engine_getInclusionListV1", "[]", 1_000),
+        (chain_id(5), "eth_chainId", "[]", 1_000),
+        (block_number(5), "eth_blockNumber", "[]", 1_000),
+        (syncing(5), "eth_syncing", "[]", 1_000),
+        (block_by_number(.Latest, 5), "eth_getBlockByNumber", "[\"latest\",false]", 1_000),
+        (block_by_number(.Safe, 5), "eth_getBlockByNumber", "[\"safe\",false]", 1_000),
+        (block_by_number(.Finalized, 5), "eth_getBlockByNumber", "[\"finalized\",false]", 1_000),
+        (block_by_number(.Number(0), 5), "eth_getBlockByNumber", "[\"0x0\",false]", 1_000),
+        (block_by_hash([0xcc; 32], 5), "eth_getBlockByHash", "[\"0x${std.text.repeat("cc", 32)}\",false]", 1_000),
+    ]
+    for (call, method, params, timeout) in cases {
+        assert call.body == "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"$method\",\"params\":$params}"
+        assert call.method == method && call.id == 5 && call.timeout_ms == timeout
+    }
+    let gloas = spec.Spec.mainnet(.Gloas)
+    assert get_bodies_by_hash(gloas, hashes, 5).method == "engine_getPayloadBodiesByHashV2"
+    assert get_bodies_by_range(gloas, 1, 1, 5).method == "engine_getPayloadBodiesByRangeV2"
+}
+
+test "this side names every method that it can call" {
+    let call = exchange_capabilities(1)
+    assert call.method == "engine_exchangeCapabilities" && call.timeout_ms == 1_000
+    let list = at(call, ["params", "0"])
+    let s = spec.Spec.mainnet(.Gloas)
+    let made: Vec<str> = [
+        get_cells(s, [], [0; 16], 1).method,
+        get_blobs(s, [], false, 1).method,
+        get_bodies_by_hash(s, [], 1).method,
+        get_bodies_by_range(s, 1, 1, 1).method,
+        get_inclusion_list(1).method,
+        "engine_newPayloadV5",
+        "engine_newPayloadV6",
+        "engine_forkchoiceUpdatedV4",
+        "engine_getPayloadV6",
+        "engine_getClientVersionV1",
+    ]
+    for method in made { assert list.contains("\"$method\"") }
+    // The description forbids this one in the list.
+    assert !list.contains("exchangeCapabilities") && count_at(call, ["params", "0"]) == 27
+
+    let known = read_capabilities(1, std.bytes.of_str("{\"id\":1,\"result\":$list}"))?
+    assert known.lacks(.Izar).is_empty() && known.lacks(.Phase0).is_empty()
+    let old = Capabilities { methods: ["engine_newPayloadV4", "engine_forkchoiceUpdatedV3", "engine_getPayloadV4"] }
+    assert old.lacks(.Electra).is_empty() && old.lacks(.Fulu).len() == 1 && old.lacks(.Gloas).len() == 3
+    assert !old.has("engine_newPayloadV") && !old.has("")
+}
+
+test "the program's own version" {
+    let own = ClientVersion { code: "RC", name: "eth-cl-rattle", version: "v1", commit: "0x00000000" }
+    assert get_client_version(own, 7).body
+        == "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"engine_getClientVersionV1\",\"params\":[{\"code\":\"RC\",\"name\":\"eth-cl-rattle\",\"version\":\"v1\",\"commit\":\"0x00000000\"}]}"
+    let odd = ClientVersion { code: "RC", name: "a\"b\\c\n", version: "", commit: "" }
+    assert at(get_client_version(odd, 7), ["params", "0", "name"]) == "\"a\\\"b\\\\c\\n\""
+}

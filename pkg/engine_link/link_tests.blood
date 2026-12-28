@@ -1,0 +1,130 @@
+/// Tests with a stand-in for HTTP, and with servers of their own on this machine.
+namespace engine_link
+
+/// A secret that is only for tests, and an address that nothing listens at.
+priv const SECRET: str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+priv const URL: str = "http://127.0.0.1:8551/"
+
+priv const VALID: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"status\":\"VALID\",\"latestValidHash\":null,\"validationError\":null}}"
+
+/// The outcome of a call for a payload's status in short.
+priv fn outcome(link: Link, timeout_ms: u64) -> str needs { http.Client, std.sys.Clock } {
+    let s = spec.Spec.mainnet(.Gloas)
+    let request = ssz.Ssz.zero<types.NewPayloadRequest>(s)
+    let .Some(call) = engine.new_payload(s, request, 1) else { return "no call" }
+    call.timeout_ms = timeout_ms
+    try {
+        let answer = link.ask(call)?
+        "${engine.read_payload_status(1, answer)?.status}"
+    } catch { error => "$error" }
+}
+
+test "addresses and secrets" {
+    let cases: Vec<(str, Option<str>)> = [
+        ("http://127.0.0.1:8551", .Some("http://127.0.0.1:8551/")),
+        ("http://localhost:8551/", .Some("http://localhost:8551/")),
+        (" http://el-1.example ", .Some("http://el-1.example:8551/")),
+        ("https://el-1.example", .Some("https://el-1.example/")),
+        ("127.0.0.1:8551", .None),
+        ("http://", .None),
+        ("http://:8551", .None),
+        ("http://a:1:2", .None),
+        ("ftp://127.0.0.1", .None),
+        ("http://user:word@127.0.0.1:8551", .None),
+        ("http://127.0.0.1:8551/path", .None),
+        ("http://127.0.0.1 :8551", .None),
+        ("http://127.0.0.1\r\nX: y", .None),
+        ("", .None),
+    ]
+    for (url, expected) in cases { assert whole_url(url) == expected }
+    let link = Link.open(URL, "0x$SECRET\n")?
+    assert link.id() == 1 && link.id() == 2
+    Link.close(move link)
+    for (url, secret, expected) in [("nowhere", SECRET, BadSetup.Url), (URL, "abc", .Secret), (URL, "", .Secret)] {
+        let trouble = try {
+            Link.close(Link.open(url, secret)?)
+            Option.None<BadSetup>
+        } catch { e => .Some(e) }
+        assert trouble == .Some(expected)
+    }
+}
+
+test "a call has a fresh token, and its limits" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_734_789_600_999_999_999 })
+        http.ClientStubCtrl.on_post("/", 200, VALID)
+        let link = Link.open(URL, SECRET)?
+        defer Link.close(move link)
+        assert outcome(link, 1234) == "Status.Valid"
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1 })
+        assert outcome(link, 1234) == "Status.Valid"
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 2
+        assert requests[0].method == .Post && requests[0].url == URL
+        assert requests[0].headers.get("Content-Type") == .Some("application/json")
+        let first = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpYXQiOjE3MzQ3ODk2MDB9.ErFZHHKevmMD8V8VE5_-25PC_ZL70HZDXO0uCVoAXNc"
+        assert requests[0].headers.get("Authorization") == .Some("Bearer $first")
+        assert requests[1].headers.get("Authorization") != .Some("Bearer $first")
+        assert requests[0].timeout.total_ms == 1234 && requests[0].timeout.headers_ms == 1234
+        assert requests[0].max_response_bytes == 1u64 << 20
+    }
+}
+
+test "answers that HTTP refuses" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test } {
+        let link = Link.open(URL, SECRET)?
+        defer Link.close(move link)
+        // Any status but 200 is an error, whatever the body says.
+        for status in [201u16, 204, 301, 307, 400, 401, 403, 404, 500, 503] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/", status, VALID)
+            assert outcome(link, 1000) == "Error.Http { status: $status }"
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/", 200, "")
+        assert outcome(link, 1000) == "Error.BadAnswer { what: JSON }"
+        // One byte more than the limit.
+        let limit = 1u64 << 20
+        let start = VALID[0..VALID.len() - 1].clone()
+        for (more, expected) in [(0u64, "Status.Valid"), (1, "Error.TooLong { limit: 1048576 }"), (limit, "Error.TooLong { limit: 1048576 }")] {
+            http.ClientStubCtrl.clear_routes()
+            let spaces = std.text.repeat(" ", limit - VALID.len() + more)
+            http.ClientStubCtrl.on_post("/", 200, "$start$spaces}")
+            assert outcome(link, 1000) == expected
+        }
+        // A refusal with a long body stays a refusal.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/", 401, std.text.repeat("x", limit + 1))
+        assert outcome(link, 1000) == "Error.Http { status: 401 }"
+    }
+}
+
+test "no error shows the token" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_734_789_600_000_000_000 })
+        let link = Link.open(URL, SECRET)?
+        defer Link.close(move link)
+        let leak = "Bearer eyJhbGci.token $SECRET"
+        let kinds: Vec<(http.RequestError, str)> = [
+            (.Timeout { phase: .Header }, "Error.TooLate"),
+            (.Transport { detail: leak.clone() }, "Error.Away { why: the connection broke }"),
+            (.BodyRead { detail: leak.clone() }, "Error.Away { why: the connection broke }"),
+            (.InvalidUrl { detail: leak.clone() }, "Error.Away { why: the request can't be written }"),
+            (.Dns { host: leak.clone(), detail: leak.clone() }, "Error.Away { why: no such host }"),
+            (.Connect { detail: "connection refused" }, "Error.Away { why: no connection: connection refused }"),
+            (.Cancelled, "Error.Away { why: the call was cancelled }"),
+        ]
+        for (kind, expected) in kinds {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_error(.Post, .Any, kind.clone())
+            assert outcome(link, 1000) == expected
+        }
+        http.ClientStubCtrl.clear_routes()
+        // An execution client that repeats the token in its answer.
+        http.ClientStubCtrl.on_post("/", 500, leak)
+        assert outcome(link, 1000) == "Error.Http { status: 500 }"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/", 200, "{\"id\":1,\"result\":{\"status\":\"$leak\"}}")
+        assert outcome(link, 1000) == "Error.BadAnswer { what: status }"
+    }
+}
