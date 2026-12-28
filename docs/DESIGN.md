@@ -542,6 +542,12 @@ Times on one thread with a million validators and a chain of 320 blocks that isn
 
 Heze has no inclusion lists in v1.7.3 of the specs, so there is no topic for them.
 
+## Numbers that others choose
+
+In Blood, a sum that doesn't fit into 64 bits stops the program, in finished programs too. So a slot, an index or an amount in a stranger's message has to be compared with something before anything is added to it. `conformance numbers` looks for places where that was forgotten. It takes each operation, block and gossip message of the official tests and puts numbers at the edges, such as the largest one, in one place after another: five numbers for operations and messages, two for whole blocks. Signatures aren't checked meanwhile, and after an operation that was taken, the state goes on for two epochs.
+
+It ran over all forks with the minimal preset: 3,225 operations, 740 tests with blocks and 1,816 with gossip messages, with 8.1 million numbers. None stopped it. Of four sums that we left unguarded on purpose, it noticed two. The other two come after a comparison that a single number doesn't pass. So it can't show that there are no such places. It doesn't try two numbers at once, it leaves out the middle of long messages, and it doesn't change the slot of a whole block, which fork choice compares with the clock before the state moves on to it.
+
 ## Payloads
 
 A consensus client can check a payload's hash without running it, and has to before it asks the execution client. `payload_hash` computes the header of the payload's block and the roots of its two tries. All items of such a trie are known at once, so it is never built: the keys are sorted, and each node is made from its part of the list.
