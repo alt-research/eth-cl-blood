@@ -504,6 +504,8 @@ The official tests don't notice if only the first cell of a batch is checked, or
 - **Nodes.** From Gloas on, a block has three nodes: itself, the chain with its payload, and the chain without it. Every block has room for all three, so that the older forks take the same way.
 - **What an epoch would justify.** This depends on all validators, and going through them took longer than the rest of a block. So each block keeps the balance of who attested to the right checkpoints, and the next one of the same epoch only adds those whose vote it brought. A block that slashes someone counts them anew. The official tests compare both ways after every block.
 - **States.** Every block has its state, and they share all pages that didn't change. The states at the start of an epoch are made once and kept for all blocks and votes that need them.
+- **States that rest.** While the chain is well, the last final block is three or four epochs old. Without finality, blocks and their states only become more: Hoodi's take 4 MiB each. So after each block, `rest(head, most)` lets the states of older blocks go. It keeps those of the newest `most` blocks and their parents, the newest ones of the head's chain, the checkpoints, the last four that came back, and the first block's. Of the head's chain, the first state in every eight epochs stays as well, and fewer of them the older they are, so that a day without finality has about ten. Whoever needs another one gets the reason `RESTING`, and can come again after the next revival: `next_revival` gives the work, any thread can `run` it with the blocks from the disk, and `finish_revival` takes the state. Nothing waits for that in between.
+- **Who can ask for them.** A block on an old parent only counts if its proposer signed it, which the last final state is enough to tell. Then it costs one revival at most. Proposers together can wait for 4 states and ask for 16 in an epoch, and whatever nobody has checked for one and 4, so that strangers can't keep a node busy. The store itself always gets what it needs. All votes of an epoch and a branch need the same state, that of their target.
 - **Two halves of a block.** `begin_block` does all checks, and `finish_block` adds the block with the answer of the execution layer. In between, nothing waits.
 
 Times on one thread with a million validators and a chain of 320 blocks that isn't final. Signatures aren't checked here. Other programs used about a quarter of the machine's 32 threads at the time, and these are the best of ten.
@@ -519,6 +521,18 @@ Times on one thread with a million validators and a chain of 320 blocks that isn
 | Head after it | 18 µs |
 
 `speed choice` repeats this.
+
+Memory of a store that gets 374 real blocks of Hoodi (1.74 million validators, 12 epochs) while nothing is dropped as final. One run each on a shared cloud machine with 3 threads, in MiB for the whole program, which also has all blocks in memory. `conformance store` repeats this.
+
+| Blocks | All states | `most` = 128 | `most` = 64 |
+| --- | --- | --- | --- |
+| 64 | 1,148 | 1,147 | 1,149 |
+| 128 | 1,394 | 1,393 | 1,245 |
+| 256 | 1,878 | 1,522 | 1,292 |
+| 374 | 2,372 | 1,554 | 1,299 |
+| States at the end | 375 | 131 | 68 |
+
+A state that has to be made again from 62 blocks took 1.7 to 2.0 seconds, about 30 ms for each. Each one that came back had the root that its block says. For states of the last 32 epochs, up to 256 blocks are needed, and for one from a day before up to 2,048, which would take about a minute at this pace. More states in between would take 30 MiB and more each. Fewer than two epochs of blocks (`most` below 64) would make votes on ordinary blocks wait.
 
 ## Gossip
 

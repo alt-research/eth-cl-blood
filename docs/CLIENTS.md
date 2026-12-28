@@ -104,6 +104,10 @@ The code here is written anew from the [consensus specs](https://github.com/ethe
 | | Lighthouse `consensus/proto_array` | Weights that change by differences. A verdict on a payload holds for every block with the same one. States of checkpoints are kept, a few of them. |
 | | Lodestar `src/fork_choice` | Three nodes for a block whose payload comes apart. Everything that can fail comes before the first change to the store. A bound on how many votes are moved one by one before all are counted again. |
 | | Teku `ethereum/spec` (`ForkChoiceUtilGloas`) | Which parts of the rules change with the payloads that come apart, and which stay. |
+| States without finality | eth-cl-rattle `crates/fork_choice` (`resting`), `bin/beacon` (`reviving`) | The newest blocks keep their states, and of the head's chain a few older ones, fewer with age. The store says which state it needs, and the node makes it from its blocks on another thread. Limits on who can ask for how many. |
+| | Lodestar `packages/beacon-node/src/chain/regen` | States of 64 blocks in memory, the head's always. Others are made again from blocks, with a queue that has an end. |
+| | Lighthouse `beacon_node/store/src/state_cache.rs` | A fixed number of states, and which of them go first: never the head's. |
+| | Teku `ethereum/dataproviders` (`CachingTaskQueue`) | Two who need the same state wait for the same work. It starts from the nearest state on the way. |
 | Votes that wait for a block | eth-cl-rattle `crates/pools` | Votes are kept by their data, the block that decided the committees, and the committee. From Izar on nothing is put together, so what counts is the order of the validator's specification and the room for signatures. |
 | | Lighthouse `operation_pool` (`max_cover`, `attestation`) | No vote gains worth when another one is taken, so only the one that looks best has to be counted anew. What the parent's payload asked for can make an exit invalid. |
 | | Lodestar `chain/opPools` | A bound for the sums of a committee. A sum that shares nobody with another one is joined to it, and single votes fill the gaps. |

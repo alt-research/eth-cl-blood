@@ -27,17 +27,20 @@ priv fn find_advanced(store: Store, checkpoint: types.Checkpoint) -> Option<u64>
 }
 
 /// The place in `advanced` of a checkpoint's state, which is made if it isn't there yet.
-priv fn advance_to(mut store: Store, checkpoint: types.Checkpoint) -> u64 needs { bls.Blst } fails { transition.Invalid } {
-    provide { std.tasks.Tasks.Deterministic } { advance_to_parallel(mut store, checkpoint)? }
+/// `who` needs it, which decides how much can wait for a state that has to be made again.
+priv fn advance_to(mut store: Store, checkpoint: types.Checkpoint, who: Asker) -> u64 needs { bls.Blst } fails { transition.Invalid } {
+    provide { std.tasks.Tasks.Deterministic } { advance_to_parallel(mut store, checkpoint, who)? }
 }
 
 /// The same on all threads that `Tasks` gives.
-priv fn advance_to_parallel(mut store: Store, checkpoint: types.Checkpoint) -> u64 needs { bls.Blst, std.tasks.Tasks } fails { transition.Invalid } {
+priv fn advance_to_parallel(mut store: Store, checkpoint: types.Checkpoint, who: Asker) -> u64 needs { bls.Blst, std.tasks.Tasks } fails { transition.Invalid } {
     if find_advanced(store, checkpoint) is .Some(i) { return i }
     let .Some(place) = store.find(checkpoint.root) else { fail transition.Invalid { why: "a checkpoint's block isn't known" } }
     let start = transition.multiply(checkpoint.epoch, store.rules[0].slots_per_epoch)?
     let s = store.rules[store.blocks[place].fork.index()].clone()
-    let state = ssz.Live.share(store.states[place])
+    if is_far(store, place, checkpoint.epoch) { fail want(mut store, place, checkpoint.epoch, who) }
+    let seat = seat_of(mut store, place, checkpoint.epoch, who)?
+    let state = ssz.Live.share(store.states[seat])
     if state.slot < start {
         let failure: Option<str> = .None
         try {
@@ -56,16 +59,14 @@ priv fn advance_to_parallel(mut store: Store, checkpoint: types.Checkpoint) -> u
     store.advanced.len() - 1
 }
 
-/// Drops the oldest state of a checkpoint if there are too many. That of the justified one stays.
+/// Drops the oldest state of a checkpoint if there are too many. Those that `needed_checkpoints` gives stay.
 priv fn make_room(mut store: Store) {
     if store.advanced.len() < ADVANCED_KEPT { return }
-    let justified = counted(store, store.justified)
-    let oldest: u64 = 0
+    let needed = needed_checkpoints(store)
+    let oldest = NOTHING
     for i in 0..store.advanced.len() {
-        if store.advanced[i].checkpoint == justified { continue }
-        if store.advanced[oldest].checkpoint == justified || store.advanced[i].checkpoint.epoch < store.advanced[oldest].checkpoint.epoch {
-            oldest = i
-        }
+        if needed.contains(store.advanced[i].checkpoint) { continue }
+        if oldest == NOTHING || store.advanced[i].checkpoint.epoch < store.advanced[oldest].checkpoint.epoch { oldest = i }
     }
     keep_advanced(mut store) { i, _ => i != oldest }
 }
@@ -117,7 +118,7 @@ priv fn core_of(state: types.BeaconState, s: spec.Spec, epoch: u64) -> Vec<u64> 
 priv fn weigh_validators(mut store: Store) needs { bls.Blst } fails { transition.Invalid } {
     let checkpoint = counted(store, store.justified)
     if store.balances_at is .Some(known) && known == checkpoint { return }
-    let at = advance_to(mut store, checkpoint)?
+    let at = advance_to(mut store, checkpoint, .Store)?
     let s = store.rules[store.advanced[at].fork.index()]
     let (each, sum) = voting_balances(store.advanced[at].state, s)
     store.per_slot = std.num.max<u64>(sum, s.effective_balance_increment) / s.slots_per_epoch
@@ -137,24 +138,49 @@ pub fn Store.prepare_epoch(mut store: Store) needs { bls.Blst } fails { transiti
 /// The same on all threads that `Tasks` gives.
 pub fn Store.prepare_epoch_parallel(mut store: Store) needs { bls.Blst, std.tasks.Tasks } fails { transition.Invalid } {
     let head = store.head()?
-    let at = advance_to_parallel(mut store, types.Checkpoint { epoch: store.current_epoch().saturating_add(1), root: store.blocks[head.place].root })?
+    let at = advance_to_parallel(mut store, types.Checkpoint { epoch: store.current_epoch().saturating_add(1), root: store.blocks[head.place].root }, .Store)?
     let _ = transition.state_root_parallel(mut store.advanced[at].state, store.rules[store.advanced[at].fork.index()])
 }
 
 /// Looks at the state of a block's chain in an epoch, which isn't before the block's own: that after the
 /// block, or else that at the start of the epoch. This is where duties are found. `look` also gets
 /// the rules of the state, and a place for what is computed from it, such as committees.
+/// It is for the node's own work: for what strangers sent there is `at_epoch_unsigned`.
 pub fn Store.at_epoch<R>(
     mut store: Store,
     place: u64,
     epoch: u64,
     look: |types.BeaconState, spec.Spec, mut transition.Context| -> R fails E,
 ) -> R needs { bls.Blst } fails { transition.Invalid, E } {
+    look_at(mut store, place, epoch, .Store) { state, s, mut c => look(state, s, mut c)? }?
+}
+
+/// The same for something that came from the network and that nobody has checked yet. If the state isn't
+/// there, less of it can wait until it is made again.
+pub fn Store.at_epoch_unsigned<R>(
+    mut store: Store,
+    place: u64,
+    epoch: u64,
+    look: |types.BeaconState, spec.Spec, mut transition.Context| -> R fails E,
+) -> R needs { bls.Blst } fails { transition.Invalid, E } {
+    look_at(mut store, place, epoch, .Stranger) { state, s, mut c => look(state, s, mut c)? }?
+}
+
+priv fn look_at<R>(
+    mut store: Store,
+    place: u64,
+    epoch: u64,
+    who: Asker,
+    look: |types.BeaconState, spec.Spec, mut transition.Context| -> R fails E,
+) -> R needs { bls.Blst } fails { transition.Invalid, E } {
     transition.check(place < store.blocks.len(), "there is no such block")?
     let own = store.epoch_of(store.blocks[place].state_slot)
     transition.check(epoch >= own, "an epoch is before its block")?
     transition.check(epoch <= store.current_epoch().saturating_add(1), "an epoch is too far ahead")?
-    if own == epoch { return look(store.states[place], store.rules[store.blocks[place].fork.index()], mut store.c)? }
-    let at = advance_to(mut store, types.Checkpoint { epoch, root: store.blocks[place].root })?
+    if own == epoch {
+        let seat = seat_of(mut store, place, epoch, who)?
+        return look(store.states[seat], store.rules[store.blocks[place].fork.index()], mut store.c)?
+    }
+    let at = advance_to(mut store, types.Checkpoint { epoch, root: store.blocks[place].root }, who)?
     look(store.advanced[at].state, store.rules[store.advanced[at].fork.index()], mut store.c)?
 }
