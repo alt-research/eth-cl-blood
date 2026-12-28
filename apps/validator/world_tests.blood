@@ -65,7 +65,7 @@ struct Sent {
 fn Sent.root(one: Sent) -> [u8; 32] { root_of_bytes(one.signature, 48) }
 
 @derive(Copy, Eq, Show)
-enum Kind { Block, Payload, Vote, Sum, SyncMessage, SyncSum, PayloadVote, Preferences }
+enum Kind { Block, Payload, Vote, Sum, SyncMessage, SyncSum, PayloadVote, Preferences, Registration, ToBuilder }
 
 /// What the key manager does to a validator's key, and when.
 struct Change { pub at: u64, pub who: u64, pub what: What }
@@ -113,6 +113,14 @@ struct World {
     pub early: u64 = 0
     /// Who gets a validator's fees, as the nodes were told, and for which slot if only for one.
     pub recipients: Vec<(u64, [u8; 20], Option<u64>)> = []
+    /// Whether the nodes give blocks with a builder's payload to who asks for more than their own.
+    pub has_builder: bool = false
+    /// What the nodes were told for the builder: a slot, its address, and how much it may pay outside the chain.
+    pub told: Vec<(u64, str, u64)> = []
+    /// To which builder a block was to be handed, by its slot.
+    pub handed: Vec<(u64, str)> = []
+    /// Who gets the fees and the gas limit in each registration, and its time.
+    pub registered: Vec<(u64, [u8; 20], u64, u64)> = []
     /// Of each block that was made: its slot, and who gets its fees.
     pub made: Vec<(u64, [u8; 20])> = []
     /// Each leaf that signed, with its key and what it signed. One that signs twice gives its key away.
@@ -302,8 +310,54 @@ priv fn World.recipient(w: World, i: u64) -> [u8; 20] {
     recipient
 }
 
+/// The address of the builder in the made-up network.
+const BUILDER: str = "https://builder.example/a"
+
+/// Whether a node takes the builder's payload for a block: whoever asks has to want that, and from Gloas
+/// on to have signed for the builder.
+fn takes_builder(w: World, node: Manner, s: spec.Spec, slot: u64, request: validator_core.Request) -> bool {
+    if node.lie == "always a builder" { return true }
+    if !w.has_builder { return false }
+    if !s.has(.Gloas) { return (std.num.parse_u64(asked_for(request.path, "builder_boost_factor")) ?? 0) > 0 }
+    let list = std.json.Cursor.new(request.body).field("builders") ?? return false
+    while (list.next_elem() ?? .None) is .Some(entry) {
+        let auth = entry.field("auth") ?? return false
+        let signature = bytes_in(auth, "signature")
+        let message = types.BuilderRequestAuth { data: ssz.Seq { items: std.bytes.of_str("builder.example").view_of().to_vec() }, slot }
+        let root = chain_of(w.spec).request_auth(message).root()
+        let url = (entry.field("url") ?? entry).as_str() ?? ""
+        if url == BUILDER && signature.len() == 96 && signature[..48] == w.key(slot % w.validators) && root_of_bytes(signature, 48) == root { return true }
+    }
+    false
+}
+
+/// The same block with the payload of the builder, of which it has only the header or the bid.
+fn builders_block(w: World, node: Manner, s: spec.Spec, block: types.BeaconBlock) -> Answer {
+    let slot = block.slot
+    if s.has(.Gloas) {
+        let bid = block.body.signed_execution_payload_bid.message.clone()
+        bid.slot = slot
+        bid.parent_block_root = block.parent_root
+        bid.builder_index = 3
+        bid.value = 1_000
+        bid.fee_recipient = if node.lie == "another recipient" { [6; 20] } else { w.recipient(slot % w.validators) }
+        let whole = block.clone()
+        whole.body.signed_execution_payload_bid.message = bid
+        let url = if node.lie == "another builder" { "https://elsewhere.example" } else { BUILDER }
+        return Answer { status: 200, body: ssz.encode(whole, s), fork: .Some(s.fork), has_payload: .Some(false), builder_url: url.clone() }
+    }
+    let blinded = ssz.Ssz.zero<types.BlindedBeaconBlock>(s)
+    blinded.slot = slot
+    blinded.proposer_index = block.proposer_index
+    blinded.parent_root = block.parent_root
+    blinded.body.randao_reveal = block.body.randao_reveal
+    blinded.body.graffiti = block.body.graffiti
+    blinded.body.execution_payload_header.block_hash = if node.lie == "no hash" { [0; 32] } else { [slot.to_u8(); 32] }
+    Answer { status: 200, body: ssz.encode(blinded, s), fork: .Some(s.fork), is_blinded: true }
+}
+
 /// A block that a node makes for a slot.
-fn block_of(w: World, node: Manner, slot: u64, reveal: str, now_slot: u64) -> Answer {
+fn block_of(w: World, node: Manner, slot: u64, reveal: str, now_slot: u64, request: validator_core.Request) -> Answer {
     let s = chain_of(w.spec).spec_at(slot)
     let block = ssz.Ssz.zero<types.BeaconBlock>(s)
     block.slot = if node.lie == "another slot" { slot + 1 } else { slot }
@@ -321,6 +375,7 @@ fn block_of(w: World, node: Manner, slot: u64, reveal: str, now_slot: u64) -> An
         let _ = std.enc.hex_decode(reveal[2..], mut block.body.randao_reveal) ?? 0
     }
     block.body.graffiti = [node.branch; 32]
+    if takes_builder(w, node, s, slot, request) { return builders_block(w, node, s, block) }
     let parts: Vec<Vec<u8>> = []
     if s.has(.Gloas) {
         let envelope = ssz.Ssz.zero<types.ExecutionPayloadEnvelope>(s)
@@ -478,7 +533,10 @@ fn answer_of(mut w: World, node: Manner, now: u64, request: validator_core.Reque
             let wanted = secret_of(new_key(slot % w.validators), slot)
             if given.len() != 33 * 40 || !std.slice.eq(given[..40], wanted[0]) || !std.slice.eq(given[40..80], wanted[1]) { w.faults.push("the block of slot $slot reveals something else") }
         }
-        return block_of(w, node, slot, asked_for(path, "randao_reveal"), now_slot)
+        return block_of(w, node, slot, asked_for(path, "randao_reveal"), now_slot, request)
+    }
+    if request.path == "/eth/v1/validator/builder_preferences" && node.lie == "no builder at first" && now_slot < HONEST {
+        return Answer { status: 400, body: std.bytes.of_str("{\"code\":400,\"message\":\"some failures\",\"failures\":[{\"index\":0,\"message\":\"no builder there\"}]}") }
     }
     let refused = refused_wishes(w, node, request)
     if !refused.is_empty() {
@@ -502,6 +560,42 @@ priv fn root_of_bytes(bytes: [u8], from: u64) -> [u8; 32] {
     let root: [u8; 32] = [0; 32]
     if bytes.len() >= from + 32 { let _ = std.slice.copy_bytes(mut root, bytes[from..from + 32]) }
     root
+}
+
+/// Whose key it is in the made-up network.
+priv fn number_of_key(pubkey: [u8]) -> u64 { if pubkey.is_empty() || pubkey[0] == 0 { NO_NUMBER } else { pubkey[0].to_u64() - 1 } }
+
+/// What proposers want is told in requests that name the fork of the slots that it is for.
+fn note_fork(mut w: World, request: validator_core.Request) {
+    let is_wish = request.path == "/eth/v1/validator/proposer_preferences"
+    if !is_wish && request.path != "/eth/v1/validator/builder_preferences" { return }
+    let list = std.json.Cursor.new(request.body)
+    while (list.next_elem() ?? .None) is .Some(item) {
+        let part = if is_wish { item } else { item.field("auth") ?? item }
+        let slot = number_in(part.field("message") ?? part, if is_wish { "proposal_slot" } else { "slot" })
+        if request.fork != .Some(w.spec.fork_at(slot / EPOCH)) { w.faults.push("${request.path} for slot $slot has the wrong fork") }
+    }
+}
+
+/// Keeps what a node was told of builders.
+fn note_builders(mut w: World, request: validator_core.Request) {
+    if request.builder_url != "" { w.handed.push((std.bytes.load_u64_le(request.body, 100), request.builder_url.clone())) }
+    let is_registration = request.path == "/eth/v1/validator/register_validator"
+    if !is_registration && request.path != "/eth/v1/validator/builder_preferences" { return }
+    let list = std.json.Cursor.new(request.body)
+    while (list.next_elem() ?? .None) is .Some(item) {
+        let auth = item.field("auth") ?? item
+        let message = auth.field("message") ?? auth
+        if is_registration {
+            let recipient: [u8; 20] = [0; 20]
+            let _ = std.slice.copy_bytes(mut recipient, bytes_in(message, "fee_recipient"))
+            let who = number_of_key(bytes_in(message, "pubkey"))
+            w.registered.push((who, recipient, number_in(message, "gas_limit"), number_in(message, "timestamp")))
+        } else {
+            let url: str = (item.field("url") ?? item).as_str() ?? ""
+            w.told.push((number_in(message, "slot"), url, number_in(item, "max_execution_payment")))
+        }
+    }
 }
 
 /// Reads the exit that a node was sent.
@@ -534,7 +628,7 @@ fn World.standing(w: World, i: u64, now: u64) -> validator_core.Standing {
 fn signed_in(w: World, node: u64, time: u64, request: validator_core.Request) -> Vec<Sent> {
     let found: Vec<Sent> = []
     let path = request.path.clone()
-    if path == "/eth/v2/beacon/blocks" || path == "/eth/v1/beacon/execution_payload_envelopes" {
+    if path == "/eth/v2/beacon/blocks" || path == "/eth/v2/beacon/blinded_blocks" || path == "/eth/v1/beacon/execution_payload_envelopes" {
         // The place, the signature and then the message, after the places of the blobs if they are here.
         let bytes: Vec<u8> = request.body.clone()
         let first = std.bytes.load_u32_le(bytes, 0).to_u64()
@@ -542,11 +636,26 @@ fn signed_in(w: World, node: u64, time: u64, request: validator_core.Request) ->
         let signature: [u8; 96] = [0; 96]
         let _ = std.slice.copy_bytes(mut signature, bytes[start + 4..start + 100])
         let at = start + 100
-        if path == "/eth/v2/beacon/blocks" {
+        if path != "/eth/v1/beacon/execution_payload_envelopes" {
             let slot = std.bytes.load_u64_le(bytes, at)
             found.push(Sent { time, node, kind: .Block, slot, who: std.bytes.load_u64_le(bytes, at + 8), about: root_of_bytes(bytes, at + 16), signature })
         } else {
             found.push(Sent { time, node, kind: .Payload, slot: w.slot_at(time), who: bytes[start + 51].to_u64() - 1, about: [0; 32], signature })
+        }
+        return found
+    }
+    if path == "/eth/v1/validator/register_validator" || path == "/eth/v1/validator/builder_preferences" {
+        let list = std.json.Cursor.new(request.body)
+        while (list.next_elem() ?? .None) is .Some(item) {
+            let is_registration = path.ends_with("register_validator")
+            let auth = item.field("auth") ?? item
+            let message = auth.field("message") ?? auth
+            let signature: [u8; 96] = [0; 96]
+            let _ = std.slice.copy_bytes(mut signature, bytes_in(auth, "signature"))
+            let pubkey = if is_registration { bytes_in(message, "pubkey") } else { bytes_in(item, "proposer_pubkey") }
+            let slot = if is_registration { w.slot_at(time) } else { number_in(message, "slot") }
+            let kind: Kind = if is_registration { .Registration } else { .ToBuilder }
+            found.push(Sent { time, node, kind, slot, who: number_of_key(pubkey), about: [0; 32], signature })
         }
         return found
     }
@@ -615,6 +724,8 @@ layer Nodes.StandIn(world: std.sync.Shared<std.sync.Mutex<World>>): Nodes needs 
             note_question(mut w, slot, request.path)
             note_exit(mut w, node, now_ms(), request)
             note_recipients(mut w, manner, request)
+            note_builders(mut w, request)
+            note_fork(mut w, request)
             let answer = answer_of(mut w, manner, now_ms(), request)
             // A node of another network is asked nothing else. So what it says about that stays as it is.
             let is_network = request.path.contains("/genesis") || request.path.contains("/config/")
@@ -835,7 +946,9 @@ fn run_between(world: std.sync.Shared<std.sync.Mutex<World>>, options: Options, 
     lookout.add(others, if now is .Some(slot) && w.has_izar(slot) { .Some(clock.epoch_of(slot)) } else { .None })
     pubkeys.append_cloned(others)
     let choices = try { read_choices(options)? } catch { Ending { why } => return why.clone() }
-    let book = std.sync.Mutex.new(Book.new(w.nodes.len(), pubkeys, choices, move lookout))
+    let first_book = Book.new(w.nodes.len(), pubkeys, choices, move lookout)
+    first_book.bargains = try { read_bargains(options)? } catch { Ending { why } => return why.clone() }
+    let book = std.sync.Mutex.new(move first_book)
     defer { let _ = std.sync.Mutex.into_inner(move book) }
     let desk = Desk { plan, book, guard, keys, pq_keys }
     let end = w.start_of(0) + to

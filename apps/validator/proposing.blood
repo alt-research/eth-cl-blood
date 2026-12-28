@@ -20,21 +20,25 @@ priv enum Made {
     Blinded { blinded: validator_core.Blinded }
     /// One that takes a builder's bid, from Gloas on. The builder is told if the node asked it itself.
     Bid { contents: validator_core.Contents, url: str }
+    /// One with a builder's payload that isn't right.
+    Unfit { why: str }
 }
 
 /// Which block it is, as slashing protection sees it.
-priv fn Made.promise(made: Made, chain: validator_core.Chain) -> validator_core.Slashable {
+priv fn Made.promise(made: Made, chain: validator_core.Chain) -> Option<validator_core.Slashable> {
     match made {
-        .Whole { contents } | .Bid { contents, .. } => chain.block(contents.block),
-        .Blinded { blinded } => chain.blinded_block(blinded.block),
+        .Whole { contents } | .Bid { contents, .. } => .Some(chain.block(contents.block)),
+        .Blinded { blinded } => .Some(chain.blinded_block(blinded.block)),
+        .Unfit { .. } => .None,
     }
 }
 
 /// Reads what a node has made, and checks that it's what we asked for. A builder's payload is only taken if
-/// the user wants that. `config` has the builders that we named.
-priv fn read_made(desk: Desk, s: spec.Spec, answer: Answer, duty: validator_core.BlockDuty, reveal: validator_core.Reveal, heads: validator_core.Heads, config: types.BuilderConfig) -> Result<Made, str> {
+/// the user wants that. `config` has the builders that we named, or is nothing if none's payload is wanted.
+priv fn read_made(desk: Desk, s: spec.Spec, answer: Answer, duty: validator_core.BlockDuty, reveal: validator_core.Reveal, heads: validator_core.Heads, config: Option<types.BuilderConfig>) -> Result<Made, str> {
     let is_bid = s.has(.Gloas) && answer.has_payload == .Some(false)
-    if (is_bid || answer.is_blinded) && !desk.has_builders() { return .Err("its block has no payload") }
+    let is_builders = is_bid || answer.is_blinded
+    if is_builders && config is .None { return .Err("its block has no payload") }
     if answer.fork is .Some(fork) && fork != s.fork { return .Err("its block is of the fork ${fork.name()}") }
     try {
         if answer.is_blinded {
@@ -46,13 +50,13 @@ priv fn read_made(desk: Desk, s: spec.Spec, answer: Answer, duty: validator_core
             let contents = validator_core.Contents.read_bid(s, answer.body.clone())?
             validator_core.check_bid(s, contents, duty, reveal, recipient_for(desk, duty.slot, duty.pubkey, contents), heads)?
             // It goes to all nodes, and each connects to it. So it has to be an address that the user has given.
-            let is_ours = config.builders.items.any({ entry => entry.url.text == answer.builder_url })
+            let is_ours = if config is .Some(config) { config.builders.items.any({ entry => entry.url.text == answer.builder_url }) } else { false }
             return .Ok(.Bid { contents, url: if is_ours { answer.builder_url.clone() } else { "" } })
         }
         let contents = validator_core.Contents.read(s, answer.body.clone())?
         validator_core.check_block(s, contents, duty, reveal, recipient_for(desk, duty.slot, duty.pubkey, contents), heads)?
         .Ok(.Whole { contents })
-    } catch { validator_core.Unfit { why } => .Err(why) }
+    } catch { validator_core.Unfit { why } => if is_builders { .Ok(.Unfit { why }) } else { .Err(why) } }
 }
 
 /// Sends a block to all nodes, and from Gloas on also its payload to each that has taken the block. The
@@ -63,6 +67,7 @@ priv fn publish(desk: Desk, duty: validator_core.BlockDuty, made: Made, seal: va
     let fork = desk.plan.chain.fork_of(slot)
     let contents = match made {
         .Whole { contents } => contents,
+        .Unfit { .. } => return,
         .Blinded { blinded } => {
             let hash = std.enc.hex_str(blinded.block.body.execution_payload_header.block_hash)
             say_told(desk, slot, "a block with the payload 0x$hash of a builder", tell_all(desk, validator_core.send_blinded(fork, blinded.signed(seal.bytes)), until))
@@ -139,11 +144,18 @@ priv fn propose(desk: Desk, duty: validator_core.BlockDuty)
     let heads = desk.book.with { book => book.heads.clone() }
     let graffiti = desk.book.with { book => book.per_key.wants(duty.pubkey).graffiti }
     let config = builders_for(desk, duty)
-    let answer = ask_any<Made>(desk, validator_core.ask_block(s, slot, reveal, graffiti, config), BLOCK_PATIENCE, end) { answer => read_made(desk, s, answer, duty, reveal, heads, config) }
+    let own = validator_core.builder_config(validator_core.no_bargain(), duty.pubkey, slot, [])
+    let answer = ask_any<Made>(desk, validator_core.ask_block(s, slot, reveal, graffiti, config ?? own.clone()), BLOCK_PATIENCE, end) { answer => read_made(desk, s, answer, duty, reveal, heads, config) }
+    if answer is .Ok(.Unfit { why }) {
+        // Nothing is signed yet, so the block isn't lost.
+        Diary.write("slot $slot: a builder's payload for validator ${duty.validator_index} isn't taken: $why")
+        answer = ask_any<Made>(desk, validator_core.ask_block(s, slot, reveal, graffiti, own), BLOCK_PATIENCE, end) { answer => read_made(desk, s, answer, duty, reveal, heads, .None) }
+    }
     let made = match answer {
         .Ok(made) => made,
         .Err(why) => { Diary.write("slot $slot: no block of validator ${duty.validator_index}: $why"); return }
     }
-    let .Some(seal) = sign_slashable(desk, slot, [(duty.pubkey, made.promise(chain))])[0] else { return }
+    let .Some(promise) = made.promise(chain) else { return }
+    let .Some(seal) = sign_slashable(desk, slot, [(duty.pubkey, promise)])[0] else { return }
     publish(desk, duty, made, seal, end)
 }
