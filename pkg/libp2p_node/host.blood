@@ -5,7 +5,7 @@ namespace libp2p.node
 /// The longest RPC of gossip: Snappy's worst case for the longest message, and 1024 bytes.
 const LONGEST_RPC: u64 = 12_234_442
 
-/// A peer that lets so many bytes of responses wait doesn't get more.
+/// A peer that lets so many bytes wait gets no further chunks of responses.
 pub const MOST_WAITING: u64 = 33_554_432
 
 /// How many requests of one kind may be on their way at once in each direction, as
@@ -79,6 +79,12 @@ pub enum Event {
     Unsubscribed { conn: Conn, digest: [u8; 4], topic: libp2p.gossip.Topic }
     /// The peer wants something. It gets it with `respond`, and `end_response` in the end.
     Asked { conn: Conn, stream: u32, protocol: libp2p.reqresp.Protocol, ssz: Vec<u8> }
+    /// Little of a response waits any more, so there is room for its next chunk. Comes only after much
+    /// of it has waited.
+    Taken { conn: Conn, stream: u32 }
+    /// The peer wants nothing more of a response, or has stopped taking it. Also comes if it has all that
+    /// it wanted before `end_response`.
+    Dropped { conn: Conn, stream: u32 }
     /// It sent a request that breaks the rules, and was told so.
     AskedBadly { conn: Conn, protocol: libp2p.reqresp.Protocol }
     /// A part of the response to the request with this number.
@@ -114,7 +120,13 @@ priv enum Role {
 }
 
 /// `since` is when something came last.
-priv struct Stream { id: u32, role: Role, since: u64 }
+priv struct Stream {
+    id: u32
+    role: Role
+    since: u64
+    /// Much of a response waits, and its caller has to hear when it doesn't any more.
+    is_behind: bool
+}
 
 priv struct Link {
     turn: u32
@@ -151,6 +163,8 @@ pub struct Settings {
     pub most: u64 = 200
     pub most_unready: u64 = 32
     pub most_from_one: u64 = 8
+    /// When so many bytes wait for all peers together, nobody gets further chunks of responses.
+    pub most_waiting: u64 = 536_870_912
 }
 
 pub struct Host {
@@ -413,7 +427,7 @@ priv fn Host.greet(mut h: Host, place: u64, now: u64) {
 }
 
 priv fn Host.put(mut h: Host, place: u64, id: u32, move role: Role, since: u64) {
-    h.links[place].streams.push(Stream { id, role, since })
+    h.links[place].streams.push(Stream { id, role, since, is_behind: false })
 }
 
 /// Takes a stream out of the list.
@@ -694,6 +708,7 @@ priv fn Host.lose(mut h: Host, place: u64, stream: u32, failure: Failure, now: u
     match move role {
         .Asking(request, _) => h.events.push(.Failed { conn, request, failure }),
         .Answer(request, _, _) => h.events.push(.Failed { conn, request, failure }),
+        .Answering(_) => h.events.push(.Dropped { conn, stream }),
         .GossipOut => h.fail(place, .BadGossip, now),
         .Ping => {
             // Those that don't answer pings are only noticed when they can't be reached.
@@ -769,25 +784,53 @@ pub fn Host.waiting(h: Host, conn: Conn, stream: u32) -> u64 {
     }
 }
 
+/// Whether there is room for another chunk that goes to a peer.
+priv fn Host.has_room(h: Host, place: u64) -> bool {
+    if h.links[place].connection.waiting_in_all() > MOST_WAITING { return false }
+    let all: u64 = 0
+    for link in h.links { all += link.connection.waiting_in_all() }
+    all <= h.settings.most_waiting
+}
+
+/// Puts bytes of a response behind those that wait already.
+priv fn Host.send_chunk(mut h: Host, place: u64, stream: u32, bytes: [u8]) -> bool {
+    h.list(place)
+    if !h.links[place].connection.send(stream, bytes) { return false }
+    if h.links[place].connection.waiting(stream) > NARROW {
+        for i in 0..h.links[place].streams.len() {
+            if h.links[place].streams[i].id == stream { h.links[place].streams[i].is_behind = true }
+        }
+    }
+    true
+}
+
 /// Sends a chunk of a response, whose SSZ is of the fork with some digest. False if the peer has
-/// gone or doesn't want it any more, or if more than `MOST_WAITING` waits for it already.
+/// gone or doesn't want it any more, or if too much waits for it or for all peers. A
+/// caller with a long response had best send the next chunk after `Taken`, or as long as `waiting`
+/// says that little waits.
 pub fn Host.respond(mut h: Host, conn: Conn, stream: u32, digest: [u8; 4], ssz: [u8]) -> bool {
     let .Some((place, protocol)) = h.answering(conn, stream) else { return false }
-    if h.links[place].connection.waiting(stream) > MOST_WAITING { return false }
+    if !h.has_room(place) { return false }
     let out: Vec<u8> = []
     libp2p.reqresp.push_chunk(mut out, protocol, digest, ssz)
-    h.list(place)
-    h.links[place].connection.send(stream, out)
+    h.send_chunk(place, stream, out)
 }
 
 /// The same for SSZ of some length that is in Snappy's frames already.
 pub fn Host.respond_framed(mut h: Host, conn: Conn, stream: u32, digest: [u8; 4], length: u64, frames: [u8]) -> bool {
     let .Some((place, protocol)) = h.answering(conn, stream) else { return false }
-    if h.links[place].connection.waiting(stream) > MOST_WAITING { return false }
+    if !h.has_room(place) { return false }
     let out: Vec<u8> = []
     libp2p.reqresp.push_framed_chunk(mut out, protocol, digest, length, frames)
+    h.send_chunk(place, stream, out)
+}
+
+/// Cuts a response off, so that the peer doesn't take what it has for the whole of it.
+pub fn Host.cut_response(mut h: Host, conn: Conn, stream: u32) {
+    let .Some((place, _)) = h.answering(conn, stream) else { return }
+    let _ = h.take(place, stream)
+    h.links[place].connection.reset(stream)
     h.list(place)
-    h.links[place].connection.send(stream, out)
 }
 
 /// Ends a response.
@@ -821,6 +864,13 @@ pub fn Host.fill(mut h: Host, conn: Conn, now: u64) {
         }
     }
     h.links[place].connection.fill()
+    for i in 0..h.links[place].streams.len() {
+        let stream = h.links[place].streams[i].id
+        if h.links[place].streams[i].is_behind && h.links[place].connection.waiting(stream) <= NARROW {
+            h.links[place].streams[i].is_behind = false
+            h.events.push(.Taken { conn, stream })
+        }
+    }
 }
 
 /// Bytes for the network.
