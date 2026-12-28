@@ -16,6 +16,8 @@ pub struct Request {
     pub fork: Option<spec.Fork> = .None
     /// Whether the blobs of a payload are sent with it.
     pub has_blobs: bool = false
+    /// The builder to which the node hands a block, or an empty text.
+    pub builder_url: str = ""
 }
 
 priv fn get(path: str) -> Request { Request { method: "GET", path: path.clone() } }
@@ -25,6 +27,18 @@ priv fn post(path: str, body: str) -> Request {
 }
 
 priv fn hex(bytes: [u8]) -> str { "0x${std.enc.hex_str(bytes)}" }
+
+/// What a proposer reveals: a signature, or a secret and the way from it to the root.
+priv fn reveal_text(reveal: Reveal) -> str {
+    match reveal {
+        .Signature(signature) => hex(signature),
+        .Secret(proof) => {
+            let bytes: Vec<u8> = []
+            for node in proof { bytes.push_bytes(node) }
+            hex(bytes)
+        }
+    }
+}
 
 /// A list in JSON of what `item` gives for each.
 priv fn listed<T>(items: [T], item: T -> str) -> str {
@@ -47,10 +61,12 @@ pub fn ask_syncing() -> Request { get("/eth/v1/node/syncing") }
 pub fn ask_tip() -> Request { get("/eth/v1/beacon/blocks/head/root") }
 
 /// The numbers of our keys. An empty list would mean all validators, so there is none for it.
-pub fn ask_validators(pubkeys: [[u8; 48]]) -> Option<Request> {
+/// `at` is the slot of the state that is asked, or nothing for the head's.
+pub fn ask_validators(pubkeys: [[u8; 48]], at: Option<u64> = .None) -> Option<Request> {
     if pubkeys.is_empty() { return .None }
-    let ids = listed(pubkeys, { key => "\"${hex(key)}\"" })
-    .Some(post("/eth/v1/beacon/states/head/validators", "{\"ids\":$ids}"))
+    let ids = listed(pubkeys, { key => "\"${key_text(key)}\"" })
+    let state = if at is .Some(slot) { "$slot" } else { "head" }
+    .Some(post("/eth/v1/beacon/states/$state/validators", "{\"ids\":$ids}"))
 }
 
 /// The votes of an epoch for these validators.
@@ -95,18 +111,32 @@ pub fn ask_contribution(slot: u64, subcommittee: u64, head: [u8; 32]) -> Request
     get("/eth/v1/validator/sync_committee_contribution?slot=$slot&subcommittee_index=$subcommittee&beacon_block_root=${hex(head)}")
 }
 
-/// A new block, made by the node itself. A graffito has 32 bytes, with zeros at the end.
-pub fn ask_block(s: spec.Spec, slot: u64, reveal: [u8; 96], graffiti: [u8; 32]) -> Request {
-    let query = "randao_reveal=${hex(reveal)}&graffiti=${hex(graffiti)}"
+/// A list of values, as the consensus specs write them in JSON.
+priv fn values<T: ssz.Ssz>(items: [T], s: spec.Spec) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        ssz.Ssz.json(items[i], s, mut out)
+    }
+    out.push_byte(']')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A new block. A graffito has 32 bytes, with zeros at the end. The node takes a builder's payload if it's
+/// worth more under `config`, which has no builders before Gloas: the node asks those that it knows then.
+pub fn ask_block(s: spec.Spec, slot: u64, reveal: Reveal, graffiti: [u8; 32], config: types.BuilderConfig) -> Request {
+    let query = "randao_reveal=${reveal_text(reveal)}&graffiti=${hex(graffiti)}"
     if s.has(.Gloas) {
-        // No bids of builders: their blocks would come without the payload.
-        let request = post("/eth/v4/validator/blocks/$slot?$query&include_payload=true", "{\"min_bid\":\"0\",\"builder_boost_factor\":\"0\",\"builders\":[]}")
-        request.wants_ssz = true
-        // Its body needs the name of the fork.
-        request.fork = .Some(s.fork)
+        let request = Request {
+            method: "POST", path: "/eth/v4/validator/blocks/$slot?$query&include_payload=true"
+            body: std.bytes.Bytes.into_vec(ssz.to_json(config, s)), wants_ssz: true
+            // Its body needs the name of the fork.
+            fork: .Some(s.fork)
+        }
         return request
     }
-    let request = get("/eth/v3/validator/blocks/$slot?$query&builder_boost_factor=0")
+    let request = get("/eth/v3/validator/blocks/$slot?$query&builder_boost_factor=${config.builder_boost_factor}")
     request.wants_ssz = true
     request
 }
@@ -122,11 +152,11 @@ priv fn vote_text(data: types.AttestationData) -> str {
 }
 
 /// A vote with its signature.
-@derive(Copy)
 pub struct SignedVote {
     pub duty: VoteDuty
     pub data: types.AttestationData
-    pub signature: [u8; 96]
+    /// Of either kind.
+    pub signature: Vec<u8>
 }
 
 /// `/eth/v2/beacon/pool/attestations`, from Electra on.
@@ -176,7 +206,7 @@ pub fn send_contributions(s: spec.Spec, signed: [types.SignedContributionAndProo
 pub fn send_payload_votes(fork: spec.Fork, votes: [types.PayloadAttestationMessage]) -> Request {
     let request = post("/eth/v1/beacon/pool/payload_attestations", listed(votes, { one =>
         let data = one.data
-        "{\"validator_index\":\"${one.validator_index}\",\"data\":{\"beacon_block_root\":\"${hex(data.beacon_block_root)}\",\"slot\":\"${data.slot}\",\"payload_present\":${data.payload_present},\"blob_data_available\":${data.blob_data_available}},\"signature\":\"${hex(one.signature)}\"}"
+        "{\"validator_index\":\"${one.validator_index}\",\"data\":{\"beacon_block_root\":\"${hex(data.beacon_block_root)}\",\"slot\":\"${data.slot}\",\"payload_present\":${data.payload_present},\"blob_data_available\":${data.blob_data_available}},\"signature\":\"${seal_text(one.signature, one.pq_signature)}\"}"
     }))
     request.fork = .Some(fork)
     request
@@ -185,6 +215,19 @@ pub fn send_payload_votes(fork: spec.Fork, votes: [types.PayloadAttestationMessa
 /// `/eth/v2/beacon/blocks`. The network's own rules are all that the node has to check first.
 pub fn send_block(fork: spec.Fork, bytes: Vec<u8>) -> Request {
     Request { method: "POST", path: "/eth/v2/beacon/blocks", body: bytes.clone(), is_ssz: true, fork: .Some(fork) }
+}
+
+/// The same for a block that takes a builder's bid, from Gloas on. If the bid came from the builder at
+/// `url`, the node hands it the block.
+pub fn send_bid(fork: spec.Fork, bytes: Vec<u8>, url: str) -> Request {
+    let request = send_block(fork, bytes)
+    request.builder_url = url.clone()
+    request
+}
+
+/// `/eth/v2/beacon/blinded_blocks`, until Fulu: the node has the builder add the payload.
+pub fn send_blinded(fork: spec.Fork, bytes: Vec<u8>) -> Request {
+    Request { method: "POST", path: "/eth/v2/beacon/blinded_blocks", body: bytes.clone(), is_ssz: true, fork: .Some(fork) }
 }
 
 /// `/eth/v1/beacon/execution_payload_envelopes`, with the blobs.
@@ -212,7 +255,7 @@ pub fn send_sync_places(duties: [SyncDuty], until: u64) -> Request {
     }))
 }
 
-/// Who gets the fees of blocks that these validators propose, up to Fulu. Nodes forget it after
+/// Who gets the fees of blocks that these validators propose, up to Fulu and at the start of Izar. Nodes forget it after
 /// some epochs.
 pub fn send_recipients(recipients: [(u64, [u8; 20])]) -> Request {
     post("/eth/v1/validator/prepare_beacon_proposer", listed(recipients, { entry =>
@@ -224,8 +267,18 @@ pub fn send_recipients(recipients: [(u64, [u8; 20])]) -> Request {
 pub fn send_preferences(fork: spec.Fork, signed: [types.SignedProposerPreferences]) -> Request {
     let request = post("/eth/v1/validator/proposer_preferences", listed(signed, { one =>
         let m = one.message
-        "{\"message\":{\"dependent_root\":\"${hex(m.dependent_root)}\",\"proposal_slot\":\"${m.proposal_slot}\",\"validator_index\":\"${m.validator_index}\",\"fee_recipient\":\"${hex(m.fee_recipient)}\",\"target_gas_limit\":\"${m.target_gas_limit}\"},\"signature\":\"${hex(one.signature)}\"}"
+        "{\"message\":{\"dependent_root\":\"${hex(m.dependent_root)}\",\"proposal_slot\":\"${m.proposal_slot}\",\"validator_index\":\"${m.validator_index}\",\"fee_recipient\":\"${hex(m.fee_recipient)}\",\"target_gas_limit\":\"${m.target_gas_limit}\"},\"signature\":\"${seal_text(one.signature, one.pq_signature)}\"}"
     }))
     request.fork = .Some(fork)
     request
+}
+
+/// `/eth/v1/validator/register_validator`, until Fulu.
+pub fn send_registrations(s: spec.Spec, signed: [types.SignedValidatorRegistration]) -> Request {
+    Request { method: "POST", path: "/eth/v1/validator/register_validator", body: values(signed, s) }
+}
+
+/// `/eth/v1/validator/builder_preferences`, from Gloas on. The node hands each entry to its builder.
+pub fn send_builder_preferences(s: spec.Spec, entries: [types.BuilderPreferencesEntry]) -> Request {
+    Request { method: "POST", path: "/eth/v1/validator/builder_preferences", body: values(entries, s), fork: .Some(s.fork) }
 }
