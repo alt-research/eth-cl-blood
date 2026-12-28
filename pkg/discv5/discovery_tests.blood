@@ -1,0 +1,583 @@
+/// Nodes that talk to each other without a network. The test carries the packets, so it can lose,
+/// change and repeat them, and it is the clock.
+namespace discv5
+
+priv fn seed_for(number: u64) -> [u8; 32] {
+    let seed: [u8; 32] = [0; 32]
+    store_u64(mut seed, 24, number + 1)
+    seed
+}
+
+/// Where node `number` lives: each one in a network of its own.
+priv fn home(number: u64) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(
+        std.sys.Ipv4Addr.from_octets([11, (number >> 8).to_u8(), (number & 255).to_u8(), 1]),
+        9000,
+    )
+}
+
+priv fn secret_for(number: u64) -> secp256k1.SecretKey needs { secp256k1.Native } {
+    move new_key(mut Draws.new(seed_for(number)))
+}
+
+priv fn node_with(number: u64, config: Config, at: Option<std.sys.SocketAddr>) -> Discovery
+    needs { secp256k1.Native } fails { std.NotFound } {
+    let entries = Entries.new()
+    if at is .Some(address) { entries.set_address("udp", address) }
+    let .Some(node) = move Discovery.new(move secret_for(number), config, entries, 1, seed_for(number + 1000)) else {
+        fail std.NotFound {}
+    }
+    move node
+}
+
+/// A node that knows `boot` and lives at its home.
+priv fn node_at_home(number: u64, boot: Vec<Record>) -> Discovery
+    needs { secp256k1.Native } fails { std.NotFound } {
+    move node_with(number, Config { boot: boot.clone() }, .Some(home(number)))?
+}
+
+/// The only packet that the node sends now.
+priv fn only_packet(mut node: Discovery) -> Outgoing fails { std.NotFound } {
+    let packets = node.take_packets()
+    if packets.len() != 1 { fail std.NotFound {} }
+    packets[0].clone()
+}
+
+/// Carries packets between two nodes until neither has any left. Says how many there were.
+priv fn carry(mut a: Discovery, mut b: Discovery, now: u64, from_a: std.sys.SocketAddr, from_b: std.sys.SocketAddr) -> u64
+    needs { secp256k1.Native } {
+    let count: u64 = 0
+    loop {
+        let to_b = a.take_packets()
+        let to_a = b.take_packets()
+        if to_a.len() + to_b.len() == 0 { return count }
+        for packet in to_b {
+            count += 1
+            if packet.to == from_b { b.receive(now, from_a, packet.bytes) }
+        }
+        for packet in to_a {
+            count += 1
+            if packet.to == from_a { a.receive(now, from_b, packet.bytes) }
+        }
+    }
+}
+
+test "two nodes meet" {
+    provide { secp256k1.Native } {
+        let a = move node_at_home(0, [])?
+        defer a.close()
+        let b = move node_at_home(1, [])?
+        defer b.close()
+        let .Some(number) = a.ping(1000, b.record()) else { assert false }
+        // Random bytes, a challenge of no more bytes, the handshake with the ping, and the pong.
+        let first = only_packet(mut a)?
+        assert first.to == home(1) && first.bytes.len() == 103
+        b.receive(1000, home(0), first.bytes)
+        let second = only_packet(mut b)?
+        assert second.to == home(0) && second.bytes.len() == 63
+        a.receive(1010, home(1), second.bytes)
+        let third = only_packet(mut a)?
+        b.receive(1020, home(0), third.bytes)
+        let fourth = only_packet(mut b)?
+        a.receive(1030, home(1), fourth.bytes)
+        let events = a.take_events()
+        assert events.len() == 1
+        assert events[0] is .Pong { number: answered, at } && answered == number && at == home(0)
+        assert a.take_packets().len() == 0
+        // Both know each other's record, and have the same session, so one packet each is enough.
+        assert a.sessions.len() == 1 && b.sessions.len() == 1
+        assert b.sessions.record(Peer { id: a.id(), at: home(0) }) == .Some(a.record())
+        let _ = b.ping(1040, a.record())
+        assert carry(mut a, mut b, 1040, home(0), home(1)) == 2
+        assert b.take_events().len() == 1
+        assert a.calls.len() == 0 && b.calls.len() == 0 && b.challenges.len() == 0
+    }
+}
+
+test "a ring of nodes finds everybody" {
+    provide { secp256k1.Native } {
+        let count: u64 = 24
+        let nodes: Vec<Discovery> = Vec.new_linear()
+        defer { for node in move nodes { node.close() } }
+        // Each one knows only the first.
+        let first = move node_at_home(0, [])?
+        let boot: Vec<Record> = [first.record()]
+        nodes.push(move first)
+        for i in 1..count { nodes.push(move node_at_home(i, boot)?) }
+        let now: u64 = 0
+        let is_named: u64 = 0
+        while now < 120000 {
+            now += 100
+            for i in 0..count { nodes[i].tick(now) }
+            // Each packet takes one step of the clock.
+            for i in 0..count {
+                for packet in nodes[i].take_packets() {
+                    for j in 0..count { if home(j) == packet.to { nodes[j].receive(now, home(i), packet.bytes) } }
+                }
+                for event in nodes[i].take_events() { if event is .Found { .. } { is_named += 1 } }
+            }
+        }
+        assert is_named > 0
+        for i in 0..count {
+            // All of them, as far as a bucket has room: half of all nodes are at distance 256.
+            assert nodes[i].nodes().len() + 1 >= count - 4
+        }
+    }
+}
+
+/// Lets both nodes live from `start` to `end`, and loses the packet with this number.
+priv fn live(mut a: Discovery, mut b: Discovery, start: u64, end: u64, lost: u64) -> u64
+    needs { secp256k1.Native } {
+    let count: u64 = 0
+    let now = start
+    while now < end {
+        a.tick(now)
+        b.tick(now)
+        for packet in a.take_packets() {
+            if count != lost && packet.to == home(1) { b.receive(now, home(0), packet.bytes) }
+            count += 1
+        }
+        for packet in b.take_packets() {
+            if count != lost && packet.to == home(0) { a.receive(now, home(1), packet.bytes) }
+            count += 1
+        }
+        now += 100
+    }
+    count
+}
+
+priv fn has_pong(mut node: Discovery, number: u64) -> bool {
+    for event in node.take_events() { if event is .Pong { number: answered, .. } && answered == number { return true } }
+    false
+}
+
+test "one lost packet doesn't matter" {
+    provide { secp256k1.Native } {
+        for lost in 0..5 {
+            let a = move node_at_home(0, [])?
+            defer a.close()
+            let b = move node_at_home(1, [])?
+            defer b.close()
+            let .Some(number) = a.ping(100, b.record()) else { assert false }
+            let _ = live(mut a, mut b, 100, 5000, lost)
+            assert has_pong(mut a, number)
+        }
+    }
+}
+
+test "a node that doesn't answer" {
+    provide { secp256k1.Native } {
+        let a = move node_at_home(0, [])?
+        defer a.close()
+        let b = move node_at_home(1, [])?
+        defer b.close()
+        // Without the refresh, which would look for nodes.
+        a.next_refresh = MAX_U64
+        a.add(100, b.record())
+        let .Some(number) = a.ping(100, b.record()) else { assert false }
+        let first = only_packet(mut a)?
+        a.tick(1099)
+        // The check of the table waits for the handshake of this ping.
+        assert a.take_packets().len() == 0
+        a.tick(1100)
+        assert only_packet(mut a)?.bytes == first.bytes
+        a.tick(2099)
+        assert a.take_packets().len() == 0 && a.take_events().len() == 0
+        assert a.table.get(b.id()).is_some()
+        a.tick(2100)
+        let events = a.take_events()
+        assert events.len() == 1
+        assert events[0] is .Failed { number: failed } && failed == number
+        assert a.table.get(b.id()).is_none()
+        // The check that has waited is over a bit later.
+        a.tick(5100 + 1000)
+        assert a.calls.len() == 0 && a.take_events().len() == 0
+    }
+}
+
+test "two nodes that ask each other at the same time" {
+    provide { secp256k1.Native } {
+        let a = move node_at_home(0, [])?
+        defer a.close()
+        let b = move node_at_home(1, [])?
+        defer b.close()
+        let .Some(of_a) = a.ping(100, b.record()) else { assert false }
+        let .Some(of_b) = b.ping(100, a.record()) else { assert false }
+        // Each packet crosses one of the other side.
+        for _ in 0..8 {
+            let to_b = a.take_packets()
+            let to_a = b.take_packets()
+            for packet in to_b { b.receive(100, home(0), packet.bytes) }
+            for packet in to_a { a.receive(100, home(1), packet.bytes) }
+        }
+        assert has_pong(mut a, of_a) && has_pong(mut b, of_b)
+        // Whatever sessions are left, both can still talk at once.
+        let count: u64 = 0
+        for now in 200..210 {
+            let .Some(next_a) = a.ping(now, b.record()) else { assert false }
+            let .Some(next_b) = b.ping(now, a.record()) else { assert false }
+            count += carry(mut a, mut b, now, home(0), home(1))
+            assert has_pong(mut a, next_a) && has_pong(mut b, next_b)
+        }
+        assert count == 40
+    }
+}
+
+test "a node that has lost its sessions" {
+    provide { secp256k1.Native } {
+        let a = move node_at_home(0, [])?
+        defer a.close()
+        let old = move node_at_home(1, [])?
+        let _ = a.ping(100, old.record())
+        let _ = carry(mut a, mut old, 100, home(0), home(1))
+        old.close()
+        assert a.take_events().len() == 1
+        let b = move node_at_home(1, [])?
+        defer b.close()
+        let .Some(first) = a.ping(200, b.record()) else { assert false }
+        let .Some(second) = a.ping(200, b.record()) else { assert false }
+        // Two pings, the same challenge twice, a handshake, the second ping again, and two pongs.
+        assert carry(mut a, mut b, 200, home(0), home(1)) == 8
+        let answered: u64 = 0
+        for event in a.take_events() {
+            if event is .Pong { number, .. } && (number == first || number == second) { answered += 1 }
+        }
+        assert answered == 2
+        assert a.sessions.len() == 1 && b.sessions.len() == 1 && b.challenges.len() == 0
+    }
+}
+
+test "packets in the name of another node" {
+    provide { secp256k1.Native } {
+        let a = move node_at_home(0, [])?
+        defer a.close()
+        let b = move node_at_home(1, [])?
+        defer b.close()
+        let _ = a.ping(100, b.record())
+        let _ = carry(mut a, mut b, 100, home(0), home(1))
+        let _ = a.take_events()
+        // Somebody sends noise to `b` that seems to come from `a`.
+        let noise = write_random(mask_for(b.id()), START, a.id(), [1; 32])
+        b.receive(200, home(0), noise)
+        let challenge = only_packet(mut b)?
+        assert challenge.to == home(0) && challenge.bytes.len() == 63 && challenge.bytes.len() <= noise.len()
+        // Another such packet brings the same challenge, however different it is.
+        b.receive(210, home(0), write_random(mask_for(b.id()), Start { iv: [9; 16], nonce: [9; 12] }, a.id(), [2; 32]))
+        assert only_packet(mut b)?.bytes == challenge.bytes
+        assert b.challenges.len() == 1
+        // `a` hasn't sent it, so it doesn't answer.
+        a.receive(200, home(1), challenge.bytes)
+        assert a.take_packets().len() == 0
+        // Nor does a node talk to itself.
+        b.receive(210, home(1), write_random(mask_for(b.id()), START, b.id(), [1; 32]))
+        assert b.take_packets().len() == 0
+        // The session is still there.
+        let _ = a.ping(300, b.record())
+        assert carry(mut a, mut b, 300, home(0), home(1)) == 2
+        assert a.take_events().len() == 1
+        // The same packet from elsewhere isn't in this session.
+        let .Some(number) = a.ping(400, b.record()) else { assert false }
+        let stolen = only_packet(mut a)?
+        b.receive(400, home(5), stolen.bytes)
+        assert only_packet(mut b)?.bytes.len() == 63
+        // Nor is an answer from elsewhere one.
+        b.receive(400, home(0), stolen.bytes)
+        let pong = only_packet(mut b)?
+        a.receive(400, home(5), pong.bytes)
+        assert a.take_events().len() == 0
+        a.receive(400, home(1), pong.bytes)
+        assert has_pong(mut a, number)
+    }
+}
+
+test "challenges that aren't for a call" {
+    provide { secp256k1.Native } {
+        let a = move node_at_home(0, [])?
+        defer a.close()
+        let b = move node_at_home(1, [])?
+        defer b.close()
+        let .Some(number) = a.ping(100, b.record()) else { assert false }
+        let first = only_packet(mut a)?
+        let nonce = Packet.read(b.mask, first.bytes)?.nonce
+        let right = write_challenge(a.mask, Start { iv: [1; 16], nonce }, [2; 16], 0)
+        let wrong = write_challenge(a.mask, Start { iv: [1; 16], nonce: [3; 12] }, [2; 16], 0)
+        a.receive(100, home(1), wrong.packet)
+        a.receive(100, home(2), right.packet)
+        assert a.take_packets().len() == 0 && a.calls.len() == 1
+        a.receive(100, home(1), right.packet)
+        let handshake = only_packet(mut a)?
+        // The same again belongs to a packet that isn't open any more.
+        a.receive(100, home(1), right.packet)
+        assert a.take_packets().len() == 0 && a.calls.len() == 1
+        // A challenge for the handshake itself: the other node doesn't take it.
+        let again = Packet.read(b.mask, handshake.bytes)?.nonce
+        a.receive(100, home(1), write_challenge(a.mask, Start { iv: [1; 16], nonce: again }, [2; 16], 0).packet)
+        assert a.take_packets().len() == 0 && a.calls.len() == 0
+        let events = a.take_events()
+        assert events.len() == 1
+        assert events[0] is .Failed { number: failed } && failed == number
+    }
+}
+
+/// The handshake of node 0 with node 1 for a challenge, with a ping in it. `signer` has signed it,
+/// and `record` goes with it.
+priv fn forged(challenge: [u8], b: Discovery, signer: u64, record: [u8]) -> Vec<u8>
+    needs { secp256k1.Native } fails { std.crypto.AeadError, Refused } {
+    let a = move secret_for(0)
+    defer a.wipe()
+    let ephemeral = move secret_for(77)
+    defer ephemeral.wipe()
+    let other = move secret_for(signer)
+    defer other.wipe()
+    let own = NodeId.of(a.public_key())
+    let data = Packet.read(mask_for(own), challenge)?.header().to_vec()
+    let keys = session_keys(ephemeral, b.record().key(), data, own, b.id())
+    let public = ephemeral.public_key()
+    let signature = other.sign(proof_hash(data, public.write(), b.id()))
+    let ping = Message.Ping { id: RequestId.of(5), sequence: 1 }
+    write_handshake(b.mask, START, own, signature, public, record, std.crypto.AesGcmKey.new(keys.initiator)?, ping.write())
+}
+
+test "handshakes that prove nothing" {
+    provide { secp256k1.Native } {
+        let a = move node_at_home(0, [])?
+        defer a.close()
+        let b = move node_at_home(1, [])?
+        defer b.close()
+        let other = move node_at_home(2, [])?
+        defer other.close()
+        let own = a.record().bytes().to_vec()
+        // Nobody has asked for one.
+        let early = write_challenge(a.mask, START, [1; 16], 0).packet
+        b.receive(100, home(0), forged(early, b, 0, own)?)
+        assert b.take_packets().len() == 0
+        b.receive(100, home(0), write_random(b.mask, START, a.id(), [1; 32]))
+        let challenge = only_packet(mut b)?.bytes
+        let good = forged(challenge, b, 0, own)?
+        let changed = good.clone()
+        changed[good.len() - 1] = changed[good.len() - 1] ^ 1
+        for wrong in [
+            // For another challenge, signed by another node, without the record, with that of
+            // another node, also signed by that one, with something that isn't one, and with a changed
+            // message.
+            forged(early, b, 0, own)?,
+            forged(challenge, b, 2, own)?,
+            forged(challenge, b, 0, [])?,
+            forged(challenge, b, 0, other.record().bytes())?,
+            forged(challenge, b, 2, other.record().bytes())?,
+            forged(challenge, b, 0, [1, 2, 3])?,
+            changed,
+        ] {
+            b.receive(200, home(0), wrong)
+            assert b.take_packets().len() == 0 && b.sessions.len() == 0 && b.challenges.len() == 1
+        }
+        // From another address, there is no challenge.
+        b.receive(200, home(3), good)
+        assert b.sessions.len() == 0
+        // The challenge is still open for the right one, but only once.
+        b.receive(200, home(0), good)
+        assert b.sessions.len() == 1 && b.challenges.len() == 0
+        assert only_packet(mut b)?.to == home(0)
+        b.receive(200, home(0), good)
+        assert b.take_packets().len() == 0
+        // Node 0 is known now, but hasn't answered anything itself.
+        assert b.table.get(a.id()).is_some() && b.nodes().len() == 0
+    }
+}
+
+test "a challenge has its time" {
+    provide { secp256k1.Native } {
+        let a = move node_at_home(0, [])?
+        defer a.close()
+        for (time, is_open) in [(3099u64, true), (3100u64, false)] {
+            let b = move node_at_home(1, [])?
+            defer b.close()
+            b.receive(100, home(0), write_random(b.mask, START, a.id(), [1; 32]))
+            let challenge = only_packet(mut b)?.bytes
+            b.receive(time, home(0), forged(challenge, b, 0, a.record().bytes())?)
+            assert (b.sessions.len() == 1) == is_open
+            b.challenges.tick(time)
+            assert b.challenges.len() == 0
+        }
+    }
+}
+
+test "the newest record counts" {
+    provide { secp256k1.Native } {
+        let old = record_at(1, home(1), 1)?
+        let new = record_at(1, home(1), 2)?
+        let first = newer(.None, old)
+        assert first == .Some(old.clone())
+        let second = newer(first, new)
+        assert second == .Some(new.clone()) && newer(second, old) == .Some(new)
+    }
+}
+
+test "a node behind a router isn't in the table" {
+    provide { secp256k1.Native } {
+        let a = move node_with(0, Config {}, .None)?
+        defer a.close()
+        let b = move node_at_home(1, [])?
+        defer b.close()
+        let .Some(number) = a.ping(100, b.record()) else { assert false }
+        let _ = carry(mut a, mut b, 100, home(0), home(1))
+        assert has_pong(mut a, number)
+        assert b.sessions.len() == 1 && b.table.get(a.id()).is_none()
+        // It has no address, so nobody can start to talk to it.
+        assert b.ping(100, a.record()) == .None && b.talk(100, a.record(), b"x", []) == .None
+    }
+}
+
+test "a newer record" {
+    provide { secp256k1.Native } {
+        let a = move node_at_home(0, [])?
+        defer a.close()
+        let b = move node_at_home(1, [])?
+        defer b.close()
+        let _ = a.ping(100, b.record())
+        let _ = carry(mut a, mut b, 100, home(0), home(1))
+        a.add(100, b.record())
+        let entries = b.entries()
+        entries.set("eth2", [1, 2, 3])
+        assert b.set_entries(entries) && b.record().sequence() == 2
+        // The next pong says so, and `a` asks for it.
+        let _ = a.ping(200, b.record())
+        assert carry(mut a, mut b, 200, home(0), home(1)) == 4
+        assert a.sessions.record(Peer { id: b.id(), at: home(1) }) == .Some(b.record())
+        let .Some(known) = a.table.get(b.id()) else { assert false }
+        assert known.record == b.record() && known.record.get("eth2") == .Some([1, 2, 3])
+        // The other side does the same when a ping says so.
+        entries.set("eth2", [4])
+        assert b.set_entries(entries)
+        let _ = b.ping(300, a.record())
+        assert carry(mut a, mut b, 300, home(0), home(1)) == 4
+        assert a.sessions.record(Peer { id: b.id(), at: home(1) }) == .Some(b.record())
+        // Two pings that say so bring only one question.
+        entries.set("eth2", [5])
+        assert b.set_entries(entries)
+        for _ in 0..2 { let _ = b.ping(400, a.record()) }
+        for packet in b.take_packets() { a.receive(400, home(1), packet.bytes) }
+        assert a.take_packets().len() == 3 && a.calls.len() == 1
+        // One that is too long isn't taken.
+        entries.set("x", Vec.filled(300, 1u8))
+        assert !b.set_entries(entries) && b.record().sequence() == 4 && b.record().get("eth2") == .Some([5])
+    }
+}
+
+test "other protocols" {
+    provide { secp256k1.Native } {
+        let a = move node_at_home(0, [])?
+        defer a.close()
+        let b = move node_with(1, Config { answers_talk: true }, .Some(home(1)))?
+        defer b.close()
+        // A long request doesn't fit into the handshake together with the record.
+        let request: Vec<u8> = Vec.filled(1100, 5u8)
+        let .Some(number) = a.talk(100, b.record(), b"test", request) else { assert false }
+        for packet in a.take_packets() { b.receive(100, home(0), packet.bytes) }
+        for packet in b.take_packets() { a.receive(100, home(1), packet.bytes) }
+        let packets = a.take_packets()
+        assert packets.len() == 2
+        for packet in packets {
+            assert packet.bytes.len() <= MAX_PACKET
+            b.receive(100, home(0), packet.bytes)
+        }
+        let events = b.take_events()
+        assert events.len() == 1
+        let .TalkRequest { from, id, protocol, request: asked } = events[0] else { assert false }
+        assert from == Peer { id: a.id(), at: home(0) } && protocol == b"test".to_vec() && asked == request
+        assert !b.answer_talk(100, from, id, Vec.filled(1200, 1u8))
+        assert !b.answer_talk(100, Peer { id: a.id(), at: home(2) }, id, [1])
+        assert b.answer_talk(100, from, id, [1, 2])
+        let _ = carry(mut a, mut b, 100, home(0), home(1))
+        let answers = a.take_events()
+        assert answers.len() == 1
+        assert answers[0] is .TalkResponse { number: answered, response } && answered == number && response == [1u8, 2].to_vec()
+        // Who doesn't know any protocol says so with an empty answer.
+        let .Some(second) = b.talk(200, a.record(), b"test", [1]) else { assert false }
+        let _ = carry(mut a, mut b, 200, home(0), home(1))
+        let empty = b.take_events()
+        assert empty.len() == 1
+        assert empty[0] is .TalkResponse { number: answered, response } && answered == second && response.len() == 0
+        assert a.take_events().len() == 0
+        for len in [1190u64, 100000] {
+            assert a.talk(300, b.record(), b"test", Vec.filled(len, 1u8)) == .None
+            assert !b.answer_talk(300, from, id, Vec.filled(len, 1u8))
+        }
+    }
+}
+
+test "a record that is known isn't sent again" {
+    provide { secp256k1.Native } {
+        let a = move node_at_home(0, [])?
+        defer a.close()
+        for knows in [false, true] {
+            let b = move node_at_home(1, [])?
+            defer b.close()
+            if knows { b.add(100, a.record()) }
+            let _ = a.ping(100, b.record())
+            b.receive(100, home(0), only_packet(mut a)?.bytes)
+            let challenge = only_packet(mut b)?.bytes
+            let .WhoAreYou { sequence, .. } = Packet.read(a.mask, challenge)?.kind else { assert false }
+            assert sequence == if knows { 1 } else { 0 }
+            a.receive(100, home(1), challenge)
+            let handshake = only_packet(mut a)?.bytes
+            assert Packet.read(b.mask, handshake)?.record().len() == if knows { 0 } else { a.record().bytes().len() }
+            b.receive(100, home(0), handshake)
+            assert b.sessions.len() == 1 && only_packet(mut b)?.to == home(0)
+            // The next round is with a new node in the same place.
+            a.receive(100, home(1), [])
+            a.sessions.end(Peer { id: b.id(), at: home(1) })
+            a.calls = []
+        }
+        // `a` has a newer record than the one that `b` knows, so it sends that.
+        let b = move node_at_home(1, [])?
+        defer b.close()
+        b.add(100, a.record())
+        let entries = a.entries()
+        entries.set("x", [1])
+        assert a.set_entries(entries)
+        let _ = a.ping(200, b.record())
+        let _ = carry(mut a, mut b, 200, home(0), home(1))
+        assert b.sessions.record(Peer { id: a.id(), at: home(0) }) == .Some(a.record())
+    }
+}
+
+test "an answer from a node that wasn't asked" {
+    provide { secp256k1.Native } {
+        let a = move node_at_home(0, [])?
+        defer a.close()
+        let b = move node_at_home(1, [])?
+        defer b.close()
+        let other = move node_at_home(2, [])?
+        defer other.close()
+        let _ = a.ping(100, other.record())
+        let _ = carry(mut a, mut other, 100, home(0), home(2))
+        let _ = a.take_events()
+        let .Some(number) = a.ping(100, b.record()) else { assert false }
+        let _ = a.take_packets()
+        // It has a session with `a` too, and has guessed the number.
+        let pong = Message.Pong { id: RequestId.of(number), sequence: 1, at: home(0) }
+        assert answer(mut other, 100, Peer { id: a.id(), at: home(0) }, pong)
+        a.receive(100, home(2), only_packet(mut other)?.bytes)
+        assert a.take_events().len() == 0 && a.calls.len() == 1
+    }
+}
+
+test "a session that the other node starts is used at once" {
+    provide { secp256k1.Native } {
+        let a = move node_at_home(0, [])?
+        defer a.close()
+        let b = move node_at_home(1, [])?
+        defer b.close()
+        // The first packet of `a` is lost, and a second question waits for it.
+        let .Some(first) = a.ping(100, b.record()) else { assert false }
+        let .Some(second) = a.ping(100, b.record()) else { assert false }
+        assert a.take_packets().len() == 1
+        let .Some(third) = b.ping(100, a.record()) else { assert false }
+        let _ = carry(mut a, mut b, 100, home(0), home(1))
+        assert has_pong(mut b, third) && a.calls.len() == 0
+        let numbers: Vec<u64> = []
+        for event in a.take_events() { if event is .Pong { number, .. } { numbers.push(number) } }
+        assert numbers == [first, second]
+    }
+}

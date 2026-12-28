@@ -1,0 +1,141 @@
+/// Tests with small servers on this machine, which answer well, slowly, wrongly or not at all.
+namespace engine_link
+
+/// What a server does with its one connection.
+priv enum Manner {
+    /// Answers with this and closes.
+    Say(str)
+    /// Sends one byte of it every few milliseconds.
+    Drip(str)
+    /// Sends it, and then nothing more, without closing.
+    Stop(str)
+    /// Sends it again and again.
+    Flood(str)
+    /// Closes the connection before the request is read.
+    Close
+}
+
+priv fn full(body: str) -> str { "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body" }
+
+priv fn send(fd: std.os.Fd, text: str) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(fd, std.bytes.of_str(text))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Takes one connection, and gives the request that came.
+priv fn serve(listener: std.os.Fd, manner: Manner) -> str needs { std.sys.Net, std.sys.Clock } {
+    let fd = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => return "no connection" }
+    defer std.sys.Net.close_quiet(move fd)
+    if manner is .Close { return "" }
+    let got = std.bytes.Bytes.new()
+    // The request ends with the last bracket of the call.
+    while !(got.to_str() ?? "").ends_with("]}") {
+        let count = std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0
+        if count == 0 { break }
+    }
+    match manner {
+        .Say(text) => { let _ = send(fd, text) }
+        .Stop(text) => {
+            let _ = send(fd, text)
+            // Waits until the other side gives up.
+            let _ = std.sys.Net.recv_upto(fd, mut got, 1) ?? 0
+        }
+        .Drip(text) => {
+            for i in 0..text.len() {
+                if !send(fd, text[i..i + 1].clone()) { break }
+                std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+            }
+        }
+        .Flood(text) => {
+            let _ = send(fd, "HTTP/1.1 200 OK\r\n\r\n")
+            while send(fd, text) {}
+        }
+        .Close => {}
+    }
+    got.to_str() ?? ""
+}
+
+/// The outcome of one call to a server with this manner, the request, and the milliseconds it took.
+priv fn meet(manner: Manner, timeout_ms: u64) -> (str, str, u64)
+    needs { http.Client, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, BadSetup } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let link = Link.open("http://127.0.0.1:$port", SECRET)?
+    defer Link.close(move link)
+    let start = std.sys.Clock.now()
+    scope {
+        let server = fork { serve(listener, manner) }
+        let said = outcome(link, timeout_ms)
+        let took = (std.sys.Clock.now() - start) / 1_000_000
+        let heard = std.tasks.Task.join_ok(move server)
+        (said, heard, took)
+    }
+}
+
+test "a request as a server sees it" {
+    let (said, heard, _) = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(client_config()) } { meet(.Say(full(VALID)), 2000)? }
+    assert said == "Status.Valid"
+    let end = heard.find("\r\n\r\n")?
+    let head: str = heard[0..end + 2].clone()
+    let body: str = heard[end + 4..].clone()
+    assert head.starts_with("POST / HTTP/1.1\r\n") && head.lower().contains("\r\nhost: 127.0.0.1:")
+    assert head.lower().contains("\r\ncontent-type: application/json") && head.contains(": Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.")
+    assert head.lower().contains("\r\ncontent-length: ${body.len()}")
+    assert body.starts_with("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_newPayloadV5\",\"params\":[{")
+}
+
+test "a server that sends its answer in chunks" {
+    let (first, second) = (VALID[0..20].clone(), VALID[20..].clone())
+    let size = ""
+    size.push_hex_u64(second.len(), 2)
+    let answer = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n14\r\n$first\r\n$size\r\n$second\r\n0\r\n\r\n"
+    let (said, _, _) = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(client_config()) } { meet(.Say(answer), 2000)? }
+    assert said == "Status.Valid"
+}
+
+test "servers that answer slowly or not at all" {
+    // Nothing, half a head, half an answer, and a byte at a time.
+    let whole = full(VALID)
+    for manner in [
+        Manner.Stop(""), .Stop("HTTP/1.1 200 OK\r\nContent-Le"), .Stop(whole[0..whole.len() - 5].clone()), .Drip(whole),
+    ] {
+        let (said, _, took) = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(client_config()) } { meet(manner, 300)? }
+        assert said == "Error.TooLate"
+        assert took >= 290 && took < 2000
+    }
+}
+
+test "servers that break off, or say something else" {
+    let whole = full(VALID)
+    let cases: Vec<(Manner, str)> = [
+        (.Close, "Error.Away { why: the connection broke }"),
+        (.Say(""), "Error.Away { why: the connection broke }"),
+        (.Say(whole[0..whole.len() - 5].clone()), "Error.Away { why: the connection broke }"),
+        (.Say("SSH-2.0-OpenSSH_9.9\r\n\r\n"), "Error.BadAnswer { what: HTTP }"),
+        (.Say("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"), "Error.Http { status: 401 }"),
+        (.Say("HTTP/1.1 307 Moved\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\n\r\n"), "Error.Http { status: 307 }"),
+        (.Say("HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n{}"), "Error.TooLong { limit: 1048576 }"),
+        (.Flood(std.text.repeat(" ", 65_536)), "Error.TooLong { limit: 1048576 }"),
+    ]
+    for (manner, expected) in cases {
+        let (said, _, took) = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(client_config()) } { meet(manner, 5000)? }
+        assert said == expected
+        assert took < 3000
+    }
+}
+
+test "nobody listens" {
+    let said = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(client_config()) } {
+        // A port that was free a moment ago.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        let port = std.sys.Net.local_port(listener) ?? 1
+        std.sys.Net.close_quiet(move listener)
+        let link = Link.open("http://127.0.0.1:$port", SECRET)?
+        defer Link.close(move link)
+        outcome(link, 2000)
+    }
+    assert said.starts_with("Error.Away { why: no connection")
+}

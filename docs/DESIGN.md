@@ -140,6 +140,16 @@ The state has one type, so an upgrade changes it in place and says only what is 
 
 `transition.upgrade_to` only goes to the next fork. If several start at once, `process_slots` goes through them one by one.
 
+With a million validators, on one thread of a busy machine (more programs than threads), best and worst of two runs:
+
+| Upgrade to | Time |
+|---|---|
+| Electra | 0.23 to 0.31 s |
+| Gloas, without the builders in the queue of deposits | 0.46 to 0.68 s |
+| Izar, with a registered key for everyone | 2.1 to 2.6 s |
+
+The root after it is not in there. Izar changes every validator, so its whole registry has to be hashed anew.
+
 ## The end of an epoch
 
 The specifications go through all validators once for each of many steps. `transition.process_epoch` does it once, and writes down what later steps need in a few columns: a byte of marks for each validator, its effective balance, who the registry has to look at, who pays for being slashed, and whose keys the waiting deposits have. The steps are there one by one as well, since the official tests call them alone, and our tests compare both ways on random states. As both share some code, the columns, votes, balances and the registry are also compared with plain definitions as the specifications have them.
@@ -203,6 +213,33 @@ So a cell costs 0.18 ms to check among 128 and 0.87 ms among 6: columns that arr
 Recovery doesn't notice wrong cells. It gives back another blob, so cells have to be checked first.
 
 The official tests don't notice if only the first cell of a batch is checked, or if a batch has no random factors. The tests in `pkg/kzg` do.
+
+## Payloads
+
+A consensus client can check a payload's hash without running it, and has to before it asks the execution client. `payload_hash` computes the header of the payload's block and the roots of its two tries. All items of such a trie are known at once, so it is never built: the keys are sorted, and each node is made from its part of the list.
+
+The official tests don't say what a payload's hash is, but most of their payloads have the real one. `conformance payloads` compares 55,403 of them, in both presets and all forks from Bellatrix on. Another 118 have a made-up hash, and they are only in tests that change a payload after it was hashed, or that take a hash from a bid. The program knows the names of these tests, and fails if such a hash is right after all.
+
+An empty transaction isn't in the trie. The tests need that. In a real block there can't be one: `payload_hash.check` refuses it, as the specs do, before it looks at the hash.
+
+## The execution client
+
+`engine` has no connection, no clock and no files. Its functions make a `Call`, which holds the bytes to send, how long to wait, and the most bytes that a right answer has. Other functions read the bytes of the answer. So tests can give it any answer. `engine_link` adds the connection, which is an HTTP client from Blood's library.
+
+An error is never a verdict. Only the status `INVALID` or `INVALID_BLOCK_HASH` says that a payload is wrong. If the client refuses the call, is away, too late, or answers with something else, the caller gets an `Error` and knows no more than before.
+
+The answer has to repeat the number of its call, has to have every member of its fork, and every value in the only form that the Engine API allows. Members that it doesn't know are ignored in answers, since clients add some. Texts from the client are cut to one line of 200 characters, and errors have no other text from outside. The secret is in a type that can't be printed and that clears its memory.
+
+The link makes a new connection for each call. Blood's client with connections that stay open can take its place without a change here.
+
+| `apps/speed`, on one thread | 300 transactions, 171 KB | 3,000 transactions, 1.7 MB |
+|---|---|---|
+| Hash of the payload | 0.66 ms | 5.7 ms |
+| The payload as a call | 0.04 ms | 0.22 ms |
+| Read it from an answer with 6 blobs | 0.49 ms | 1.9 ms |
+
+Both payloads have a block access list of 64 KiB. The machine was busy with other work.
+
 ## Keys of the network
 
 Node records, discovery and libp2p use the curve secp256k1. `pkg/secp256k1` binds [libsecp256k1](https://github.com/bitcoin-core/secp256k1) for that, since secret keys are used on data that others choose, and that library is built and tested to take the same time for all of them. Its own test for this (`ctime_tests.c`, under MemorySanitizer) reports nothing for the build that `tools/get_secp256k1.sh` makes, except that this test has no assembly.
@@ -210,3 +247,34 @@ Node records, discovery and libp2p use the curve secp256k1. `pkg/secp256k1` bind
 The library hashes the point of a key agreement. Discovery wants the point itself and RLPx its coordinate x, so a C file of a few lines (`shim.c`) gives the library a function that hands the point out. It has no branch and no table.
 
 A public key is kept as its two coordinates and not in the library's own form, which may change with each release. So keys can be compared, and a node's ID is the hash of the bytes that are there. A `SecretKey` holds its own blinded context and its public key, and has to be wiped.
+
+## Node discovery
+
+`pkg/discv5` speaks [discovery v5.1](https://github.com/ethereum/devp2p/blob/master/discovery/discv5/discv5.md) and knows nothing of the consensus layer: `eth2`, `attnets` or `cgc` are entries of a node record like any others, which the caller sets and reads as bytes, numbers and bits. So an execution client can use it as well.
+
+`Discovery` is a value without a socket, a clock or random numbers of its own. The caller brings packets with the time and gets back packets to send and events; all random numbers come from one seed. The package has no capabilities, so the compiler refuses code in it that would touch the network. `pkg/discv5_udp` adds the socket in about 100 lines. The tests run whole networks of nodes in one thread, lose packets, send them twice and change them.
+
+What keeps others from using or stopping a node:
+
+- **No amplification.** A packet that can't be decrypted is answered with 63 bytes, and is itself at least that long. Everything longer goes only to a node that has answered a challenge from its address.
+- **Floods.** Each IPv4 address, and each 64 bits of IPv6, may send 50 packets per second and 100 at once. That is checked before anything is decrypted. At most 8192 addresses are watched, and all others then share one limit. Answers to our own questions always get in.
+- **A bound for everything.** 1000 sessions, 1024 open challenges, 256 open questions, 8 of them to one node and 16 to one public address, 8 lookups with at most 64 questions each, and 16 nodes in each of the 256 buckets. The oldest goes first.
+- **Packets in another node's name.** A session belongs to a node and its address. It stays when a packet can't be decrypted, and a wrong handshake doesn't end the challenge. Somebody who can send with a false address can still start a challenge that the real node then can't answer, which holds up a new session between the two for up to three seconds each time. That is so in go-ethereum too.
+- **False nodes.** A node is named to others only after it has answered us. Nodes that others name count only at the distances that were asked for, with an address that the sender can know, and with a port above 1024. At most 2 nodes of one network (24 bits of IPv4, 64 of IPv6) are in a bucket and 10 in the table, except in private networks.
+
+A node sends the same packet again after a second without an answer. If that was a handshake, the message follows it in the new session, since the handshake may have come and only its answer may be lost.
+
+The mask over the header isn't a secret, because everybody knows the node ID that is its key. So that part of AES uses a table. The messages are encrypted with `std.crypto`'s AES-GCM.
+
+Times, the best of five runs while other programs kept the machine busy (`speed discovery`):
+
+| | |
+|---|---|
+| A ping with the handshake for it, four packets, both nodes together | 0.30 to 0.33 ms |
+| A ping and its answer in a session, both nodes together | 3.4 to 5.6 µs |
+| Write or read one packet, from a ping to 1280 bytes | 0.4 to 1.4 µs |
+| Challenge an unknown node | 0.7 to 1.1 µs |
+| Read a node record | 46 to 61 µs |
+| Sign, verify, agree on a point | 38 to 48, 46 to 65, 45 to 54 µs |
+
+Not written: the topics that the specification sketches, whose messages are ignored.
