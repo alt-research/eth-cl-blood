@@ -75,6 +75,10 @@ priv const TOKEN_LIFE: u64 = 10_000_000_000
 /// How long a packet without an answer waits at most before a connection is forgotten.
 priv const LONG_ENOUGH: u64 = 1_000_000_000
 
+/// The same if it never came to be one: shorter than a peer waits before it sends its first packet
+/// again.
+priv const SHORT_REST: u64 = 300_000_000
+
 /// The names that this side gives itself have this size, and nobody may use a shorter one for the
 /// first packet.
 priv const NAME_SIZE: u64 = 8
@@ -173,7 +177,10 @@ pub linear struct Endpoint {
     pub date: u64
     /// Whether the network takes several packets of the same size in one piece.
     pub joins_packets: bool
+    /// What the tokens for new peers are made from, and those that end a connection which nobody
+    /// here knows any more.
     priv secret: [u8; 32]
+    priv resets: [u8; 32]
     priv key: Key
     priv for_dialing: Tls
     priv for_listening: Tls
@@ -197,11 +204,17 @@ pub fn Endpoint.new(secret: secp256k1.SecretKey, random: [u8; 32], limits: Limit
     needs { Native, secp256k1.Native } {
     let .Some(key) = Native.key_new() else { return .None }
     let certificate = certificate_for(key, secret) ?? []
-    Endpoint.with_certificate(move key, certificate, random, limits, date)
+    // It is the same after a restart, so that peers learn then that their connections are gone.
+    let text: Vec<u8> = Vec.with_capacity_u8(64)
+    text.push_str("libp2p.quic resets ")
+    text.push_bytes(secret.expose_bytes())
+    let resets = std.crypto.sha256(text)
+    std.mem.volatile_zero_slice(mut text)
+    Endpoint.with_certificate(move key, certificate, random, resets, limits, date)
 }
 
 priv fn Endpoint.with_certificate(
-    move key: Key, certificate: [u8], random: [u8; 32], limits: Limits, date: u64,
+    move key: Key, certificate: [u8], random: [u8; 32], resets: [u8; 32], limits: Limits, date: u64,
 ) -> Option<Endpoint> needs { Native } {
     let .Some(for_dialing) = Native.tls_new(key, certificate, 0) else {
         free_key(move key)
@@ -215,7 +228,7 @@ priv fn Endpoint.with_certificate(
     let bytes: [u8; 16] = [0; 16]
     let _ = std.slice.copy_bytes(mut bytes, std.crypto.sha256(random)[..16])
     .Some(Endpoint {
-        limits, date, joins_packets: false, secret: random, key, for_dialing, for_listening,
+        limits, date, joins_packets: false, secret: random, resets, key, for_dialing, for_listening,
         local: place_of(std.sys.SocketAddr.unspecified(0)), handles: [], slots: [], free: [],
         routes: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(bytes)), touched: [], buried: 0,
         out: Vec.filled(MOST_WAITING + LARGEST_WRITE, 0u8), used: 0, packets: [], sent: 0,
@@ -237,7 +250,7 @@ pub fn Endpoint.len(e: Endpoint) -> u64 { e.slots.len() - e.free.len() - e.burie
 priv fn Endpoint.settings(e: Endpoint) -> Settings {
     Settings {
         stream_window: FIRST_WINDOW, window: e.limits.most_held, streams: e.limits.streams, handshake: HANDSHAKE_LIMIT,
-        idle: IDLE_LIMIT, keep_alive: KEEP_ALIVE, secret: e.secret,
+        idle: IDLE_LIMIT, keep_alive: KEEP_ALIVE, secret: e.resets,
     }
 }
 
@@ -380,7 +393,7 @@ priv fn Endpoint.send_away(mut e: Endpoint, to: std.sys.SocketAddr, packet: [u8]
     let size = std.num.min<u64>(packet.len() - 1, 43)
     if size < 21 { return }
     let answer: Vec<u8> = Vec.filled(size, 0u8)
-    if Native.forget(e.secret, std.bytes.load_u64_be(packet, 1), mut answer) == 1 { e.send(place_of(to), answer) }
+    if Native.forget(e.resets, std.bytes.load_u64_be(packet, 1), mut answer) == 1 { e.send(place_of(to), answer) }
 }
 
 /// Takes a packet of the kind with a long header, which all of a handshake have.
@@ -432,10 +445,18 @@ priv fn Endpoint.open(
     let unready: u64 = 0
     let unready_from_one: u64 = 0
     let from_one: u64 = 0
+    // Those that ended a moment ago also were work.
+    let recent: u64 = 0
+    let recent_from_one: u64 = 0
     for slot in e.slots {
-        if slot.is_dialer || slot.state == .Free || slot.state == .Buried { continue }
+        if slot.is_dialer || slot.state == .Free { continue }
         let (other, is_other_v6) = group_of(slot.at)
         let is_same = other == group && is_other_v6 == is_v6
+        if slot.state == .Buried {
+            recent += 1
+            if is_same { recent_from_one += 1 }
+            continue
+        }
         if is_same { from_one += 1 }
         if slot.state == .Opening {
             unready += 1
@@ -445,10 +466,9 @@ priv fn Endpoint.open(
     let original: [u8; 20] = [0; 20]
     let known = Native.token(e.secret, place_of(from), packet, mut original, TOKEN_LIFE, now)
     if known < 0 { return .None }
-    if known == 0 && (unready >= e.limits.proof_from || unready_from_one >= e.limits.proof_from_one) {
-        let answer: Vec<u8> = Vec.filled(256, 0u8)
-        let size = Native.retry(e.secret, place_of(from), 1, own, theirs, mut answer, now).to_u64()
-        if size > 0 { e.send(place_of(from), answer[..size]) }
+    let are_many = unready + recent >= e.limits.proof_from || unready_from_one + recent_from_one >= e.limits.proof_from_one
+    if known == 0 && are_many {
+        e.ask_for_proof(from, theirs, own, now)
         return .None
     }
     if e.len() >= e.limits.most || unready >= e.limits.most_unready || from_one >= e.limits.most_from_one { return .None }
@@ -458,8 +478,42 @@ priv fn Endpoint.open(
     let place = e.add(move handle, false, from)
     // Until the other side has seen a name of this side's, its packets have the one that it made up.
     e.learn_name(place, name_of(theirs))
-    e.pass(place, from, packet, now)
+    let result = e.read(place, from, packet, now)
+    if result == UNPROVED || result == DROPPED {
+        // The rest of the greeting may be on its way, and shouldn't open another one.
+        e.rest(place, now + SHORT_REST)
+        if result == UNPROVED { e.ask_for_proof(from, theirs, own, now) }
+        return .None
+    }
+    e.go_on(place, result, now)
     .Some(e.number(place))
+}
+
+/// Has a peer come again with a token, which it only gets if its address is right.
+priv fn Endpoint.ask_for_proof(mut e: Endpoint, from: std.sys.SocketAddr, theirs: [u8], own: [u8], now: u64)
+    needs { Native } {
+    let answer: Vec<u8> = Vec.filled(256, 0u8)
+    let size = Native.retry(e.secret, place_of(from), 1, own, theirs, mut answer, now).to_u64()
+    if size > 0 { e.send(place_of(from), answer[..size]) }
+}
+
+priv fn Endpoint.read(mut e: Endpoint, place: u64, from: std.sys.SocketAddr, packet: [u8], now: u64) -> i32
+    needs { Native } {
+    match e.handles[place] {
+        .Some(handle) => Native.read(handle, packet, place_of(from), now),
+        .None => DROPPED,
+    }
+}
+
+/// Does what follows from a packet that was read.
+priv fn Endpoint.go_on(mut e: Endpoint, place: u64, result: i32, now: u64) needs { Native, secp256k1.Native } {
+    let facts = e.look(place)
+    e.touch(place)
+    if result != GOES_ON {
+        e.fall(place, result, facts, now)
+    } else if e.slots[place].state == .Opening && facts.is_done != 0 {
+        e.judge(place, facts, now)
+    }
 }
 
 /// Gives a packet to its connection.
@@ -467,17 +521,8 @@ priv fn Endpoint.pass(mut e: Endpoint, place: u64, from: std.sys.SocketAddr, pac
     needs { Native, secp256k1.Native } {
     match e.slots[place].state {
         .Opening | .Known => {
-            let result = match e.handles[place] {
-                .Some(handle) => Native.read(handle, packet, place_of(from), now),
-                .None => DROPPED,
-            }
-            let facts = e.look(place)
-            e.touch(place)
-            if result != GOES_ON {
-                e.fall(place, result, facts, now)
-            } else if e.slots[place].state == .Opening && facts.is_done != 0 {
-                e.judge(place, facts, now)
-            }
+            let result = e.read(place, from, packet, now)
+            e.go_on(place, result, now)
         }
         // The other side may not have got the last packet. It is sent again, but ever more seldom,
         // and never to somebody who sends less.
@@ -692,15 +737,21 @@ pub fn Endpoint.refuse(mut e: Endpoint, number: Number, now: u64) needs { Native
 priv fn Endpoint.bury(mut e: Endpoint, number: Number, code: u64, now: u64) needs { Native } {
     let .Some(place) = e.place_of(number) else { return }
     if !(e.slots[place].state is .Ended(_)) { e.end(place, .Dropped, APPLICATION, code, now) }
-    let is_quiet = e.slots[place].state == .Ended(.TooSlow) || e.slots[place].state == .Ended(.Silent)
-    free_handle(move std.mem.replace(mut e.handles[place], .None))
     if e.slots[place].is_touched { e.touched.retain({ other => other != number }) }
     e.slots[place].is_touched = false
-    // Packets that are on their way are not answered as if nobody knew of the connection.
+    let is_quiet = e.slots[place].state == .Ended(.TooSlow) || e.slots[place].state == .Ended(.Silent)
+    let patience = std.num.min<u64>(e.slots[place].patience, LONG_ENOUGH)
+    e.rest(place, now + (if is_quiet { 0 } else { 3 * patience }))
+}
+
+/// Frees what ngtcp2 has of a connection. For some time its packets are not answered as if nobody
+/// knew of it, since some may be on their way.
+priv fn Endpoint.rest(mut e: Endpoint, place: u64, until: u64) needs { Native } {
+    free_handle(move std.mem.replace(mut e.handles[place], .None))
     e.slots[place].state = .Buried
-    e.slots[place].due = now + 3 * std.num.min<u64>(e.slots[place].patience, LONG_ENOUGH)
+    e.slots[place].due = until
     e.buried += 1
-    if is_quiet || e.buried > MOST_BURIED { e.release(place) }
+    if e.buried > MOST_BURIED { e.release(place) }
 }
 
 /// Forgets a connection that was buried.

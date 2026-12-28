@@ -130,7 +130,7 @@ _Static_assert(sizeof(lq_event) == 32 && sizeof(lq_facts) == 48 && sizeof(lq_pac
 enum { OPENED = 1, DATA, ENDED, RESET, STOPPED, GONE };
 
 /* What became of a connection. */
-enum { GOES_ON = 0, LEFT, FAILED, DROPPED, IDLE, LATE };
+enum { GOES_ON = 0, LEFT, FAILED, DROPPED, IDLE, LATE, UNPROVED };
 
 /* ---------------------------------------------------------------- Keys, signatures and TLS */
 
@@ -712,9 +712,12 @@ static int32_t outcome(connection *c, int result) {
         c->why.error_code = said->error_code;
         return LEFT;
     case NGTCP2_ERR_DROP_CONN:
-    case NGTCP2_ERR_RETRY:
     case NGTCP2_ERR_CLOSING:
         return DROPPED;
+    case NGTCP2_ERR_RETRY:
+        /* The first packet has only a later part of the greeting of TLS. ngtcp2 does not keep it
+         * for somebody who has not proved an address. */
+        return UNPROVED;
     case NGTCP2_ERR_IDLE_CLOSE:
         return IDLE;
     case NGTCP2_ERR_HANDSHAKE_TIMEOUT:
