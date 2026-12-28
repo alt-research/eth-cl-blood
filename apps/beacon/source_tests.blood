@@ -1,0 +1,100 @@
+/// A start from a node that is trusted, but may be away, slow, of another network or wrong.
+namespace beacon
+
+priv const STATE_PATH: str = "/eth/v2/debug/beacon/states/finalized"
+
+priv fn block_path(root: [u8; 32]) -> str {
+    let digits = ""
+    std.enc.push_hex(mut digits, root, 32)
+    "/eth/v2/beacon/blocks/0x$digits"
+}
+
+priv fn answers(path: str, status: u16, move body: Vec<u8>) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on_bytes(.Get, .Exact { path: path.clone() }, status, body)
+}
+
+/// Asks for a start. The root of the block that it gives, or what is wrong.
+priv fn start_of(w: World, genesis: Option<network_config.Genesis>, trusted: Option<types.Checkpoint>, is_old_ok: bool) -> Result<[u8; 32], str>
+    needs { http.Client, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } {
+    match move (try fetch_anchor(w.network, genesis, "http://node.example", trusted, is_old_ok)) {
+        .Err(Trouble { text }) => .Err(text),
+        .Ok(anchor) => {
+            let Anchor { state, block } = move anchor
+            let rules = w.rules_at(block.message.slot)
+            let root = ssz.Ssz.root(block.message, rules)
+            ssz.Live.release(move state)
+            .Ok(root)
+        }
+    }
+}
+
+test "a node starts from the state and the block of a node that is trusted" {
+    provide { bls.Blst, http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        let (w, last) = long_world(.Gloas, 20)?
+        defer World.release(move w)
+        std.sys.Clock.Test.advance(std.time.millis(w.time_of(22, 0).to_i64()))
+        let made = w.made[last]
+        let rules = w.rules_at(made.slot)
+        let state: Vec<u8> = []
+        ssz.Live.write(made.state, rules, mut state)
+        let block = ssz.encode(made.signed, rules)
+        answers(STATE_PATH, 200, state.clone())
+        answers(block_path(made.root), 200, block.clone())
+        let genesis = network_config.Genesis { time: 1_700_000_000, validators_root: [9; 32] }
+        assert start_of(w, .Some(genesis), .None, false) == .Ok(made.root)
+        // A block that has to be in the chain: the right one, another one, and one that isn't final yet.
+        let epoch = made.slot / 8
+        let before = w.made[last].parent
+        while w.made[before].slot > epoch * 8 { before = w.made[before].parent }
+        assert start_of(w, .None, .Some(types.Checkpoint { epoch, root: w.made[before].root }), false) == .Ok(made.root)
+        assert start_of(w, .None, .Some(types.Checkpoint { epoch, root: [1; 32] }), false) is .Err(why) && why.contains("isn't the chain of the trusted block")
+        assert start_of(w, .None, .Some(types.Checkpoint { epoch: epoch + 1, root: [1; 32] }), false) is .Err(why) && why.contains("--wss-checkpoint")
+        // Another network, by its time or its validators.
+        assert start_of(w, .Some(network_config.Genesis { time: 1_700_000_001, ..genesis.clone() }), .None, false) is .Err(why) && why.contains("another network")
+        assert start_of(w, .Some(network_config.Genesis { validators_root: [8; 32], ..genesis.clone() }), .None, false) is .Err(why) && why.contains("another network")
+        // A block that isn't the state's last one, half a block, and half a state.
+        http.ClientStubCtrl.clear_routes()
+        answers(STATE_PATH, 200, state.clone())
+        answers(block_path(made.root), 200, ssz.encode(w.made[made.parent].signed, w.rules_at(w.made[made.parent].slot)))
+        assert start_of(w, .None, .None, false) is .Err(why) && why.contains("can't start from the state")
+        for length in [0u64, 50, block.len() / 2] {
+            http.ClientStubCtrl.clear_routes()
+            answers(STATE_PATH, 200, state.clone())
+            answers(block_path(made.root), 200, block[..length].to_vec())
+            assert start_of(w, .None, .None, false) is .Err(why) && why.contains("the block of")
+        }
+        for length in [0u64, 44, 200, state.len() - 1] {
+            http.ClientStubCtrl.clear_routes()
+            answers(STATE_PATH, 200, state[..length].to_vec())
+            assert start_of(w, .None, .None, false) is .Err(why) && why.contains("the state of")
+        }
+        // Too old, unless the user says that this is all right.
+        http.ClientStubCtrl.clear_routes()
+        answers(STATE_PATH, 200, state.clone())
+        answers(block_path(made.root), 200, block.clone())
+        std.sys.Clock.Test.advance(std.time.millis(1_000_000_000_000))
+        assert start_of(w, .None, .None, false) is .Err(why) && why.contains("too old")
+        assert start_of(w, .None, .None, true) == .Ok(made.root)
+    }
+}
+
+test "a trusted node that has trouble is asked again, but not for ever" {
+    provide { bls.Blst, http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        let w = World.new(.Electra)
+        defer World.release(move w)
+        for (status, tries) in [(500u16, SOURCE_TRIES), (503, SOURCE_TRIES), (404, 1), (403, 1)] {
+            http.ClientStubCtrl.clear_routes()
+            answers(STATE_PATH, status, [])
+            let before = http.ClientStubCtrl.requests().len()
+            assert start_of(w, .None, .None, false) is .Err(why) && why.contains("the node says $status")
+            assert http.ClientStubCtrl.requests().len() - before == tries
+        }
+        for (kind, tries) in [(http.RequestError.Connect { detail: "refused" }, SOURCE_TRIES), (.Transport { detail: "cut" }, SOURCE_TRIES), (.Insecure, 1)] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_error(.Get, .Exact { path: STATE_PATH.clone() }, kind.clone())
+            let before = http.ClientStubCtrl.requests().len()
+            assert start_of(w, .None, .None, false) is .Err(why) && why.contains("can't get")
+            assert http.ClientStubCtrl.requests().len() - before == tries
+        }
+    }
+}

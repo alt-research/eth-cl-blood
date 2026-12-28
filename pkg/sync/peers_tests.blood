@@ -1,0 +1,218 @@
+/// Scores, times, and the choice of peers.
+namespace sync
+
+/// A status with nothing special in it.
+priv fn plain_status(head: u64) -> Status {
+    Status {
+        fork_digest: [1; 4], finalized: types.Checkpoint { epoch: 0, root: [0; 32] }
+        head_root: [7; 32], head_slot: head
+    }
+}
+
+/// So many peers with the numbers from 1 on, with all columns.
+priv fn some_peers(count: u64) -> Peers {
+    let peers = Peers.new()
+    for i in 0..count {
+        let _ = peers.put(i + 1, plain_status(100), std.BitSet128.from_bits(std.u64.MAX, std.u64.MAX), 0)
+    }
+    peers
+}
+
+/// The number of the peer that would be asked for blocks.
+priv fn chosen(peers: Peers, now: u64) -> u64 {
+    match (choose(peers, .Blocks, MOST_OPEN, now) { _ => 1 }) {
+        .Some(place) => peers.list[place].id,
+        .None => 0,
+    }
+}
+
+test "faults add up, and a peer goes at the limit" {
+    let peers = some_peers(5)
+    for _ in 0..19 { peers.blame(3, .Slow, 0) }
+    assert take_leaving(mut peers, 0) == .None
+    peers.blame(3, .Slow, 0)
+    assert take_leaving(mut peers, 0) == .Some(Leave { peer: 3, ban_ms: 0 })
+    assert peers.len() == 4
+    assert take_leaving(mut peers, 0) == .None
+    peers.blame(1, .Fatal, 0)
+    assert take_leaving(mut peers, 0) == .Some(Leave { peer: 1, ban_ms: BAN_MS })
+}
+
+test "old faults are forgiven" {
+    let peers = some_peers(5)
+    for _ in 0..19 { peers.blame(2, .Slow, 0) }
+    assert points_at(peers.list[1], HALF_LIFE_MS - 1) == 19
+    assert points_at(peers.list[1], HALF_LIFE_MS) == 9
+    assert points_at(peers.list[1], HALF_LIFE_MS * 200) == 0
+    // A new fault doesn't start the half-life again.
+    peers.blame(2, .Slow, HALF_LIFE_MS + HALF_LIFE_MS / 2)
+    assert points_at(peers.list[1], HALF_LIFE_MS * 2 - 1) == 10
+    assert points_at(peers.list[1], HALF_LIFE_MS * 2) == 5
+}
+
+test "the last few peers stay even if they are slow, but not if they lie" {
+    let peers = some_peers(3)
+    for _ in 0..50 { peers.blame(1, .Useless, 0) }
+    assert take_leaving(mut peers, 0) == .None
+    peers.blame(1, .Wrong, 0)
+    assert take_leaving(mut peers, 0) == .Some(Leave { peer: 1, ban_ms: BAN_MS })
+}
+
+test "the quickest peer is asked, until it has enough to do" {
+    let peers = some_peers(2)
+    note_asked(mut peers, 0, .Blocks)
+    note_ended(mut peers, 1, .Blocks, 100)
+    note_asked(mut peers, 1, .Blocks)
+    note_ended(mut peers, 2, .Blocks, 150)
+    assert chosen(peers, 0) == 1
+    note_asked(mut peers, 0, .Blocks)
+    // Now the first one would need 200.
+    assert chosen(peers, 0) == 2
+    note_asked(mut peers, 1, .Blocks)
+    assert chosen(peers, 0) == 1
+    note_asked(mut peers, 0, .Blocks)
+    assert chosen(peers, 0) == 2
+    note_asked(mut peers, 1, .Blocks)
+    // Both have two requests, and no more are allowed.
+    assert chosen(peers, 0) == 0
+    note_stopped(mut peers, 2, .Blocks)
+    assert chosen(peers, 0) == 2
+    // Another kind is counted apart.
+    assert (choose(peers, .Columns, MOST_OPEN, 0) { _ => 1 }) == .Some(0)
+}
+
+test "a new peer is tried soon" {
+    let peers = some_peers(2)
+    note_asked(mut peers, 0, .Blocks)
+    note_ended(mut peers, 1, .Blocks, 100)
+    assert chosen(peers, 0) == 1
+    note_asked(mut peers, 0, .Blocks)
+    note_ended(mut peers, 1, .Blocks, 500)
+    // The first one needs 300 now, and the second is taken to need 600.
+    assert chosen(peers, 0) == 1
+    note_asked(mut peers, 0, .Blocks)
+    note_asked(mut peers, 0, .Blocks)
+    assert chosen(peers, 0) == 2
+}
+
+test "a peer with too many requests rests" {
+    let peers = some_peers(1)
+    let_rest(mut peers, 1, .Blocks, 1000)
+    assert chosen(peers, 1000 + REST_MS - 1) == 0
+    assert chosen(peers, 1000 + REST_MS) == 1
+}
+
+test "what a peer has to give counts more than a little time" {
+    let peers = some_peers(2)
+    note_ended(mut peers, 1, .Blocks, 100)
+    note_ended(mut peers, 2, .Blocks, 150)
+    assert (choose(peers, .Blocks, MOST_OPEN, 0) { peer => if peer.id == 2 { 2 } else { 1 } }) == .Some(1)
+    assert (choose(peers, .Blocks, MOST_OPEN, 0) { peer => if peer.id == 2 { 1 } else { 0 } }) == .Some(1)
+    assert (choose(peers, .Blocks, MOST_OPEN, 0) { _ => 0 }) == .None
+}
+
+test "there are never too many peers" {
+    let peers = some_peers(MOST_PEERS)
+    let all = std.BitSet128.empty()
+    assert !peers.put(MOST_PEERS + 1, plain_status(1), all, 0)
+    // One that is known can still say something new.
+    assert peers.put(MOST_PEERS, plain_status(77), all, 0)
+    assert peers.list[MOST_PEERS - 1].status.head_slot == 77
+    peers.remove(5)
+    assert peers.put(MOST_PEERS + 1, plain_status(1), all, 0)
+    assert peers.len() == MOST_PEERS
+}
+
+/// A root that starts with a number.
+priv fn root_from(number: u64) -> [u8; 32] {
+    let root: [u8; 32] = [0; 32]
+    std.bytes.store_u64_le_slice(mut root, 0, number)
+    root
+}
+
+/// A chain without empty slots. The root of a block is its slot and one more.
+priv fn plain_facts(slot: u64) -> Facts { Facts { slot, root: root_from(slot + 1), parent: root_from(slot) } }
+
+priv fn some_key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([3; 16]) }
+
+test "the chain forgets what is older than the final block" {
+    let chain = Chain.new(plain_facts(10), some_key())
+    for slot in 11..50 { chain.add(plain_facts(slot)) }
+    assert chain.head_slot == 49
+    assert chain.head_root == root_from(50)
+    chain.set_final(30, root_from(31))
+    assert chain.len() == 20
+    assert !chain.has(root_from(30))
+    assert chain.has(root_from(31))
+    // Neither an old block nor an older final one changes anything.
+    chain.add(plain_facts(12))
+    chain.set_final(20, root_from(21))
+    assert chain.len() == 20
+    assert chain.final_slot == 30
+}
+
+test "payloads are noted for blocks that are here" {
+    let chain = Chain.new(plain_facts(10), some_key())
+    chain.add_payload(root_from(99))
+    assert !chain.has(root_from(99))
+    let .Some(before) = find_known(chain, root_from(11)) else { fail std.NotFound {} }
+    assert !before.has_payload
+    chain.add_payload(root_from(11))
+    let .Some(after) = find_known(chain, root_from(11)) else { fail std.NotFound {} }
+    assert after.has_payload
+}
+
+test "only the last bad blocks are known" {
+    let chain = Chain.new(plain_facts(10), some_key())
+    for i in 0..MOST_BAD + 3 { condemn(mut chain, root_from(i), i) }
+    assert !chain.is_bad(root_from(2), 0)
+    assert chain.is_bad(root_from(3), 0)
+    assert chain.is_bad(root_from(MOST_BAD + 2), 0)
+    assert chain.bad.ages.len() == MOST_BAD
+    // One that is noted again takes no new place.
+    condemn(mut chain, root_from(5), 9)
+    assert chain.is_bad(root_from(3), 0)
+}
+
+test "four good answers make up for a point" {
+    let peers = some_peers(5)
+    for _ in 0..3u64 { peers.blame(1, .Slow, 0) }
+    for _ in 0..3u64 { note_good(mut peers, 1) }
+    assert peers.list[0].points == 3
+    note_good(mut peers, 1)
+    assert peers.list[0].points == 2
+    for _ in 0..8u64 { note_good(mut peers, 1) }
+    assert peers.list[0].points == 0
+    // There is nothing to save up.
+    for _ in 0..8u64 { note_good(mut peers, 1) }
+    peers.blame(1, .Slow, 0)
+    assert peers.list[0].points == 1
+}
+
+test "without a final block, the older half of the blocks is forgotten one day" {
+    let chain = Chain.new(plain_facts(0), some_key())
+    for slot in 1..MOST_KNOWN { chain.add(plain_facts(slot)) }
+    assert chain.len() == MOST_KNOWN
+    chain.add(plain_facts(MOST_KNOWN))
+    assert chain.len() == MOST_KNOWN / 2 + 2
+    assert chain.head_slot == MOST_KNOWN && chain.has(root_from(MOST_KNOWN))
+    assert !chain.has(root_from(2))
+}
+
+test "the facts of a block with a payload of its own come from its bid" {
+    let s = since_genesis(.Gloas)
+    let block = ssz.Ssz.zero<types.BeaconBlock>(s)
+    block.slot = 9
+    block.parent_root = [4; 32]
+    block.body.signed_execution_payload_bid.message.block_hash = [5; 32]
+    block.body.signed_execution_payload_bid.message.parent_block_hash = [6; 32]
+    for _ in 0..3 { block.body.signed_execution_payload_bid.message.blob_kzg_commitments.items.push([7; 48]) }
+    assert Facts.of(block, [1; 32], s) == Facts {
+        slot: 9, root: [1; 32], parent: [4; 32], blobs: 3, has_envelope: true, payload: [5; 32], parent_payload: [6; 32]
+    }
+    // Before Gloas, all is in the block.
+    let old = since_genesis(.Fulu)
+    let plain = ssz.Ssz.zero<types.BeaconBlock>(old)
+    for _ in 0..2 { plain.body.blob_kzg_commitments.items.push([7; 48]) }
+    assert Facts.of(plain, [1; 32], old) == Facts { slot: 0, root: [1; 32], parent: [0; 32], blobs: 2 }
+}

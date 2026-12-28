@@ -1,0 +1,718 @@
+/// What the node says to others on the network, and to whom it is connected.
+///
+/// A `Front` stands between the network's task and the chain. It hears what peers do and what the
+/// chain says, and what follows from that is in `Front.out` afterwards. It touches neither sockets nor
+/// clocks, so a test can be everybody else. This file has the peers, `gossip.blood` the messages, and
+/// `search.blood` the blocks that are asked for.
+namespace beacon
+
+/// How often a peer is asked for its status and is pinged, in milliseconds.
+priv const STATUS_MS: u64 = 60_000
+priv const PING_MS: u64 = 25_000
+/// How long a peer has to say its status after the connection is ready.
+priv const GREETING_MS: u64 = 15_000
+/// How long this side waits for the status of a peer that dialed, before it asks itself.
+priv const FIRST_WORD_MS: u64 = 2_000
+/// How long a peer may take to read a goodbye.
+priv const GOODBYE_MS: u64 = 1_000
+/// Small requests such as pings may come so many times faster than one peer needs them. Whoever is ahead of that by so much
+/// time, in milliseconds, has to go.
+priv const SMALL_SHARES: u64 = 4
+priv const MOST_AHEAD_MS: u64 = 30_000
+/// How many connections may be getting ready that this side dials.
+priv const MOST_DIALS: u64 = 16
+/// So many peers for each column and each subnet of votes are enough.
+priv const ENOUGH_FOR_COLUMN: u64 = 3
+priv const ENOUGH_FOR_SUBNET: u64 = 4
+/// One in so many of the peers that the node wants has to be one that it has dialed itself. Others can't choose
+/// those, so they can't take all places and show it only what they like.
+priv const OWN_SHARE: u64 = 5
+/// How often other nodes are looked for: when there are too few, and else.
+priv const LOOK_MS: u64 = 5_000
+priv const LOOK_LATER_MS: u64 = 60_000
+/// How long nodes are left alone that said goodbye, by the reason.
+priv const REST_FULL_MS: u64 = 300_000
+priv const REST_SHUT_MS: u64 = 600_000
+priv const REST_BANNED_MS: u64 = 7_200_000
+priv const REST_ELSEWHERE_MS: u64 = 86_400_000
+priv const REST_MS_OF_LEFT: u64 = 60_000
+
+/// A connection, and who is at its other end.
+priv struct Contact {
+    /// How this side calls it. No two have the same.
+    number: u64
+    conn: libp2p.node.Conn
+    id: Option<libp2p.PeerId>
+    /// The peer's name in the network of records.
+    node: Option<[u8; 32]>
+    is_dialed: bool
+    /// Whether requests can be made.
+    is_ready: bool
+    since: u64
+    agent: str
+    /// What it keeps, as far as it has said so, and else what everybody has to.
+    groups: u64
+    columns: std.BitSet128
+    votes: u64
+    sequence: Option<u64>
+    status: Option<libp2p.reqresp.StatusV2>
+    status_at: u64
+    ping_at: u64
+    /// How much it may still ask for that is answered here.
+    limiter: libp2p.reqresp.Limiter
+    /// When it was told goodbye.
+    left_at: Option<u64>
+}
+
+/// What a request is for.
+@derive(Copy, Eq)
+priv enum Purpose {
+    Status
+    MetaData
+    Ping
+    Goodbye
+    /// The search wants it.
+    Search
+}
+
+/// A request that isn't answered yet.
+priv struct Asked {
+    number: u64
+    contact: u64
+    purpose: Purpose
+    /// For the search: its own number for it, what kind of answer it is, and what came so far.
+    search: u64
+    kind: sync.Kind
+    most_bytes: u64
+    bytes: u64
+    blocks: Vec<sync.BlockItem<Load>>
+    sides: Vec<sync.SideItem<Load>>
+    /// How the peer has ended it.
+    code: Option<libp2p.reqresp.Code>
+}
+
+/// What a peer asks for that is on disk.
+pub enum Errand {
+    Asked { conn: libp2p.node.Conn, stream: u32, protocol: libp2p.reqresp.Protocol, ssz: Vec<u8> }
+    /// There is room for more of the answer.
+    Room { conn: libp2p.node.Conn, stream: u32 }
+    /// Nobody wants the answer any more.
+    Over { conn: libp2p.node.Conn, stream: u32 }
+    /// The peer has left.
+    Gone { conn: libp2p.node.Conn }
+}
+
+/// What others have to do.
+pub struct FrontOut {
+    pub commands: Vec<libp2p.node.Command>
+    /// For the chain. If it has no room for one, `Front.on_told` has to hear of it.
+    pub news: Vec<News>
+    pub parts: Vec<Part>
+    pub errands: Vec<Errand>
+    /// Whether to look for other nodes.
+    pub is_looking: bool
+    /// The epoch that the node's record shall be about from now on.
+    pub record_epoch: Option<u64>
+    pub lines: Vec<str>
+}
+
+pub fn FrontOut.new() -> FrontOut { FrontOut { commands: [], news: [], parts: [], errands: [], is_looking: false, record_epoch: .None, lines: [] } }
+
+pub struct Front {
+    pub station: Station
+    /// The node's own name.
+    own: libp2p.PeerId
+    /// How many peers it wants.
+    target: u64
+    peers: Vec<Contact>
+    asked: Vec<Asked>
+    /// The last number that was given to a peer or a request.
+    numbers: u64
+    book: Book
+    pending: Vec<Awaited>
+    tickets: u64
+    /// What is followed now.
+    topics: Vec<([u8; 4], libp2p.gossip.Topic)>
+    search: sync.Sync<Load>
+    kept: Vec<Kept>
+    parts: Vec<Part>
+    /// How many parts the chain has.
+    parts_out: u64
+    head: ([u8; 32], u64)
+    is_optimistic: bool
+    finalized: types.Checkpoint
+    /// Since when this node has all blocks.
+    first_slot: u64
+    /// The slot of the final block that the search has started from.
+    search_slot: u64
+    slot: u64
+    /// The epoch for which the topics and the record were set last.
+    epoch: Option<u64>
+    /// Two clocks in milliseconds: one that only goes on, and the time since 1970.
+    now: u64
+    wall: u64
+    looked_at: Option<u64>
+    /// The number of the metadata: it grows with each change.
+    sequence: u64
+    counts: Counts
+    /// The last block that came through the network.
+    passage: Option<Passage>
+    pub out: FrontOut
+}
+
+/// How often things have happened.
+@derive(Copy)
+pub struct Counts {
+    pub messages: u64 = 0
+    pub accepted: u64 = 0
+    pub ignored: u64 = 0
+    pub rejected: u64 = 0
+    pub unreadable: u64 = 0
+    pub dials: u64 = 0
+    pub misses: u64 = 0
+}
+
+/// How a block came: its slot, when that was after the start of the slot, and how long it took until it
+/// was in the chain, in milliseconds.
+@derive(Copy)
+pub struct Passage {
+    pub slot: u64
+    pub came_ms: u64
+    pub took_ms: u64
+}
+
+/// What a front starts with.
+pub struct FrontSettings {
+    pub own: libp2p.PeerId
+    pub target: u64
+    /// Random.
+    pub secret: [u8; 32]
+    /// Since when all blocks are on disk.
+    pub first_slot: u64
+    /// The blocks that the chain has, and what it takes for the head and for
+    /// final.
+    pub view: View
+}
+
+pub fn Front.new(move station: Station, settings: FrontSettings, now: u64, wall: u64) -> Front {
+    // After a start from disk, there are also blocks from before the last final one.
+    let root = settings.view.finalized.root
+    let first = settings.view.places[settings.view.places.find_index() { place => place.root == root } ?? 0]
+    let facts = facts_of_place(first)
+    let secret: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut secret, settings.secret[..16])
+    let half: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut half, settings.secret[16..])
+    let config = sync.Config { genesis_ms: station.genesis_ms, slot_ms: station.network.slot_duration_ms, slots_per_epoch: station.network.slots_per_epoch, secret }
+    let start = sync.Start { block: facts, epoch: settings.view.finalized.epoch, record: sync.Record { is_done: true, ..sync.Record.start(facts) } }
+    let slot = station.slot_at(wall)
+    let window = sync.Window { blocks: first.slot, columns: std.num.max<u64>(sync.Window.at(station.network, slot).columns, first.slot) }
+    // The search has the same clock as slots do.
+    let search = sync.Sync.new<Load>(config, start, station.columns, window, wall)
+    let linked: Vec<[u8; 32]> = [first.root]
+    for place in settings.view.places {
+        // What builds on something from before that has no place in the chain any more.
+        if place.root != first.root {
+            if !linked.contains(place.parent) { continue }
+            linked.push(place.root)
+        }
+        search.on_block(facts_of_place(place), wall)
+        if place.has_payload { search.on_payload(place.root, wall) }
+    }
+    let pending: Vec<Awaited> = Vec.with_capacity(MOST_PENDING)
+    for _ in 0..MOST_PENDING { pending.push(Awaited { ticket: 0, id: libp2p.gossip.MessageId { bytes: [0; 20] }, contact: 0 }) }
+    Front {
+        own: settings.own, target: settings.target, peers: [], asked: [], numbers: 0
+        book: Book.new(std.crypto.SipKey.from_bytes(half)), pending: move pending, tickets: 0, topics: [], search: move search, kept: [], parts: [], parts_out: 0
+        head: (settings.view.head, settings.view.head_slot), is_optimistic: settings.view.is_optimistic, finalized: settings.view.finalized
+        first_slot: std.num.min<u64>(settings.first_slot, first.slot), search_slot: first.slot, slot, epoch: .None, now, wall, looked_at: .None, sequence: 1, counts: Counts {}, passage: .None, out: FrontOut.new(), station
+    }
+}
+
+priv fn facts_of_place(place: Place) -> sync.Facts {
+    sync.Facts {
+        slot: place.slot, root: place.root, parent: place.parent, blobs: place.blobs, has_envelope: place.has_envelope
+        payload: if place.has_envelope { place.payload } else { ssz.ZERO_ROOT }, parent_payload: if place.has_envelope { place.parent_payload } else { ssz.ZERO_ROOT }
+    }
+}
+
+// ── Small things ──
+
+pub fn Front.command(mut f: Front, move command: libp2p.node.Command) { f.out.commands.push(move command) }
+
+pub fn Front.next_number(mut f: Front) -> u64 {
+    f.numbers += 1
+    f.numbers
+}
+
+pub fn Front.at(f: Front, conn: libp2p.node.Conn) -> Option<u64> { f.peers.find_index() { peer => peer.conn == conn } }
+
+pub fn Front.at_number(f: Front, number: u64) -> Option<u64> { f.peers.find_index() { peer => peer.number == number } }
+
+pub fn Front.now_epoch(f: Front) -> u64 { f.station.epoch_of(f.slot) }
+
+/// The rules of now.
+pub fn Front.rules(f: Front) -> view spec.Spec { f.station.rules_of(f.station.era(f.now_epoch()).fork) }
+
+/// Those that say something and weren't told goodbye.
+pub fn Front.peer_count(f: Front) -> u64 { f.peers.count() { peer => peer.is_ready && peer.left_at is .None } }
+
+pub fn Front.counts(f: Front) -> Counts { f.counts }
+
+pub fn Front.report(f: Front) -> sync.Report { f.search.report() }
+
+/// How many nodes are known.
+pub fn Front.known(f: Front) -> u64 { f.book.len() }
+
+// ── Requests of this side ──
+
+/// A request in the form of one protocol.
+pub fn Front.ask_of(f: Front, protocol: libp2p.reqresp.Protocol, move bytes: Vec<u8>) -> libp2p.node.Ask {
+    let s = f.rules()
+    let most: Result<u64, ssz.Fault> = try libp2p.reqresp.most_chunks(s, protocol, bytes)
+    libp2p.node.Ask { protocol, most: most.ok() ?? 1, rules: libp2p.reqresp.response_rules(s, protocol, f.station.digests(f.now_epoch())), ssz: bytes }
+}
+
+pub fn Front.ask(mut f: Front, i: u64, purpose: Purpose, move asks: Vec<libp2p.node.Ask>) {
+    let number = f.next_number()
+    let contact = f.peers[i].number
+    f.asked.push(Asked { number, contact, purpose, search: 0, kind: .Blocks, most_bytes: 0, bytes: 0, blocks: [], sides: [], code: .None })
+    f.command(.Ask { conn: f.peers[i].conn, request: number, asks })
+}
+
+/// What this node says of its chain.
+pub fn Front.status(f: Front) -> libp2p.reqresp.StatusV2 {
+    libp2p.reqresp.StatusV2 {
+        fork_digest: f.station.era(f.now_epoch()).digest
+        // The first state is final without a block that all agree on, so nodes give no name for it.
+        finalized_root: if f.finalized.epoch == 0 { ssz.ZERO_ROOT } else { f.finalized.root }
+        finalized_epoch: f.finalized.epoch, head_root: f.head.0, head_slot: f.head.1, earliest_available_slot: f.first_slot
+    }
+}
+
+pub fn Front.status_bytes(f: Front, protocol: libp2p.reqresp.Protocol) -> Vec<u8> {
+    let status = f.status()
+    if protocol == .StatusV2 { return ssz.encode(status, f.station.network) }
+    ssz.encode(libp2p.reqresp.StatusV1 {
+        fork_digest: status.fork_digest, finalized_root: status.finalized_root, finalized_epoch: status.finalized_epoch
+        head_root: status.head_root, head_slot: status.head_slot
+    }, f.station.network)
+}
+
+pub fn Front.ask_status(mut f: Front, i: u64) {
+    f.peers[i].status_at = f.now
+    f.ask(i, .Status, [f.ask_of(.StatusV2, f.status_bytes(.StatusV2)), f.ask_of(.StatusV1, f.status_bytes(.StatusV1))])
+}
+
+pub fn Front.ask_metadata(mut f: Front, i: u64) { f.ask(i, .MetaData, [f.ask_of(.MetaDataV4, []), f.ask_of(.MetaDataV3, []), f.ask_of(.MetaDataV2, [])]) }
+
+pub fn Front.ping(mut f: Front, i: u64) {
+    f.peers[i].ping_at = f.now
+    let bytes: Vec<u8> = []
+    push_u64(mut bytes, f.sequence)
+    f.ask(i, .Ping, [f.ask_of(.Ping, bytes)])
+}
+
+/// Says goodbye, and leaves the peer alone for a while.
+pub fn Front.leave(mut f: Front, i: u64, code: u64, rest: u64) {
+    if f.peers[i].left_at is .Some(_) { return }
+    if f.peers[i].id is .Some(id) { f.book.rest(id, f.now, rest) }
+    f.search.on_gone(f.peers[i].number, f.wall)
+    f.peers[i].left_at = .Some(f.now)
+    if !f.peers[i].is_ready {
+        f.command(.Disconnect(f.peers[i].conn))
+        return
+    }
+    let bytes: Vec<u8> = []
+    push_u64(mut bytes, code)
+    f.ask(i, .Goodbye, [f.ask_of(.Goodbye, bytes)])
+}
+
+// ── What peers do ──
+
+/// Takes something that happened on the network.
+pub fn Front.hear(mut f: Front, move event: libp2p.node.Event) needs { secp256k1.Native } {
+    match event {
+        .Dialing { conn, id, .. } => f.meet(conn, id, true),
+        .Connected { conn, id, is_dialed, .. } => f.greet(conn, id, is_dialed),
+        .Disconnected { conn, why } => f.part(conn, why),
+        .Identified { conn, info } => if f.at(conn) is .Some(i) { f.peers[i].agent = plain(info.agent) },
+        .Message { conn, id, digest, topic, ssz } => f.take_message(conn, id, digest, topic, ssz),
+        .Subscribed { .. } | .Unsubscribed { .. } => {}
+        .Asked { conn, stream, protocol, ssz } => f.answer(conn, stream, protocol, ssz),
+        .Taken { conn, stream } => f.out.errands.push(.Room { conn, stream }),
+        .Dropped { conn, stream } => f.out.errands.push(.Over { conn, stream }),
+        .AskedBadly { conn, .. } => if f.at(conn) is .Some(i) { f.search.on_fault(f.peers[i].number, .Wrong, f.wall) },
+        .Chunk { request, chunk, .. } => f.take_chunk(request, chunk),
+        .Answered { request, .. } => f.end_answer(request, .None),
+        .Failed { request, failure, .. } => f.end_answer(request, .Some(failure)),
+    }
+}
+
+/// What a peer calls itself, without anything that a terminal would act on.
+priv fn plain(bytes: [u8]) -> str {
+    let out: Vec<u8> = []
+    for byte in bytes { if out.len() < 64 { out.push(if byte >= 32 && byte < 127 { byte } else { '?' }) } }
+    std.text.from_utf8_slice(out) ?? ""
+}
+
+pub fn Front.meet(mut f: Front, conn: libp2p.node.Conn, id: Option<libp2p.PeerId>, is_dialed: bool) {
+    let number = f.next_number()
+    f.peers.push(Contact {
+        number, conn, id, node: .None, is_dialed, is_ready: false, since: f.now, agent: "", groups: 0, columns: std.BitSet128.empty(), votes: 0
+        sequence: .None, status: .None, status_at: 0, ping_at: 0, limiter: libp2p.reqresp.Limiter.new(SMALL_SHARES), left_at: .None
+    })
+}
+
+/// The name of a peer in the network of records. Only names that have their key in them tell it.
+priv fn node_of(id: libp2p.PeerId) -> Option<[u8; 32]> needs { secp256k1.Native } {
+    let bytes = id.view_of()
+    if bytes.len() < 2 || bytes[0] != 0 { return .None }
+    let .Some(key) = libp2p.PublicKey.read(bytes[2..]) else { return .None }
+    let .Some(point) = secp256k1.PublicKey.read(key.bytes) else { return .None }
+    .Some(discv5.NodeId.of(point).bytes)
+}
+
+pub fn Front.greet(mut f: Front, conn: libp2p.node.Conn, id: libp2p.PeerId, is_dialed: bool) needs { secp256k1.Native } {
+    if f.at(conn) is .None { f.meet(conn, .Some(id), is_dialed) }
+    let .Some(i) = f.at(conn) else { return }
+    let is_double = id == f.own || f.peers.any() { peer => peer.conn != conn && peer.is_ready && peer.left_at is .None && peer.id == .Some(id) }
+    f.peers[i].id = .Some(id)
+    f.peers[i].is_ready = true
+    f.peers[i].since = f.now
+    f.peers[i].ping_at = f.now
+    f.peers[i].node = node_of(id)
+    f.know_groups(i, f.station.network.custody_requirement)
+    f.book.met(id)
+    if is_double {
+        f.peers[i].left_at = .Some(f.now)
+        f.command(.Disconnect(conn))
+        return
+    }
+    // Others have to find a node that has room.
+    if !is_dialed && f.peer_count() > f.most_peers() {
+        f.leave(i, libp2p.reqresp.TOO_MANY_PEERS, REST_FULL_MS)
+        return
+    }
+    if is_dialed { f.ask_status(i) }
+}
+
+/// How many peers there may be before some have to go.
+pub fn Front.most_peers(f: Front) -> u64 { f.target + f.target / 4 }
+
+/// How many peers there are that this node has dialed, and how many of them it wants at least.
+pub fn Front.dialed_count(f: Front) -> u64 { f.peers.count() { peer => peer.is_dialed && peer.is_ready && peer.left_at is .None } }
+
+pub fn Front.least_dialed(f: Front) -> u64 { (f.target + OWN_SHARE - 1) / OWN_SHARE }
+
+/// Notes how many groups of columns a peer keeps.
+pub fn Front.know_groups(mut f: Front, i: u64, groups: u64) {
+    f.peers[i].groups = groups
+    if f.peers[i].node is .Some(node) { f.peers[i].columns = node_columns(f.station.network, node, groups) }
+}
+
+pub fn Front.part(mut f: Front, conn: libp2p.node.Conn, why: libp2p.node.Why) {
+    f.out.errands.push(.Gone { conn })
+    let .Some(i) = f.at(conn) else { return }
+    let peer = f.peers.try_remove(i)
+    let .Some(gone) = peer else { return }
+    f.asked.retain() { asked => asked.contact != gone.number }
+    f.search.on_gone(gone.number, f.wall)
+    let .Some(id) = gone.id else { return }
+    if !gone.is_ready {
+        f.counts.misses += 1
+        f.book.miss(id, f.now)
+    } else if gone.left_at is .None {
+        // Whoever goes without a word shall not be asked again at once.
+        f.book.rest(id, f.now, if gone.status is .None { REST_FULL_MS } else { REST_MS_OF_LEFT })
+        if f.book.find(id) is .Some(known) && known.is_trusted { f.out.lines.push("the peer ${id.text()} has gone: $why") }
+    }
+}
+
+/// A status of either version. The old one doesn't say since when there are blocks.
+priv fn read_status(bytes: [u8], s: spec.Spec) -> Option<libp2p.reqresp.StatusV2> {
+    let new: Result<libp2p.reqresp.StatusV2, ssz.Fault> = try ssz.Ssz.read(s, bytes)
+    if new is .Ok(status) { return .Some(status) }
+    let old: Result<libp2p.reqresp.StatusV1, ssz.Fault> = try ssz.Ssz.read(s, bytes)
+    let .Ok(status) = old else { return .None }
+    .Some(libp2p.reqresp.StatusV2 {
+        fork_digest: status.fork_digest, finalized_root: status.finalized_root, finalized_epoch: status.finalized_epoch
+        head_root: status.head_root, head_slot: status.head_slot, earliest_available_slot: 0
+    })
+}
+
+/// Notes what a peer says of its chain, whoever has asked first.
+pub fn Front.learn(mut f: Front, i: u64, bytes: [u8]) {
+    let .Some(status) = read_status(bytes, f.station.network) else {
+        f.leave(i, libp2p.reqresp.FAULT, REST_FULL_MS)
+        return
+    }
+    let is_new = f.peers[i].status is .None
+    f.peers[i].status = .Some(status)
+    f.peers[i].status_at = f.now
+    f.judge_peer(i)
+    if is_new && f.peers[i].left_at is .None {
+        f.ask_metadata(i)
+        f.ping(i)
+    }
+}
+
+/// Tells the search of a peer, and leaves the peer if it is of no use.
+pub fn Front.judge_peer(mut f: Front, i: u64) {
+    let .Some(status) = f.peers[i].status else { return }
+    if f.peers[i].left_at is .Some(_) { return }
+    let what = sync.Status {
+        fork_digest: status.fork_digest, finalized: types.Checkpoint { epoch: status.finalized_epoch, root: status.finalized_root }
+        head_root: status.head_root, head_slot: status.head_slot, earliest_slot: status.earliest_available_slot
+    }
+    match f.search.on_peer(f.peers[i].number, what, f.peers[i].columns, f.wall) {
+        .Fine => {}
+        .OtherNetwork => f.leave(i, libp2p.reqresp.OTHER_NETWORK, REST_BANNED_MS),
+        .OtherChain => f.leave(i, libp2p.reqresp.OTHER_NETWORK, REST_ELSEWHERE_MS),
+        .TooMany => f.leave(i, libp2p.reqresp.TOO_MANY_PEERS, REST_FULL_MS),
+    }
+}
+
+/// Reads metadata of any version: a number, the subnets of votes, and at the end the number of groups if
+/// there is one.
+pub fn Front.learn_metadata(mut f: Front, i: u64, bytes: [u8]) {
+    let votes = (f.rules().attestation_subnet_count + 7) / 8
+    if bytes.len() < 8 + votes || votes > 8 { return f.search.on_fault(f.peers[i].number, .Useless, f.wall) }
+    f.peers[i].sequence = .Some(std.bytes.load_u64_le(bytes, 0))
+    let bits: u64 = 0
+    for k in 0..votes { bits |= bytes[8 + k].to_u64() << (8 * k) }
+    f.peers[i].votes = bits
+    if bytes.len() < 16 + votes { return }
+    let groups = std.bytes.load_u64_le(bytes, bytes.len() - 8)
+    let s = f.station.network
+    let kept = std.num.min<u64>(std.num.max<u64>(groups, s.custody_requirement), s.number_of_custody_groups)
+    if kept != f.peers[i].groups {
+        f.know_groups(i, kept)
+        f.judge_peer(i)
+    }
+}
+
+/// Answers what doesn't need the disk, and leaves the rest to the task that has it.
+pub fn Front.answer(mut f: Front, conn: libp2p.node.Conn, stream: u32, protocol: libp2p.reqresp.Protocol, move bytes: Vec<u8>) {
+    let .Some(i) = f.at(conn) else { return }
+    if protocol is .StatusV1 | .StatusV2 | .MetaDataV2 | .MetaDataV3 | .MetaDataV4 | .Ping {
+        let from = f.peers[i].limiter.spend(protocol, 1, f.now)
+        if from > f.now {
+            f.command(refusal(conn, stream, .RateLimited, "too many requests"))
+            if from > f.now + MOST_AHEAD_MS { f.leave(i, libp2p.reqresp.FAULT, REST_SHUT_MS) }
+            return
+        }
+    }
+    let digest = f.station.era(f.now_epoch()).digest
+    let own: Vec<u8> = []
+    match protocol {
+        .StatusV1 | .StatusV2 => {
+            own = f.status_bytes(protocol)
+            f.learn(i, bytes)
+        }
+        .MetaDataV2 | .MetaDataV3 | .MetaDataV4 => own = f.station.metadata(protocol, f.now_epoch(), f.sequence),
+        .Ping => {
+            push_u64(mut own, f.sequence)
+            if bytes.len() == 8 && f.peers[i].sequence is .Some(known) && std.bytes.load_u64_le(bytes, 0) > known { f.ask_metadata(i) }
+        }
+        .Goodbye => {
+            f.command(.EndResponse { conn, stream })
+            f.hear_goodbye(i, if bytes.len() == 8 { std.bytes.load_u64_le(bytes, 0) } else { 0 })
+            return
+        }
+        _ => {
+            f.out.errands.push(.Asked { conn, stream, protocol, ssz: bytes })
+            return
+        }
+    }
+    f.command(.Respond { conn, stream, digest, ssz: own })
+    f.command(.EndResponse { conn, stream })
+}
+
+/// A peer leaves. How soon it is worth another call depends on why.
+pub fn Front.hear_goodbye(mut f: Front, i: u64, code: u64) {
+    let rest = match code {
+        libp2p.reqresp.SHUTDOWN => REST_SHUT_MS,
+        libp2p.reqresp.TOO_MANY_PEERS => REST_FULL_MS,
+        libp2p.reqresp.OTHER_NETWORK | libp2p.reqresp.CANT_VERIFY_NETWORK => REST_ELSEWHERE_MS,
+        libp2p.reqresp.BAD_SCORE | libp2p.reqresp.BANNED | libp2p.reqresp.BANNED_ADDRESS => REST_BANNED_MS,
+        _ => REST_SHUT_MS,
+    }
+    if f.peers[i].id is .Some(id) { f.book.rest(id, f.now, rest) }
+    if f.peers[i].left_at is .None {
+        f.peers[i].left_at = .Some(f.now)
+        f.search.on_gone(f.peers[i].number, f.wall)
+    }
+}
+
+// ── Answers to this side's requests ──
+
+pub fn Front.take_chunk(mut f: Front, request: u64, chunk: libp2p.reqresp.Chunk) {
+    let .Some(at) = f.asked.find_index() { asked => asked.number == request } else { return }
+    match chunk {
+        .Error { code, .. } => { f.asked[at].code = .Some(code) }
+        .Data { digest, ssz: bytes } => {
+            if f.asked[at].purpose == .Search { return f.take_found(at, digest, bytes) }
+            let .Some(i) = f.at_number(f.asked[at].contact) else { return }
+            match f.asked[at].purpose {
+                .Status => f.learn(i, bytes),
+                .MetaData => f.learn_metadata(i, bytes),
+                .Ping => if bytes.len() == 8 && f.peers[i].sequence is .Some(known) && std.bytes.load_u64_le(bytes, 0) > known { f.ask_metadata(i) },
+                _ => {}
+            }
+        }
+    }
+}
+
+pub fn Front.end_answer(mut f: Front, request: u64, failure: Option<libp2p.node.Failure>) {
+    let .Some(at) = f.asked.find_index() { asked => asked.number == request } else { return }
+    let ended = f.asked.try_remove(at)
+    let .Some(asked) = ended else { return }
+    if asked.purpose == .Search { return f.end_found(asked, failure) }
+    let .Some(i) = f.at_number(asked.contact) else { return }
+    if asked.purpose == .Goodbye {
+        f.command(.Disconnect(f.peers[i].conn))
+        return
+    }
+    if failure is .None && asked.code is .None { return }
+    // Without a status there is nothing to do with a peer.
+    if asked.purpose == .Status && f.peers[i].status is .None { return f.leave(i, libp2p.reqresp.FAULT, REST_FULL_MS) }
+    f.search.on_fault(f.peers[i].number, .Slow, f.wall)
+}
+
+// ── Time ──
+
+/// Moves the clocks on, and does what is due. `now` only goes on, and `wall` is the time since 1970,
+/// both in milliseconds.
+pub fn Front.tick(mut f: Front, now: u64, wall: u64) {
+    f.now = std.num.max<u64>(now, f.now)
+    f.wall = std.num.max<u64>(wall, f.wall)
+    f.slot = f.station.slot_at(f.wall)
+    let epoch = f.now_epoch()
+    if f.epoch != .Some(epoch) { f.begin_epoch(epoch) }
+    f.follow_topics(epoch)
+    f.visit_peers()
+    f.dial_some()
+    f.go_on()
+}
+
+pub fn Front.begin_epoch(mut f: Front, epoch: u64) {
+    let is_first = f.epoch is .None
+    let before = f.epoch ?? epoch
+    f.epoch = .Some(epoch)
+    let s = f.station.network
+    let digests: Vec<[u8; 4]> = []
+    for era in f.station.followed(epoch) { digests.push(era.digest) }
+    f.command(.Digests { digests, columns: s.data_column_sidecar_subnet_count })
+    f.command(.Rules(f.rules().to_owned()))
+    f.search.set_fork_digest(f.station.era(epoch).digest)
+    f.search.set_window(sync.Window { blocks: f.search_slot, columns: std.num.max<u64>(sync.Window.at(s, f.slot).columns, f.search_slot) })
+    if is_first || f.station.subnets(epoch) != f.station.subnets(before) || f.station.fork_entry(epoch) != f.station.fork_entry(before) {
+        if !is_first { f.sequence += 1 }
+        f.out.record_epoch = .Some(epoch)
+    }
+}
+
+pub fn Front.visit_peers(mut f: Front) {
+    let i: u64 = 0
+    while i < f.peers.len() {
+        let conn = f.peers[i].conn
+        let since = f.peers[i].since
+        if f.peers[i].left_at is .Some(time) {
+            if f.now >= time + GOODBYE_MS {
+                f.command(.Disconnect(conn))
+                // It isn't said twice.
+                f.peers[i].left_at = .Some(f.now + REST_SHUT_MS)
+            }
+        } else if f.peers[i].is_ready {
+            if f.peers[i].status is .None {
+                if f.now >= since + GREETING_MS { f.leave(i, libp2p.reqresp.FAULT, REST_FULL_MS) } else if f.peers[i].status_at == 0 && f.now >= since + FIRST_WORD_MS { f.ask_status(i) }
+            } else {
+                if f.now >= f.peers[i].status_at + STATUS_MS { f.ask_status(i) }
+                if f.now >= f.peers[i].ping_at + PING_MS { f.ping(i) }
+            }
+        }
+        i += 1
+    }
+    if f.peer_count() > f.most_peers() { f.send_one_away() }
+}
+
+/// Of the peers that nobody would miss, the one goes that came last.
+pub fn Front.send_one_away(mut f: Front) {
+    let wanting = f.wanting(1)
+    let keeps_dialed = f.dialed_count() <= f.least_dialed()
+    let last: Option<u64> = .None
+    for i in 0..f.peers.len() {
+        let peer = f.peers[i]
+        if !peer.is_ready || peer.left_at is .Some(_) { continue }
+        if peer.is_dialed && keeps_dialed { continue }
+        // The last one that has a column stays.
+        if !peer.columns.intersection(wanting.columns).is_empty() { continue }
+        if peer.id is .Some(id) && f.book.find(id) is .Some(known) && known.is_trusted { continue }
+        last = .Some(i)
+    }
+    if last is .Some(i) { f.leave(i, libp2p.reqresp.TOO_MANY_PEERS, REST_FULL_MS) }
+}
+
+/// What too few peers have. `spare` is how many of them may leave without harm.
+pub fn Front.wanting(f: Front, spare: u64) -> Wanting {
+    let needed = f.station.columns
+    let short = std.BitSet128.empty()
+    needed.for_each_set() { column =>
+        let count = f.peers.count() { peer => peer.is_ready && peer.left_at is .None && peer.columns.get(column) }
+        if count < ENOUGH_FOR_COLUMN - std.num.min<u64>(spare, 2) { let _ = short.set(column) }
+    }
+    let votes: u64 = 0
+    for subnet in f.station.subnets(f.now_epoch()) {
+        let count = f.peers.count() { peer => peer.is_ready && peer.left_at is .None && peer.votes >> subnet & 1 == 1 }
+        if count < ENOUGH_FOR_SUBNET { votes |= 1 << subnet }
+    }
+    Wanting { columns: short, votes, digest: f.station.era(f.now_epoch()).digest }
+}
+
+/// Notes a node that somebody has named.
+pub fn Front.find(mut f: Front, record: discv5.Record) {
+    let digests: Vec<[u8; 4]> = []
+    for era in f.station.followed(f.now_epoch()) { digests.push(era.digest) }
+    if read_known(record, f.station.network, digests) is .Some(known) { if known.id != f.own { f.book.add(known, f.now) } }
+}
+
+/// How many connections there are, also those to peers that were told goodbye.
+pub fn Front.peer_total(f: Front) -> u64 { f.peers.len() }
+
+/// Notes a node that the user has named, if its record says that it is of this network.
+pub fn Front.find_trusted(mut f: Front, record: discv5.Record) {
+    let digests: Vec<[u8; 4]> = []
+    for era in f.station.followed(f.now_epoch()) { digests.push(era.digest) }
+    if read_known(record, f.station.network, digests) is .Some(known) { if known.id != f.own { f.trust(known) } }
+}
+
+/// Notes a node that the user wants.
+pub fn Front.trust(mut f: Front, known: Known) { f.book.add(Known { is_trusted: true, ..known }, f.now) }
+
+pub fn Front.dial_some(mut f: Front) {
+    let count = f.peer_count()
+    let is_short = count < f.target
+    let rest = if is_short { LOOK_MS } else { LOOK_LATER_MS }
+    if f.looked_at is .None || f.looked_at is .Some(time) && f.now >= time + rest {
+        f.looked_at = .Some(f.now)
+        f.out.is_looking = true
+    }
+    let dialing = f.peers.count() { peer => peer.is_dialed && !peer.is_ready && peer.left_at is .None }
+    let missing = std.num.max<u64>(f.target.saturating_sub(count), f.least_dialed().saturating_sub(f.dialed_count() + dialing))
+    if missing == 0 || dialing >= MOST_DIALS { return }
+    let most = std.num.min<u64>(MOST_DIALS - dialing, missing)
+    let wanting = f.wanting(0)
+    let peers = f.peers
+    let picked = f.book.pick(most, wanting, f.now) { id => peers.any() { peer => peer.id == .Some(id) } }
+    for known in picked {
+        f.counts.dials += 1
+        f.command(.Dial { tcp: known.tcp, quic: known.quic, id: .Some(known.id) })
+    }
+}
+
+/// Says goodbye to all, and looks for nobody else.
+pub fn Front.leave_all(mut f: Front) {
+    f.target = 0
+    for i in 0..f.peers.len() { f.leave(i, libp2p.reqresp.SHUTDOWN, 0) }
+}
