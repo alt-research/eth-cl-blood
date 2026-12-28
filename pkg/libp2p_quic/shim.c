@@ -553,14 +553,6 @@ static int on_more_of_stream(ngtcp2_conn *quic, int64_t id, uint64_t most, void 
     return 0;
 }
 
-static int on_more_of_all(ngtcp2_conn *quic, uint64_t most, void *user) {
-    connection *c = user;
-    (void)quic;
-    (void)most;
-    for (stream *s = c->streams; s != NULL; s = s->next) list(c, s);
-    return 0;
-}
-
 void lq_free(connection *c) {
     if (c == NULL) return;
     if (c->ssl != NULL) SSL_set_app_data(c->ssl, NULL);
@@ -631,7 +623,6 @@ static void fill(connection *c, ngtcp2_callbacks *calls, ngtcp2_settings *option
     calls->recv_stop_sending = on_stopped;
     calls->stream_close2 = on_gone;
     calls->extend_max_stream_data = on_more_of_stream;
-    calls->extend_max_data = on_more_of_all;
 
     ngtcp2_settings_default(options);
     options->initial_ts = now;
@@ -650,7 +641,7 @@ static void fill(connection *c, ngtcp2_callbacks *calls, ngtcp2_settings *option
 }
 
 static int finish_new(connection *c, int result, uint64_t keep_alive) {
-    if (result != 0 || c->has_no_random) return 0;
+    if (result != 0) return 0;
     ngtcp2_conn_set_tls_native_handle(c->quic, c->crypto);
     ngtcp2_conn_set_keep_alive_timeout(c->quic, keep_alive);
     return 1;
@@ -810,6 +801,7 @@ static ngtcp2_ssize write_one(ngtcp2_conn *quic, ngtcp2_path *path, ngtcp2_pkt_i
                           result != NGTCP2_ERR_STREAM_SHUT_WR && result != NGTCP2_ERR_STREAM_NOT_FOUND)) {
             return result;
         }
+        /* This is said only if the limit of the stream itself is reached, not that of all together. */
         if (result == NGTCP2_ERR_STREAM_DATA_BLOCKED) unlist(c, s);
         else if (result != NGTCP2_ERR_WRITE_MORE) stop_stream(c, s);
     }

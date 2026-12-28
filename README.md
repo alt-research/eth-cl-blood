@@ -26,6 +26,7 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | Signatures and key agreement on secp256k1, on top of [libsecp256k1](https://github.com/bitcoin-core/secp256k1) | 959 of 1,215 cases of [Project Wycheproof](https://github.com/C2SP/wycheproof), 256 not run |
 | Node records and discovery v5.1 | 8 of 8 vectors on [its page](https://github.com/ethereum/devp2p/blob/master/discovery/discv5/discv5-wire-test-vectors.md) |
 | Connections (Noise, yamux), gossipsub and the requests between nodes | the vectors of cacophony and snow for Noise, and messages from the tests of Lodestar and Lighthouse. Not tested with another libp2p yet |
+| The same connections over QUIC, on top of [ngtcp2](https://github.com/ngtcp2/ngtcp2) and [OpenSSL](https://github.com/openssl/openssl) | 4 of 4 certificates in [libp2p's specs](https://github.com/libp2p/specs/blob/master/tls/tls.md) and 15 of 15 in the tests of rust-libp2p, and handshakes in both directions with eth-cl-rattle v0.5.1. Nodes don't use it yet |
 | Fork choice of all forks, with late payloads and optimistic sync | 980 of 980 cases of `fork_choice`, 10 of 10 of `sync`, and 10,304 of 10,304 of the specs' compliance tests (minimal, Altair to Gloas) |
 | What a validator must not sign (EIP-3076), with a record on disk | 38 of 38 cases |
 | Blocks, payloads, blobs, columns and states on disk, which survive a stop at any write | The blocks, states and sidecars of 1,888 of these tests come back as they were |
@@ -34,12 +35,13 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 
 ## Try it
 
-It needs Blood 0.0.25, Clang and Git on Linux.
+It needs Blood 0.0.25, Clang and Git on Linux, and curl, make and Perl to build the libraries for QUIC.
 
 ```sh
 tools/get_blst.sh
 tools/get_ckzg.sh
 tools/get_secp256k1.sh
+tools/get_quic.sh
 export LIBRARY_PATH="$PWD/.native/ckzg:$PWD/.native/blst:$PWD/.native/secp256k1"
 blood check
 blood test
@@ -80,6 +82,7 @@ The program names each case that fails, and counts those that it can't run yet.
 | `pkg/libp2p_gossip` | Gossipsub 1.2, without a socket |
 | `pkg/libp2p_reqresp` | Requests and responses between nodes as bytes, and their limits |
 | `pkg/libp2p_node` | All connections of a node with their sockets |
+| `pkg/libp2p_quic` | The same connections over QUIC: certificates, packets without a socket, and the one socket for all of them |
 | `pkg/fork_choice` | Blocks, votes and payloads as a node learns of them, and the head that follows |
 | `pkg/sidecars` | Which columns a node keeps, and whether blobs and columns are those of their block |
 | `pkg/slashing_protection` | What a validator has signed, on disk before it signs again |
@@ -88,9 +91,10 @@ The program names each case that fails, and counts those that it can't run yet.
 | `apps/conformance` | Runs the official tests |
 | `apps/speed` | Times the parts that take most of the time |
 | `apps/discover` | Finds nodes and prints their records |
+| `apps/quic_probe` | Connects to a peer over QUIC, waits for one, or times it |
 
 [docs/DESIGN.md](docs/DESIGN.md) says why it is built like this, with measurements. [docs/CLIENTS.md](docs/CLIENTS.md) says what was learned from which client.
 
 ## Licenses
 
-GPL-3.0-only, see [LICENSE](LICENSE). The folder `.claude/skills/blood` holds the instructions for coding agents from the [Blood repository](https://github.com/anomalyco/blood) at v0.0.25, under its MIT license. The text in `pkg/kzg/trusted_setup.blood` is the file `src/trusted_setup.txt` of c-kzg-4844 v2.1.8, under the Apache License 2.0. `pkg/engine/examples.jsonl` has the examples of the [Engine API](https://github.com/ethereum/execution-apis), and `pkg/engine/calls.jsonl` has calls from the tests of the [execution specs](https://github.com/ethereum/execution-specs), both CC0.
+GPL-3.0-only, see [LICENSE](LICENSE). The folder `.claude/skills/blood` holds the instructions for coding agents from the [Blood repository](https://github.com/anomalyco/blood) at v0.0.25, under its MIT license. The text in `pkg/kzg/trusted_setup.blood` is the file `src/trusted_setup.txt` of c-kzg-4844 v2.1.8, under the Apache License 2.0. `pkg/libp2p_quic/shim.c` learns from the C layer of the package `quic` of the Blood repository, and has its notice (MIT). Programs that speak QUIC contain ngtcp2 (MIT) and OpenSSL (Apache License 2.0), whose licenses `tools/get_quic.sh` leaves beside the libraries. `pkg/engine/examples.jsonl` has the examples of the [Engine API](https://github.com/ethereum/execution-apis), and `pkg/engine/calls.jsonl` has calls from the tests of the [execution specs](https://github.com/ethereum/execution-specs), both CC0.

@@ -135,6 +135,7 @@ typedef struct {
     SSL_CTX *tls;
     connection *c;
     uint64_t opened, came, ended, gone, sum;
+    uint8_t spares; /* It allows more on all streams together, but not on any one. */
 } side;
 
 static side new_side(uint32_t is_server) {
@@ -179,7 +180,7 @@ static void look(side *s) {
             for (size_t i = 0; i < event.size; i++) s->sum += bytes[i];
             free(bytes);
             s->came += event.size;
-            lq_allow(s->c, (int64_t)event.stream, event.size, event.size, 0);
+            lq_allow(s->c, (int64_t)event.stream, s->spares ? 0 : event.size, event.size, 0);
         }
     }
     while (lq_name(s->c, &name)) {
@@ -460,6 +461,7 @@ static void all_full(void) {
     side a = new_side(0), b = new_side(1);
     lq_settings small = SETTINGS;
     small.window = 100000;
+    a.spares = 1;
     a.c = lq_dial(a.tls, &THERE, &small, SECOND);
     talk(&a, &b, SECOND, SECOND, 0, 0);
     for (int i = 0; i < 2; i++) CHECK(push_all(b.c, lq_open(b.c), bytes, sizeof(bytes)) == sizeof(bytes));
