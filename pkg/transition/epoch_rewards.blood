@@ -1,0 +1,188 @@
+/// Rewards and penalties from Altair on, for what validators did in the previous epoch.
+///
+/// All validators with the same effective balance and the same duties done get the same. So this
+/// finds once for each such pair what it's worth, and the loop over a million validators only
+/// looks it up. This learns from Lodestar, which keeps the last effective balance's rewards.
+namespace transition
+
+/// `a * b / c`, where only the result has to fit.
+pub fn scale(a: u64, b: u64, c: u64) -> u64 fails { Invalid } {
+    try { std.u64.div_rem_wide(std.u64.mul_wide(a, b), c)?.0 } catch {
+        std.DivByZero => fail Invalid { why: "a number is divided by zero" },
+        std.Overflow => fail too_large(),
+    }
+}
+
+/// What rewards and penalties depend on, besides the validator.
+pub struct Terms {
+    /// The base reward for one increment of effective balance.
+    priv per_increment: u64
+    /// What each duty is worth.
+    priv weights: [u64; 3]
+    /// The increments of those who did each duty.
+    priv did: [u64; 3]
+    /// The increments of all who had it, times `WEIGHT_DENOMINATOR`.
+    priv most: u64
+    /// Nothing has become final for too long.
+    priv is_leaking: bool
+    /// What a balance times its inactivity score is divided by.
+    priv inactivity: u64
+    /// How the inactivity scores change.
+    priv bias: u64
+    priv recovery: u64
+    /// How many the previous epoch's orbit was drawn from, and how many it has.
+    priv drawn_from: u64
+    priv orbit: u64
+}
+
+/// How many epochs nothing has become final for.
+pub fn finality_delay(state: types.BeaconState, s: spec.Spec) -> u64 {
+    get_previous_epoch(state, s).saturating_sub(state.finalized_checkpoint.epoch)
+}
+
+pub fn is_in_inactivity_leak(state: types.BeaconState, s: spec.Spec) -> bool {
+    finality_delay(state, s) > s.min_epochs_to_inactivity_penalty
+}
+
+/// They depend on what is final, so that has to be settled first.
+pub fn Terms.of(state: types.BeaconState, s: spec.Spec, c: Columns, votes: Votes) -> Terms fails { Invalid } {
+    let increment = s.effective_balance_increment
+    let quotient = if s.has(.Bellatrix) { s.inactivity_penalty_quotient_bellatrix } else { s.inactivity_penalty_quotient_altair }
+    Terms {
+        per_increment: multiply(increment, s.base_reward_factor)? / integer_squareroot(c.active_balance(s))
+        weights: if s.has(.Izar) { PARTICIPATION_FLAG_WEIGHTS_IZAR } else { PARTICIPATION_FLAG_WEIGHTS }
+        did: [votes.did[0] / increment, votes.did[1] / increment, votes.did[2] / increment]
+        most: multiply(votes.all / increment, WEIGHT_DENOMINATOR)?
+        is_leaking: is_in_inactivity_leak(state, s)
+        inactivity: multiply(s.inactivity_score_bias, quotient)?
+        bias: s.inactivity_score_bias
+        recovery: s.inactivity_score_recovery_rate
+        drawn_from: votes.drawn_from
+        orbit: votes.orbit
+    }
+}
+
+/// What a duty is worth to a validator.
+@derive(Copy, Eq, Show)
+pub struct Worth {
+    pub reward: u64
+    pub penalty: u64
+}
+
+/// What a duty is worth to someone with so many increments of effective balance: the reward if
+/// they did it, and the penalty if not.
+pub fn Terms.duty(t: Terms, duty: u64, increments: u64) -> Worth fails { Invalid } {
+    let share = multiply(multiply(increments, t.per_increment)?, t.weights[duty])?
+    Worth {
+        reward: if t.is_leaking { 0 } else { multiply(share, t.did[duty])? / t.most }
+        penalty: if duty == 2 { 0 } else { share / WEIGHT_DENOMINATOR }
+    }
+}
+
+/// The same for one of the previous epoch's orbit. Who is seldom drawn gets and loses more.
+priv fn duty_in_orbit(t: Terms, duty: u64, increments: u64) -> Worth fails { Invalid } {
+    let worth = t.duty(duty, increments)?
+    Worth { reward: scale(worth.reward, t.drawn_from, t.orbit)?, penalty: scale(worth.penalty, t.drawn_from, t.orbit)? }
+}
+
+/// The penalty of someone who missed the target, for the time in which nothing was final.
+pub fn Terms.leak(t: Terms, effective: u64, score: u64) -> u64 fails { Invalid } {
+    if score == 0 { return 0 }
+    if effective <= 0xffffffffffu64 && score <= 0xffffffu64 { return effective * score / t.inactivity }
+    scale(effective, score, t.inactivity)?
+}
+
+/// An inactivity score after an epoch.
+pub fn Terms.score(t: Terms, old: u64, has_target: bool) -> u64 fails { Invalid } {
+    let score = if has_target { old.saturating_sub(1) } else { add(old, t.bias)? }
+    if t.is_leaking { score } else { score.saturating_sub(t.recovery) }
+}
+
+/// A balance after the rewards and penalties for all duties. It stops at zero after each penalty,
+/// so their order matters.
+priv fn pay_in_turn(t: Terms, old: u64, mark: u8, increments: u64) -> u64 fails { Invalid } {
+    let balance = old
+    for duty in 0..3 {
+        let worth = if mark & IN_ORBIT != 0 { duty_in_orbit(t, duty, increments)? } else { t.duty(duty, increments)? }
+        if (mark >> duty.to_u8()) & 1 == 1 {
+            balance = add(balance, worth.reward)?
+        } else {
+            balance = balance.saturating_sub(worth.penalty)
+        }
+    }
+    balance
+}
+
+/// What all three duties are worth together, by the increments of effective balance and by which
+/// were done. It's only filled where someone has as many.
+priv struct Worths {
+    /// Eight for each number of increments.
+    all: Vec<Worth>
+    is_known: Vec<bool>
+}
+
+/// More increments than any validator can have. Izar allows 8192.
+priv const MOST_INCREMENTS: u64 = 8192
+
+priv fn Worths.learn(mut w: Worths, t: Terms, increments: u64) fails { Invalid } {
+    let each: [Worth; 3] = [t.duty(0, increments)?, t.duty(1, increments)?, t.duty(2, increments)?]
+    for did in 0..8 {
+        let sum = Worth { reward: 0, penalty: 0 }
+        for duty in 0..3 {
+            if (did >> duty) & 1 == 1 {
+                sum.reward = add(sum.reward, each[duty].reward)?
+            } else {
+                sum.penalty = add(sum.penalty, each[duty].penalty)?
+            }
+        }
+        w.all[increments * 8 + did] = sum
+    }
+    w.is_known[increments] = true
+}
+
+/// Changes inactivity scores and balances of all validators in one go. The scores change first,
+/// since the penalties depend on them. Says whether a score changed.
+priv fn settle(c: Columns, t: Terms, increment: u64, mut scores: Vec<u64>, mut balances: Vec<u64>) -> bool fails { Invalid } {
+    let n = c.marks.len()
+    if scores.len() != n || balances.len() != n || c.effective.len() != n { fail short() }
+    let worths = Worths { all: Vec.filled((MOST_INCREMENTS + 1) * 8, Worth { reward: 0, penalty: 0 }), is_known: Vec.filled(MOST_INCREMENTS + 1, false) }
+    let has_changed = false
+    let last_effective: u64 = 0
+    let last_increments: u64 = 0
+    for i in 0..n {
+        let mark = c.marks[i]
+        if mark & ELIGIBLE == 0 { continue }
+        let has_target = mark & TARGET != 0
+        let old_score = scores[i]
+        let score = t.score(old_score, has_target)?
+        if score != old_score {
+            scores[i] = score
+            has_changed = true
+        }
+        let effective = c.effective[i]
+        if effective != last_effective {
+            last_effective = effective
+            last_increments = effective / increment
+        }
+        let increments = last_increments
+        let old = balances[i]
+        let new: u64 = 0
+        if mark & IN_ORBIT != 0 || increments > MOST_INCREMENTS {
+            new = pay_in_turn(t, old, mark, increments)?
+        } else {
+            if !worths.is_known[increments] { worths.learn(t, increments)? }
+            let worth = worths.all[increments * 8 + (mark & DUTIES).to_u64()]
+            // As long as the balance is enough for all penalties, their order doesn't matter.
+            new = if old >= worth.penalty {
+                add(old - worth.penalty, worth.reward)?
+            } else {
+                pay_in_turn(t, old, mark, increments)?
+            }
+        }
+        if !has_target { new = new.saturating_sub(t.leak(effective, score)?) }
+        balances[i] = new
+    }
+    has_changed
+}
+
+priv fn too_large() -> Invalid { Invalid { why: "a number gets too large" } }

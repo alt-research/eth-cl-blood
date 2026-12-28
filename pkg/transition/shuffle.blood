@@ -1,0 +1,181 @@
+/// The swap-or-not shuffle, which picks proposers and committees.
+namespace transition
+
+/// The order that a seed gives to some number of things.
+pub struct Shuffle {
+    priv seed: [u8; 32]
+    priv count: u64
+    priv pivots: Vec<u64>
+}
+
+/// The hash of a seed and the number of a round.
+priv fn pivot_hash(seed: [u8; 32], round: u64) -> [u8; 32] {
+    let message: [u8; 33] = [0; 33]
+    let _ = std.slice.copy_bytes(mut message[..32], seed)
+    message[32] = round.to_u8()
+    std.crypto.sha256(message)
+}
+
+/// The same with the number of 256 places, each of which gets a bit of the hash.
+priv fn source_hash(seed: [u8; 32], round: u64, bucket: u64) -> [u8; 32] {
+    let message: [u8; 37] = [0; 37]
+    let _ = std.slice.copy_bytes(mut message[..32], seed)
+    message[32] = round.to_u8()
+    std.bytes.store_u32_le_slice(mut message, 33, bucket.to_u32())
+    std.crypto.sha256(message)
+}
+
+/// `rounds` is at most 256.
+pub fn Shuffle.new(seed: [u8; 32], count: u64, rounds: u64) -> Shuffle {
+    let pivots: Vec<u64> = Vec.with_capacity(rounds)
+    for round in 0..rounds { pivots.push(remainder(std.bytes.load_u64_le(pivot_hash(seed, round), 0), count)) }
+    Shuffle { seed, count, pivots }
+}
+
+/// Where the thing comes from that the shuffle puts in place `index`.
+pub fn Shuffle.at(order: Shuffle, index: u64) -> u64 {
+    let count = order.count
+    let at = index
+    for round in 0..order.pivots.len() {
+        // All of them are less than the count.
+        let sum = order.pivots[round] + count - at
+        let flip = if sum >= count { sum - count } else { sum }
+        let higher = std.num.max<u64>(at, flip)
+        let source = source_hash(order.seed, round, higher / 256)
+        if (source[higher % 256 / 8] >> (higher % 8).to_u8()) & 1 == 1 { at = flip }
+    }
+    at
+}
+
+/// Shuffles a whole list of `count` things, which is much faster than one at a time.
+///
+/// Each round swaps pairs. A thing goes through the rounds in order to find where it comes from,
+/// so here they go backwards.
+pub fn Shuffle.apply(order: Shuffle, mut items: Vec<u32>) {
+    let count = items.len()
+    if count < 2 { return }
+    let sources: Vec<[u8; 32]> = Vec.filled(count / 256 + 1, [0u8; 32])
+    let round = order.pivots.len()
+    while round > 0 {
+        round -= 1
+        for bucket in 0..sources.len() { sources[bucket] = source_hash(order.seed, round, bucket) }
+        let middle = order.pivots[round] + 1
+        // Places that add up to the pivot, and those that add up to the pivot and the count.
+        swap_pairs(mut items, sources, 0, middle)
+        swap_pairs(mut items, sources, middle, count)
+    }
+}
+
+/// Goes from both ends of a part of the list to its middle, and swaps where the higher place's bit
+/// says so. Half of all pairs are swapped, and nobody can guess which, so a branch would cost
+/// more than doing it with arithmetic.
+priv fn swap_pairs(mut items: Vec<u32>, sources: Vec<[u8; 32]>, from: u64, to: u64) {
+    let low = from
+    let high = to
+    for _ in 0..(to - from) / 2 {
+        high -= 1
+        let byte = sources[high / 256][high % 256 / 8]
+        let bit = (byte >> (high % 8).to_u8()) & 1
+        let change = (items[low] ^ items[high]) & 0u32.wrapping_sub(bit.to_u32())
+        items[low] = items[low] ^ change
+        items[high] = items[high] ^ change
+        low += 1
+    }
+}
+
+/// Where one of `count` things comes from.
+pub fn compute_shuffled_index(index: u64, count: u64, seed: [u8; 32], s: spec.Spec) -> u64 fails { Invalid } {
+    check(index < count, "a place is outside of the list")?
+    Shuffle.new(seed, count, s.shuffle_round_count).at(index)
+}
+
+/// Validators in the order that a seed gives them.
+pub fn shuffled(indices: [u64], seed: [u8; 32], s: spec.Spec) -> Vec<u32> fails { Invalid } {
+    let members: Vec<u32> = Vec.with_capacity(indices.len())
+    for index in indices {
+        // So many validators would take more than 500 GB.
+        check(index <= std.u32.MAX.to_u64(), "there are too many validators to shuffle")?
+        members.push(index.to_u32())
+    }
+    if !members.is_empty() { Shuffle.new(seed, members.len(), s.shuffle_round_count).apply(mut members) }
+    members
+}
+
+/// Random numbers that a seed gives, 32 bytes at a time.
+pub struct Randomness {
+    priv seed: [u8; 32]
+    priv block: Option<u64>
+    priv bytes: [u8; 32]
+}
+
+pub fn Randomness.new(seed: [u8; 32]) -> Randomness { Randomness { seed, block: .None, bytes: [0; 32] } }
+
+priv fn Randomness.load(mut r: Randomness, block: u64) {
+    if r.block is .Some(now) && now == block { return }
+    r.bytes = hash_with_number(r.seed, block)
+    r.block = .Some(block)
+}
+
+pub fn Randomness.byte(mut r: Randomness, i: u64) -> u64 {
+    r.load(i / 32)
+    r.bytes[i % 32].to_u64()
+}
+
+/// 16 bits.
+pub fn Randomness.pair(mut r: Randomness, i: u64) -> u64 {
+    r.load(i / 16)
+    std.bytes.load_u16_le(r.bytes, i % 16 * 2).to_u64()
+}
+
+/// How often to try for each place that `compute_balance_weighted_selection` has to fill.
+priv const TRIES: u64 = 1_048_576
+
+/// Picks validators at random, those with more balance more often. With `shuffles`, it goes
+/// through them in the seed's order, and otherwise in their own.
+///
+/// The specifications have no limit on how often it tries, so they don't end if all have an
+/// effective balance of zero. `TRIES` for each place are so many that they only run out in such a
+/// state: with a single increment of balance, the chance of that is less than one in e^500.
+pub fn compute_balance_weighted_selection(
+    state: types.BeaconState,
+    s: spec.Spec,
+    indices: [u64],
+    seed: [u8; 32],
+    size: u64,
+    shuffles: bool,
+) -> Vec<u64> fails { Invalid } {
+    let total = indices.len()
+    let count = state.validators.len()
+    check(total > 0, "there are no active validators")?
+    let order = Shuffle.new(seed, total, if shuffles { s.shuffle_round_count } else { 0 })
+    let randomness = Randomness.new(seed)
+    let is_fine = s.has(.Electra)
+    let most = largest_effective_balance(s)
+    let selected: Vec<u64> = Vec.with_capacity(size)
+    let i: u64 = 0
+    while selected.len() < size {
+        check(i < size * TRIES, "the active validators have too little balance")?
+        let index = indices[order.at(i % total)]
+        check(index < count, "there is no such validator")?
+        let balance = state.validators.with(index) { v => v.effective_balance }
+        let is_selected = if is_fine {
+            multiply(balance, 0xffff)? >= most * randomness.pair(i)
+        } else {
+            multiply(balance, 0xff)? >= most * randomness.byte(i)
+        }
+        if is_selected { selected.push(index) }
+        i += 1
+    }
+    selected
+}
+
+test "a whole list is shuffled like its places" {
+    let seed: [u8; 32] = [7; 32]
+    for count in [1u64, 2, 3, 7, 8, 9, 255, 256, 257, 1000] {
+        let order = Shuffle.new(seed, count, 90)
+        let items: Vec<u32> = []
+        for i in 0..count { items.push(i.to_u32()) }
+        order.apply(mut items)
+        for i in 0..count { assert items[i].to_u64() == order.at(i) }
+    }
+}

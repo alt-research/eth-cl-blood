@@ -1,0 +1,133 @@
+/// The parts of rewards and penalties, one list each. The steps of an epoch and the official tests
+/// take them one by one. From Altair on, `settle` gives the same all at once.
+namespace transition
+
+/// What each validator gains and loses.
+@derive(Eq)
+pub struct Deltas {
+    pub rewards: Vec<u64>
+    pub penalties: Vec<u64>
+}
+
+priv fn no_deltas(count: u64) -> Deltas { Deltas { rewards: Vec.filled(count, 0u64), penalties: Vec.filled(count, 0u64) } }
+
+/// The parts for the previous epoch's attestations, in the order in which they count: source,
+/// target, head, inclusion (only before Altair), and inactivity.
+pub fn get_reward_parts(state: types.BeaconState, s: spec.Spec, mut ctx: Context) -> Vec<Deltas> fails { Invalid } {
+    let c = Columns.of(state, s)?
+    let votes = count_votes(state, s, mut ctx, mut c)?
+    if !s.has(.Altair) { return parts_of_records(state, s, c, votes)? }
+    let t = Terms.of(state, s, c, votes)?
+    let parts: Vec<Deltas> = []
+    for duty in 0..3 { parts.push(duty_deltas(c, t, s, duty)?) }
+    parts.push(inactivity_deltas(state, c, t)?)
+    parts
+}
+
+/// Rewards and penalties for one duty, from Altair on.
+priv fn duty_deltas(c: Columns, t: Terms, s: spec.Spec, duty: u64) -> Deltas fails { Invalid } {
+    let deltas = no_deltas(c.marks.len())
+    for i in 0..c.marks.len() {
+        let mark = c.marks[i]
+        if mark & ELIGIBLE == 0 { continue }
+        let increments = c.effective[i] / s.effective_balance_increment
+        let worth = if mark & IN_ORBIT != 0 { duty_in_orbit(t, duty, increments)? } else { t.duty(duty, increments)? }
+        if (mark >> duty.to_u8()) & 1 == 1 { deltas.rewards[i] = worth.reward } else { deltas.penalties[i] = worth.penalty }
+    }
+    deltas
+}
+
+priv fn inactivity_deltas(state: types.BeaconState, c: Columns, t: Terms) -> Deltas fails { Invalid } {
+    let deltas = no_deltas(c.marks.len())
+    let scores = state.inactivity_scores.to_vec()
+    if scores.len() != c.marks.len() { fail short() }
+    for i in 0..c.marks.len() {
+        if c.marks[i] & (ELIGIBLE | TARGET) == ELIGIBLE { deltas.penalties[i] = t.leak(c.effective[i], scores[i])? }
+    }
+    deltas
+}
+
+// ── Before Altair ──
+
+/// What rewards of Phase 0 depend on, besides the validator.
+priv struct Base {
+    factor: u64
+    root: u64
+    proposer_quotient: u64
+}
+
+/// The unit of all rewards.
+priv fn Base.reward(b: Base, effective: u64) -> u64 fails { Invalid } {
+    multiply(effective, b.factor)? / b.root / BASE_REWARDS_PER_EPOCH
+}
+
+/// The proposer's part of a reward for an inclusion.
+priv fn Base.proposer_part(b: Base, reward: u64) -> u64 { reward / b.proposer_quotient }
+
+priv fn parts_of_records(state: types.BeaconState, s: spec.Spec, c: Columns, votes: Votes) -> Vec<Deltas> fails { Invalid } {
+    let n = c.marks.len()
+    let increment = s.effective_balance_increment
+    let b = Base { factor: s.base_reward_factor, root: integer_squareroot(votes.all), proposer_quotient: s.proposer_reward_quotient }
+    let delay = finality_delay(state, s)
+    let is_leaking = delay > s.min_epochs_to_inactivity_penalty
+    let parts: Vec<Deltas> = []
+    for duty in 0..3 {
+        let deltas = no_deltas(n)
+        for i in 0..n {
+            if c.marks[i] & ELIGIBLE == 0 { continue }
+            let reward = b.reward(c.effective[i])?
+            if (c.marks[i] >> duty.to_u8()) & 1 == 0 {
+                deltas.penalties[i] = reward
+            } else if is_leaking {
+                // The penalty for inactivity takes it back.
+                deltas.rewards[i] = reward
+            } else {
+                deltas.rewards[i] = multiply(reward, votes.did[duty] / increment)? / (votes.all / increment)
+            }
+        }
+        parts.push(deltas)
+    }
+    let inclusion = no_deltas(n)
+    for i in 0..n {
+        if c.delays[i] == NEVER { continue }
+        let reward = b.reward(c.effective[i])?
+        let includer = c.includers[i]
+        check(includer < n, "there is no such validator")?
+        inclusion.rewards[includer] = add(inclusion.rewards[includer], b.proposer_part(reward))?
+        // An attestation is included after one slot at least.
+        let own = (reward - b.proposer_part(reward)) / std.num.max<u64>(c.delays[i], 1)
+        inclusion.rewards[i] = add(inclusion.rewards[i], own)?
+    }
+    parts.push(inclusion)
+    let leak = no_deltas(n)
+    if is_leaking {
+        for i in 0..n {
+            if c.marks[i] & ELIGIBLE == 0 { continue }
+            let reward = b.reward(c.effective[i])?
+            leak.penalties[i] = multiply(BASE_REWARDS_PER_EPOCH, reward)? - b.proposer_part(reward)
+            if c.marks[i] & TARGET == 0 {
+                leak.penalties[i] = add(leak.penalties[i], scale(c.effective[i], delay, s.inactivity_penalty_quotient)?)?
+            }
+        }
+    }
+    parts.push(leak)
+    parts
+}
+
+/// Applies the parts. Before Altair, all rewards come before all penalties, and later each part's
+/// penalty can stop at zero.
+priv fn apply_parts(parts: Vec<Deltas>, are_added_up: bool, mut balances: Vec<u64>) fails { Invalid } {
+    for part in parts { if part.rewards.len() != balances.len() { fail short() } }
+    for i in 0..balances.len() {
+        let penalty: u64 = 0
+        for part in parts {
+            balances[i] = add(balances[i], part.rewards[i])?
+            if are_added_up {
+                penalty = add(penalty, part.penalties[i])?
+            } else {
+                balances[i] = balances[i].saturating_sub(part.penalties[i])
+            }
+        }
+        balances[i] = balances[i].saturating_sub(penalty)
+    }
+}

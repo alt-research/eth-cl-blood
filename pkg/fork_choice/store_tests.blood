@@ -1,0 +1,166 @@
+/// The clock, the checkpoints, and what the execution layer says later.
+namespace fork_choice
+
+/// A chain of so many blocks, one in each slot, all of them optimistic.
+priv fn chain(fork: spec.Fork, count: u64) -> Store fails { transition.Invalid } {
+    let store = small_store(fork)?
+    let dice = Dice { state: 5 }
+    for i in 0..count {
+        let place = grow(mut store, mut dice, i)
+        store.blocks[place].slot = i + 1
+        store.blocks[place].state_slot = i + 1
+        store.blocks[place].payload = .Optimistic
+        if store.blocks[place].has_late_payload() && i > 0 { store.blocks[place].parent_status = .Full }
+    }
+    move store
+}
+
+test "the store starts with its block" {
+    let store = small_store(.Fulu)?
+    let first = store.blocks[0].root
+    let checkpoint = types.Checkpoint { epoch: 0, root: first }
+    assert store.find(first) == .Some(0)
+    assert store.justified == checkpoint
+    assert store.finalized == checkpoint
+    assert store.current_slot() == 0
+    assert store.proposer_boost_root() == ssz.ZERO_ROOT
+    store.release()
+}
+
+test "the first block and the first state have to belong together" {
+    let s = network(.Fulu)
+    let state = ssz.Live.zero<types.BeaconState>(s)
+    let block = ssz.Ssz.zero<types.BeaconBlock>(s)
+    let is_refused = match (try Store.new(s, move state, block, [9; 32])) {
+        .Ok(store) => { store.release(); false }
+        .Err(_) => true,
+    }
+    assert is_refused
+}
+
+test "a clock that goes back changes nothing" {
+    let store = chain(.Fulu, 3)?
+    store.on_tick(3 * 6000 + 500)
+    assert store.current_slot() == 3
+    assert store.time_into_slot_ms() == 500
+    store.boosted = .Some(3)
+    store.on_tick(3 * 6000 + 900)
+    assert store.boosted == .Some(3)
+    store.on_tick(2 * 6000)
+    assert store.boosted == .Some(3)
+    assert store.time_ms == 3 * 6000 + 900
+    store.on_tick(4 * 6000)
+    assert store.boosted == .None
+    store.release()
+}
+
+test "checkpoints wait for the end of the epoch" {
+    let store = chain(.Fulu, 3)?
+    let new = types.Checkpoint { epoch: 1, root: store.blocks[2].root }
+    store.on_tick(3 * 6000)
+    update_unrealized(mut store, new, new)
+    store.on_tick(7 * 6000)
+    assert store.justified.epoch == 0
+    store.on_tick(8 * 6000)
+    assert store.justified == new
+    assert store.finalized == new
+    // An older one doesn't replace it.
+    let old = types.Checkpoint { epoch: 0, root: store.blocks[0].root }
+    update_checkpoints(mut store, old, old)
+    assert store.justified == new
+    store.release()
+}
+
+test "a valid payload makes those before it valid" {
+    for fork in [spec.Fork.Fulu, spec.Fork.Gloas] {
+        let store = chain(fork, 5)?
+        store.on_payload_info(store.blocks[3].block_hash, .Valid)
+        for i in 1..4 { assert store.blocks[i].payload == .Valid }
+        assert store.blocks[4].payload == .Optimistic
+        let status: Status = if fork == .Gloas { .Full } else { .Pending }
+        assert !store.is_optimistic(Node { place: 3, status })
+        assert store.is_optimistic(Node { place: 4, status })
+        // Later news about the same payload change nothing.
+        store.on_payload_info(store.blocks[3].block_hash, .Invalid(.None))
+        assert store.blocks[3].payload == .Valid
+        store.release()
+    }
+}
+
+test "an invalid payload takes all that builds on it along" {
+    let store = chain(.Fulu, 5)?
+    store.boosted = .Some(5)
+    let last_valid = store.blocks[2].block_hash.clone()
+    store.on_payload_info(store.blocks[4].block_hash.clone(), .Invalid(.Some(last_valid)))
+    for i in 0..3 { assert !store.blocks[i].is_invalid }
+    for i in 3..6 { assert store.blocks[i].is_invalid }
+    assert store.blocks[2].payload == .Optimistic
+    assert store.boosted == .None
+    store.release()
+}
+
+test "a late invalid payload leaves its block" {
+    let store = chain(.Gloas, 5)?
+    let last_valid = store.blocks[2].block_hash.clone()
+    store.on_payload_info(store.blocks[4].block_hash.clone(), .Invalid(.Some(last_valid)))
+    // Block 3 can still be built on without its payload.
+    assert store.blocks[3].payload == .Invalid
+    assert !store.blocks[3].is_invalid
+    assert store.blocks[4].is_invalid
+    assert store.blocks[5].is_invalid
+    store.release()
+}
+
+test "an unknown last valid hash says nothing about the blocks before" {
+    let store = chain(.Fulu, 5)?
+    store.on_payload_info(store.blocks[4].block_hash, .Invalid(.Some([0xee; 32])))
+    for i in 0..4 { assert !store.blocks[i].is_invalid }
+    assert store.blocks[4].is_invalid
+    assert store.blocks[5].is_invalid
+    store.release()
+}
+
+test "zeros as the last valid hash refuse all payloads that aren't known to be valid" {
+    let store = chain(.Fulu, 5)?
+    store.on_payload_info(store.blocks[2].block_hash, .Valid)
+    store.on_payload_info(store.blocks[4].block_hash, .Invalid(.Some(ssz.ZERO_ROOT)))
+    assert !store.blocks[2].is_invalid
+    for i in 3..6 { assert store.blocks[i].is_invalid }
+    store.release()
+}
+
+test "no block is lost or renamed when old ones go" {
+    let store = chain(.Fulu, 20)?
+    let dice = Dice { state: 77 }
+    // Two forks, one before and one after what will be final.
+    let early = grow(mut store, mut dice, 5)
+    let late = grow(mut store, mut dice, 12)
+    let gone = store.blocks[early].root
+    let kept = store.blocks[late].root
+    let tip = store.blocks[20].root
+    store.finalized = types.Checkpoint { epoch: 1, root: store.blocks[8].root }
+    store.justified = types.Checkpoint { epoch: 1, root: store.blocks[8].root }
+    store.boosted = .Some(late)
+    store.prune()
+    assert store.blocks.len() == 14
+    assert store.states.len() == 14
+    assert store.find(gone) == .None
+    assert store.blocks[0].parent == .None
+    assert store.blocks[store.find(tip) ?? 0].root == tip
+    let place = store.find(kept) ?? 0
+    assert store.blocks[place].root == kept
+    assert store.boosted == .Some(place)
+    assert store.blocks[store.blocks[place].parent ?? 0].slot == 12
+    store.release()
+}
+
+test "nothing goes while the justified block isn't among the final one's children" {
+    let store = chain(.Fulu, 12)?
+    let dice = Dice { state: 78 }
+    let other = grow(mut store, mut dice, 3)
+    store.finalized = types.Checkpoint { epoch: 1, root: store.blocks[8].root }
+    store.justified = types.Checkpoint { epoch: 1, root: store.blocks[other].root }
+    store.prune()
+    assert store.blocks.len() == 14
+    store.release()
+}

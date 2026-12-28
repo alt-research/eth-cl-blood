@@ -1,0 +1,211 @@
+/// Tests of the shared base on a small made up state.
+namespace transition
+
+/// A state in the middle of an epoch, with `count` validators that were always active.
+pub fn example_state(s: spec.Spec, count: u64) -> types.BeaconState {
+    let state = ssz.Live.zero<types.BeaconState>(s)
+    let version = s.version_of(s.fork)
+    state.fork = types.Fork { previous_version: version, current_version: version, epoch: 0 }
+    state.genesis_validators_root = [9; 32]
+    state.slot = 5 * s.slots_per_epoch + 3
+    for i in 0..s.slots_per_historical_root { state.block_roots.set(i, ssz.number_chunk(i + 1)) }
+    for i in 0..s.epochs_per_historical_vector { state.randao_mixes.set(i, ssz.number_chunk(1_000_000 + i)) }
+    let validator = ssz.Ssz.zero<types.Validator>(s)
+    validator.effective_balance = s.max_effective_balance
+    validator.exit_epoch = spec.FAR_FUTURE
+    validator.withdrawable_epoch = spec.FAR_FUTURE
+    for i in 0..count {
+        validator.pubkey = [i.to_u8(); 48]
+        validator.pq_pubkey = [i.to_u8(); 40]
+        validator.max_effective_balance = s.max_effective_balance_izar
+        state.validators.push(validator)
+        state.balances.push(s.max_effective_balance + i)
+    }
+    let all: Vec<u64> = []
+    for i in 0..count { all.push(i) }
+    if s.has(.Izar) {
+        for epoch in 4..7u64 {
+            let set = types.AttestingSet { epoch, core: ssz.Seq { items: all[..count / 2].to_vec() }, orbit: ssz.Seq { items: all[count / 2..].to_vec() }, orbit_candidate_count: count / 2 }
+            state.attesting_sets.set(epoch % 3, move set)
+        }
+    }
+    state
+}
+
+priv fn example_context() -> Context { Context.new(std.crypto.SipKey.from_bytes([3; 16])) }
+
+test "committees share all validators out" {
+    for fork in [spec.Fork.Phase0, .Electra, .Izar] {
+        let s = spec.Spec.minimal(fork)
+        let state = example_state(s, 100)
+        let c = example_context()
+        try {
+            for epoch in 4..7u64 {
+                let place = c.find_committees(state, s, epoch)?
+                let members: Vec<u64> = []
+                for slot in epoch * 8..(epoch + 1) * 8 {
+                    for index in 0..c.committees_per_slot(place) {
+                        let before = members.len()
+                        c.add_committee(place, slot, index, s, mut members)
+                        assert members[before..].to_vec() == get_beacon_committee(state, s, slot, index)?
+                        assert members.len() - before == 4 || members.len() - before == 5
+                    }
+                }
+                members.sort_u64()
+                assert members == active_indices(state, epoch)
+            }
+            // The same places again, and nothing for an epoch that is too far away.
+            assert c.find_committees(state, s, 4)? == 0 && c.committees.len() == 3
+            assert get_committee_count_per_slot(state, s, 5)? == 3
+        } catch { Invalid { why } => assert why == "" }
+        state.slot = 1000 * 8
+        assert try { c.find_committees(state, s, 2)? == 100 } catch { Invalid { .. } => true }
+        ssz.Live.release(move state)
+    }
+}
+
+test "proposers and members of the other committees are active" {
+    for fork in [spec.Fork.Phase0, .Electra, .Gloas, .Izar] {
+        let s = spec.Spec.minimal(fork)
+        let state = example_state(s, 64)
+        for i in 0..32u64 { state.validators.edit(2 * i) { mut v => v.exit_epoch = 3 } }
+        try {
+            for proposer in get_beacon_proposer_indices(state, s, 6)? { assert proposer % 2 == 1 }
+            if !s.has(.Fulu) { assert get_beacon_proposer_index(state, s)? % 2 == 1 }
+            if !s.has(.Izar) {
+                for index in get_next_sync_committee_indices(state, s)? { assert index % 2 == 1 }
+            }
+            if s.has(.Gloas) && !s.has(.Izar) {
+                for ptc in compute_ptcs(state, s, 6)? {
+                    assert ptc.items.len() == s.ptc_seats()
+                    for index in ptc.items { assert index % 2 == 1 }
+                }
+            }
+        } catch { Invalid { why } => assert why == "" }
+        ssz.Live.release(move state)
+    }
+}
+
+test "nobody is chosen without any balance" {
+    let s = spec.Spec.minimal(.Phase0)
+    let state = example_state(s, 4)
+    for i in 0..4u64 { state.validators.edit(i) { mut v => v.effective_balance = 0 } }
+    // A byte of 0 lets anyone in, so this only fails where the number has more bits.
+    assert try { compute_balance_weighted_selection(state, s, [], [1; 32], 1, true)?.len() == 9 } catch { Invalid { .. } => true }
+    assert try { compute_balance_weighted_selection(state, s, [7], [1; 32], 1, true)?.len() == 9 } catch { Invalid { .. } => true }
+    ssz.Live.release(move state)
+}
+
+test "exits queue up" {
+    // Before Electra four validators leave in an epoch, and then the next four in the one after.
+    let s = spec.Spec.minimal(.Phase0)
+    let state = example_state(s, 64)
+    let c = example_context()
+    try {
+        for i in 0..5u64 { initiate_validator_exit(mut state, s, mut c, i)? }
+        // Leaving twice changes nothing.
+        initiate_validator_exit(mut state, s, mut c, 0)?
+        // Someone who looks at it anew finds the same.
+        c.start()
+        initiate_validator_exit(mut state, s, mut c, 5)?
+        let limit = get_validator_churn_limit(state, s, mut c)?
+        for i in 0..6u64 {
+            let v = state.validators.at(i)
+            assert v.exit_epoch == 10 + i / limit
+            assert v.withdrawable_epoch == v.exit_epoch + s.min_validator_withdrawability_delay
+        }
+    } catch { Invalid { why } => assert why == "" }
+    ssz.Live.release(move state)
+
+    // From Electra on, balance leaves.
+    let s = spec.Spec.minimal(.Electra)
+    let state = example_state(s, 64)
+    let c = example_context()
+    try {
+        let per_epoch = get_exit_churn_limit(state, s, mut c)?
+        assert per_epoch == 64_000_000_000
+        for i in 0..5u64 { initiate_validator_exit(mut state, s, mut c, i)? }
+        for i in 0..5u64 { assert state.validators.at(i).exit_epoch == 10 + i / 2 }
+        assert state.earliest_exit_epoch == 12 && state.exit_balance_to_consume == 32_000_000_000
+        // More than what an epoch has room for takes several.
+        assert compute_exit_epoch_and_update_churn(mut state, s, mut c, 200_000_000_000)? == 15
+        assert state.exit_balance_to_consume == 24_000_000_000
+    } catch { Invalid { why } => assert why == "" }
+    ssz.Live.release(move state)
+}
+
+test "a slashed validator pays and the proposer gets it" {
+    for fork in [spec.Fork.Phase0, .Altair, .Bellatrix, .Electra] {
+        let s = spec.Spec.minimal(fork)
+        let state = example_state(s, 64)
+        let c = example_context()
+        try {
+            let proposer = c.proposer(state, s)?
+            let index = (proposer + 1) % 64
+            slash_validator(mut state, s, mut c, index)?
+            let v = state.validators.at(index)
+            assert v.slashed && v.exit_epoch == 10 && v.withdrawable_epoch == 266
+            assert state.slashings.at(5) == v.effective_balance
+            let quotient: u64 = match fork { .Phase0 => 64, .Altair => 64, .Bellatrix => 32, _ => 4096 }
+            assert state.balances.at(index) == 32_000_000_000 + index - 32_000_000_000 / quotient
+            let reward: u64 = if s.has(.Electra) { 7_812_500 } else { 62_500_000 }
+            assert state.balances.at(proposer) == 32_000_000_000 + proposer + reward
+            assert !is_slashable_validator(v, 5)
+        } catch { Invalid { why } => assert why == "" }
+        ssz.Live.release(move state)
+    }
+}
+
+test "validators are found by their keys" {
+    for fork in [spec.Fork.Phase0, .Izar] {
+        let s = spec.Spec.minimal(fork)
+        let state = example_state(s, 64)
+        let c = example_context()
+        let key = name_of(state.validators.at(40), s)
+        assert c.find_validator(state, s, key) == .Some(40)
+        assert c.find_validator(state, s, key) == .Some(40)
+        c.learn_places(state, s, 0)
+        assert c.find_validator(state, s, name_of(state.validators.at(63), s)) == .Some(63)
+        assert c.find_validator(state, s, [200; 48]) is .None
+        // Another state has someone else there.
+        state.validators.edit(40) { mut v =>
+            v.pubkey = [99; 48]
+            v.pq_pubkey = [99; 40]
+        }
+        assert c.find_validator(state, s, key) is .None
+        ssz.Live.release(move state)
+    }
+}
+
+test "roots and seeds of earlier epochs" {
+    let s = spec.Spec.minimal(.Deneb)
+    let state = example_state(s, 8)
+    try {
+        assert get_block_root(state, s, 5)? == ssz.number_chunk(5 * 8 + 1)
+        assert get_block_root_at_slot(state, s, state.slot - 1)? == ssz.number_chunk(state.slot)
+        state.slot = 100
+        assert get_block_root_at_slot(state, s, 36)? == ssz.number_chunk(37)
+    } catch { Invalid { why } => assert why == "" }
+    assert try { get_block_root_at_slot(state, s, 35)?[0] == 0 } catch { Invalid { .. } => true }
+    assert try { get_block_root_at_slot(state, s, 100)?[0] == 0 } catch { Invalid { .. } => true }
+    // The seed of epoch 0 takes the last but one mix, since epochs before it can't have any.
+    let message: [u8; 44] = [0; 44]
+    message[0] = 1
+    let _ = std.slice.copy_bytes(mut message[12..], ssz.number_chunk(1_000_000 + 62))
+    assert get_seed(state, s, 0, DOMAIN_BEACON_ATTESTER) == std.crypto.sha256(message)
+    assert get_seed(state, s, 1, DOMAIN_BEACON_ATTESTER) != get_seed(state, s, 0, DOMAIN_BEACON_ATTESTER)
+    ssz.Live.release(move state)
+}
+
+test "domains" {
+    let s = spec.Spec.mainnet(.Phase0)
+    // The first fork digest of mainnet.
+    let root: [u8; 32] = [
+        0x4b, 0x36, 0x3d, 0xb9, 0x4e, 0x28, 0x61, 0x20, 0xd7, 0x6e, 0xb9, 0x05, 0x34, 0x0f, 0xdd, 0x4e,
+        0x54, 0xbf, 0xe9, 0xf0, 0x6b, 0xf3, 0x3f, 0xf6, 0xcf, 0x5a, 0xd2, 0x7f, 0x51, 0x1b, 0xfe, 0x95,
+    ]
+    let digest: [u8; 4] = [0xb5, 0x30, 0x3f, 0x2a]
+    assert compute_fork_digest(0, root, s) == digest
+    let domain = compute_domain(DOMAIN_BEACON_ATTESTER, [0; 4], root, s)
+    assert domain[0] == 1 && domain[1] == 0 && domain[4] == 0xb5 && domain[7] == 0x2a
+}

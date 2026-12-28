@@ -1,0 +1,154 @@
+/// What the end of an epoch needs to know of each validator, in columns.
+///
+/// A validator takes more than two hundred bytes, so a million of them have to come from memory
+/// each time. The end of an epoch goes through them once and keeps next to each other what its
+/// steps ask for. This learns from Lighthouse, whose single pass does all steps for a validator
+/// before it goes to the next, and from Lodestar, which keeps a byte of flags for each.
+namespace transition
+
+// The bits of a mark. The first three are the validator's duties in the previous epoch, as in its
+// participation, if it did them and isn't slashed.
+priv const SOURCE: u8 = 1
+priv const TARGET: u8 = 2
+priv const HEAD: u8 = 4
+priv const DUTIES: u8 = 7
+/// It can get rewards and penalties for the previous epoch.
+priv const ELIGIBLE: u8 = 8
+/// It was in the previous epoch's orbit.
+priv const IN_ORBIT: u8 = 16
+/// It's active in the next epoch.
+priv const ACTIVE_NEXT: u8 = 32
+/// More of its balance counts than of others', from Electra on.
+priv const COMPOUNDS: u8 = 64
+priv const SLASHED: u8 = 128
+
+/// The balance of some validators, and how many they are.
+@derive(Copy, Eq, Show)
+pub struct Sum {
+    pub balance: u64
+    pub count: u64
+}
+
+pub struct Columns {
+    priv epoch: u64
+    priv marks: Vec<u8>
+    /// The effective balances.
+    priv effective: Vec<u64>
+    /// The most of each validator's balance that counts. Only from Izar on, where it chooses that.
+    priv limits: Vec<u64>
+    /// All who are active in the current epoch.
+    priv active: Sum
+    /// The balance of those who did each duty of the previous epoch.
+    priv did: [u64; 3]
+    /// The balance of those who attested to the current epoch's target.
+    priv current_target: u64
+    /// The delay of the earliest inclusion of each validator's attestation, and who included it. Only
+    /// before Altair.
+    priv delays: Vec<u64>
+    priv includers: Vec<u64>
+    /// Whom the registry's update has to look at.
+    priv unsettled: Vec<u64>
+    /// Who is slashed and pays for it at the end of this epoch.
+    priv punished: Vec<u64>
+    /// Who can propose in the first epoch without known duties, from Fulu on, or is active in it.
+    priv candidates: Vec<u64>
+}
+
+/// Goes through all validators once. It only knows the votes from Altair until Izar.
+/// `count_votes` marks them for the other forks.
+pub fn Columns.of(state: types.BeaconState, s: spec.Spec) -> Columns fails { Invalid } {
+    let n = state.validators.len()
+    let epoch = get_current_epoch(state, s)
+    let previous = epoch.saturating_sub(1)
+    let next = epoch + 1
+    let later = next + s.min_seed_lookahead
+    let punished_at = epoch + s.epochs_per_slashings_vector / 2
+
+    let has_flags = s.has(.Altair) && !s.has(.Izar)
+    let previous_flags: Vec<u8> = []
+    let current_flags: Vec<u8> = []
+    if has_flags {
+        previous_flags = state.previous_epoch_participation.to_vec()
+        current_flags = state.current_epoch_participation.to_vec()
+        if previous_flags.len() != n || current_flags.len() != n { fail short() }
+    }
+    let is_electra = s.has(.Electra)
+    let is_izar = s.has(.Izar)
+    let refuses_slashed = s.has(.Gloas)
+    let has_candidates = s.has(.Fulu)
+    let ejection_balance = s.ejection_balance
+    let least = if is_electra { s.min_activation_balance } else { s.max_effective_balance }
+
+    let marks: Vec<u8> = Vec.with_capacity(n)
+    let effective: Vec<u64> = Vec.with_capacity(n)
+    let limits: Vec<u64> = if is_izar { Vec.with_capacity(n) } else { [] }
+    let candidates: Vec<u64> = if has_candidates { Vec.with_capacity(n) } else { [] }
+    let unsettled: Vec<u64> = []
+    let punished: Vec<u64> = []
+    let active = Sum { balance: 0, count: 0 }
+    let source: u64 = 0
+    let target: u64 = 0
+    let head: u64 = 0
+    let current_target: u64 = 0
+    state.validators.each { i, v =>
+        let balance = v.effective_balance
+        let was_active = v.activation_epoch <= previous && previous < v.exit_epoch
+        let is_active = v.activation_epoch <= epoch && epoch < v.exit_epoch
+        let mark: u8 = 0
+        if v.slashed {
+            mark = SLASHED
+            if previous + 1 < v.withdrawable_epoch { mark = mark | ELIGIBLE }
+            if v.withdrawable_epoch == punished_at { punished.push(i) }
+        } else if has_flags {
+            if was_active {
+                let did = previous_flags[i] & DUTIES
+                mark = did
+                if did & SOURCE != 0 { source = source.saturating_add(balance) }
+                if did & TARGET != 0 { target = target.saturating_add(balance) }
+                if did & HEAD != 0 { head = head.saturating_add(balance) }
+            }
+            if is_active && current_flags[i] & TARGET != 0 { current_target = current_target.saturating_add(balance) }
+        }
+        if was_active && !is_izar { mark = mark | ELIGIBLE }
+        if is_active {
+            active.balance = active.balance.saturating_add(balance)
+            active.count += 1
+        }
+        if v.activation_epoch <= next && next < v.exit_epoch { mark = mark | ACTIVE_NEXT }
+        if is_electra && v.withdrawal_credentials[0] == COMPOUNDING_WITHDRAWAL_PREFIX { mark = mark | COMPOUNDS }
+        if is_izar { limits.push(v.max_effective_balance) }
+
+        let is_new = v.activation_eligibility_epoch == spec.FAR_FUTURE
+        let has_enough = if is_electra { balance >= least } else { balance == least }
+        let is_poor = is_active && balance <= ejection_balance && v.exit_epoch == spec.FAR_FUTURE
+        if is_poor || (if is_new { has_enough } else { v.activation_epoch == spec.FAR_FUTURE }) { unsettled.push(i) }
+
+        if has_candidates && v.activation_epoch <= later && later < v.exit_epoch && !(refuses_slashed && v.slashed) {
+            candidates.push(i)
+        }
+        marks.push(mark)
+        effective.push(balance)
+    }
+    Columns {
+        epoch
+        marks
+        effective
+        limits
+        active
+        did: [source, target, head]
+        current_target
+        delays: []
+        includers: []
+        unsettled
+        punished
+        candidates
+    }
+}
+
+priv fn short() -> Invalid { Invalid { why: "a state's list is too short" } }
+
+/// Sums over balances count as one increment at least, so that nothing is divided by zero.
+priv fn at_least_one(s: spec.Spec, balance: u64) -> u64 { std.num.max(balance, s.effective_balance_increment) }
+
+/// The balance of all active validators.
+pub fn Columns.active_balance(c: Columns, s: spec.Spec) -> u64 { at_least_one(s, c.active.balance) }
