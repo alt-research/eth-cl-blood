@@ -1,0 +1,339 @@
+namespace beacon_api
+
+priv fn signed_of(small: Small) -> types.SignedBeaconBlock {
+    let signed = ssz.Ssz.zero<types.SignedBeaconBlock>(settings_of(small))
+    signed.message = new_block_of(small)
+    signed.signature = [6; 96]
+    signed
+}
+
+/// A block as it is published, in SSZ and in JSON, and what the node hears of it.
+priv fn published(small: Small) -> (Vec<u8>, str, str) {
+    let s = settings_of(small)
+    let signed = signed_of(small)
+    let heard = line_of("take", s, signed)
+    if s.has(.Deneb) && !s.has(.Gloas) {
+        let blobs = blobs_of(small)
+        let line = "$heard ${line_of_blobs(small, blobs)}"
+        let Blobs { proofs, blobs } = blobs
+        let contents = types.SignedBlockContents { signed_block: signed, kzg_proofs: ssz.Seq { items: proofs }, blobs: ssz.Seq { items: blobs } }
+        return (ssz.encode(contents, s), json_of(small, contents), line)
+    }
+    (ssz.encode(signed, s), json_of(small, signed), "$heard ${line_of_blobs(small, Blobs.none())}")
+}
+
+test "blocks to publish, of all forks" {
+    for fork in all_forks() {
+        let small = small(fork)
+        let (bytes, text, wanted) = published(small)
+        let second = "/eth/v2/beacon/blocks?broadcast_validation=consensus"
+        for (kind, body) in [(SSZ.clone(), bytes.clone()), (JSON.clone(), std.bytes.of_str(text).clone())] {
+            let (reply, lines) = heard_post(small, second, kind, body)?
+            assert reply.status == 200 && reply.body.len() == 0
+            assert lines[0] == "$wanted Level.Consensus -"
+            // Version 1 doesn't need the header.
+            let (reply, lines) = heard(small, "POST", "/eth/v1/beacon/blocks", "Content-Type: $kind\r\n", body)?
+            assert reply.status == 200 && lines[0] == "$wanted Level.Gossip -"
+            let (reply, lines) = heard(small, "POST", second, "Content-Type: $kind\r\n", body)?
+            assert error_of(reply)? == "400 the header Eth-Consensus-Version is missing" && lines.len() == 0
+            // Out, but not of use here.
+            assert heard_post(Small { is_useless: true, ..small }, second, kind, body)?.0.status == 202
+        }
+        for end in [0u64, 3, 90, 107, bytes.len() - 1] { assert heard_post(small, second, SSZ, bytes[..end])?.0.status == 400 }
+        // In Bellatrix, a transaction comes last, which may as well be longer.
+        if fork != .Bellatrix {
+            let long = bytes.clone()
+            long.push(0)
+            assert heard_post(small, second, SSZ, long)?.0.status == 400
+        }
+        assert heard_post(small, second, JSON, bytes)?.0.status == 400
+        assert heard_post(small, second, SSZ, text)?.0.status == 400
+    }
+}
+
+test "what is wrong with blocks to publish" {
+    let small = small(.Fulu)
+    let (bytes, text, wanted) = published(small)
+    let path = "/eth/v2/beacon/blocks"
+    let versions: [(str, str); 4] = [
+        ("electra", "400 the block's slot is in fulu, not in the fork of the header"),
+        ("Fulu", ""),
+        ("osaka", "400 the header Eth-Consensus-Version names no fork"),
+        ("", "400 the header Eth-Consensus-Version names no fork"),
+    ]
+    for i in 0..versions.len() {
+        let (reply, _) = heard(small, "POST", path, "Content-Type: $SSZ\r\nEth-Consensus-Version: ${versions[i].0}\r\n", bytes)?
+        let found = if reply.status == 200 { "" } else { error_of(reply)? }
+        assert found == versions[i].1
+    }
+    let (reply, _) = heard_post(small, path, JSON, "{}")?
+    assert error_of(reply)? == "400 the body is no signed block"
+    // Blobs have to come along.
+    let (reply, _) = heard_post(small, path, JSON, json_of(small, signed_of(small)))?
+    assert reply.status == 400
+    let (reply, _) = heard_post(small, "$path?broadcast_validation=none", SSZ, bytes)?
+    assert error_of(reply)? == "400 Invalid broadcast validation: none"
+    let levels: [(str, str); 3] = [("gossip", "Gossip"), ("consensus", "Consensus"), ("consensus_and_equivocation", "ConsensusAndEquivocation")]
+    for i in 0..levels.len() { assert heard_post(small, "$path?broadcast_validation=${levels[i].0}", SSZ, bytes)?.1[0] == "$wanted Level.${levels[i].1} -" }
+    let (reply, _) = heard_post(Small { refuses: 400, ..small }, path, SSZ, bytes)?
+    assert error_of(reply)? == "400 no"
+    // The builder of the block.
+    let gloas = Small { fork: .Gloas, ..small }
+    let (bytes, _, wanted) = published(gloas)
+    let fields = "Content-Type: $SSZ\r\nEth-Consensus-Version: gloas\r\nEth-Builder-Url: https://b\r\n"
+    assert heard(gloas, "POST", path, fields, bytes)?.1[0] == "$wanted Level.Gossip https://b"
+    assert text.len() > 0
+}
+
+test "blinded blocks to publish" {
+    for fork in all_forks() {
+        let small = small(fork)
+        let s = settings_of(small)
+        let signed = types.SignedBlindedBeaconBlock { message: blinded_of(small), signature: [6; 96] }
+        let bytes = ssz.encode(signed, s)
+        let second = "/eth/v2/beacon/blinded_blocks?broadcast_validation=consensus_and_equivocation"
+        let (reply, lines) = heard_post(small, second, SSZ, bytes)?
+        if fork < .Bellatrix || fork >= .Gloas {
+            assert error_of(reply)? == "400 blocks are blinded only from Bellatrix until Fulu"
+            continue
+        }
+        assert reply.status == 200 && lines[0] == "${line_of("blinded", s, signed)} Level.ConsensusAndEquivocation"
+        assert heard_post(small, second, JSON, json_of(small, signed))?.1[0] == lines[0]
+        assert heard(small, "POST", "/eth/v1/beacon/blinded_blocks", "Content-Type: $SSZ\r\n", bytes)?.1[0] == "${line_of("blinded", s, signed)} Level.Gossip"
+        assert heard_post(Small { is_useless: true, ..small }, second, SSZ, bytes)?.0.status == 202
+        assert heard_post(small, second, SSZ, bytes[..90])?.0.status == 400
+    }
+}
+
+test "payloads to publish" {
+    let small = small(.Gloas)
+    let s = settings_of(small)
+    let signed = ssz.Ssz.zero<types.SignedExecutionPayloadEnvelope>(s)
+    signed.message = new_envelope_of(small)
+    let line = line_of("payload", s, signed)
+    let blobs = blobs_of(small)
+    let shown = line_of_blobs(small, blobs)
+    let Blobs { proofs, blobs } = blobs
+    let contents = types.EnvelopeContents { signed_execution_payload_envelope: signed.clone(), kzg_proofs: ssz.Seq { items: proofs }, blobs: ssz.Seq { items: blobs } }
+    let lone = ssz.encode(signed, s)
+    let whole = ssz.encode(contents, s)
+    let path = "/eth/v1/beacon/execution_payload_envelopes?broadcast_validation=consensus"
+    let fields = "Eth-Consensus-Version: gloas\r\nEth-Blob-Data-Included: "
+    let (reply, lines) = heard(small, "POST", path, "Content-Type: $SSZ\r\n${fields}false\r\n", lone)?
+    assert reply.status == 200 && lines[0] == "$line none Level.Consensus"
+    assert heard(small, "POST", path, "Content-Type: $JSON\r\n${fields}false\r\n", json_of(small, signed))?.1[0] == lines[0]
+    let (reply, lines) = heard(small, "POST", path, "Content-Type: $SSZ\r\n${fields}true\r\n", whole)?
+    assert reply.status == 200 && lines[0] == "$line $shown Level.Consensus"
+    assert heard(small, "POST", path, "Content-Type: $JSON\r\n${fields}true\r\n", json_of(small, contents))?.1[0] == lines[0]
+    // The header decides what the body is.
+    assert heard(small, "POST", path, "Content-Type: $SSZ\r\n${fields}true\r\n", lone)?.0.status == 400
+    assert heard(small, "POST", path, "Content-Type: $SSZ\r\n${fields}false\r\n", whole)?.0.status == 400
+    assert heard(Small { is_useless: true, ..small }, "POST", path, "Content-Type: $SSZ\r\n${fields}false\r\n", lone)?.0.status == 202
+    let (reply, _) = heard(small, "POST", path, "Content-Type: $SSZ\r\n${fields}maybe\r\n", lone)?
+    assert error_of(reply)? == "400 Invalid Eth-Blob-Data-Included: maybe"
+    let (reply, _) = heard_post(small, path, SSZ, lone)?
+    assert error_of(reply)? == "400 the header Eth-Blob-Data-Included is missing"
+    // A payload of another fork than the header's could be read wrongly.
+    let heze = Small { fork: .Heze, ..small }
+    let other = ssz.Ssz.zero<types.SignedExecutionPayloadEnvelope>(settings_of(heze))
+    other.message = new_envelope_of(heze)
+    let (reply, _) = heard(heze, "POST", path, "Content-Type: $SSZ\r\nEth-Blob-Data-Included: false\r\nEth-Consensus-Version: izar\r\n", ssz.encode(other, settings_of(heze)))?
+    assert reply.status == 400
+    assert error_of(heard(Small { fork: .Fulu, ..small }, "POST", path, "Content-Type: $SSZ\r\nEth-Consensus-Version: fulu\r\nEth-Blob-Data-Included: false\r\n", lone)?.0)? == "400 $NOT_APART"
+}
+
+/// Hands in a list of two in JSON and in SSZ, if the route takes that, and checks what the node
+/// hears.
+priv fn check_list<T: ssz.Ssz + std.Clone>(small: Small, target: str, title: str, one: T, other: T, takes_ssz: bool) fails { web.Refusal } {
+    let s = settings_of(small)
+    let list = "[${json_of(small, one)},${json_of(small, other)}]"
+    let (reply, lines) = heard_post(small, target, JSON, list)?
+    assert reply.status == 200 && reply.body.len() == 0 && lines.len() == 2
+    assert lines[0] == line_of(title, s, one) && lines[1] == line_of(title, s, other)
+    let pair: ssz.Seq<T, types.shape.Handful> = ssz.Seq { items: [one.clone(), other.clone()] }
+    let (reply, lines) = heard_post(small, target, SSZ, ssz.encode(pair, s))?
+    if !takes_ssz {
+        assert reply.status == 415 && lines.len() == 0
+        return
+    }
+    assert reply.status == 200 && lines.len() == 2 && lines[0] == line_of(title, s, one) && lines[1] == line_of(title, s, other)
+    // No list, an empty one and one that nobody can read.
+    assert heard_post(small, target, JSON, "{}")?.0.status == 400
+    let (reply, lines) = heard_post(small, target, JSON, "[]")?
+    assert reply.status == 200 && lines.len() == 0
+    assert heard_post(small, target, JSON, "[1")?.0.status == 400
+    assert heard_post(small, target, SSZ, [1, 2, 3])?.0.status == 400
+}
+
+test "lists that are handed in" {
+    let small = small(.Gloas)
+    let s = settings_of(small)
+    check_list(small, "/eth/v2/beacon/pool/attestations", "vote", ones<types.SingleAttestation>(s, 1)?, ones<types.SingleAttestation>(s, 2)?, true)?
+    let aggregate = ssz.Ssz.zero<types.SignedAggregateAndProof>(s)
+    aggregate.message.aggregate = vote_of(small)
+    let other = aggregate.clone()
+    other.message.aggregator_index = 3
+    check_list(small, "/eth/v2/validator/aggregate_and_proofs", "aggregate", aggregate, other, true)?
+    check_list(small, "/eth/v1/beacon/pool/sync_committees", "sync message", ones<types.SyncCommitteeMessage>(s, 1)?, ones<types.SyncCommitteeMessage>(s, 2)?, false)?
+    check_list(small, "/eth/v1/validator/contribution_and_proofs", "contribution", ones<types.SignedContributionAndProof>(s, 1)?, ones<types.SignedContributionAndProof>(s, 2)?, false)?
+    check_list(small, "/eth/v1/beacon/pool/bls_to_execution_changes", "change", ones<types.SignedBlsToExecutionChange>(s, 1)?, ones<types.SignedBlsToExecutionChange>(s, 2)?, false)?
+    let vote = ssz.Ssz.zero<types.PayloadAttestationMessage>(s)
+    vote.data = payload_data_of()
+    let other = vote.clone()
+    other.validator_index = 4
+    check_list(small, "/eth/v1/beacon/pool/payload_attestations", "payload vote", vote, other, true)?
+    let wish = preferences_of(small)
+    let other = wish.clone()
+    other.message.validator_index = 4
+    check_list(small, "/eth/v1/validator/proposer_preferences", "preferences", wish, other, true)?
+    // Preferences are for a slot ahead, which can be the first in Gloas.
+    let (_, lines) = heard_post(Small { fork: .Fulu, ..small }, "/eth/v1/validator/proposer_preferences", JSON, "[${json_of(small, wish)}]")?
+    assert lines[0].starts_with("preferences ")
+    let old: [(str, str, str); 2] = [
+        ("/eth/v2/beacon/pool/attestations", "deneb", "400 votes are only taken as they are since Electra"),
+        ("/eth/v1/beacon/pool/payload_attestations", "fulu", "400 payloads only come apart from their blocks since Gloas"),
+    ]
+    for i in 0..old.len() {
+        let (reply, _) = heard(small, "POST", old[i].0, "Content-Type: $JSON\r\nEth-Consensus-Version: ${old[i].1}\r\n", "[]")?
+        assert error_of(reply)? == old[i].2
+        let (reply, _) = heard(small, "POST", old[i].0, "Content-Type: $JSON\r\n", "[]")?
+        assert error_of(reply)? == "400 the header Eth-Consensus-Version is missing"
+    }
+}
+
+test "some things fail" {
+    let small = small(.Fulu)
+    let s = settings_of(small)
+    let path = "/eth/v1/beacon/pool/sync_committees"
+    let list = "["
+    for i in 0..4u64 {
+        let message = ssz.Ssz.zero<types.SyncCommitteeMessage>(s)
+        message.validator_index = i + 1
+        list = "$list${if i > 0 { "," } else { "" }}${json_of(small, message)}"
+    }
+    list = "$list]"
+    // One that can't be read doesn't stop the others, and the place of the last stays the same.
+    let mixed = list.replace("\"validator_index\":\"2\"", "\"validator_index\":2")
+    assert mixed.len() == list.len() - 2
+    for status in [400u64, 404, 500] {
+        let (reply, lines) = heard_post(Small { refuses: status, ..small }, path, JSON, mixed)?
+        let code = if status == 500 { 500u64 } else { 400 }
+        assert reply.status == code && lines.len() == 3
+        let wanted = "{\"code\":$code,\"message\":\"some failures\",\"failures\":[{\"index\":1,\"message\":\"it can't be read, at .validator_index\"},{\"index\":3,\"message\":\"no \\\"good\\\"\"}]}"
+        assert reply.body.to_str()? == wanted
+    }
+    // A node that is behind takes nothing.
+    let (reply, _) = heard_post(Small { refuses: 503, refuses_all: true, ..small }, path, JSON, mixed)?
+    assert error_of(reply)? == "503 no"
+    // Only what can't be read.
+    let (reply, lines) = heard_post(small, path, JSON, "[1]")?
+    assert lines.len() == 0 && reply.body.to_str()?.contains("[{\"index\":0,\"message\":\"it can't be read\"}]")
+}
+
+test "single things that are handed in" {
+    let small = small(.Gloas)
+    let s = settings_of(small)
+    let exit = ssz.Ssz.zero<types.SignedVoluntaryExit>(s)
+    exit.message.epoch = 5
+    let (reply, lines) = heard_post(small, "/eth/v1/beacon/pool/voluntary_exits", JSON, json_of(small, exit))?
+    assert reply.status == 200 && lines[0] == line_of("exit", s, exit)
+    assert heard_post(small, "/eth/v1/beacon/pool/voluntary_exits", JSON, "[]")?.0.status == 400
+    let slashing = ones<types.ProposerSlashing>(s, 3)?
+    let (reply, lines) = heard_post(small, "/eth/v1/beacon/pool/proposer_slashings", JSON, json_of(small, slashing))?
+    assert reply.status == 200 && lines[0] == line_of("proposer slashing", s, slashing)
+    let double = ssz.Ssz.zero<types.AttesterSlashing>(s)
+    double.attestation_1.attesting_indices.items.push(3)
+    let text = json_of(small, double)
+    let wanted = line_of("attester slashing", s, double)
+    for version in 1..3u64 {
+        let path = "/eth/v$version/beacon/pool/attester_slashings"
+        let (reply, lines) = heard_post(small, path, JSON, text)?
+        assert reply.status == 200 && lines[0] == wanted
+        let (reply, _) = heard(small, "POST", path, "Content-Type: $JSON\r\n", text)?
+        assert reply.status == if version == 1 { 200u64 } else { 400 }
+        let (reply, _) = heard(small, "POST", path, "Content-Type: $JSON\r\nEth-Consensus-Version: fulu\r\n", text)?
+        assert error_of(reply)? == "400 the fork is gloas, not that of the header"
+    }
+    // What the node says of the only thing is the answer.
+    let (reply, _) = heard_post(Small { refuses: 400, ..small }, "/eth/v1/beacon/pool/voluntary_exits", JSON, json_of(small, exit))?
+    assert error_of(reply)? == "400 no \"good\""
+
+    let bid = ssz.Ssz.zero<types.SignedExecutionPayloadBid>(s)
+    bid.message.value = 7
+    let path = "/eth/v1/beacon/execution_payload_bids"
+    let bytes = ssz.encode(bid, s)
+    assert heard_post(small, path, SSZ, bytes)?.1[0] == line_of("bid", s, bid)
+    assert heard_post(small, path, JSON, json_of(small, bid))?.1[0] == line_of("bid", s, bid)
+    assert heard_post(small, path, SSZ, bytes[1..])?.0.status == 400
+    let (reply, _) = heard(small, "POST", path, "Content-Type: $SSZ\r\nEth-Consensus-Version: heze\r\n", bytes)?
+    assert error_of(reply)? == "400 the bid's slot isn't in the fork of the header"
+    assert error_of(heard_post(Small { fork: .Fulu, ..small }, path, SSZ, bytes)?.0)? == "400 $NOT_APART"
+}
+
+test "what validators will do" {
+    let small = small(.Fulu)
+    let path = "/eth/v1/validator/beacon_committee_subscriptions"
+    let entry = "{\"validator_index\":\"1\",\"committee_index\":\"2\",\"committees_at_slot\":\"3\",\"slot\":\"4\",\"is_aggregator\":true}"
+    let body = "[$entry,${entry.replace("true", "false")}]"
+    let (reply, lines) = heard_post(small, path, JSON, body)?
+    assert reply.status == 200 && lines.len() == 2 && lines[0] == "join 1 2 3 4 true" && lines[1] == "join 1 2 3 4 false"
+    for wrong in [body.replace("true", "1"), body.replace("slot\":\"4", "slot\":\"x"), "[{}]"] {
+        let (reply, lines) = heard_post(small, path, JSON, wrong)?
+        assert error_of(reply)? == "400 the body can't be read, at [0]" && lines.len() == 0
+    }
+    let path = "/eth/v1/validator/sync_committee_subscriptions"
+    let body = "[{\"validator_index\":\"1\",\"sync_committee_indices\":[\"5\",\"31\"],\"until_epoch\":\"9\"}]"
+    assert heard_post(small, path, JSON, body)?.1[0] == "join sync 1 2 5 9"
+    assert heard_post(small, path, JSON, body.replace("\"31\"", "31"))?.0.status == 400
+    let path = "/eth/v1/validator/prepare_beacon_proposer"
+    let body = "[{\"validator_index\":\"1\",\"fee_recipient\":\"${many("ab", 20)}\"}]"
+    assert heard_post(small, path, JSON, body)?.1[0] == "prepare 1 171 171"
+    assert heard_post(small, path, JSON, body.replace(many("ab", 20), many("ab", 19)))?.0.status == 400
+
+    let path = "/eth/v1/validator/register_validator"
+    let s = settings_of(small)
+    let one = ones<types.SignedValidatorRegistration>(s, 1)?
+    let bytes = ssz.encode(one, s)
+    assert bytes.len() == 180
+    let (reply, lines) = heard_post(small, path, SSZ, bytes)?
+    assert reply.status == 200 && lines.len() == 1 && lines[0] == line_of("register", s, one)
+    assert heard_post(small, path, JSON, "[${json_of(small, one)}]")?.1[0] == lines[0]
+    bytes.push(1)
+    assert heard_post(small, path, SSZ, bytes)?.0.status == 400
+    assert error_of(heard_post(small, path, JSON, "[{}]")?.0)? == "400 the body can't be read, at [0]"
+    let (reply, lines) = heard_post(small, path, JSON, "[]")?
+    assert reply.status == 200 && lines.len() == 0
+
+    let (reply, lines) = heard_post(small, "/eth/v1/validator/liveness/3", JSON, "[\"4\",\"7\"]")?
+    assert lines[0] == "liveness 3 2" && reply.body.to_str()? == "{\"data\":[{\"index\":\"4\",\"is_live\":true},{\"index\":\"7\",\"is_live\":false}]}"
+    for title in ["beacon", "sync"] {
+        let (reply, _) = heard_post(small, "/eth/v1/validator/${title}_committee_selections", JSON, "[]")?
+        assert error_of(reply)? == "501 Only the middleware of distributed validators combines selection proofs"
+    }
+}
+
+test "what proposers want of builders" {
+    let small = small(.Gloas)
+    let s = settings_of(small)
+    let entry = ssz.Ssz.zero<types.BuilderPreferencesEntry>(s)
+    entry.url = types.Url { text: "https://a.example.com" }
+    entry.auth.message.slot = 9
+    let over = entry.clone()
+    over.auth.message.slot = 0
+    let path = "/eth/v1/validator/builder_preferences"
+    let (reply, lines) = heard_post(small, path, JSON, "[1,${json_of(small, entry)},${json_of(small, over)}]")?
+    assert reply.status == 400 && lines.len() == 2 && lines[0] == "builder https://a.example.com 9"
+    let text = reply.body.to_str()?
+    assert text.ends_with("[{\"index\":0,\"message\":\"it can't be read\"},{\"index\":2,\"message\":\"the slot is over\"}]}")
+    let list: ssz.Seq<types.BuilderPreferencesEntry, types.shape.Handful> = ssz.Seq { items: [entry.clone(), entry] }
+    let (reply, lines) = heard_post(small, path, SSZ, ssz.encode(list, s))?
+    assert reply.status == 200 && lines.len() == 2
+    assert error_of(heard_post(Small { fork: .Fulu, ..small }, path, JSON, "[]")?.0)? == "400 builders take preferences this way only from Gloas on"
+}
+
+test "a node that serves no validators" {
+    let small = small(.Gloas)
+    let (_, text) = get(small, "/eth/v1/validator/attestation_data?slot=9")?
+    assert text == failure(501, "this node doesn't do that").1
+    assert status_of(small, "/eth/v2/debug/beacon/heads")? == 501
+}
