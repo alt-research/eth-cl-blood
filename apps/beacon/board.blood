@@ -47,20 +47,25 @@ pub struct View {
     pub is_execution_there: bool
     pub justified: types.Checkpoint
     pub finalized: types.Checkpoint
+    /// How many states are in memory.
+    pub states: u64
+    /// How many were made again since the start.
+    pub revived: u64
     /// Each block after the one that it builds on.
     pub places: Vec<Place>
 }
 
 priv linear struct Shown {
     root: [u8; 32]
-    state_root: [u8; 32]
     state: types.BeaconState
 }
 
 priv struct Shelf {
     view: View
-    /// The states after the blocks, in the same order.
+    /// The states after the blocks, as far as the chain has them in memory.
     states: Vec<Shown>
+    /// The first block, and the root of its state. That may be later than what the block says.
+    first: ([u8; 32], [u8; 32])
 }
 
 /// Any number of tasks may borrow a board.
@@ -70,9 +75,9 @@ pub fn Board.new() -> Board {
     let none = types.Checkpoint { epoch: 0, root: ssz.ZERO_ROOT }
     let view = View {
         slot: 0, genesis_time_ms: 0, genesis_validators_root: ssz.ZERO_ROOT, head: ssz.ZERO_ROOT, head_slot: 0, is_full: false, is_optimistic: true
-        is_execution_there: false, justified: none, finalized: none, places: []
+        is_execution_there: false, justified: none, finalized: none, states: 0, revived: 0, places: []
     }
-    Board { shared: Shared.new_mutex(Shelf { view, states: Vec.new_linear() }) }
+    Board { shared: Shared.new_mutex(Shelf { view, states: Vec.new_linear(), first: (ssz.ZERO_ROOT, ssz.ZERO_ROOT) }) }
 }
 
 pub fn Board.release(move board: Board) {
@@ -91,8 +96,9 @@ priv fn drop_shown(move one: Shown) {
 /// What the chain is like now.
 pub fn Board.view(board: Board) -> View { Shared.with_mutex(board.shared) { mut shelf => shelf.view.clone() } }
 
-/// The state after a block that isn't older than the last final one. It shares its memory with the
-/// chain's own, and the caller has to give it back with `ssz.Live.release`.
+/// The state after a block that isn't older than the last final one, if it is in memory: while nothing is
+/// final, the chain drops those of older blocks. It shares its memory with the chain's own, and the caller has
+/// to give it back with `ssz.Live.release`.
 pub fn Board.state(board: Board, root: [u8; 32]) -> Option<types.BeaconState> {
     Shared.with_mutex(board.shared) { mut shelf =>
         let place = place_of(shelf, root)
@@ -112,10 +118,10 @@ pub fn Desk.view(d: Desk) -> View {
     for i in 0..d.store.blocks.len() {
         let block = d.store.blocks[i]
         let is_waiting = block.has_late_payload() && block.payload == .Missing
-        let blobs: u64 = if is_waiting { d.store.state(i).latest_execution_payload_bid.blob_kzg_commitments.items.len() } else { 0 }
+        let blobs: u64 = if is_waiting { d.blobs_of(i) } else { 0 }
         places.push(Place {
             root: block.root, parent: block.parent_root, slot: block.slot, proposer: block.proposer_index, payload: block.block_hash
-            parent_payload: block.parent_hash, state_root: ssz.ZERO_ROOT, state_slot: block.state_slot, has_envelope: block.has_late_payload(), blobs
+            parent_payload: block.parent_hash, state_root: block.state_root, state_slot: block.state_slot, has_envelope: block.has_late_payload(), blobs
             seen_ms: if block.has_late_payload() { d.seen_ms(block.root) } else { 0 }
             has_columns: block.slot + 2 < d.slot || d.missing(block.root, block.slot, if block.has_late_payload() { d.blobs_of(i) } else { 0 }).is_empty()
             has_payload: block.payload is .Optimistic | .Valid, is_valid: block.payload == .Valid, is_canonical: false, is_full: false
@@ -140,39 +146,52 @@ pub fn Desk.view(d: Desk) -> View {
         is_execution_there: d.is_there
         justified: d.store.justified
         finalized: d.store.finalized
+        states: d.count_states()
+        revived: d.sleepers.total
         places
     }
 }
 
+/// Which blocks' states are in memory.
+priv fn Desk.places_with_state(d: Desk) -> Vec<u64> {
+    let places: Vec<u64> = []
+    for i in 0..d.store.blocks.len() { if d.store.has_state(i) { places.push(i) } }
+    places
+}
+
+pub fn Desk.count_states(d: Desk) -> u64 { d.places_with_state().len() }
+
 /// Another handle of a state. Both share their memory until one of them changes.
 priv fn share_state(state: types.BeaconState) -> types.BeaconState { ssz.Live.share(state) }
 
-/// Shows what a desk has now.
+/// Shows what a desk has now. The board lets go of the states that the chain has dropped.
 pub fn Board.show(board: Board, d: Desk) {
     let view = d.view()
+    let wanted = d.places_with_state()
     let gone: Vec<Shown> = Vec.new_linear()
     Shared.with_mutex(board.shared) { mut shelf =>
         shelf.view = view
-        // Both lists have the same order: old blocks may be gone, and new ones come at the end.
+        let new: Vec<bool> = Vec.filled(wanted.len(), true)
         let old = std.mem.replace(mut shelf.states, Vec.new_linear())
-        let next: u64 = 0
         std.Vec.drain_with(move old) { move one =>
-            if next < d.store.blocks.len() && d.store.blocks[next].root == one.root {
+            if wanted.find_index({ place => d.store.blocks[place].root == one.root }) is .Some(at) {
+                new[at] = false
                 shelf.states.push_linear(move one)
-                next += 1
             } else {
                 gone.push_linear(move one)
             }
         }
-        while next < d.store.blocks.len() {
-            let block = d.store.blocks[next]
-            let state = move share_state(d.store.state(next))
-            // The transition has worked out nearly all of it.
-            let state_root = ssz.Live.root(mut state, d.store.rules_of(block.fork))
-            shelf.states.push_linear(Shown { root: block.root, state_root, state: move state })
-            next += 1
+        for i in 0..wanted.len() {
+            if !new[i] { continue }
+            let block = d.store.blocks[wanted[i]]
+            let state = move share_state(d.store.state(wanted[i]))
+            if wanted[i] == 0 && shelf.first.0 != block.root {
+                // The transition has worked out nearly all of it.
+                shelf.first = (block.root, ssz.Live.root(mut state, d.store.rules_of(block.fork)))
+            }
+            shelf.states.push_linear(Shown { root: block.root, state: move state })
         }
-        for i in 0..std.num.min<u64>(shelf.view.places.len(), shelf.states.len_linear()) { shelf.view.places[i].state_root = shelf.states[i].state_root }
+        if !shelf.view.places.is_empty() && shelf.view.places[0].root == shelf.first.0 { shelf.view.places[0].state_root = shelf.first.1 }
     }
     std.Vec.drain_with(move gone) { move one => drop_shown(move one) }
 }

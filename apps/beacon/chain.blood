@@ -32,6 +32,9 @@ pub struct Chain {
     priv checks: std.sync.Channel<Check>
     priv saves: std.sync.Channel<Save>
     priv jobs: std.sync.Channel<StateJob>
+    /// States to make again, and those that were made.
+    priv revivals: std.sync.Channel<fork_choice.Revival>
+    priv revived: std.sync.Channel<fork_choice.Revival>
 }
 
 /// A desk as it was when its folder was last written to.
@@ -67,7 +70,7 @@ priv fn open_folder(folder: str, settings: Settings, move anchor: Option<Anchor>
         storage.Store.close(move disk)
         fail error
     }
-    let restored: Result<Restored, BadStart> = try restore(disk.reader, network, settings.believes_payloads, secret)
+    let restored: Result<Restored, BadStart> = try restore(disk.reader, network, settings.believes_payloads, settings.most_states, secret)
     let known = match move restored {
         .Ok(value) => value,
         .Err(error) => {
@@ -79,6 +82,12 @@ priv fn open_folder(folder: str, settings: Settings, move anchor: Option<Anchor>
     let desk = Desk.new(move store, journal, settings, secret, state_epoch)
     desk.know_columns(disk.reader)
     desk.find_head()
+    // What the head needs now can't wait for tasks.
+    for _ in 0..4 {
+        if revive_all(mut desk.store, disk.reader, network) == 0 { break }
+        desk.wake()
+        desk.find_head()
+    }
     if was is .Some(head) && desk.journal.list.len() > 0 && head != desk.journal_head() {
         lines.push("the head was ${short(head.root)}, and comes out as ${short(desk.head.root)} now")
     }
@@ -107,6 +116,8 @@ pub fn Chain.open(folder: str, settings: Settings, move anchor: Option<Anchor>, 
         checks: std.sync.Channel.new<Check>(MOST_CHECKS + 4)
         saves: std.sync.Channel.new<Save>(SAVES_ROOM)
         jobs: std.sync.Channel.new<StateJob>(1)
+        revivals: std.sync.Channel.new<fork_choice.Revival>(MOST_REVIVALS)
+        revived: std.sync.Channel.new<fork_choice.Revival>(MOST_REVIVALS)
     }
     give<Desk>(chain.desk, move desk) { move back => Desk.release(move back) }
     give<storage.Store>(chain.disk, move disk) { move back => storage.Store.close(move back) }
@@ -135,11 +146,13 @@ priv fn name_of(network: spec.Spec) -> [u8; 32] {
 
 /// Gives back all that a chain has. Nobody may use it any more.
 pub fn Chain.close(move chain: Chain) needs { std.sys.Fs } {
-    let Chain { inbox, outbox, board, replies, reader, office, desk, disk, checks, saves, jobs, .. } = move chain
+    let Chain { inbox, outbox, board, replies, reader, office, desk, disk, checks, saves, jobs, revivals, revived, .. } = move chain
     std.sync.Channel.close_drain<Desk>(move desk) { move one => Desk.release(move one) }
     std.sync.Channel.close_drain<storage.Store>(move disk) { move one => storage.Store.close(move one) }
     std.sync.Channel.close_drain<Save>(move saves) { move one => drop_save(move one) }
     std.sync.Channel.close_drain<StateJob>(move jobs) { move one => drop_job(move one) }
+    std.sync.Channel.close_drain<fork_choice.Revival>(move revivals) { move one => fork_choice.Revival.release(move one) }
+    std.sync.Channel.close_drain<fork_choice.Revival>(move revived) { move one => fork_choice.Revival.release(move one) }
     std.sync.Channel.release<Check>(move checks)
     Inbox.release(move inbox)
     Outbox.release(move outbox)
@@ -176,6 +189,8 @@ pub fn Chain.run(chain: Chain) -> Option<str>
         let writer = fork { run_writer(chain.jobs, chain.saves, chain.reader, chain.network, chain.inbox) }
         let first = fork { run_checks(chain.checks, chain.inbox) }
         let second = fork { run_checks(chain.checks, chain.inbox) }
+        let reviver = fork { run_revivals(chain.revivals, chain.revived, chain.reader, chain.network, chain.inbox) }
+        let other = fork { run_revivals(chain.revivals, chain.revived, chain.reader, chain.network, chain.inbox) }
         let trouble = chain.work()
         // Whoever makes something for another task ends before that one.
         chain.checks.close()
@@ -184,6 +199,8 @@ pub fn Chain.run(chain: Chain) -> Option<str>
         std.tasks.Task.cancel(move office)
         std.tasks.Task.join_ok(move first)
         std.tasks.Task.join_ok(move second)
+        std.tasks.Task.join_ok(move reviver)
+        std.tasks.Task.join_ok(move other)
         std.tasks.Task.join_ok(move writer)
         chain.saves.close()
         std.tasks.Task.join_ok(move saver)
@@ -198,6 +215,7 @@ priv fn Chain.work(chain: Chain) -> Option<str> needs { bls.Blst, std.sys.Fs, st
     while desk.trouble is .None && !chain.inbox.is_stopping() {
         desk.tick(chain.now_ms())
         for answer in move chain.inbox.answers() { desk.take_answer(move answer) }
+        while move chain.revived.try_recv() is .Ok(revival) { desk.take_revival(move revival) }
         let was_busy = desk.step(chain.inbox)
         desk.save_journal(false)
         chain.hand_out(mut desk)
@@ -206,6 +224,7 @@ priv fn Chain.work(chain: Chain) -> Option<str> needs { bls.Blst, std.sys.Fs, st
             chain.inbox.wait(LONGEST_SLEEP_MS)
         }
     }
+    chain.end_revivals(mut desk)
     if desk.is_moved && desk.trouble is .None { desk.find_head() }
     desk.save_journal(true)
     if desk.trouble is .Some(why) { desk.say(.Failed { why: why.clone() }) }
@@ -213,6 +232,18 @@ priv fn Chain.work(chain: Chain) -> Option<str> needs { bls.Blst, std.sys.Fs, st
     let trouble = desk.trouble.clone()
     Desk.release(move desk)
     trouble
+}
+
+/// Takes back the states that are being made. Nobody needs them any more, so that takes no longer than a block.
+priv fn Chain.end_revivals(chain: Chain, mut desk: Desk) {
+    // Whoever makes one looks at this.
+    chain.inbox.stop()
+    chain.revivals.close()
+    while desk.sleepers.revivals > 0 {
+        let .Ok(revival) = move (try chain.revived.recv()) else { return }
+        desk.sleepers.revivals -= 1
+        let _ = desk.store.finish_revival(move revival)
+    }
 }
 
 /// Gives the others what a step has left for them.
@@ -236,12 +267,18 @@ priv fn Chain.hand_out(chain: Chain, mut desk: Desk) needs { std.sys.Fs, std.sys
             .Err(.Full { item } | .Closed { item }) => drop_job(move item),
         }
     }
+    loop {
+        let .Some(revival) = move desk.next_revival() else { break }
+        give<fork_choice.Revival>(chain.revivals, move revival) { move back => fork_choice.Revival.release(move back) }
+    }
     for line in lines { say(line) }
 }
 
 /// The question about the payload of a block that was added before, from what is on disk.
 pub fn Desk.question_about(mut d: Desk, reader: storage.Reader, root: [u8; 32]) -> Option<Question> needs { std.sys.Fs, bls.Blst } {
     let .Some(place) = d.store.find(root) else { return .None }
+    // The payload of a block whose state rests isn't worth making that again: the client says as much with a later one.
+    if d.store.blocks[place].has_late_payload() && !d.store.has_state(place) { return .None }
     let slot = d.store.blocks[place].slot
     let hash = d.store.blocks[place].block_hash
     let s = d.rules_at(slot).to_owned()
