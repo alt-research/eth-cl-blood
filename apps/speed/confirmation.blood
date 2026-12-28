@@ -1,0 +1,164 @@
+/// The fast confirmation rule with a million validators, slot after slot as in a node.
+namespace speed
+
+/// Three epochs. The rule has blocks of two to look at from the second one on.
+priv const CONFIRMED_SLOTS: u64 = 96
+
+/// How long one call took, for each kind of slot.
+priv struct RuleTimes {
+    first: Vec<u64>
+    second: Vec<u64>
+    others: Vec<u64>
+}
+
+/// A state at the start of an epoch, in which nothing is withdrawn.
+priv fn state_to_confirm(s: spec.Spec, body: types.BeaconBlockBody) -> types.BeaconState fails { transition.Invalid } {
+    let state = transition.large_state(s, 1_000_000)
+    state.slot += 1
+    let validators = state.validators.to_vec()
+    for i in 0..validators.len() {
+        validators[i].withdrawal_credentials = [0; 32]
+        validators[i].effective_balance = 32_000_000_000
+    }
+    let committee = ssz.Ssz.zero<types.SyncCommittee>(s)
+    for i in 0..committee.pubkeys.items.len() { committee.pubkeys.items[i] = validators[i].pubkey }
+    state.current_sync_committee.set(committee.clone())
+    state.next_sync_committee.set(committee)
+    state.balances.replace(Vec.filled(validators.len(), 32_000_000_000u64))
+    state.validators.replace(validators)
+    state.latest_block_header.slot = state.slot
+    state.latest_block_header.body_root = ssz.Ssz.root(body, s)
+    let proposers = try {
+        let epoch = state.slot / s.slots_per_epoch
+        let both = transition.get_beacon_proposer_indices(state, s, epoch)?
+        both.append_copy(transition.get_beacon_proposer_indices(state, s, epoch + 1)?)
+        both
+    } catch {
+        transition.Invalid { why } => {
+            ssz.Live.release(move state)
+            fail transition.Invalid { why }
+        }
+    }
+    for i in 0..proposers.len() { state.proposer_lookahead.items[i] = proposers[i] }
+    move state
+}
+
+/// The votes of everyone in a slot for the last block: one for each committee.
+priv fn votes_of_all(mut store: fork_choice.Store, place: u64, slot: u64) -> Vec<types.Attestation> needs { bls.Blst } fails { transition.Invalid } {
+    let epoch = store.epoch_of(slot)
+    let target = types.Checkpoint { epoch, root: store.blocks[store.checkpoint_block(place, epoch) ?? 0].root }
+    let root = store.blocks[place].root
+    store.at_epoch(place, epoch) { state, s, mut c =>
+        let all: Vec<types.Attestation> = []
+        let at = c.find_committees(state, s, epoch)?
+        let members: Vec<u64> = []
+        for index in 0..c.committees_per_slot(at) {
+            members.clear()
+            c.add_committee(at, slot, index, s, mut members)
+            let vote = ssz.Ssz.zero<types.Attestation>(s)
+            vote.data = types.AttestationData { slot, index: 0, beacon_block_root: root, source: state.current_justified_checkpoint, target }
+            transition.set_bit(mut vote.committee_bits, index, true)
+            vote.aggregation_bits.len = members.len()
+            vote.aggregation_bits.bytes = Vec.filled((members.len() + 7) / 8, 0u8)
+            for i in 0..members.len() { transition.set_bit(mut vote.aggregation_bits, i, true) }
+            all.push(move vote)
+        }
+        all
+    }?
+}
+
+/// The same votes in one, as blocks have them.
+priv fn joined(votes: Vec<types.Attestation>) -> types.Attestation {
+    let all = votes[0].clone()
+    for k in 1..votes.len() {
+        for i in 0..all.committee_bits.len { if votes[k].committee_bits.get(i) { transition.set_bit(mut all.committee_bits, i, true) } }
+        for i in 0..votes[k].aggregation_bits.len {
+            if all.aggregation_bits.len % 8 == 0 { all.aggregation_bits.bytes.push(0) }
+            all.aggregation_bits.len += 1
+            transition.set_bit(mut all.aggregation_bits, all.aggregation_bits.len - 1, votes[k].aggregation_bits.get(i))
+        }
+    }
+    all
+}
+
+priv fn block_to_confirm(store: fork_choice.Store, parent: u64, slot: u64, votes: Vec<types.Attestation>) -> types.SignedBeaconBlock
+    needs { bls.Blst } fails { transition.Invalid } {
+    let s = store.rules_of(.Fulu).to_owned()
+    let c = transition.Context.new(std.crypto.SipKey.from_bytes([5; 16]))
+    let signed = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+    let state = ssz.Live.share<types.BeaconState>(store.state(parent))
+    let wrong: Option<str> = try {
+        transition.process_slots(mut state, mut s, mut c, slot)?
+        signed.message.slot = slot
+        signed.message.proposer_index = c.proposer(state, s)?
+        signed.message.parent_root = ssz.Ssz.root(state.latest_block_header, s)
+        if !votes.is_empty() { signed.message.body.attestations.items.push(joined(votes)) }
+        signed.message.body.execution_payload.parent_hash = state.latest_execution_payload_header.block_hash
+        signed.message.body.execution_payload.prev_randao = transition.get_randao_mix(state, s, transition.get_current_epoch(state, s))
+        signed.message.body.execution_payload.timestamp = transition.compute_time_at_slot(state.genesis_time, slot, s)?
+        signed.message.body.execution_payload.block_hash = signed.message.parent_root
+        transition.process_block(mut state, s, mut c, signed.message)?
+        signed.message.state_root = ssz.Live.root(mut state, s)
+        .None
+    } catch { transition.Invalid { why } => .Some(why) }
+    ssz.Live.release(move state)
+    if wrong is .Some(why) { fail transition.Invalid { why: why.clone() } }
+    signed
+}
+
+/// Lets a chain grow in which everyone votes, and calls the rule in each slot.
+priv fn run_rule(mut store: fork_choice.Store, s: spec.Spec, mut times: RuleTimes) needs { bls.Blst } fails { transition.Invalid } {
+    let rule = fast_confirmation.FastConfirmation.new(store)
+    let start = store.blocks[0].slot
+    let votes: Vec<types.Attestation> = []
+    let tip: u64 = 0
+    for slot in start + 1..start + CONFIRMED_SLOTS + 1 {
+        store.on_tick(slot * s.slot_duration_ms)
+        for vote in votes { store.on_checked_attestation(vote)? }
+        // A node knows its head already when it calls the rule.
+        let _ = store.head()?
+        let before = std.perf.now_ns()
+        rule.on_slot(mut store)?
+        let time = std.perf.now_ns() - before
+        transition.check(rule.confirmed_root == store.blocks[tip].root, "a block isn't confirmed")?
+        if slot > start + s.slots_per_epoch {
+            match slot % s.slots_per_epoch {
+                0 => times.first.push(time),
+                1 => times.second.push(time),
+                _ => times.others.push(time),
+            }
+        }
+        let signed = block_to_confirm(store, tip, slot, votes)?
+        if move store.begin_block(signed, true)? is .Some(begun) { store.finish_block(signed, move begun, .Valid)? }
+        tip = store.blocks.len() - 1
+        votes = votes_of_all(mut store, tip, slot)?
+    }
+}
+
+priv fn middle_of(times: Vec<u64>) -> u64 {
+    let sorted = times.clone()
+    sorted.sort_u64()
+    if sorted.is_empty() { 0 } else { sorted[sorted.len() / 2] }
+}
+
+/// `speed confirmation`
+pub fn time_confirmation() needs { std.sys.Stdio, bls.Blst } fails { std.sys.IoError } {
+    let s = spec.Spec.mainnet(.Fulu)
+    for fork in spec.FORKS { if s.has(fork) { s.epochs[fork.index()] = 0 } }
+    s.checks_signatures = false
+    let times = RuleTimes { first: [], second: [], others: [] }
+    let block = ssz.Ssz.zero<types.BeaconBlock>(s)
+    let wrong: Option<str> = try {
+        let state = state_to_confirm(s, block.body)?
+        block.slot = state.slot
+        block.state_root = ssz.Live.root(mut state, s)
+        let store = fork_choice.Store.new(s, move state, block, [5; 32])?
+        let wrong: Option<str> = try { run_rule(mut store, s, mut times)?; .None } catch { transition.Invalid { why } => .Some(why) }
+        store.release()
+        wrong
+    } catch { transition.Invalid { why } => .Some(why) }
+    say("the fast confirmation rule: a slot in the middle of an epoch", middle_of(times.others))?
+    say("  the first slot of an epoch", middle_of(times.first))?
+    say("  the one after it", middle_of(times.second))?
+    if wrong is .Some(why) { std.sys.Stdio.write_out("WRONG: $why\n")? }
+}

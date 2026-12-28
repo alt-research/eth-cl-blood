@@ -1,0 +1,350 @@
+/// The handshake that both sides start a connection with, and the encryption after it:
+/// `Noise_XX_25519_ChaChaPoly_SHA256`, with the keys of the peers in the messages as libp2p has it.
+namespace libp2p
+
+/// Exactly 32 bytes, so it is the first hash as it is.
+const NOISE_NAME: [u8; 32] = b"Noise_XX_25519_ChaChaPoly_SHA256"
+
+/// The longest message with its tag, since its length has two bytes.
+const LONGEST_NOISE: u64 = 65535
+const TAG_SIZE: u64 = 16
+
+/// The key of one direction, and how many messages it has encrypted so far.
+pub struct Cipher {
+    priv key: [u8; 32]
+    priv count: u64
+}
+
+priv fn nonce(count: u64) -> [u8; 12] {
+    let bytes: [u8; 12] = [0; 12]
+    std.bytes.store_u64_le_slice(mut bytes, 4, count)
+    bytes
+}
+
+/// False once all numbers are used up. No number may be used twice, and the last is reserved.
+pub fn Cipher.seal(mut c: Cipher, extra: [u8], text: [u8], mut out: std.bytes.Bytes) -> bool {
+    if c.count == std.u64.MAX { return false }
+    let is_sealed = (try std.crypto.chacha20_poly1305_seal(c.key, nonce(c.count), extra, text, mut out)).is_ok()
+    c.count += 1
+    is_sealed
+}
+
+/// False if anything was changed. Nothing is added to `out` then.
+pub fn Cipher.open(mut c: Cipher, extra: [u8], sealed: [u8], mut out: std.bytes.Bytes) -> bool {
+    if sealed.len() < TAG_SIZE || c.count == std.u64.MAX { return false }
+    let is_right = (try std.crypto.chacha20_poly1305_open(c.key, nonce(c.count), extra, sealed, mut out)).is_ok()
+    if is_right { c.count += 1 }
+    is_right
+}
+
+/// The Noise protocol itself, without anything of libp2p.
+pub struct Handshake {
+    priv is_dialer: bool
+    /// How many of the three messages are done.
+    priv step: u64
+    priv hash: [u8; 32]
+    priv chain: [u8; 32]
+    priv cipher: Cipher
+    priv has_key: bool
+    priv secret: [u8; 32]
+    priv public: [u8; 32]
+    priv ephemeral: [u8; 32]
+    priv remote: [u8; 32]
+    priv remote_ephemeral: [u8; 32]
+}
+
+pub fn Handshake.new(is_dialer: bool, prologue: [u8], secret: [u8; 32], public: [u8; 32], ephemeral: [u8; 32]) -> Handshake {
+    let h = Handshake {
+        is_dialer, step: 0, hash: NOISE_NAME, chain: NOISE_NAME, cipher: Cipher { key: [0; 32], count: 0 },
+        has_key: false, secret, public, ephemeral, remote: [0; 32], remote_ephemeral: [0; 32],
+    }
+    h.mix_hash(prologue)
+    h
+}
+
+priv fn Handshake.mix_hash(mut h: Handshake, bytes: [u8]) {
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(h.hash)
+    hasher.update(bytes)
+    h.hash = hasher.finish()
+}
+
+/// Two keys from the chain and some secret bytes, as HKDF makes them.
+priv fn two_keys(chain: [u8; 32], bytes: [u8]) -> ([u8; 32], [u8; 32]) {
+    let secret = std.crypto.hmac_sha256(chain, bytes)
+    let first = std.crypto.hmac_sha256(secret, [1u8])
+    let block: [u8; 33] = [2; 33]
+    let _ = std.slice.copy_bytes(mut block, first)
+    let second = std.crypto.hmac_sha256(secret, block)
+    std.mem.volatile_zero(mut secret)
+    std.mem.volatile_zero(mut block)
+    (first, second)
+}
+
+/// Mixes the secret that both sides get from a pair of keys into the key. False if the other
+/// side's key is one of the few that give everybody the same.
+priv fn Handshake.mix_pair(mut h: Handshake, secret: [u8; 32], public: [u8; 32]) -> bool {
+    let shared: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut shared)
+    if !(try std.crypto.x25519_shared_into(secret, public, mut shared)).is_ok() { return false }
+    let keys = two_keys(h.chain, shared)
+    h.chain = keys.0
+    h.cipher = Cipher { key: keys.1, count: 0 }
+    h.has_key = true
+    true
+}
+
+/// Adds a text to a message, encrypted if there is a key already.
+priv fn Handshake.put(mut h: Handshake, text: [u8], mut out: std.bytes.Bytes) -> bool {
+    let from = out.len()
+    if h.has_key {
+        if !h.cipher.seal(h.hash, text, mut out) { return false }
+    } else {
+        out.push_bytes(text)
+    }
+    h.mix_hash(out.view_range(from, out.len()))
+    true
+}
+
+/// Reads a text of a message, which is encrypted if there is a key already.
+priv fn Handshake.take(mut h: Handshake, sealed: [u8], mut out: std.bytes.Bytes) -> bool {
+    if h.has_key {
+        if !h.cipher.open(h.hash, sealed, mut out) { return false }
+    } else {
+        out.push_bytes(sealed)
+    }
+    h.mix_hash(sealed)
+    true
+}
+
+priv fn Handshake.is_my_turn(h: Handshake) -> bool { h.step < 3 && (h.step % 2 == 0) == h.is_dialer }
+
+/// Writes this side's next message with a payload in it. False if it isn't this side's turn, or
+/// the other side's keys are worth nothing.
+pub fn Handshake.write(mut h: Handshake, payload: [u8], mut out: std.bytes.Bytes) -> bool {
+    if !h.is_my_turn() { return false }
+    if h.step < 2 {
+        let public = std.crypto.x25519_public(h.ephemeral)
+        out.push_bytes(public)
+        h.mix_hash(public)
+    }
+    if h.step == 1 && !h.mix_pair(h.ephemeral, h.remote_ephemeral) { return false }
+    if h.step > 0 {
+        let public = h.public
+        if !h.put(public, mut out) || !h.mix_pair(h.secret, h.remote_ephemeral) { return false }
+    }
+    h.step += 1
+    h.put(payload, mut out)
+}
+
+/// Reads the other side's next message, and gives its payload. After nothing, the handshake is
+/// of no use any more.
+pub fn Handshake.read(mut h: Handshake, message: [u8]) -> Option<Vec<u8>> {
+    if h.step == 3 || h.is_my_turn() { return .None }
+    let at: u64 = 0
+    if h.step < 2 {
+        if message.len() < 32 { return .None }
+        let _ = std.slice.copy_bytes(mut h.remote_ephemeral, message[..32])
+        h.mix_hash(message[..32])
+        at = 32
+    }
+    if h.step == 1 && !h.mix_pair(h.ephemeral, h.remote_ephemeral) { return .None }
+    let text = std.bytes.Bytes.new()
+    if h.step > 0 {
+        let end = at + 32 + TAG_SIZE
+        if message.len() < end || !h.take(message[at..end], mut text) { return .None }
+        let _ = std.slice.copy_bytes(mut h.remote, text)
+        text.clear()
+        at = end
+        if !h.mix_pair(h.ephemeral, h.remote) { return .None }
+    }
+    h.step += 1
+    if !h.take(message[at..], mut text) { return .None }
+    .Some(text.into_vec())
+}
+
+/// The keys for what this side sends and for what it receives, once all three messages are done.
+/// The handshake's secrets are wiped.
+pub fn Handshake.split(mut h: Handshake) -> (Cipher, Cipher) {
+    let keys = two_keys(h.chain, [])
+    h.wipe()
+    let first = Cipher { key: keys.0, count: 0 }
+    let second = Cipher { key: keys.1, count: 0 }
+    if h.is_dialer { (first, second) } else { (second, first) }
+}
+
+pub fn Handshake.wipe(mut h: Handshake) {
+    std.mem.volatile_zero(mut h.chain)
+    std.mem.volatile_zero(mut h.cipher.key)
+    std.mem.volatile_zero(mut h.secret)
+    std.mem.volatile_zero(mut h.ephemeral)
+}
+
+/// Why a connection can't be encrypted.
+@derive(Copy, Eq, Show)
+pub enum NoiseError {
+    /// A message is too short, or was changed on the way.
+    Message
+    /// The other side doesn't prove that the key it names is its own.
+    Identity
+    /// It is somebody else than it should be.
+    Stranger
+}
+
+/// This node's keys for all its connections. The pair for the exchange is made once and signed
+/// once with the peer's key, so that a connection costs no signature. Each connection has fresh
+/// keys besides.
+pub struct NoiseKeys {
+    pub peer: PublicKey
+    priv secret: [u8; 32]
+    priv public: [u8; 32]
+    priv payload: Vec<u8>
+}
+
+/// What a peer signs before its key for the exchange.
+const SIGNED: [u8; 24] = b"noise-libp2p-static-key:"
+
+priv fn signed_text(public: [u8; 32]) -> [u8; 56] {
+    let text: [u8; 56] = [0; 56]
+    let _ = std.slice.copy_bytes(mut text, SIGNED)
+    let _ = std.slice.copy_bytes(mut text[24..], public)
+    text
+}
+
+/// `random` has to be random and secret.
+pub fn NoiseKeys.new(secret: secp256k1.SecretKey, random: [u8; 32]) -> NoiseKeys needs { secp256k1.Native } {
+    let peer = PublicKey.from_secret(secret)
+    let public = std.crypto.x25519_public(random)
+    let payload: Vec<u8> = []
+    push_bytes_field(mut payload, 1, peer.write())
+    push_bytes_field(mut payload, 2, sign_text(secret, signed_text(public)))
+    NoiseKeys { peer, secret: random, public, payload }
+}
+
+pub fn NoiseKeys.wipe(mut keys: NoiseKeys) { std.mem.volatile_zero(mut keys.secret) }
+
+/// The peer that a payload names, if it has signed the key that it used.
+priv fn check_payload(payload: [u8], public: [u8; 32]) -> Option<PublicKey> needs { secp256k1.Native } {
+    let key: Option<PublicKey> = .None
+    let signature: Vec<u8> = []
+    let at: u64 = 0
+    loop {
+        match next_field(payload, mut at) {
+            .End => break,
+            .Bad => return .None,
+            .Bytes { field, from, to } if field == 1 => {
+                key = PublicKey.read(payload[from..to])
+                if key.is_none() { return .None }
+            }
+            .Bytes { field, from, to } if field == 2 => {
+                signature.clear()
+                signature.push_bytes(payload[from..to])
+            }
+            // Extensions, which may be passed over.
+            _ => {}
+        }
+    }
+    let .Some(peer) = key else { return .None }
+    if peer.verifies(signed_text(public), signature) { .Some(peer) } else { .None }
+}
+
+/// A handshake that is under way, with its messages in frames.
+pub struct Opening {
+    priv handshake: Handshake
+    priv expected: Option<PeerId>
+}
+
+/// The connection is secret from now on, and this is who is on the other side.
+pub struct Secured {
+    pub session: Session
+    pub peer: PublicKey
+}
+
+/// Runs the last step of writing a message: its length goes in front.
+priv fn Opening.write(mut o: Opening, payload: [u8], mut out: std.bytes.Bytes) -> bool {
+    let from = out.len()
+    out.push_u16_be(0)
+    if !o.handshake.write(payload, mut out) { return false }
+    out.put_u16_be(from, (out.len() - from - 2).to_u16())
+    true
+}
+
+/// Starts the handshake as the side that dialed. `ephemeral` has to be random and new for each
+/// connection. If the peer isn't the one that is expected, the handshake fails.
+pub fn Opening.dial(keys: NoiseKeys, ephemeral: [u8; 32], expected: Option<PeerId>, mut out: std.bytes.Bytes) -> Opening {
+    let o = Opening { handshake: Handshake.new(true, [], keys.secret, keys.public, ephemeral), expected }
+    let _ = o.write([], mut out)
+    o
+}
+
+pub fn Opening.listen(keys: NoiseKeys, ephemeral: [u8; 32]) -> Opening {
+    Opening { handshake: Handshake.new(false, [], keys.secret, keys.public, ephemeral), expected: .None }
+}
+
+/// Reads the messages that are whole in `input`, and moves `at` on behind them. What comes after
+/// the last one belongs to the session.
+pub fn Opening.receive(
+    mut o: Opening, keys: NoiseKeys, input: [u8], mut at: u64, mut out: std.bytes.Bytes,
+) -> Option<Secured> needs { secp256k1.Native } fails { NoiseError } {
+    while input.len() - at >= 2 {
+        let end = at + 2 + std.bytes.load_u16_be(input, at).to_u64()
+        if input.len() < end { return .None }
+        let .Some(payload) = o.handshake.read(input[at + 2..end]) else { fail .Message }
+        at = end
+        // The first message has nobody's name yet.
+        if o.handshake.step == 1 {
+            if !o.write(keys.payload, mut out) { fail .Message }
+            continue
+        }
+        let .Some(peer) = check_payload(payload, o.handshake.remote) else { fail .Identity }
+        if o.expected is .Some(id) && id != peer.peer_id() { fail .Stranger }
+        if o.handshake.step == 2 && !o.write(keys.payload, mut out) { fail .Message }
+        let ciphers = o.handshake.split()
+        return .Some(Secured { session: Session { sends: ciphers.0, receives: ciphers.1 }, peer })
+    }
+    .None
+}
+
+pub fn Opening.wipe(mut o: Opening) { o.handshake.wipe() }
+
+/// The encryption after the handshake.
+pub struct Session {
+    priv sends: Cipher
+    priv receives: Cipher
+}
+
+/// Encrypts a text of any length, in as many messages as it takes. False if this connection has
+/// sent all it can.
+pub fn Session.seal(mut s: Session, text: [u8], mut out: std.bytes.Bytes) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min<u64>(text.len(), at + LONGEST_NOISE - TAG_SIZE)
+        out.push_u16_be((end - at + TAG_SIZE).to_u16())
+        if !s.sends.seal([], text[at..end], mut out) { return false }
+        at = end
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub enum Opened { One, Part, Bad }
+
+/// Decrypts the message at `at`, adds its text to `out`, and moves on behind it.
+pub fn Session.open(mut s: Session, input: [u8], mut at: u64, mut out: std.bytes.Bytes) -> Opened {
+    if input.len() - at < 2 { return .Part }
+    let end = at + 2 + std.bytes.load_u16_be(input, at).to_u64()
+    if input.len() < end { return .Part }
+    if !s.receives.open([], input[at + 2..end], mut out) { return .Bad }
+    at = end
+    .One
+}
+
+/// Stands for a session until there is one.
+priv fn no_session() -> Session {
+    Session { sends: Cipher { key: [0; 32], count: 0 }, receives: Cipher { key: [0; 32], count: 0 } }
+}
+
+pub fn Session.wipe(mut s: Session) {
+    std.mem.volatile_zero(mut s.sends.key)
+    std.mem.volatile_zero(mut s.receives.key)
+}

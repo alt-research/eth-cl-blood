@@ -1,0 +1,193 @@
+/// A response as bytes. It is a row of chunks, and an error is always the last.
+namespace libp2p.reqresp
+
+/// The most bytes in the message of an error.
+const LONGEST_MESSAGE: u64 = 256
+
+/// Why there is no response, or no more of it.
+@derive(Copy, Eq, Show)
+pub enum Code {
+    InvalidRequest
+    ServerError
+    /// The node doesn't have it, although it might be expected to.
+    ResourceUnavailable
+    /// These two are not in the specification, but other clients send them.
+    RateLimited
+    BlobsNotFound
+    Other(u8)
+}
+
+/// Zero stands for no error.
+pub fn Code.from_byte(byte: u8) -> Option<Code> {
+    match byte {
+        0 => .None,
+        1 => .Some(.InvalidRequest),
+        2 => .Some(.ServerError),
+        3 => .Some(.ResourceUnavailable),
+        139 => .Some(.RateLimited),
+        140 => .Some(.BlobsNotFound),
+        _ => .Some(.Other(byte)),
+    }
+}
+
+pub fn Code.byte(code: Code) -> u8 {
+    match code {
+        .InvalidRequest => 1,
+        .ServerError => 2,
+        .ResourceUnavailable => 3,
+        .RateLimited => 139,
+        .BlobsNotFound => 140,
+        // Zero would say that all is well.
+        .Other(byte) => if byte == 0 { 2 } else { byte },
+    }
+}
+
+@derive(Eq, Show)
+pub enum Chunk {
+    /// SSZ, and the digest of the rules that it follows. What is the same in all forks has the
+    /// digest that the reader was given for it.
+    Data { digest: [u8; 4], ssz: Vec<u8> }
+    /// An error with its message, which is meant to be text but may be anything.
+    Error { code: Code, message: Vec<u8> }
+}
+
+/// Adds a chunk with some SSZ. `digest` is that of its fork, and is only sent if the protocol
+/// has a context.
+pub fn push_chunk(mut out: Vec<u8>, protocol: Protocol, digest: [u8; 4], ssz: [u8]) {
+    out.push(0)
+    if protocol.has_context() { out.push_bytes(digest) }
+    push_payload(mut out, ssz)
+}
+
+/// Adds a chunk with `length` bytes of SSZ that are in Snappy's frames already, as a store may
+/// have them.
+pub fn push_framed_chunk(mut out: Vec<u8>, protocol: Protocol, digest: [u8; 4], length: u64, frames: [u8]) {
+    out.push(0)
+    if protocol.has_context() { out.push_bytes(digest) }
+    push_length(mut out, length)
+    out.push_bytes(frames)
+}
+
+/// Adds the chunk that ends a response with an error. The message may get cut.
+pub fn push_error(mut out: Vec<u8>, code: Code, message: [u8]) {
+    out.push(code.byte())
+    push_payload(mut out, message[..std.num.min<u64>(message.len(), LONGEST_MESSAGE)])
+}
+
+/// What SSZ under the rules of a digest may be like.
+@derive(Copy, Eq, Show)
+pub struct Rule { pub digest: [u8; 4], pub limits: Limits }
+
+/// Where in a chunk a response is.
+@derive(Copy, Eq)
+priv enum Stage { Start, Context, Data, Error, End }
+
+/// Reads a response as it comes in. It holds at most one chunk that isn't complete.
+pub struct ResponseReader {
+    priv protocol: Protocol
+    /// How many chunks may still come.
+    priv left: u64
+    priv rules: Vec<Rule>
+    priv stage: Stage
+    priv digest: [u8; 4]
+    priv digest_size: u64
+    priv code: Code
+    priv payload: PayloadReader
+}
+
+/// For the response to a request for up to `most` chunks. `rules` has all digests under which
+/// there can be what was asked for. For a protocol without a context it has one.
+pub fn ResponseReader.new(protocol: Protocol, most: u64, move rules: Vec<Rule>) -> ResponseReader {
+    ResponseReader {
+        protocol, left: most, rules, stage: .Start, digest: [0; 4], digest_size: 0, code: .ServerError,
+        payload: PayloadReader.new(Limits.exactly(0)),
+    }
+}
+
+/// Whether nothing more may come, so that the stream can be reset.
+pub fn ResponseReader.is_over(r: ResponseReader) -> bool { r.stage == .End || r.stage == .Start && r.left == 0 }
+
+/// Goes on with the next bytes, and adds the chunks that end in them. After a failure there is no
+/// way to go on, but the chunks from before it are good.
+pub fn ResponseReader.receive(mut r: ResponseReader, input: [u8], mut chunks: Vec<Chunk>) fails { Malformed } {
+    let at: u64 = 0
+    // Each stage uses at least one byte.
+    while at < input.len() {
+        match r.stage {
+            .Start => {
+                r.start(input[at])?
+                at += 1
+            }
+            .Context => {
+                r.digest[r.digest_size] = input[at]
+                r.digest_size += 1
+                at += 1
+                if r.digest_size == 4 {
+                    let digest = r.digest
+                    r.expect(digest)?
+                }
+            }
+            .Data => {
+                at += r.payload.receive(input[at..])?
+                if r.payload.is_done() {
+                    chunks.push(.Data { digest: r.digest, ssz: std.mem.take(mut r.payload.data) })
+                    r.left -= 1
+                    r.stage = .Start
+                }
+            }
+            .Error => {
+                // The code says what matters, also if its message can't be read.
+                match try r.payload.receive(input[at..]) {
+                    .Ok(used) => { at += used }
+                    .Err(_) => {
+                        chunks.push(.Error { code: r.code, message: [] })
+                        r.stage = .End
+                    }
+                }
+                if r.stage == .Error && r.payload.is_done() {
+                    chunks.push(.Error { code: r.code, message: std.mem.take(mut r.payload.data) })
+                    r.stage = .End
+                }
+            }
+            .End => return,
+        }
+    }
+}
+
+/// What follows a chunk's first byte.
+priv fn ResponseReader.start(mut r: ResponseReader, byte: u8) fails { Malformed } {
+    if Code.from_byte(byte) is .Some(code) {
+        r.code = code
+        r.payload = PayloadReader.new(Limits { least: 0, most: LONGEST_MESSAGE })
+        r.stage = .Error
+        return
+    }
+    if r.left == 0 { fail .TooManyChunks }
+    if r.protocol.has_context() {
+        r.digest_size = 0
+        r.stage = .Context
+    } else {
+        let digest: [u8; 4] = if r.rules.len() > 0 { r.rules[0].digest } else { [0; 4] }
+        r.expect(digest)?
+    }
+}
+
+/// Waits for SSZ under the rules of a digest.
+priv fn ResponseReader.expect(mut r: ResponseReader, digest: [u8; 4]) fails { Malformed } {
+    let .Some(i) = r.rules.find_index({ rule => rule.digest == digest }) else { fail .UnknownDigest(digest) }
+    r.digest = digest
+    r.payload = PayloadReader.new(r.rules[i].limits)
+    r.stage = .Data
+}
+
+/// Has to be called when the other side has ended the stream. Gives an error whose message never
+/// came, if there is one.
+pub fn ResponseReader.finish(mut r: ResponseReader) -> Option<Chunk> fails { Malformed } {
+    let stage = r.stage
+    r.stage = .End
+    match stage {
+        .Start | .End => .None,
+        .Error => .Some(.Error { code: r.code, message: [] }),
+        .Context | .Data => fail .Truncated,
+    }
+}

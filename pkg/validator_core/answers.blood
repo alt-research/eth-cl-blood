@@ -1,0 +1,348 @@
+/// Reads what a node answers (the Beacon API). Nothing of it is trusted yet: see `checks.blood`.
+namespace validator_core
+
+/// An answer that can't be read.
+@derive(Eq, Show)
+pub struct BadAnswer { pub why: str }
+
+priv fn bad(what: str) -> BadAnswer { BadAnswer { why: "the answer has no right `$what`" } }
+
+priv fn member(at: std.json.Cursor, name: str) -> std.json.Cursor fails { BadAnswer } {
+    try { at.field(name)? } catch { std.json.Bad { .. } => fail bad(name) }
+}
+
+/// A number, which this API has as digits in quotes.
+priv fn digits(at: std.json.Cursor, name: str) -> u64 fails { BadAnswer } {
+    let text = try { at.as_str()? } catch { std.json.Bad { .. } => fail bad(name) }
+    try { std.num.parse_u64(text)? } catch { _ => fail bad(name) }
+}
+
+priv fn number(at: std.json.Cursor, name: str) -> u64 fails { BadAnswer } { digits(member(at, name)?, name)? }
+
+priv fn truth(at: std.json.Cursor, name: str) -> bool fails { BadAnswer } {
+    let value = member(at, name)?
+    try { value.as_bool()? } catch { std.json.Bad { .. } => fail bad(name) }
+}
+
+/// The same, or `otherwise` if the answer doesn't have it.
+priv fn truth_or(at: std.json.Cursor, name: str, otherwise: bool) -> bool {
+    try { truth(at, name)? } catch { BadAnswer { .. } => otherwise }
+}
+
+priv fn text(at: std.json.Cursor, name: str) -> str fails { BadAnswer } {
+    let value = member(at, name)?
+    try { value.as_str()? } catch { std.json.Bad { .. } => fail bad(name) }
+}
+
+/// Exactly as many bytes as there is room for.
+priv fn read_hex(digits: str, mut into: [u8], name: str) fails { BadAnswer } {
+    if !digits.starts_with("0x") || digits.len() != 2 + 2 * into.len() { fail bad(name) }
+    try { let _ = std.enc.hex_decode(digits[2..], mut into)? } catch { std.Malformed { .. } => fail bad(name) }
+}
+
+priv fn root(at: std.json.Cursor, name: str) -> [u8; 32] fails { BadAnswer } {
+    let bytes: [u8; 32] = [0; 32]
+    read_hex(text(at, name)?, mut bytes, name)?
+    bytes
+}
+
+priv fn pubkey(at: std.json.Cursor) -> [u8; 48] fails { BadAnswer } {
+    let bytes: [u8; 48] = [0; 48]
+    read_hex(text(at, "pubkey")?, mut bytes, "pubkey")?
+    bytes
+}
+
+priv fn signature(at: std.json.Cursor) -> [u8; 96] fails { BadAnswer } {
+    let bytes: [u8; 96] = [0; 96]
+    read_hex(text(at, "signature")?, mut bytes, "signature")?
+    bytes
+}
+
+/// The items of a list, one after another.
+priv fn next_item(mut list: std.json.Cursor, name: str) -> Option<std.json.Cursor> fails { BadAnswer } {
+    try { list.next_elem()? } catch { std.json.Bad { .. } => fail bad(name) }
+}
+
+priv fn data(answer: [u8]) -> std.json.Cursor fails { BadAnswer } {
+    let top = std.json.Cursor.new(answer)
+    // The rest has to be there too: a cut answer isn't one.
+    let whole = top
+    try { whole.skip_value()? } catch { std.json.Bad { .. } => fail BadAnswer { why: "the answer isn't JSON" } }
+    member(top, "data")?
+}
+
+/// The block that some duties hang on.
+priv fn dependent_root(answer: [u8]) -> [u8; 32] fails { BadAnswer } {
+    root(std.json.Cursor.new(answer), "dependent_root")?
+}
+
+@derive(Copy, Eq, Show)
+pub struct Genesis {
+    /// In seconds.
+    pub time: u64
+    pub validators_root: [u8; 32]
+}
+
+/// `/eth/v1/beacon/genesis`
+pub fn read_genesis(answer: [u8]) -> Genesis fails { BadAnswer } {
+    let at = data(answer)?
+    Genesis { time: number(at, "genesis_time")?, validators_root: root(at, "genesis_validators_root")? }
+}
+
+/// What changes at some epochs without a fork.
+priv fn read_schedule(at: std.json.Cursor, name: str) -> Vec<(u64, u64)> fails { BadAnswer } {
+    let entries: Vec<(u64, u64)> = []
+    let list = at
+    while next_item(mut list, name)? is .Some(entry) { entries.push((number(entry, "EPOCH")?, number(entry, name)?)) }
+    entries
+}
+
+priv fn version(value: std.json.Cursor, name: str) -> [u8; 4] fails { BadAnswer } {
+    let bytes: [u8; 4] = [0; 4]
+    let digits = try { value.as_str()? } catch { std.json.Bad { .. } => fail bad(name) }
+    read_hex(digits, mut bytes, name)?
+    bytes
+}
+
+/// The fork whose name stands before an ending, as in `fulu_fork_epoch`.
+priv fn fork_before(name: str, ending: str) -> Option<spec.Fork> {
+    if !name.ends_with(ending) { return .None }
+    let start = name[..name.len() - ending.len()].clone()
+    if start == "genesis" { .Some(.Phase0) } else { spec.Fork.from_name(start) }
+}
+
+/// `/eth/v1/config/spec`. A fork that the node doesn't name never comes. Settings that this program
+/// doesn't know are left out.
+pub fn read_settings(answer: [u8]) -> spec.Spec fails { BadAnswer } {
+    let at = data(answer)?
+    let preset = try { text(at, "PRESET_BASE")? } catch { BadAnswer { .. } => "mainnet" }
+    let s = if preset == "minimal" { spec.Spec.minimal(.Phase0) } else { spec.Spec.mainnet(.Phase0) }
+    s.epochs = [spec.FAR_FUTURE; 10]
+    s.epochs[0] = 0
+    let fields = at
+    while (try { fields.next_field()? } catch { std.json.Bad { .. } => fail bad("data") }) is .Some(entry) {
+        let upper = try { entry.key_str()? } catch { std.json.Bad { .. } => fail bad("data") }
+        let name = std.text.ascii_lower_str(upper)
+        match name {
+            "blob_schedule" => { s.blob_schedule = read_schedule(entry.value, "MAX_BLOBS_PER_BLOCK")? }
+            "gas_limit_schedule" => { s.gas_limit_schedule = read_schedule(entry.value, "GAS_LIMIT")? }
+            _ => {
+                if fork_before(name, "_fork_epoch") is .Some(fork) {
+                    s.epochs[fork.index()] = digits(entry.value, upper)?
+                } else if fork_before(name, "_fork_version") is .Some(fork) {
+                    s.versions[fork.index()] = version(entry.value, upper)?
+                } else {
+                    // All others are numbers, addresses or names.
+                    let value = try { digits(entry.value, upper)? } catch { BadAnswer { .. } => continue }
+                    let _ = s.set(name, value)
+                }
+            }
+        }
+    }
+    if s.slot_duration_ms == 0 || s.slots_per_epoch == 0 || s.epochs_per_sync_committee_period == 0 {
+        fail BadAnswer { why: "the network has slots, epochs or periods without any length" }
+    }
+    for i in 1..10 {
+        if s.epochs[i] < s.epochs[i - 1] { fail BadAnswer { why: "the network's forks aren't in order" } }
+    }
+    s
+}
+
+@derive(Copy, Eq, Show)
+pub struct Syncing {
+    pub head_slot: u64
+    pub sync_distance: u64
+    pub is_syncing: bool
+    /// Its head's payload hasn't been checked, so nobody may sign for it.
+    pub is_optimistic: bool
+    pub is_execution_offline: bool
+}
+
+/// `/eth/v1/node/syncing`
+pub fn read_syncing(answer: [u8]) -> Syncing fails { BadAnswer } {
+    let at = data(answer)?
+    Syncing {
+        head_slot: number(at, "head_slot")?
+        sync_distance: number(at, "sync_distance")?
+        is_syncing: truth(at, "is_syncing")?
+        is_optimistic: truth_or(at, "is_optimistic", false)
+        is_execution_offline: truth_or(at, "el_offline", false)
+    }
+}
+
+/// A validator that the chain knows.
+@derive(Eq, Show)
+pub struct Known {
+    pub pubkey: [u8; 48]
+    pub index: u64
+    /// Such as `active_ongoing`.
+    pub status: str
+}
+
+/// `/eth/v1/beacon/states/head/validators`
+pub fn read_validators(answer: [u8]) -> Vec<Known> fails { BadAnswer } {
+    let list = data(answer)?
+    let found: Vec<Known> = []
+    while next_item(mut list, "data")? is .Some(entry) {
+        found.push(Known {
+            pubkey: pubkey(member(entry, "validator")?)?
+            index: number(entry, "index")?
+            status: text(entry, "status")?
+        })
+    }
+    found
+}
+
+/// `/eth/v1/validator/duties/attester/{epoch}`, and the block that they hang on.
+pub fn read_vote_duties(answer: [u8]) -> ([u8; 32], Vec<VoteDuty>) fails { BadAnswer } {
+    let list = data(answer)?
+    let found: Vec<VoteDuty> = []
+    while next_item(mut list, "data")? is .Some(entry) {
+        found.push(VoteDuty {
+            pubkey: pubkey(entry)?
+            validator_index: number(entry, "validator_index")?
+            slot: number(entry, "slot")?
+            committee_index: number(entry, "committee_index")?
+            committee_length: number(entry, "committee_length")?
+            committees_at_slot: number(entry, "committees_at_slot")?
+            position: number(entry, "validator_committee_index")?
+        })
+    }
+    (dependent_root(answer)?, found)
+}
+
+/// `/eth/v1/validator/duties/proposer/{epoch}`: those of all validators.
+pub fn read_block_duties(answer: [u8]) -> ([u8; 32], Vec<BlockDuty>) fails { BadAnswer } {
+    let list = data(answer)?
+    let found: Vec<BlockDuty> = []
+    while next_item(mut list, "data")? is .Some(entry) {
+        found.push(BlockDuty { pubkey: pubkey(entry)?, validator_index: number(entry, "validator_index")?, slot: number(entry, "slot")? })
+    }
+    (dependent_root(answer)?, found)
+}
+
+/// `/eth/v1/validator/duties/ptc/{epoch}`
+pub fn read_payload_duties(answer: [u8]) -> ([u8; 32], Vec<PayloadDuty>) fails { BadAnswer } {
+    let list = data(answer)?
+    let found: Vec<PayloadDuty> = []
+    while next_item(mut list, "data")? is .Some(entry) {
+        found.push(PayloadDuty { pubkey: pubkey(entry)?, validator_index: number(entry, "validator_index")?, slot: number(entry, "slot")? })
+    }
+    (dependent_root(answer)?, found)
+}
+
+/// `/eth/v1/validator/duties/sync/{epoch}`
+pub fn read_sync_duties(answer: [u8]) -> Vec<SyncDuty> fails { BadAnswer } {
+    let list = data(answer)?
+    let found: Vec<SyncDuty> = []
+    while next_item(mut list, "data")? is .Some(entry) {
+        let name = "validator_sync_committee_indices"
+        let places = member(entry, name)?
+        let positions: Vec<u64> = []
+        while next_item(mut places, name)? is .Some(place) { positions.push(digits(place, name)?) }
+        found.push(SyncDuty { pubkey: pubkey(entry)?, validator_index: number(entry, "validator_index")?, positions })
+    }
+    found
+}
+
+/// `/eth/v1/validator/liveness/{epoch}`: whether each validator was heard of, by its index.
+pub fn read_liveness(answer: [u8]) -> Vec<(u64, bool)> fails { BadAnswer } {
+    let list = data(answer)?
+    let found: Vec<(u64, bool)> = []
+    while next_item(mut list, "data")? is .Some(entry) { found.push((number(entry, "index")?, truth(entry, "is_live")?)) }
+    found
+}
+
+/// The head of a node's chain.
+@derive(Copy, Eq, Show)
+pub struct Tip {
+    pub root: [u8; 32]
+    pub is_optimistic: bool
+}
+
+/// `/eth/v1/beacon/blocks/head/root`
+pub fn read_tip(answer: [u8]) -> Tip fails { BadAnswer } {
+    let at = data(answer)?
+    Tip { root: root(at, "root")?, is_optimistic: truth_or(std.json.Cursor.new(answer), "execution_optimistic", false) }
+}
+
+priv fn checkpoint(at: std.json.Cursor, name: str) -> types.Checkpoint fails { BadAnswer } {
+    let value = member(at, name)?
+    types.Checkpoint { epoch: number(value, "epoch")?, root: root(value, "root")? }
+}
+
+priv fn vote_data(at: std.json.Cursor) -> types.AttestationData fails { BadAnswer } {
+    types.AttestationData {
+        slot: number(at, "slot")?
+        index: number(at, "index")?
+        beacon_block_root: root(at, "beacon_block_root")?
+        source: checkpoint(at, "source")?
+        target: checkpoint(at, "target")?
+    }
+}
+
+/// `/eth/v1/validator/attestation_data`
+pub fn read_vote(answer: [u8]) -> types.AttestationData fails { BadAnswer } { vote_data(data(answer)?)? }
+
+/// `/eth/v1/validator/payload_attestation_data`
+pub fn read_payload_vote(answer: [u8]) -> types.PayloadAttestationData fails { BadAnswer } {
+    let at = data(answer)?
+    types.PayloadAttestationData {
+        beacon_block_root: root(at, "beacon_block_root")?
+        slot: number(at, "slot")?
+        payload_present: truth(at, "payload_present")?
+        blob_data_available: truth(at, "blob_data_available")?
+    }
+}
+
+/// Bits as they are in SSZ, in hexadecimal digits.
+priv fn bits<L: ssz.Shape>(s: spec.Spec, at: std.json.Cursor, name: str) -> ssz.Bits<L> fails { BadAnswer } {
+    let digits = text(at, name)?
+    if !digits.starts_with("0x") { fail bad(name) }
+    let bytes = try { std.enc.hex_decode_vec(digits[2..])? } catch { std.Malformed { .. } => fail bad(name) }
+    try { ssz.Ssz.read<ssz.Bits<L>>(s, bytes)? } catch { ssz.Fault { .. } => fail bad(name) }
+}
+
+/// `/eth/v2/validator/aggregate_attestation`
+pub fn read_aggregate(s: spec.Spec, answer: [u8]) -> types.Attestation fails { BadAnswer } {
+    let at = data(answer)?
+    let aggregate = ssz.Ssz.zero<types.Attestation>(s)
+    aggregate.aggregation_bits = bits(s, at, "aggregation_bits")?
+    aggregate.data = vote_data(member(at, "data")?)?
+    aggregate.signature = signature(at)?
+    if s.has(.Electra) { aggregate.committee_bits = bits(s, at, "committee_bits")? }
+    aggregate
+}
+
+/// `/eth/v1/validator/sync_committee_contribution`
+pub fn read_contribution(s: spec.Spec, answer: [u8]) -> types.SyncCommitteeContribution fails { BadAnswer } {
+    let at = data(answer)?
+    types.SyncCommitteeContribution {
+        slot: number(at, "slot")?
+        beacon_block_root: root(at, "beacon_block_root")?
+        subcommittee_index: number(at, "subcommittee_index")?
+        aggregation_bits: bits(s, at, "aggregation_bits")?
+        signature: signature(at)?
+    }
+}
+
+/// The most that is shown of what someone else says.
+priv const LONGEST_SAYING: u64 = 300
+
+/// What a node says of an error, as one line without anything that a terminal would obey.
+pub fn read_error(body: [u8]) -> str {
+    let said: Vec<u8> = try { std.bytes.of_str(std.json.Cursor.new(body).field("message")?.as_str()?) } catch {
+        std.json.Bad { .. } => body.to_vec(),
+    }
+    plain_text(said)
+}
+
+/// A stranger's text without control characters, and not too long.
+pub fn plain_text(said: [u8]) -> str {
+    let kept: Vec<u8> = []
+    for byte in said {
+        if kept.len() == LONGEST_SAYING { break }
+        if byte >= 32 && byte < 127 { kept.push(byte) }
+    }
+    try { std.bytes.to_str(kept)?.clone() } catch { _ => "" }
+}

@@ -1,0 +1,192 @@
+/// What all tasks of the program share.
+///
+/// Each task holds one of the locks only for a moment, and never while it waits for a node. Only the
+/// one of slashing protection is held during a write to the disk.
+namespace validator
+
+/// The program's lines for its user. No secret ever goes in here.
+pub shareable service Diary { fn write(line: str) }
+
+pub layer Diary.Printed: Diary needs { std.sys.Stdio, std.sys.Clock } {
+    fn write(line: str) {
+        let time = std.sys.Clock.wall()
+        std.sys.Stdio.eprintln("${std.time.format_rfc3339(time)} $line")
+    }
+}
+
+/// What doesn't change while the program runs.
+pub struct Plan {
+    pub chain: validator_core.Chain
+    pub clock: validator_core.Clock
+    /// Of all our keys.
+    pub pubkeys: Vec<[u8; 48]>
+    pub fee_recipient: [u8; 20]
+    pub gas_limit: u64
+    pub graffiti: [u8; 32]
+    /// The first slot whose duties are done. It begins after the program does, so nothing that an
+    /// earlier run did is done again.
+    pub first_slot: u64
+    /// Blocks and votes aren't signed before this epoch.
+    pub first_epoch: u64 = 0
+}
+
+/// The plan of a run that begins in the slot `now`, or before the genesis. `was_cut` says whether
+/// the last run was stopped while it wrote down what it was about to sign.
+pub fn make_plan(options: Options, chain: validator_core.Chain, clock: validator_core.Clock, pubkeys: Vec<[u8; 48]>, now: Option<u64>, was_cut: bool) -> Plan {
+    Plan {
+        chain: chain.clone(), clock, pubkeys: pubkeys.clone()
+        fee_recipient: options.fee_recipient, gas_limit: options.gas_limit, graffiti: options.graffiti
+        first_slot: if now is .Some(slot) { slot + 1 } else { 0 }
+        first_epoch: if was_cut { clock.epoch_of(now ?? 0) + 1 } else { 0 }
+    }
+}
+
+/// What is known of a node.
+@derive(Copy)
+pub struct NodeState {
+    /// Whether it is of our network. Until that is known, it isn't used.
+    pub is_ours: bool = false
+    pub syncing: Option<validator_core.Syncing> = .None
+    /// When it said so.
+    pub at: u64 = 0
+}
+
+/// An aggregator, with the proof that it is one.
+@derive(Copy)
+pub struct Aggregator {
+    pub duty: validator_core.VoteDuty
+    pub proof: [u8; 96]
+}
+
+/// Everything that is learned on the way.
+pub struct Book {
+    pub ours: Vec<validator_core.Ours> = []
+    pub nodes: Vec<NodeState>
+    pub duties: validator_core.Duties
+    pub done: validator_core.Done
+    pub heads: validator_core.Heads
+    pub lookout: validator_core.Lookout
+    pub aggregators: Vec<Aggregator> = []
+    /// The newest head whose payload was checked, and its slot.
+    pub newest: Option<validator_core.NewHead> = .None
+    /// The newest payload that a node has with its blobs.
+    pub payload: Option<validator_core.NewPayload> = .None
+    /// What was voted for in the last slots.
+    pub votes: Vec<types.AttestationData> = []
+    /// Which head the sync committee signed in the last slots.
+    pub sync_roots: Vec<(u64, [u8; 32])> = []
+    /// Why the program ends, if it does.
+    pub over: Option<str> = .None
+}
+
+pub fn Book.new(node_count: u64, move lookout: validator_core.Lookout) -> Book {
+    Book {
+        nodes: Vec.filled(node_count, NodeState {})
+        duties: validator_core.Duties.new()
+        done: validator_core.Done.new()
+        heads: validator_core.Heads.new()
+        lookout
+    }
+}
+
+/// How old, in milliseconds, what a node says about itself may be.
+priv const OLD: u64 = 30_000
+/// How many slots a node may be behind.
+priv const NEAR: u64 = 2
+
+/// The nodes that can be asked now, in the user's order. One with a head that isn't checked yet
+/// isn't: nobody may sign for that.
+pub fn Book.usable(book: Book, now: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for i in 0..book.nodes.len() {
+        let node = book.nodes[i]
+        let .Some(state) = node.syncing else { continue }
+        if !node.is_ours || state.is_optimistic || state.is_execution_offline || node.at + OLD < now { continue }
+        if state.sync_distance <= NEAR { found.push(i) }
+    }
+    found
+}
+
+/// All nodes of our network.
+pub fn Book.known(book: Book) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for i in 0..book.nodes.len() {
+        if book.nodes[i].is_ours { found.push(i) }
+    }
+    found
+}
+
+/// Takes in a node's new head. A head of a later slot than now's isn't one.
+pub fn Book.take_head(mut book: Book, clock: validator_core.Clock, head: validator_core.NewHead, now: u64) {
+    let slot = clock.slot_at(now) ?? return
+    if head.slot > slot { return }
+    book.heads.put(head.root, head.slot)
+    let _ = book.duties.take_decisions(validator_core.Decisions {
+        epoch: clock.epoch_of(head.slot), previous: head.previous, current: head.current
+    })
+    if head.is_optimistic { return }
+    let is_newer = match book.newest { .Some(old) => head.slot >= old.slot, .None => true }
+    if is_newer { book.newest = .Some(head) }
+}
+
+/// The head of a slot, if it has come.
+pub fn Book.head_of(book: Book, slot: u64) -> Option<[u8; 32]> {
+    match book.newest {
+        .Some(head) if head.slot == slot => .Some(head.root),
+        _ => .None,
+    }
+}
+
+/// What was voted for in a slot.
+pub fn Book.vote_of(book: Book, slot: u64) -> Option<types.AttestationData> {
+    for data in book.votes {
+        if data.slot == slot { return .Some(data) }
+    }
+    .None
+}
+
+pub fn Book.sync_root_of(book: Book, slot: u64) -> Option<[u8; 32]> {
+    for (of, root) in book.sync_roots {
+        if of == slot { return .Some(root) }
+    }
+    .None
+}
+
+/// Whether this is one of our validators, with the right number.
+pub fn Book.is_ours(book: Book, pubkey: [u8; 48], index: u64) -> bool {
+    for one in book.ours {
+        if one.index == index { return one.pubkey == pubkey }
+    }
+    false
+}
+
+/// What each task works with.
+@derive(Copy)
+pub struct Desk {
+    pub plan: view Plan
+    pub book: view std.sync.Mutex<Book>
+    pub guard: view std.sync.Mutex<validator_core.Guard>
+    pub keys: view validator_core.Keys
+}
+
+pub fn Desk.is_over(desk: Desk) -> bool { desk.book.with { book => book.over is .Some(_) } }
+
+/// Ends the program. The first reason counts.
+pub fn Desk.stop(desk: Desk, why: str) needs { Diary } {
+    let is_first = desk.book.with { mut book =>
+        let is_first = book.over is .None
+        if is_first { book.over = .Some(why.clone()) }
+        is_first
+    }
+    if is_first { Diary.write("the program ends: $why") }
+}
+
+/// The head of a slot, if it has come.
+pub fn Desk.head_of(desk: Desk, slot: u64) -> Option<[u8; 32]> { desk.book.with { book => book.head_of(slot) } }
+
+/// Whether a node has a slot's payload with its blobs.
+pub fn Desk.has_payload(desk: Desk, slot: u64) -> bool {
+    desk.book.with { book =>
+        match book.payload { .Some(payload) => payload.slot == slot, .None => false }
+    }
+}

@@ -1,0 +1,288 @@
+/// The promise of the rule in a small network: a block that was confirmed once stays in the chain of
+/// every honest validator, as long as votes arrive within their slot and at most a quarter of the
+/// balance is dishonest.
+///
+/// There are two stores. In `honest` is what honest validators see when they vote. In `watcher` is
+/// what a node with the rule sees. Both get all blocks, and the votes of honest validators. The
+/// dishonest ones say different things: to the node, they vote for the head's chain, so that it
+/// confirms as much as it can. To the others, they vote for a rival, which they show when it hurts.
+namespace fast_confirmation
+
+/// How many proposers are dishonest, in percent. The promise doesn't depend on them.
+priv const BAD_PROPOSERS: u64 = 45
+
+/// What the dishonest ones prepare.
+priv struct Plot {
+    /// The last block of the rival's chain, and those of its blocks that nobody has seen.
+    tip: Option<[u8; 32]>
+    blocks: Vec<types.SignedBeaconBlock>
+    /// Who voted for it in which slot, while nobody else knew.
+    votes: Vec<(u64, Vec<bool>)>
+}
+
+/// How a run went.
+@derive(Show)
+priv struct Run {
+    slots: u64 = 0
+    /// Slots after which a newer block was confirmed.
+    moved: u64 = 0
+    /// Slots in which the confirmed block was the head's parent or the head.
+    close: u64 = 0
+    /// The node gave up a confirmed block, though it was still in the chain.
+    lost: u64 = 0
+    /// Rivals that were shown, and those that then won.
+    shown: u64 = 0
+    won: u64 = 0
+    slashed: u64 = 0
+}
+
+/// Which validators can count when they vote in a slot of a block's chain: all, or the core from Izar
+/// on.
+priv fn who_counts(mut store: fork_choice.Store, place: u64, slot: u64, count: u64) -> Vec<bool> needs { bls.Blst } fails { transition.Invalid } {
+    if !store.counts_core() { return Vec.filled(count, true) }
+    let epoch = store.epoch_of(slot)
+    let core = store.at_epoch(place, epoch) { state, s, mut _c => state.attesting_sets.at(epoch % s.attesting_set_epochs).core.items.clone() }?
+    let counts = Vec.filled(count, false)
+    for i in core { counts[i] = true }
+    counts
+}
+
+/// Those of a slot who do what they want: bad ones with at most a quarter of the slot's balance.
+priv fn choose_dishonest(mut store: fork_choice.Store, place: u64, slot: u64, is_bad: Vec<bool>, balances: Vec<u64>) -> Vec<bool>
+    needs { bls.Blst } fails { transition.Invalid } {
+    let counts = who_counts(mut store, place, slot, is_bad.len())?
+    let committees = members_at(mut store, place, slot)?
+    let total: u64 = 0
+    for members in committees { for i in members { if counts[i] { total += balances[i] } } }
+    let sum: u64 = 0
+    let chosen = Vec.filled(is_bad.len(), false)
+    for members in committees {
+        for i in members {
+            if !counts[i] || !is_bad[i] || (sum + balances[i]) * 4 > total { continue }
+            sum += balances[i]
+            chosen[i] = true
+        }
+    }
+    chosen
+}
+
+priv fn hear(mut store: fork_choice.Store, ballots: Vec<Ballot>) needs { bls.Blst } {
+    for ballot in ballots { try { store.on_checked_attestation(ballot.attestation)? } catch { transition.Invalid { .. } => () } }
+}
+
+/// Adds a block to a store with its payload, which always comes.
+priv fn see(mut store: fork_choice.Store, signed: types.SignedBeaconBlock) needs { bls.Blst } fails { transition.Invalid } {
+    let place = add_block(mut store, signed)?
+    if store.blocks[place].has_late_payload() { store.blocks[place].payload = .Valid }
+}
+
+/// Gives a block to both. Says whether they take it: they don't once another chain is final.
+priv fn see_both(mut honest: fork_choice.Store, mut watcher: fork_choice.Store, signed: types.SignedBeaconBlock) -> bool needs { bls.Blst } {
+    try {
+        see(mut honest, signed)?
+        see(mut watcher, signed)?
+        true
+    } catch { transition.Invalid { .. } => false }
+}
+
+/// Shows the rival to everyone. If it is too late for it, there is none any more.
+priv fn show_rival(mut honest: fork_choice.Store, mut watcher: fork_choice.Store, mut plot: Plot, mut run: Run) needs { bls.Blst } fails { transition.Invalid } {
+    if plot.blocks.is_empty() && plot.votes.is_empty() { return }
+    run.shown += 1
+    let votes = std.mem.replace(mut plot.votes, [])
+    for signed in std.mem.replace(mut plot.blocks, []) {
+        if !see_both(mut honest, mut watcher, signed) {
+            plot.tip = .None
+            return
+        }
+    }
+    if plot.tip is .Some(tip) && honest.find(tip) is .Some(place) {
+        for vote in votes {
+            let ballots = cast(mut honest, place, vote.0, false, vote.1)?
+            hear(mut honest, ballots)
+        }
+    }
+}
+
+/// The votes that a proposer can include, the newest ones first.
+priv fn votes_to_include(seen: Vec<Ballot>, slot: u64) -> Vec<types.Attestation> {
+    let chosen: Vec<types.Attestation> = []
+    let i = seen.len()
+    while i > 0 && chosen.len() < 8 {
+        i -= 1
+        if seen[i].attestation.data.slot + SLOTS >= slot { chosen.push(seen[i].attestation.clone()) }
+    }
+    chosen
+}
+
+priv fn wish_for(store: fork_choice.Store, parent: u64, slot: u64, attestations: Vec<types.Attestation>, mark: u8) -> Wish {
+    Wish { parent, slot, is_full: parent > 0 && store.blocks[parent].has_late_payload() && store.has_payload(parent), attestations: attestations.clone(), slashings: [], exposed: [], mark }
+}
+
+/// Whether the block that was confirmed is still in the chain of those who vote now.
+priv fn is_kept(mut store: fork_choice.Store, root: [u8; 32]) -> bool needs { bls.Blst } fails { transition.Invalid } {
+    let .Some(place) = store.find(root) else { return false }
+    let head = store.head()?
+    store.is_in_chain(head, block_at(place))
+}
+
+priv fn run_network(mut honest: fork_choice.Store, mut watcher: fork_choice.Store, mut dice: Dice, secrets: Secrets, slots: u64, mut run: Run) -> Option<str>
+    needs { bls.Blst } fails { transition.Invalid } {
+    let rule = FastConfirmation.new(watcher)
+    let s = honest.rules_of(honest.blocks[0].fork).to_owned()
+    let balances: Vec<u64> = []
+    honest.state(0).validators.each { _, v => balances.push(v.effective_balance) }
+    let is_bad: Vec<bool> = Vec.from_fn(balances.len()) { _ => happens(mut dice, 25) }
+    let plot = Plot { tip: .None, blocks: [], votes: [] }
+    // Votes that arrive when the next slot starts: at both, or only at one of them.
+    let to_all: Vec<Ballot> = []
+    let to_watcher: Vec<Ballot> = []
+    let to_honest: Vec<Ballot> = []
+    // All that a proposer could include.
+    let seen: Vec<Ballot> = []
+    let best = watcher.finalized.root
+    let best_slot: u64 = 0
+    // The node can be paused for some slots.
+    let pause: u64 = 0
+    for slot in 1..slots {
+        honest.on_tick(slot * SLOT_MS)
+        watcher.on_tick(slot * SLOT_MS)
+        hear(mut honest, to_all)
+        hear(mut watcher, to_all)
+        hear(mut watcher, to_watcher)
+        hear(mut honest, to_honest)
+        for ballot in to_all { seen.push(ballot.clone()) }
+        if happens(mut dice, 60) { for ballot in to_watcher { seen.push(ballot.clone()) } }
+        to_all.clear()
+        to_honest.clear()
+
+        // What the node says.
+        let before = rule.confirmed_root
+        if happens(mut dice, 2) { pause = 1 + roll(mut dice, 10) }
+        if pause > 0 { pause -= 1 } else { rule.on_slot(mut watcher)? }
+        run.slots += 1
+        let confirmed = watcher.find(rule.confirmed_root) ?? 0
+        let confirmed_slot = watcher.blocks[confirmed].slot
+        if confirmed_slot < watcher.blocks[watcher.find(before) ?? 0].slot { run.lost += 1 }
+        if confirmed_slot + 2 >= slot { run.close += 1 }
+        if confirmed_slot > best_slot {
+            if !is_kept(mut watcher, best)? { return .Some("slot $slot: another block than that of slot $best_slot is confirmed") }
+            best = rule.confirmed_root
+            best_slot = confirmed_slot
+            run.moved += 1
+        }
+        if !is_kept(mut honest, best)? { return .Some("slot $slot: the block of slot $best_slot was confirmed and is gone") }
+        // Those who said two things can be found out.
+        if happens(mut dice, 4) && !to_watcher.is_empty() {
+            let few = to_watcher[0].clone()
+            few.voters.truncate(1)
+            let proof = slashing_of(few, s)
+            honest.on_attester_slashing(proof)?
+            watcher.on_attester_slashing(proof)?
+            run.slashed += 1
+        }
+        to_watcher.clear()
+
+        // A block, or something else if its proposer is dishonest.
+        let head = honest.head()?.place
+        let head_root = honest.blocks[head].root
+        let votes = votes_to_include(seen, slot)
+        let own = propose(honest, secrets, wish_for(honest, head, slot, votes, 0))
+        let has_plan = !plot.blocks.is_empty() || !plot.votes.is_empty()
+        let choice = roll(mut dice, 100)
+        let is_dull = !happens(mut dice, BAD_PROPOSERS)
+        if is_dull || (has_plan && choice >= 80) {
+            if happens(mut dice, 10) { show_rival(mut honest, mut watcher, mut plot, mut run)? }
+            // The rival may have changed the head.
+            let now = honest.head()?.place
+            let signed = if now == head { own } else { propose(honest, secrets, wish_for(honest, now, slot, votes, 0)) }
+            if signed is .Some(block) { let _ = see_both(mut honest, mut watcher, block) }
+        } else if has_plan && choice < 65 {
+            // The rival comes out, with one more block that is on time.
+            show_rival(mut honest, mut watcher, mut plot, mut run)?
+            if plot.tip is .Some(tip) && honest.find(tip) is .Some(place) {
+                if propose(honest, secrets, wish_for(honest, place, slot, votes, 1)) is .Some(block) {
+                    if see_both(mut honest, mut watcher, block) { plot.tip = .Some(ssz.Ssz.root(block.message, s)) }
+                }
+            }
+        } else if !has_plan && choice < 90 {
+            // A block that nobody hears of yet, next to the one that comes, or instead of the last one.
+            let parent = if happens(mut dice, 75) { head } else { honest.blocks[head].parent ?? head }
+            if propose(honest, secrets, wish_for(honest, parent, slot, votes, 2)) is .Some(block) {
+                plot.tip = .Some(ssz.Ssz.root(block.message, s))
+                plot.blocks.push(move block)
+            }
+            // Perhaps there is another one for the others.
+            if own is .Some(block) && happens(mut dice, 30) { let _ = see_both(mut honest, mut watcher, block) }
+        }
+
+        // Votes.
+        let now = honest.head()?
+        if !is_kept(mut honest, best)? { return .Some("slot $slot: honest ones vote against the confirmed block of slot $best_slot") }
+        if !is_kept(mut honest, head_root)? { run.won += 1 }
+        let liars = choose_dishonest(mut honest, now.place, slot, is_bad, balances)?
+        let others: Vec<bool> = Vec.from_fn(liars.len()) { i => !liars[i] }
+        let is_there = now.status == .Full
+        to_all = cast(mut honest, now.place, slot, is_there, others)?
+        to_watcher = cast(mut honest, now.place, slot, is_there, liars)?
+        // Only those who know the rival can vote for it.
+        if plot.tip is .Some(tip) {
+            if honest.find(tip) is .Some(place) {
+                to_honest = cast(mut honest, place, slot, honest.has_payload(place) && happens(mut dice, 50), liars)?
+            } else {
+                plot.votes.push((slot, move liars))
+            }
+        }
+    }
+    .None
+}
+
+priv fn keep_promise(s: spec.Spec, seed: u64, count: u64, slots: u64, mut run: Run) -> Option<str> needs { bls.Blst } {
+    let secrets = make_secrets()
+    let same = Dice { state: seed * 7_000_003 }
+    let dice = Dice { state: seed * 7_000_003 }
+    match (try first_store(s, count, false, mut same, secrets)) {
+        .Err(transition.Invalid { why }) => .Some("no start: $why"),
+        .Ok(honest) => {
+            let wrong: Option<str> = match (try first_store(s, count, false, mut dice, secrets)) {
+                .Err(transition.Invalid { why }) => Option.Some("no start: $why"),
+                .Ok(watcher) => {
+                    let wrong = try { run_network(mut honest, mut watcher, mut dice, secrets, slots, mut run)? } catch { transition.Invalid { why } => .Some("failed: $why") }
+                    watcher.release()
+                    wrong
+                }
+            }
+            honest.release()
+            wrong
+        }
+    }
+}
+
+priv fn keep_promises(fork: spec.Fork, count: u64, from: u64, seeds: u64) needs { bls.Blst } {
+    let s = network(fork)
+    s.target_committee_size = 64
+    s.core_size = count
+    s.orbit_size = 0
+    let run = Run {}
+    for seed in from..from + seeds {
+        let wrong = keep_promise(s, seed, count, 48, mut run)
+        if wrong is .Some(why) { dbg("seed $seed: $why") }
+        assert wrong == .None
+    }
+    // The network was busy enough: rivals came out and won, and still most slots ended with a
+    // confirmed block that was almost new.
+    assert run.shown > 5 * seeds && run.won > 0 && run.slashed > 0
+    assert run.moved > 10 * seeds && run.close * 5 > run.slots * 2
+}
+
+test "Electra: what is confirmed stays" {
+    provide { bls.Blst } { keep_promises(.Electra, 256, 1, 12) }
+}
+
+test "Gloas: what is confirmed stays" {
+    provide { bls.Blst } { keep_promises(.Gloas, 256, 1, 12) }
+}
+
+test "Izar: what is confirmed stays" {
+    provide { bls.Blst } { keep_promises(.Izar, 256, 1, 12) }
+}

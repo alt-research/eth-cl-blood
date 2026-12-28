@@ -1,0 +1,896 @@
+/// A router with peers that are only names, and what it says to each.
+namespace libp2p.gossip
+
+const DIGEST: [u8; 4] = [1, 2, 3, 4]
+const NAME: str = "/eth2/01020304/beacon_block/ssz_snappy"
+
+priv fn router(seed: u8) -> Gossip {
+    let g = Gossip.new(Config.new(Pace {}), [seed; 32], 0)
+    g.digests = [DIGEST]
+    g
+}
+
+priv fn block_config() -> TopicConfig { Topic.Block.config(Pace {}, 100.0) }
+
+priv fn id_of(number: u64) -> libp2p.PeerId {
+    let key: [u8; 37] = [7; 37]
+    std.bytes.store_u64_le_slice(mut key, 0, number)
+    libp2p.PeerId.from_key(key)
+}
+
+/// What an RPC says, in words that are easy to compare.
+@derive(Eq, Show)
+priv enum Said {
+    Subscribe(bool)
+    Message(Vec<u8>)
+    Ihave(Vec<MessageId>)
+    Iwant(Vec<MessageId>)
+    Graft
+    Prune(Option<u64>)
+    Idontwant(Vec<MessageId>)
+}
+
+priv fn name_in(message: [u8], field: u64) -> bool {
+    let at: u64 = 0
+    loop {
+        match libp2p.next_field(message, mut at) {
+            .Bytes { field: found, from, to } => if found == field { return message[from..to].eq(NAME) },
+            .End => return false,
+            _ => {}
+        }
+    }
+}
+
+priv fn number_in(message: [u8], field: u64) -> Option<u64> {
+    let at: u64 = 0
+    loop {
+        match libp2p.next_field(message, mut at) {
+            .Number { field: found, value } => if found == field { return .Some(value) },
+            .End => return .None,
+            _ => {}
+        }
+    }
+}
+
+priv fn read_rpc(rpc: [u8], mut said: Vec<Said>) {
+    let at: u64 = 0
+    loop {
+        let .Bytes { field, from, to } = libp2p.next_field(rpc, mut at) else { break }
+        let part = rpc[from..to]
+        if field == 1 {
+            assert name_in(part, 2)
+            said.push(.Subscribe(number_in(part, 1) == .Some(1)))
+        } else if field == 2 {
+            assert name_in(part, 4)
+            let .Some(parts) = read_message(part) else { assert false }
+            assert !parts.is_signed
+            said.push(.Message(part[parts.data.0..parts.data.1].to_vec()))
+        } else {
+            assert field == 3
+            let place: u64 = 0
+            loop {
+                let .Bytes { field, from, to } = libp2p.next_field(part, mut place) else { break }
+                let inner = part[from..to]
+                assert field == IWANT || field == IDONTWANT || name_in(inner, 1)
+                match field {
+                    1 => said.push(.Ihave(read_ids(inner, 2, 10_000) ?? [])),
+                    2 => said.push(.Iwant(read_ids(inner, 1, 10_000) ?? [])),
+                    3 => said.push(.Graft),
+                    4 => said.push(.Prune(number_in(inner, 3))),
+                    _ => said.push(.Idontwant(read_ids(inner, 1, 10_000) ?? [])),
+                }
+            }
+            assert place == part.len()
+        }
+    }
+    assert at == rpc.len()
+}
+
+/// The RPCs that wait for a peer.
+priv fn rpcs(mut g: Gossip, peer: Peer, now: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    loop {
+        let bytes: Vec<u8> = []
+        if !g.next_rpc(peer, now, mut bytes) { return out }
+        let .Message { from, to } = libp2p.read_framed(bytes, 0, 1 << 30) else { assert false }
+        assert to == bytes.len()
+        out.push(bytes[from..].to_vec())
+    }
+}
+
+/// All that a router says to a peer.
+priv fn heard(mut g: Gossip, peer: Peer, now: u64) -> Vec<Said> {
+    let said: Vec<Said> = []
+    for rpc in rpcs(mut g, peer, now) { read_rpc(rpc, mut said) }
+    said
+}
+
+/// Lets everybody hear what waits for them.
+priv fn clear(mut g: Gossip, peers: [Peer], now: u64) {
+    let _ = g.take_waiting()
+    for peer in peers { let _ = rpcs(mut g, peer, now) }
+}
+
+/// A message on the network.
+priv fn pack(text: [u8]) -> Vec<u8> { (try snappy.compress(text)).ok() ?? [] }
+
+priv fn id_for(text: [u8]) -> MessageId { MessageId.new(NAME, 1, text) }
+
+priv fn text_of(byte: u8, size: u64) -> Vec<u8> { Vec.filled(size, byte) }
+
+priv fn in_field(field: u64, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_field(mut out, field, body)
+    out
+}
+
+priv fn message(text: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    push_field(mut body, 2, pack(text))
+    push_field(mut body, 4, NAME)
+    in_field(2, body)
+}
+
+priv fn subscription(follows: bool) -> Vec<u8> {
+    let body: Vec<u8> = []
+    libp2p.push_number_field(mut body, 1, if follows { 1 } else { 0 })
+    push_field(mut body, 2, NAME)
+    in_field(1, body)
+}
+
+priv fn ihave(ids: [MessageId]) -> Vec<u8> {
+    let body = in_field(1, NAME)
+    write_ids(mut body, 2, ids)
+    in_field(3, in_field(IHAVE, body))
+}
+
+/// IWANT or IDONTWANT.
+priv fn with_ids(field: u64, ids: [MessageId]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    write_ids(mut body, 1, ids)
+    in_field(3, in_field(field, body))
+}
+
+priv fn graft() -> Vec<u8> { in_field(3, in_field(GRAFT, in_field(1, NAME))) }
+
+priv fn prune(seconds: u64) -> Vec<u8> {
+    let body = in_field(1, NAME)
+    libp2p.push_number_field(mut body, 3, seconds)
+    in_field(3, in_field(PRUNE, body))
+}
+
+/// Gives a router an RPC that makes sense, and what comes of it.
+priv fn tell(mut g: Gossip, peer: Peer, rpc: [u8], now: u64) -> Vec<Event> {
+    let events: Vec<Event> = []
+    assert g.receive(peer, rpc, now, mut events)
+    events
+}
+
+priv fn tick(mut g: Gossip, now: u64) {
+    let events: Vec<Event> = []
+    g.heartbeat(now, mut events)
+    assert events.len() == 0
+}
+
+/// The texts of the messages among some events.
+priv fn texts(events: [Event]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for event in events {
+        if event is .Message { ssz, .. } { out.push(ssz.clone()) }
+    }
+    out
+}
+
+/// Peers that follow the topic, of which every second one was dialed, starting with the first.
+priv fn add_peers(mut g: Gossip, count: u64, now: u64) -> Vec<Peer> {
+    let peers: Vec<Peer> = []
+    for i in 0..count {
+        let peer = g.connect(id_of(i), .V12, i % 2 == 0, [], now)
+        assert tell(mut g, peer, subscription(true), now) == [.Subscribed { peer, digest: DIGEST, topic: .Block }]
+        peers.push(peer)
+    }
+    peers
+}
+
+priv struct Stage { node: Gossip, peers: Vec<Peer> }
+
+/// A router that follows the topic, with peers that do too and have heard so.
+priv fn stage(count: u64) -> Stage {
+    let node = router(1)
+    assert node.subscribe(DIGEST, .Block, block_config(), 0)
+    let peers = add_peers(mut node, count, 0)
+    clear(mut node, peers, 0)
+    Stage { node, peers }
+}
+
+priv fn score_of(g: Gossip, peer: Peer, now: u64) -> f64 { g.score(peer, now) ?? assert false }
+
+priv fn is_near(a: f64, b: f64, by: f64) -> bool { a - b < by && b - a < by }
+
+test "names of topics" {
+    let digest: [u8; 4] = [0x6a, 0x95, 0xa1, 0x09]
+    assert Topic.Vote(7).name(digest) == "/eth2/6a95a109/beacon_attestation_7/ssz_snappy"
+    let all = SINGLE[..].to_vec()
+    for number in [0u64, 9, 10, 127, 9999] {
+        all.push(.Column(number))
+        all.push(.Vote(number))
+        all.push(.SyncMessage(number))
+    }
+    let keys: Vec<u64> = []
+    for topic in all {
+        assert Topic.read(topic.name(digest)) == .Some((digest, topic))
+        assert !keys.contains(topic.key(digest))
+        keys.push(topic.key(digest))
+    }
+    for bad in [
+        "", "/eth2/", "/eth2/6a95a109/beacon_block/ssz", "/eth2/6a95a10/beacon_block/ssz_snappy",
+        "/eth2/6A95a109/beacon_block/ssz_snappy", "/eth2/6a95a109/beacon_blocks/ssz_snappy",
+        "/eth2/6a95a109xbeacon_block/ssz_snappy", "/eth2/6a95a109/beacon_attestation_/ssz_snappy",
+        "/eth2/6a95a109/beacon_attestation_07/ssz_snappy", "/eth2/6a95a109/beacon_attestation_12345/ssz_snappy",
+        "/eth2/6a95a109/beacon_attestation_1a/ssz_snappy", "/eth2/6a95a109/ssz_snappy", "/eth1/6a95a109/beacon_block/ssz_snappy",
+    ] { assert Topic.read(bad) == .None }
+}
+
+/// The same ids as those of an independent client.
+test "ids of messages" {
+    let name = Topic.Vote(7).name([0x6a, 0x95, 0xa1, 0x09])
+    assert std.enc.hex_str(MessageId.new(name, 1, b"a vote").bytes) == "101807a744cface7826c7d920653776aab6a478a"
+    assert std.enc.hex_str(MessageId.new(name, 0, [0xffu8, 0xff]).bytes) == "ebf9ef352228370547a8057a95f6ef5f6ce26df2"
+}
+
+/// The numbers that Lighthouse's formulas give on mainnet.
+test "the numbers of scores" {
+    let c = Config.new(Pace {})
+    let above = (10.0 / 32.0) / (1.0 - std.f64.pow(0.01, 1.0 / 320.0)) - 6.0
+    assert is_near(c.behaviour_weight, -4000.0 / (above * above), 0.000_001)
+    // Prysm has -15.92 written out.
+    assert is_near(c.behaviour_weight, -15.92, 0.05)
+    assert c.seen_ttl == 768_000 && c.retain == 38_400_000 && c.decay_interval == 12_000
+    let topic = block_config()
+    assert is_near(topic.first_cap, 0.25 / (1.0 - std.f64.pow(0.01, 1.0 / 640.0)), 0.000_001)
+    assert topic.mesh_cap == 300.0 && topic.invalid_weight == -215.0
+    // A perfect peer gets the most that a block can give.
+    let most = topic.weight * (topic.mesh_cap * topic.mesh_weight + topic.first_cap * topic.first_weight)
+    assert is_near(most, 25.0, 0.000_001)
+    // Bad messages cost the same everywhere.
+    for topic in [Topic.Vote(1), .SyncMessage(1), .Exit, .Column(3), .Payload] {
+        let config = topic.config(Pace {}, 100.0)
+        assert is_near(config.weight * config.invalid_weight, -107.5, 0.000_001)
+    }
+}
+
+test "a mesh is made and a message passed on" {
+    let s = stage(10)
+    tick(mut s.node, 700)
+    let mesh = s.node.mesh(DIGEST, .Block)
+    assert mesh.len() == 8
+    for peer in s.peers {
+        assert heard(mut s.node, peer, 700) == (if mesh.contains(peer) { [Said.Graft] } else { [] })
+    }
+    let _ = s.node.take_waiting()
+    // A large message comes from a peer in the mesh.
+    let text: Vec<u8> = []
+    for i in 0..48 { text.push_bytes(std.crypto.sha256([i.to_u8()])) }
+    let id = id_for(text)
+    let events = tell(mut s.node, mesh[0], message(text), 800)
+    assert events == [.Message { id, digest: DIGEST, topic: .Block, ssz: text.clone(), from: mesh[0] }]
+    let others = s.node.take_waiting()
+    assert others.len() == 7 && !others.contains(mesh[0]) && s.node.take_waiting().len() == 0
+    for peer in others { assert heard(mut s.node, peer, 800) == [.Idontwant([id])] }
+    // One sends it too, and one says that it has it.
+    assert tell(mut s.node, mesh[1], message(text), 800).len() == 0
+    assert tell(mut s.node, mesh[2], with_ids(IDONTWANT, [id]), 800).len() == 0
+    assert s.node.take_waiting().len() == 0
+    s.node.report(id, .Accept, 900)
+    assert s.node.messages.list[0].users == 5
+    for i in 0..8 {
+        let said = heard(mut s.node, mesh[i], 900)
+        assert said == (if i < 3 { [] } else { [Said.Message(pack(text))] })
+    }
+    // A second verdict changes nothing.
+    s.node.report(id, .Reject, 900)
+    assert score_of(s.node, mesh[0], 900) > 0.0 && score_of(s.node, mesh[1], 900) == score_of(s.node, mesh[2], 900)
+    // The two others hear of it with the next heartbeat, and get it only a few times.
+    tick(mut s.node, 1400)
+    for peer in s.peers {
+        let said = heard(mut s.node, peer, 1400)
+        if mesh.contains(peer) {
+            assert said.len() == 0
+            continue
+        }
+        assert said == [.Ihave([id])]
+        for i in 0..5 {
+            assert tell(mut s.node, peer, with_ids(IWANT, [id, id_for(b"other")]), 1500).len() == 0
+            assert heard(mut s.node, peer, 1500).len() == (if i < 3 { 1u64 } else { 0 })
+        }
+    }
+    // After three heartbeats nobody hears of it, and after six it is gone.
+    tick(mut s.node, 2100)
+    tick(mut s.node, 2800)
+    let said: u64 = 0
+    for peer in s.peers { said += heard(mut s.node, peer, 2800).len() }
+    assert said == 4
+    for i in 0..2 {
+        tick(mut s.node, 3500 + 700 * i)
+        for peer in s.peers { assert heard(mut s.node, peer, 3500).len() == 0 }
+        assert s.node.messages.bytes > 0
+    }
+    tick(mut s.node, 4900)
+    assert s.node.messages.bytes == 0 && s.node.messages.kept_bytes == 0 && s.node.messages.has(id)
+}
+
+test "announcements" {
+    let s = stage(1)
+    let peer = s.peers[0]
+    let texts: Vec<Vec<u8>> = [text_of(1, 30), text_of(2, 30)]
+    assert tell(mut s.node, peer, message(texts[0]), 10).len() == 1
+    let ihave_both = ihave([id_for(texts[0]), id_for(texts[1])])
+    // An id of another length is none.
+    let odd: Vec<u8> = in_field(1, NAME)
+    push_field(mut odd, 2, text_of(3, 19))
+    assert tell(mut s.node, peer, in_field(3, in_field(IHAVE, odd)), 10).len() == 0
+    assert heard(mut s.node, peer, 10).len() == 0
+    assert tell(mut s.node, peer, ihave_both, 10).len() == 0
+    assert heard(mut s.node, peer, 10) == [.Iwant([id_for(texts[1])])]
+    // The peer keeps its promise.
+    assert tell(mut s.node, peer, message(texts[1]), 20).len() == 1
+    tick(mut s.node, 4000)
+    assert score_of(s.node, peer, 4000) >= 0.0
+    // It breaks the next ones. The first six are forgiven.
+    for i in 0..20 {
+        let now = 5000 + 4000 * i
+        assert tell(mut s.node, peer, ihave([id_for(text_of((100 + i).to_u8(), 30))]), now).len() == 0
+        tick(mut s.node, now + 2900)
+        assert s.node.promises.len() == 1
+        tick(mut s.node, now + 3500)
+        assert s.node.promises.len() == 0
+        assert (score_of(s.node, peer, now + 3500) < 0.0) == (i >= 6)
+    }
+    // No more than ten announcements count between two heartbeats.
+    let s = stage(1)
+    let peer = s.peers[0]
+    for i in 0..20 { let _ = tell(mut s.node, peer, ihave([id_for(text_of(i.to_u8(), 9))]), 10) }
+    assert heard(mut s.node, peer, 10).len() == 10
+    tick(mut s.node, 700)
+    let _ = heard(mut s.node, peer, 700)
+    let _ = tell(mut s.node, peer, ihave([id_for(text_of(99, 9))]), 710)
+    assert heard(mut s.node, peer, 710).len() == 1
+    // And no more than 5000 messages are asked for.
+    let s = stage(1)
+    let peer = s.peers[0]
+    for part in 0..3 {
+        let ids: Vec<MessageId> = []
+        for i in 0..3000 {
+            let bytes: [u8; 20] = [part.to_u8(); 20]
+            std.bytes.store_u32_be_slice(mut bytes, 0, i.to_u32())
+            ids.push(MessageId { bytes })
+        }
+        let _ = tell(mut s.node, peer, ihave(ids), 10)
+    }
+    let count: u64 = 0
+    for said in heard(mut s.node, peer, 10) {
+        let .Iwant(ids) = said else { assert false }
+        count += ids.len()
+    }
+    assert count == 5000
+    // Until the next heartbeat.
+    let _ = tell(mut s.node, peer, ihave([id_for(b"one more")]), 20)
+    assert heard(mut s.node, peer, 20).len() == 0
+    tick(mut s.node, 700)
+    let _ = tell(mut s.node, peer, ihave([id_for(b"one more")]), 710)
+    assert heard(mut s.node, peer, 710).contains(.Iwant([id_for(b"one more")]))
+}
+
+test "a promise of what this side publishes" {
+    let s = stage(1)
+    let peer = s.peers[0]
+    for i in 0..20 {
+        let now = 5000 + 4000 * i
+        let text = text_of(i.to_u8(), 30)
+        let _ = tell(mut s.node, peer, ihave([id_for(text)]), now)
+        assert s.node.publish(DIGEST, .Block, text, now) == .Some(id_for(text))
+        // Every other time the peer keeps its copy for itself.
+        if i % 2 == 0 { assert tell(mut s.node, peer, message(text), now + 10).len() == 0 }
+        tick(mut s.node, now + 3500)
+    }
+    assert score_of(s.node, peer, 90_000) >= 0.0
+}
+
+test "grafts and prunes" {
+    let s = stage(1)
+    let peer = s.peers[0]
+    let _ = tell(mut s.node, peer, graft(), 0)
+    assert s.node.mesh(DIGEST, .Block) == [peer] && heard(mut s.node, peer, 0).len() == 0
+    let _ = tell(mut s.node, peer, graft(), 0)
+    assert s.node.mesh(DIGEST, .Block) == [peer]
+    let _ = tell(mut s.node, peer, prune(30), 1000)
+    assert s.node.mesh(DIGEST, .Block).len() == 0
+    // The router itself waits as long as it was told.
+    tick(mut s.node, 30_900)
+    assert s.node.mesh(DIGEST, .Block).len() == 0
+    tick(mut s.node, 31_100)
+    assert heard(mut s.node, peer, 31_100) == [.Graft]
+    s.node.unsubscribe(DIGEST, .Block, 40_000)
+    assert heard(mut s.node, peer, 40_000) == [.Subscribe(false), .Prune(.Some(10))]
+    // A graft for a topic that it doesn't follow has no answer.
+    let _ = tell(mut s.node, peer, graft(), 41_000)
+    assert heard(mut s.node, peer, 41_000).len() == 0
+    assert s.node.subscribe(DIGEST, .Block, block_config(), 42_000)
+    assert heard(mut s.node, peer, 42_000) == [.Subscribe(true)]
+    // One that comes too early is refused and noted: once, and twice if it comes soon after that.
+    let _ = tell(mut s.node, peer, graft(), 43_000)
+    assert s.node.peers[0].behaviour == 1.0
+    for _ in 0..3 {
+        assert heard(mut s.node, peer, 43_000) == [.Prune(.Some(60))]
+        let _ = tell(mut s.node, peer, graft(), 43_000)
+    }
+    assert s.node.peers[0].behaviour == 7.0
+    assert score_of(s.node, peer, 43_000) < 0.0
+    let _ = tell(mut s.node, peer, graft(), 53_000)
+    assert s.node.peers[0].behaviour == 8.0
+    // Nobody can make the router wait for ever.
+    let s = stage(1)
+    let peer = s.peers[0]
+    let _ = tell(mut s.node, peer, graft(), 0)
+    let _ = tell(mut s.node, peer, prune(std.u64.MAX), 0)
+    tick(mut s.node, 86_400_001)
+    assert s.node.mesh(DIGEST, .Block) == [peer]
+    // A peer of the first version isn't told how long to wait.
+    let old = s.node.connect(id_of(50), .V10, false, [], 86_400_001)
+    let _ = heard(mut s.node, old, 86_400_001)
+    let _ = tell(mut s.node, old, graft(), 86_400_001)
+    s.node.unsubscribe(DIGEST, .Block, 86_400_002)
+    assert heard(mut s.node, old, 86_400_002) == [.Subscribe(false), .Prune(.None)]
+}
+
+test "a mesh that is too large" {
+    let s = stage(30)
+    for peer in s.peers { let _ = tell(mut s.node, peer, graft(), 0) }
+    // After 12, only the peers that were dialed come in.
+    assert s.node.mesh(DIGEST, .Block).len() == 12 + 9
+    // The best four stay.
+    for i in 0..4 {
+        let text = text_of(i.to_u8(), 30)
+        let _ = tell(mut s.node, s.peers[i], message(text), 0)
+        s.node.report(id_for(text), .Accept, 0)
+    }
+    clear(mut s.node, s.peers, 0)
+    tick(mut s.node, 700)
+    let mesh = s.node.mesh(DIGEST, .Block)
+    assert mesh.len() == 8
+    for i in 0..4 { assert mesh.contains(s.peers[i]) }
+    let prunes: u64 = 0
+    for peer in s.peers {
+        if heard(mut s.node, peer, 700).contains(.Prune(.Some(60))) { prunes += 1 }
+    }
+    assert prunes == 13
+}
+
+/// A mesh always has two peers that this side has dialed, if there are any.
+test "peers that were dialed" {
+    let node = router(3)
+    assert node.subscribe(DIGEST, .Block, block_config(), 0)
+    let add = [false, false, false, false, false, false, false, false, false, false, true, true, true]
+    let peers: Vec<Peer> = []
+    for i in 0..13 {
+        let peer = node.connect(id_of(i), .V11, add[i], [], 0)
+        peers.push(peer)
+        if i < 10 { let _ = tell(mut node, peer, subscription(true), 0) }
+    }
+    tick(mut node, 700)
+    assert node.mesh(DIGEST, .Block).len() == 8
+    for i in 10..13 { let _ = tell(mut node, peers[i], subscription(true), 1000) }
+    tick(mut node, 1400)
+    let mesh = node.mesh(DIGEST, .Block)
+    assert mesh.len() == 10
+    assert mesh.count({ peer => peers.slice(10, 13).contains(peer) }) == 2
+    // They stay when others have to go.
+    for i in 13..20 {
+        let peer = node.connect(id_of(i), .V11, false, [], 1500)
+        let _ = tell(mut node, peer, subscription(true), 1500)
+        node.channels[0].mesh.push(peer)
+    }
+    tick(mut node, 2100)
+    let mesh = node.mesh(DIGEST, .Block)
+    assert mesh.len() == 8
+    assert mesh.count({ peer => peers.slice(10, 13).contains(peer) }) == 2
+}
+
+test "bad peers lose their place" {
+    let s = stage(3)
+    tick(mut s.node, 700)
+    clear(mut s.node, s.peers, 700)
+    let bad = s.peers[1]
+    assert s.node.mesh(DIGEST, .Block).contains(bad)
+    let text = text_of(9, 30)
+    let _ = tell(mut s.node, bad, message(text), 800)
+    // Another one sends the same before the verdict, and one after it.
+    let _ = tell(mut s.node, s.peers[0], message(text), 800)
+    s.node.report(id_for(text), .Reject, 900)
+    let _ = tell(mut s.node, s.peers[2], message(text), 900)
+    for peer in s.peers { assert is_near(score_of(s.node, peer, 900), -107.5, 0.1) }
+    tick(mut s.node, 1400)
+    assert s.node.mesh(DIGEST, .Block).len() == 0
+    assert heard(mut s.node, bad, 1400) == [.Prune(.Some(60))]
+    // Enough of them, and nothing that the peer says is read.
+    for i in 10..22 {
+        let text = text_of(i.to_u8(), 30)
+        assert tell(mut s.node, bad, message(text), 1500).len() == 1
+        s.node.report(id_for(text), .Reject, 1500)
+    }
+    assert score_of(s.node, bad, 1500) < -16000.0
+    assert tell(mut s.node, bad, message(text_of(99, 30)), 1500).len() == 0
+    // It keeps its score when it comes back, until a hundred epochs have passed.
+    s.node.disconnect(bad, 2000)
+    assert s.node.score(bad, 2000) == .None
+    let back = s.node.connect(id_of(1), .V12, false, [], 3000)
+    assert back != bad && s.node.score(bad, 3000) == .None
+    assert score_of(s.node, back, 3000) < -16000.0
+    s.node.disconnect(back, 4000)
+    tick(mut s.node, 100_000_000)
+    let back = s.node.connect(id_of(1), .V12, false, [], 100_000_000)
+    assert score_of(s.node, back, 100_000_000) == 0.0
+    // One that never did harm is forgotten at once.
+    s.node.disconnect(back, 100_000_000)
+    assert s.node.gone.len() == 0
+}
+
+/// Counters fall with time, and so a peer can be good again.
+test "scores that heal" {
+    let s = stage(1)
+    let peer = s.peers[0]
+    let text = text_of(1, 30)
+    let _ = tell(mut s.node, peer, message(text), 0)
+    s.node.report(id_for(text), .Reject, 0)
+    let before = score_of(s.node, peer, 0)
+    for i in 1..1700 {
+        tick(mut s.node, i * 12_000)
+        let now = score_of(s.node, peer, i * 12_000)
+        assert now >= before
+        before = now
+    }
+    assert s.node.peers[0].counters[0].invalid == 0.0 && before >= 0.0
+}
+
+test "what the rest of the node and the address add" {
+    let node = router(1)
+    let peers: Vec<Peer> = []
+    let first: std.sys.SocketAddr = std.sys.SocketAddr.parse("10.0.0.1:9000")?
+    let second: std.sys.SocketAddr = std.sys.SocketAddr.parse("[2001:db8:1:2:3::4]:9000")?
+    let third: std.sys.SocketAddr = std.sys.SocketAddr.parse("[2001:db8:1:2:5::6]:9")?
+    assert group_of(first) == [10u8, 0, 0, 1] && group_of(second) == group_of(third) && group_of(second).len() == 8
+    for i in 0..10 { peers.push(node.connect(id_of(i), .V11, false, group_of(first), 0)) }
+    let other = node.connect(id_of(20), .V11, false, group_of(second), 0)
+    // Two more than eight, squared, times the weight.
+    assert score_of(node, peers[0], 0) == 4.0 * -53.75 && score_of(node, other, 0) == 0.0
+    node.disconnect(peers[9], 0)
+    node.disconnect(peers[8], 0)
+    assert score_of(node, peers[0], 0) == 0.0
+    node.rate(peers[0], -7.5, 0)
+    assert score_of(node, peers[0], 0) == -7.5
+}
+
+test "topics that are only published to" {
+    let node = router(1)
+    let peers = add_peers(mut node, 20, 0)
+    let text = text_of(1, 30)
+    assert node.publish(DIGEST, .Block, text, 0) == .Some(id_for(text))
+    assert node.publish(DIGEST, .Block, text, 0) == .None
+    let first = node.take_waiting()
+    first.retain({ peer => heard(mut node, peer, 0) == [.Message(pack(text))] })
+    assert first.len() == 8
+    // The same peers get the next one, and come first in the mesh.
+    let text = text_of(2, 30)
+    assert node.publish(DIGEST, .Block, text, 1000).is_some()
+    for peer in peers { assert heard(mut node, peer, 1000).len() == (if first.contains(peer) { 1u64 } else { 0 }) }
+    // Others hear of the message, but only while it is new.
+    tick(mut node, 1400)
+    let count: u64 = 0
+    for peer in peers {
+        let said = heard(mut node, peer, 1400)
+        if said.len() > 0 {
+            assert !first.contains(peer)
+            count += 1
+        }
+    }
+    assert count == 6
+    assert node.subscribe(DIGEST, .Block, block_config(), 2000)
+    let mesh = node.mesh(DIGEST, .Block)
+    assert mesh.len() == 8 && mesh.all({ peer => first.contains(peer) })
+    // After a minute without messages the peers are chosen anew.
+    let node = router(1)
+    let _ = add_peers(mut node, 20, 0)
+    assert node.publish(DIGEST, .Block, text, 0).is_some()
+    tick(mut node, 60_000)
+    assert node.channels[0].fanout.len() == 8
+    tick(mut node, 60_001)
+    assert node.channels[0].fanout.len() == 0
+}
+
+test "what is refused" {
+    let s = stage(2)
+    let peer = s.peers[1]
+    // A signed message, and one that can't be unpacked.
+    let body: Vec<u8> = []
+    push_field(mut body, 2, pack(b"some"))
+    push_field(mut body, 4, NAME)
+    for field in [1u64, 3, 5, 6] {
+        let signed = body.clone()
+        push_field(mut signed, field, b"x")
+        assert tell(mut s.node, peer, in_field(2, signed), 0).len() == 0
+        assert s.node.peers[1].counters[0].invalid == 1.0
+        s.node.peers[1].counters[0].invalid = 0.0
+    }
+    let body: Vec<u8> = []
+    push_field(mut body, 2, [0xffu8, 0xff])
+    push_field(mut body, 4, NAME)
+    for i in 1..3 {
+        assert tell(mut s.node, peer, in_field(2, body), 0).len() == 0
+        assert s.node.peers[1].counters[0].invalid == i.to_f64()
+    }
+    s.node.peers[1].counters[0].invalid = 0.0
+    // One that says that it is larger than any.
+    let body: Vec<u8> = []
+    let large: Vec<u8> = []
+    libp2p.push_varint(mut large, 10_485_761)
+    push_field(mut body, 2, large)
+    push_field(mut body, 4, NAME)
+    let _ = tell(mut s.node, peer, in_field(2, body), 0)
+    assert s.node.peers[1].counters[0].invalid == 1.0 && s.node.messages.known.len() == 1
+    // Topics that don't exist, or are of other rules, or that nobody follows here.
+    for name in [
+        "nonsense", "/eth2/01020305/beacon_block/ssz_snappy", "/eth2/01020304/beacon_attestation_64/ssz_snappy",
+        "/eth2/01020304/data_column_sidecar_128/ssz_snappy", "/eth2/01020304/sync_committee_4/ssz_snappy",
+    ] {
+        let body: Vec<u8> = []
+        libp2p.push_number_field(mut body, 1, 1)
+        push_field(mut body, 2, name)
+        assert tell(mut s.node, peer, in_field(1, body), 0).len() == 0
+        let body: Vec<u8> = []
+        push_field(mut body, 2, pack(b"some"))
+        push_field(mut body, 4, name)
+        assert tell(mut s.node, peer, in_field(2, body), 0).len() == 0
+    }
+    assert s.node.channels.len() == 1
+    // Somebody who isn't connected.
+    let gone = s.peers[0]
+    s.node.disconnect(gone, 0)
+    assert tell(mut s.node, gone, message(b"some"), 0).len() == 0
+    assert !s.node.next_rpc(gone, 0, mut [])
+    // What isn't an RPC.
+    for bad in [
+        b"\xff\xff\xff".to_vec(), [0x12, 9, 1], [0x12, 2, 0x12, 9], [0x1a, 1, 7], [0x0a, 2, 0x12, 9], [0x1a, 3, 0x0a, 1, 7],
+        [0x1a, 3, 0x12, 1, 7], [0x1a, 3, 0x1a, 1, 7], [0x1a, 3, 0x22, 1, 7], [0x1a, 3, 0x2a, 1, 7],
+    ] {
+        let events: Vec<Event> = []
+        assert !s.node.receive(peer, bad, 0, mut events)
+    }
+    assert tell(mut s.node, peer, subscription(false), 0) == [.Unsubscribed { peer, digest: DIGEST, topic: .Block }]
+    assert tell(mut s.node, peer, subscription(false), 0).len() == 0
+}
+
+test "messages are forgotten" {
+    let s = stage(1)
+    let peer = s.peers[0]
+    let text = text_of(1, 30)
+    let _ = tell(mut s.node, peer, message(text), 0)
+    s.node.report(id_for(text), .Accept, 0)
+    tick(mut s.node, 700)
+    tick(mut s.node, 768_700)
+    assert tell(mut s.node, peer, message(text), 768_700).len() == 0
+    tick(mut s.node, 768_701)
+    assert tell(mut s.node, peer, message(text), 768_701).len() == 1
+    // One that never gets a verdict makes room again too.
+    tick(mut s.node, 768_800)
+    for _ in 0..6 { tick(mut s.node, 2_000_000) }
+    assert s.node.messages.pending == 0 && s.node.messages.bytes == 0 && s.node.messages.known.len() == 0
+    s.node.report(id_for(text), .Accept, 2_000_000)
+    assert s.node.messages.accepted.len() == 0
+    // Only so many wait for a verdict.
+    let count: u64 = 0
+    for i in 0..5000 {
+        let text = text_of(7, 30)
+        std.bytes.store_u32_be_slice(mut text, 0, i.to_u32())
+        count += tell(mut s.node, peer, message(text), 2_000_000).len()
+    }
+    assert count == 4096
+}
+
+/// Bytes that wait: for verdicts, for peers that ask, and for slow peers.
+test "limits for bytes" {
+    let numbers = std.rand.seeded(4)
+    let texts: Vec<Vec<u8>> = []
+    for _ in 0..40 {
+        let text: Vec<u8> = []
+        for _ in 0..10_000 { text.push(numbers.below(256).to_u8()) }
+        texts.push(text)
+    }
+    let config = Config { most_pending_bytes: 105_000, most_kept_bytes: 55_000, most_queued_bytes: 35_000, ..Config.new(Pace {}) }
+    let node = Gossip.new(config, [1; 32], 0)
+    node.digests = [DIGEST]
+    assert node.subscribe(DIGEST, .Block, block_config(), 0)
+    let peers = add_peers(mut node, 3, 0)
+    for peer in peers { let _ = tell(mut node, peer, graft(), 0) }
+    clear(mut node, peers, 0)
+    let count: u64 = 0
+    for text in texts { count += tell(mut node, peers[0], message(text), 0).len() }
+    assert count == 10 && node.messages.pending_bytes < 105_000
+    clear(mut node, peers, 0)
+    for text in texts { node.report(id_for(text), .Accept, 0) }
+    // Each of the others gets three of the ten, and the bytes are there once.
+    assert node.messages.pending_bytes == 0 && node.messages.accepted.len() == 10
+    assert node.peers[1].messages.len() == 3 && node.peers[2].messages.len() == 3
+    tick(mut node, 700)
+    assert node.messages.accepted.len() == 5
+    // Those that wait for peers are there still, though they are too old for others.
+    assert node.messages.bytes > 80_000 && node.messages.bytes < 81_000
+    let said = heard(mut node, peers[1], 700)
+    assert said.len() == 3 && said[0] == .Message(pack(texts[0]))
+    assert node.messages.bytes > 80_000
+    // Late ones aren't sent, and make room.
+    tick(mut node, 2001)
+    assert node.peers[2].messages.len() == 0 && node.peers[2].queued_bytes == 0
+    assert node.messages.bytes > 50_000 && node.messages.bytes < 51_000
+    // A message of this side's own has more time.
+    assert node.publish(DIGEST, .Block, b"mine", 3000).is_some()
+    let _ = heard(mut node, peers[0], 3000)
+    tick(mut node, 8000)
+    assert heard(mut node, peers[1], 8000) == [.Message(pack(b"mine"))]
+    assert heard(mut node, peers[2], 8001).len() == 0
+    // What a peer refuses after it was put in line isn't sent either.
+    assert node.publish(DIGEST, .Block, b"next", 9000).is_some()
+    let _ = tell(mut node, peers[1], with_ids(IDONTWANT, [id_for(b"next")]), 9000)
+    assert heard(mut node, peers[1], 9000).len() == 0 && heard(mut node, peers[2], 9000).len() == 1
+    node.disconnect(peers[0], 9000)
+    for i in 1..8 { tick(mut node, 9000 + 700 * i) }
+    assert node.messages.bytes == 0 && node.messages.free.len() == node.messages.list.len()
+}
+
+test "refusals without end" {
+    let s = stage(2)
+    let peer = s.peers[0]
+    for i in 0..30 {
+        let ids: Vec<MessageId> = []
+        for j in 0..100 { ids.push(id_for([i.to_u8(), j.to_u8()])) }
+        let _ = tell(mut s.node, peer, with_ids(IDONTWANT, ids), 0)
+    }
+    assert s.node.peers[0].refused.len() == 1000
+    for i in 1..7 {
+        tick(mut s.node, 700 * i)
+        assert s.node.peers[0].refused.len() == 1000
+    }
+    tick(mut s.node, 4900)
+    assert s.node.peers[0].refused.len() == 0
+}
+
+/// A peer that asks for answers and reads none of them.
+test "a peer that doesn't read" {
+    let s = stage(2)
+    let peer = s.peers[0]
+    let _ = tell(mut s.node, peer, prune(60), 0)
+    s.node.rate(peer, 1_000_000_000_000.0, 0)
+    s.node.channels[0].backoff.insert(id_of(0), 100_000)
+    let request: Vec<u8> = []
+    for _ in 0..1000 { request.push_bytes(graft()) }
+    for _ in 0..40 { let _ = tell(mut s.node, peer, request, 0) }
+    assert s.node.peers[0].control.len() <= MOST_CONTROL
+    let events: Vec<Event> = []
+    s.node.heartbeat(700, mut events)
+    assert events == [.Stuck(peer)]
+}
+
+/// Topics of old forks make room for others.
+test "topics are forgotten" {
+    let node = router(1)
+    let peer = node.connect(id_of(1), .V12, true, [], 0)
+    for fork in 0..20 {
+        let digest: [u8; 4] = [fork.to_u8(); 4]
+        node.digests = [digest]
+        let now = fork * 1_000_000
+        for subnet in 0..100 {
+            assert node.subscribe(digest, .Column(subnet), TopicConfig {}, now)
+            let body: Vec<u8> = []
+            libp2p.push_number_field(mut body, 1, 1)
+            push_field(mut body, 2, Topic.Column(subnet).name(digest))
+            assert tell(mut node, peer, in_field(1, body), now).len() == 1
+        }
+        assert node.publish(digest, .Column(1), [fork.to_u8()], now).is_some()
+        tick(mut node, now + 700)
+        assert node.mesh(digest, .Column(5)) == [peer]
+        for subnet in 0..100 {
+            node.unsubscribe(digest, .Column(subnet), now + 700)
+            let body: Vec<u8> = []
+            push_field(mut body, 2, Topic.Column(subnet).name(digest))
+            assert tell(mut node, peer, in_field(1, body), now + 700).len() == 1
+        }
+        let _ = rpcs(mut node, peer, now)
+        for i in 1..9 { tick(mut node, now + 12_000 * i) }
+        assert node.places.len() == 0 && node.channels.len() == 100 && node.peers[0].counters.len() == 0
+    }
+}
+
+test "forty peers that left" {
+    let node = router(1)
+    assert node.subscribe(DIGEST, .Block, block_config(), 0)
+    for i in 0..1100 {
+        let peer = node.connect(id_of(i), .V12, false, [], i)
+        node.rate(peer, -1.0, i)
+        node.disconnect(peer, i)
+    }
+    assert node.gone.len() == 1024 && node.peers.len() == 1
+    assert !node.gone.contains(id_of(0)) && !node.gone.contains(id_of(75)) && node.gone.contains(id_of(76))
+}
+
+test "a peer that did well and badly" {
+    let config = Config { topic_cap: 0.5, ..Config.new(Pace {}) }
+    let node = Gossip.new(config, [1; 32], 0)
+    node.digests = [DIGEST]
+    assert node.subscribe(DIGEST, .Block, block_config(), 0)
+    let peers = add_peers(mut node, 1, 0)
+    for i in 0..20 {
+        let _ = tell(mut node, peers[0], message(text_of(i.to_u8(), 30)), 0)
+        node.report(id_for(text_of(i.to_u8(), 30)), .Accept, 0)
+    }
+    // What topics give has a limit.
+    assert score_of(node, peers[0], 0) == 0.5
+    // It leaves with a bad score, and what it did well doesn't count when it comes back.
+    node.rate(peers[0], -1.0, 0)
+    node.disconnect(peers[0], 0)
+    let back = node.connect(id_of(0), .V12, false, [], 0)
+    assert score_of(node, back, 0) == -1.0
+}
+
+/// Counters fall once in a slot, and not with every heartbeat.
+test "behaviour that is forgiven" {
+    let s = stage(1)
+    s.node.peers[0].behaviour = 10.0
+    tick(mut s.node, 11_999)
+    assert s.node.peers[0].behaviour == 10.0
+    tick(mut s.node, 12_000)
+    let now = s.node.peers[0].behaviour
+    assert now < 10.0 && now > 9.0
+    let _ = tell(mut s.node, s.peers[0], message(b"good"), 12_000)
+    let _ = tell(mut s.node, s.peers[0], message(b"bad"), 12_000)
+    s.node.report(id_for(b"good"), .Accept, 12_000)
+    s.node.report(id_for(b"bad"), .Reject, 12_000)
+    assert s.node.peers[0].counters[0].first == 1.0 && s.node.peers[0].counters[0].invalid == 1.0
+    for i in 2..3000 { tick(mut s.node, i * 12_000) }
+    assert s.node.peers[0].behaviour == 0.0
+    assert s.node.peers[0].counters[0].first == 0.0 && s.node.peers[0].counters[0].invalid == 0.0
+    // It is the same for one that isn't there.
+    s.node.peers[0].behaviour = 10.0
+    s.node.peers[0].counters[0].invalid = 1.0
+    s.node.disconnect(s.peers[0], 36_000_000)
+    for i in 3000..6000 { tick(mut s.node, i * 12_000) }
+    assert s.node.gone.len() == 1
+    let back = s.node.connect(id_of(0), .V12, false, [], 72_000_000)
+    let state = s.node.peers[back.place.to_u64()].clone()
+    assert state.behaviour == 0.0 && state.counters[0].invalid == 0.0
+}
+
+test "who may not come into a mesh" {
+    let s = stage(2)
+    // One with a bad score, although nothing says that it has to stay out.
+    s.node.rate(s.peers[0], -1.0, 0)
+    let _ = tell(mut s.node, s.peers[0], graft(), 0)
+    assert heard(mut s.node, s.peers[0], 0) == [.Prune(.Some(60))] && s.node.mesh(DIGEST, .Block).len() == 0
+    // A prune from outside of the mesh means nothing.
+    let _ = tell(mut s.node, s.peers[1], prune(60), 0)
+    let _ = tell(mut s.node, s.peers[1], graft(), 0)
+    assert s.node.mesh(DIGEST, .Block) == [s.peers[1]] && s.node.peers[1].behaviour == 0.0
+}
+
+test "too many topics" {
+    let node = router(1)
+    let peer = node.connect(id_of(1), .V12, true, [], 0)
+    for i in 0..1100 {
+        let digest: [u8; 4] = [(i / 256).to_u8(), (i % 256).to_u8(), 0, 0]
+        node.digests = [digest]
+        assert node.subscribe(digest, .Block, TopicConfig {}, 0) == (i < 1024)
+        let body: Vec<u8> = []
+        libp2p.push_number_field(mut body, 1, 1)
+        push_field(mut body, 2, Topic.Block.name(digest))
+        assert tell(mut node, peer, in_field(1, body), 0).len() == (if i < 1024 { 1u64 } else { 0 })
+        assert node.publish(digest, .Block, [i.to_u8() & 1], 0).is_some() == (i < 1024)
+    }
+}

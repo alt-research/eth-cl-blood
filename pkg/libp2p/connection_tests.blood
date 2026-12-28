@@ -1,0 +1,432 @@
+/// Two connections that talk to each other in memory, and one with somebody hostile.
+namespace libp2p
+
+const ECHO: str = "/echo"
+const OTHER: str = "/other"
+
+priv struct Pair {
+    first: Connection
+    second: Connection
+    first_keys: NoiseKeys
+    second_keys: NoiseKeys
+}
+
+priv fn pair(expected: Option<PeerId>) -> Pair needs { secp256k1.Native } {
+    let first_keys = node_keys(1)
+    let second_keys = node_keys(2)
+    Pair {
+        first: Connection.dial(first_keys, [10; 32], expected, [ECHO, OTHER], Limits {}, 0),
+        second: Connection.listen(second_keys, [20; 32], [ECHO, OTHER], Limits {}, 0), first_keys, second_keys,
+    }
+}
+
+/// All that a connection has for the network.
+priv fn sent(mut c: Connection) -> Vec<u8> {
+    let out: Vec<u8> = []
+    c.fill()
+    while c.output.len() > 0 {
+        out.push_bytes(c.output.view_of())
+        let size = c.output.len()
+        c.output.drop(size)
+        c.fill()
+    }
+    out
+}
+
+priv fn feed(mut c: Connection, keys: NoiseKeys, bytes: [u8], step: u64, mut events: Vec<Event>)
+    needs { secp256k1.Native } fails { ConnectionError } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min<u64>(at + step, bytes.len())
+        c.receive(keys, bytes[at..end], mut events)?
+        at = end
+    }
+}
+
+/// Carries bytes between both sides, `step` at a time, until they are quiet.
+priv fn carry(mut p: Pair, step: u64) -> (Vec<Event>, Vec<Event>) needs { secp256k1.Native } fails { ConnectionError } {
+    let at_first: Vec<Event> = []
+    let at_second: Vec<Event> = []
+    loop {
+        let there = sent(mut p.first)
+        feed(mut p.second, p.second_keys, there, step, mut at_second)?
+        let back = sent(mut p.second)
+        feed(mut p.first, p.first_keys, back, step, mut at_first)?
+        if there.len() == 0 && back.len() == 0 { return (at_first, at_second) }
+    }
+}
+
+/// The bytes of all events with data of a stream.
+priv fn data_of(events: [Event], stream: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for event in events {
+        if event is .Data { stream: id, bytes } {
+            if id == stream { out.push_bytes(bytes) }
+        }
+    }
+    out
+}
+
+test "from the first byte to a stream" {
+    provide { secp256k1.Native } {
+        for step in [1u64, 7, 100, 100_000] {
+            let p = pair(.Some(node_keys(2).peer.peer_id()))
+            assert p.first.open([ECHO], 0) == .None
+            let (at_first, at_second) = carry(mut p, step)?
+            assert at_first == [.Secured(p.second_keys.peer), .Ready]
+            assert at_second == [.Secured(p.first_keys.peer), .Ready]
+            assert p.first.is_ready() && p.second.is_ready()
+            // It doesn't wait for the answer.
+            let .Some(id) = p.first.open([ECHO], 0) else { assert false }
+            assert p.first.send(id, b"hello")
+            p.first.finish(id)
+            let (at_first, at_second) = carry(mut p, step)?
+            assert at_first == [.Agreed { stream: id, place: 0, is_ours: true }]
+            assert at_second[0] == .Agreed { stream: id, place: 0, is_ours: false }
+            assert data_of(at_second, id) == b"hello"
+            assert at_second[at_second.len() - 1] == .Finished(id)
+            p.second.consumed(id, 5)
+            assert p.second.send(id, b"hello yourself")
+            p.second.finish(id)
+            let (at_first, at_second) = carry(mut p, 100_000)?
+            assert at_first == [.Data { stream: id, bytes: b"hello yourself" }, .Finished(id)]
+            assert at_second.len() == 0
+            assert !p.first.send(id, b"x") && !p.second.send(id, b"x")
+            assert p.first.mux.len() == 0 && p.second.mux.len() == 0
+        }
+    }
+}
+
+test "the first bytes of both sides" {
+    provide { secp256k1.Native } {
+        let p = pair(.None)
+        let there = sent(mut p.first)
+        assert there[..28].eq(b"\x13/multistream/1.0.0\n\x07/noise\n")
+        // The first message of Noise is a key, and comes along.
+        assert there.len() == 28 + 34 && there[28] == 0 && there[29] == 32
+        let events: Vec<Event> = []
+        assert sent(mut p.second).len() == 0
+        p.second.receive(p.second_keys, there, mut events)?
+        let back = sent(mut p.second)
+        assert back[..28].eq(b"\x13/multistream/1.0.0\n\x07/noise\n")
+        assert events.len() == 0
+    }
+}
+
+test "protocols of streams" {
+    provide { secp256k1.Native } {
+        let p = pair(.None)
+        let _ = carry(mut p, 1000)?
+        // The second choice is taken, and the side that answered opens a stream too.
+        let .Some(id) = p.second.open(["/new", OTHER], 0) else { assert false }
+        assert !p.second.send(id, b"early")
+        let (at_first, at_second) = carry(mut p, 1000)?
+        assert at_first == [.Agreed { stream: id, place: 1, is_ours: false }]
+        assert at_second == [.Agreed { stream: id, place: 1, is_ours: true }]
+        assert p.second.send(id, b"now")
+        let (at_first, at_second) = carry(mut p, 1000)?
+        assert at_first == [.Data { stream: id, bytes: b"now" }] && at_second.len() == 0
+        let .Some(id) = p.first.open(["/new", "/newer"], 0) else { assert false }
+        let (at_first, at_second) = carry(mut p, 1000)?
+        assert at_first == [.Refused(id)] && at_second.len() == 0
+        // What was sent for a protocol that the other side doesn't know is gone.
+        let .Some(id) = p.first.open(["/new"], 0) else { assert false }
+        assert p.first.send(id, b"question")
+        p.first.finish(id)
+        let (at_first, at_second) = carry(mut p, 1000)?
+        assert at_first == [.Refused(id)] && at_second.len() == 0
+        let .Some(id) = p.first.open([ECHO], 0) else { assert false }
+        p.first.reset(id)
+        let (at_first, at_second) = carry(mut p, 1000)?
+        assert at_first.len() == 0 && at_second.len() == 0
+        let .Some(id) = p.first.open([ECHO], 0) else { assert false }
+        let _ = carry(mut p, 1000)?
+        p.first.reset(id)
+        let (at_first, at_second) = carry(mut p, 1000)?
+        assert at_first.len() == 0 && at_second == [.Reset(id)]
+        p.first.go_away(0)
+        let (_, at_second) = carry(mut p, 1000)?
+        assert at_second == [.GoAway(0)]
+        assert p.second.open([ECHO], 0) == .None && p.first.open([ECHO], 0) == .None
+        // Only the stream that was agreed on first is left.
+        assert p.first.mux.len() == 1 && p.second.mux.len() == 1 && p.first.talks.len() == 0
+    }
+}
+
+test "connections that fail" {
+    provide { secp256k1.Native } {
+        let p = pair(.Some(node_keys(3).peer.peer_id()))
+        assert (try carry(mut p, 1000)) is .Err(.Noise(.Stranger))
+        assert p.first.is_closed()
+        let events: Vec<Event> = []
+        assert (try p.first.receive(p.first_keys, [], mut events)) is .Err(.Closed)
+        // The keys are gone.
+        assert p.first.opening.handshake.secret == [0u8; 32]
+        let p = pair(.None)
+        let request: Vec<u8> = b"GET / HTTP/1.1\r\nHost: example.org\r\nUser-Agent: somebody/1.0\r\nAccept: */*\r\n\r\n"
+        assert (try p.second.receive(p.second_keys, request, mut events)) is .Err(.Protocol)
+        assert p.second.is_closed()
+        assert events.len() == 0
+    }
+}
+
+test "connections and streams that take too long" {
+    provide { secp256k1.Native } {
+        let events: Vec<Event> = []
+        let p = pair(.None)
+        p.first.tick(9999, mut events)?
+        assert (try p.first.tick(10_000, mut events)) is .Err(.TooSlow)
+        assert p.first.is_closed()
+        let p = pair(.None)
+        let _ = carry(mut p, 1000)?
+        p.first.tick(20_000, mut events)?
+        // A stream that the other side never names, and one that it never answers.
+        let .Some(id) = p.first.mux.open(0) else { assert false }
+        let _ = carry(mut p, 1000)?
+        let .Some(ours) = p.first.open([ECHO], 0) else { assert false }
+        assert p.second.talks.len() == 1
+        p.first.tick(29_999, mut events)?
+        p.second.tick(9999, mut events)?
+        // A clock that is set back does no harm.
+        p.second.tick(5000, mut events)?
+        assert events.len() == 0
+        p.first.tick(30_000, mut events)?
+        assert events == [.Refused(ours)]
+        p.second.tick(10_000, mut events)?
+        let (at_first, _) = carry(mut p, 1000)?
+        assert at_first == [.Reset(id)]
+        assert events.len() == 1 && p.second.talks.len() == 0
+    }
+}
+
+/// Every byte of a conversation is changed once. Nothing gets through that wasn't sent.
+priv fn converse(change: Option<(u64, u64)>) -> (u64, u64, Vec<Event>) needs { secp256k1.Native } {
+    let p = pair(.None)
+    let sizes: [u64; 2] = [0, 0]
+    let got: Vec<Event> = []
+    let is_open = false
+    for _ in 0..8 {
+        for side in 0..2 {
+            let bytes = if side == 0 { sent(mut p.first) } else { sent(mut p.second) }
+            if change is .Some((which, place)) {
+                if which == side && place >= sizes[side] && place - sizes[side] < bytes.len() {
+                    let at = place - sizes[side]
+                    bytes[at] = bytes[at] ^ 0x10
+                }
+            }
+            sizes[side] += bytes.len()
+            let result = if side == 0 {
+                try p.second.receive(p.second_keys, bytes, mut got)
+            } else {
+                try p.first.receive(p.first_keys, bytes, mut got)
+            }
+            if result is .Err(_) { return (sizes[0], sizes[1], got) }
+        }
+        if p.first.is_ready() && !is_open {
+            is_open = true
+            if p.first.open([ECHO], 0) is .Some(id) { let _ = p.first.send(id, b"hello") }
+        }
+    }
+    (sizes[0], sizes[1], got)
+}
+
+test "a changed byte" {
+    provide { secp256k1.Native } {
+        let (first, second, all) = converse(.None)
+        assert all.len() == 7
+        for side in 0..2 {
+            for place in 0..(if side == 0 { first } else { second }) {
+                let (_, _, got) = converse(.Some((side, place)))
+                assert got.len() < all.len()
+                assert got.all({ event => all.contains(event) })
+            }
+        }
+    }
+}
+
+/// A listening node after a handshake with somebody who has a good key, and what they encrypt.
+priv struct Stage {
+    node: Connection
+    keys: NoiseKeys
+    session: Session
+    /// The end of the handshake, which the node doesn't have yet.
+    wire: std.bytes.Bytes
+}
+
+priv fn stage(limits: Limits) -> Stage needs { secp256k1.Native } fails { ConnectionError, NoiseError } {
+    let keys = node_keys(2)
+    let other = node_keys(1)
+    let node = Connection.listen(keys, [20; 32], [ECHO, OTHER], limits, 0)
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes(b"\x13/multistream/1.0.0\n\x07/noise\n")
+    let opening = Opening.dial(other, [10; 32], .None, mut wire)
+    let events: Vec<Event> = []
+    node.receive(keys, wire, mut events)?
+    let answer = sent(mut node)
+    wire.clear()
+    let at: u64 = 28
+    let .Some(secured) = opening.receive(other, answer, mut at, mut wire)? else { assert false }
+    let Secured { session, .. } = secured
+    Stage { node, keys, session, wire }
+}
+
+/// Decrypts all that a node has sent.
+priv fn read_all(mut session: Session, bytes: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while session.open(bytes, mut at, mut out) == .One {}
+    assert at == bytes.len()
+    out.into_vec()
+}
+
+test "what a node says inside of the encryption" {
+    provide { secp256k1.Native } {
+        let s = stage(Limits {})?
+        assert s.session.seal(b"\x13/multistream/1.0.0\n\x06/spdy\n", mut s.wire)
+        let events: Vec<Event> = []
+        s.node.receive(s.keys, s.wire, mut events)?
+        assert events.len() == 1 && !s.node.is_ready()
+        assert read_all(mut s.session, sent(mut s.node)) == b"\x13/multistream/1.0.0\n\x03na\n"
+        // yamux, with a stream right after it.
+        s.wire.clear()
+        let text: Vec<u8> = b"\x0d/yamux/1.0.0\n"
+        text.push_bytes(frame(WINDOW, SYN, 1, 0))
+        assert s.session.seal(text, mut s.wire)
+        s.node.receive(s.keys, s.wire, mut events)?
+        assert events.len() == 2 && s.node.is_ready()
+        let said = read_all(mut s.session, sent(mut s.node))
+        assert said == join([b"\x0d/yamux/1.0.0\n", frame(WINDOW, ACK, 1, 0)])
+        // A broken rule ends the connection, and the other side is told.
+        s.wire.clear()
+        assert s.session.seal(frame(WINDOW, SYN, 1, 0), mut s.wire)
+        assert (try s.node.receive(s.keys, s.wire, mut events)) is .Err(.Protocol)
+        assert read_all(mut s.session, sent(mut s.node)) == frame(GO_AWAY, 0, 0, 1)
+    }
+}
+
+/// Nobody may fill this side with bytes before a protocol is agreed on.
+test "openings without end" {
+    provide { secp256k1.Native } {
+        let keys = node_keys(2)
+        let events: Vec<Event> = []
+        // A message of the handshake with a large length.
+        let node = Connection.listen(keys, [20; 32], [ECHO], Limits {}, 0)
+        node.receive(keys, b"\x13/multistream/1.0.0\n\x07/noise\n\xff\xff", mut events)?
+        let bytes: Vec<u8> = Vec.filled(9998, 1)
+        node.receive(keys, bytes, mut events)?
+        assert (try node.receive(keys, [1u8], mut events)) is .Err(.Protocol)
+        // Names of multiplexers without end.
+        let s = stage(Limits {})?
+        assert s.session.seal(b"\x13/multistream/1.0.0\n", mut s.wire)
+        for _ in 0..64 { assert s.session.seal(b"\x06/spdy\n", mut s.wire) }
+        assert (try s.node.receive(s.keys, s.wire, mut events)) is .Err(.Protocol)
+        // A stream whose name never ends holds no more than a name.
+        let s = stage(Limits {})?
+        assert s.session.seal(b"\x13/multistream/1.0.0\n\x0d/yamux/1.0.0\n", mut s.wire)
+        let text: Vec<u8> = b"\x13/multistream/1.0.0\n\xff\x07"
+        let name: Vec<u8> = Vec.filled(1000, 'a')
+        text.push_bytes(name)
+        assert s.session.seal(join([frame(DATA, SYN, 1, text.len()), text.clone()]), mut s.wire)
+        events.clear()
+        s.node.receive(s.keys, s.wire, mut events)?
+        assert s.node.talks.len() == 1
+        assert s.node.mux.held == 0
+        s.wire.clear()
+        assert s.session.seal(frame(DATA, FIN, 1, 0), mut s.wire)
+        s.node.receive(s.keys, s.wire, mut events)?
+        assert s.node.talks.len() == 0 && s.node.mux.len() == 0
+        assert events.len() == 2
+    }
+}
+
+/// Something short doesn't wait for all of something long.
+test "a long answer and a short message" {
+    provide { secp256k1.Native } {
+        let p = pair(.None)
+        let _ = carry(mut p, 100_000)?
+        let .Some(long) = p.first.open([ECHO], 0) else { assert false }
+        let .Some(short) = p.first.open([OTHER], 0) else { assert false }
+        let _ = carry(mut p, 100_000)?
+        let bytes: Vec<u8> = Vec.filled(200_000, 5)
+        assert p.first.send(long, bytes)
+        p.first.fill()
+        assert p.first.output.len() >= AHEAD && p.first.output.len() < AHEAD + 65_535
+        assert p.first.waiting(long) > 20_000
+        assert p.first.send(short, b"short")
+        let (_, at_second) = carry(mut p, 100_000)?
+        let last = at_second[at_second.len() - 1].clone()
+        assert last is .Data { stream: 1, .. }
+        assert data_of(at_second, short) == b"short" && data_of(at_second, long) == bytes
+    }
+}
+
+/// Somebody with a good key sends nonsense inside of the encryption: frames at random, with parts
+/// of negotiations in them.
+test "a hostile node with a key" {
+    provide { secp256k1.Native } {
+        let numbers = std.rand.seeded(5)
+        let failed: u64 = 0
+        let agreed: u64 = 0
+        for round in 0..300 {
+            let s = stage(Limits {})?
+            let text: Vec<u8> = b"\x13/multistream/1.0.0\n\x0d/yamux/1.0.0\n"
+            if round % 3 > 0 {
+                // A stream that is opened as it should be.
+                text.push_bytes(join([frame(DATA, SYN, 1, 20), b"\x13/multistream/1.0.0\n", frame(DATA, 0, 1, 7), b"\x06/echo\n"]))
+            }
+            for _ in 0..numbers.below(8) {
+                let kinds: [u8; 7] = [0, 0, 0, 1, 1, 2, 3]
+                let kind = kinds[numbers.below(7 - round % 2)]
+                let data: Vec<u8> = match numbers.below(6) {
+                    0 => b"\x13/multistream/1.0.0\n",
+                    1 => b"\x06/echo\n",
+                    2 => b"\x05/new\n",
+                    3 => b"\xff\xff\xff",
+                    _ => [],
+                }
+                if kind != DATA { data.clear() }
+                let flags: [u16; 6] = [0, 0, 1, 2, 4, 8]
+                let ids: [u32; 6] = [1, 1, 1, 3, 0, 2]
+                text.push_bytes(frame(kind, flags[numbers.below(6)], ids[numbers.below(4 + 2 * (round % 2))], data.len()))
+                text.push_bytes(data)
+            }
+            for _ in 0..numbers.below(3) * (round % 2) {
+                let place = 34 + numbers.below(text.len() - 33)
+                if place < text.len() { text[place] = numbers.below(256).to_u8() }
+            }
+            assert s.session.seal(text, mut s.wire)
+            let events: Vec<Event> = []
+            let step = 1 + numbers.below(2000)
+            let result = try feed(mut s.node, s.keys, s.wire, step, mut events)
+            if result is .Err(_) { failed += 1 }
+            agreed += events.count({ event => event is .Agreed { .. } })
+            assert sent(mut s.node).len() < 4000
+        }
+        assert failed > 30 && failed < 270 && agreed > 30
+    }
+}
+
+/// The window of a stream counts from its first byte, and what came with the name of the protocol
+/// has to be used by the caller like the rest.
+test "bytes that come with the name" {
+    provide { secp256k1.Native } {
+        let s = stage(Limits {})?
+        assert s.session.seal(b"\x13/multistream/1.0.0\n\x0d/yamux/1.0.0\n", mut s.wire)
+        let text: Vec<u8> = b"\x13/multistream/1.0.0\n\x06/echo\nhello"
+        assert s.session.seal(join([frame(DATA, SYN, 1, text.len()), text.clone()]), mut s.wire)
+        let events: Vec<Event> = []
+        s.node.receive(s.keys, s.wire, mut events)?
+        assert data_of(events, 1) == b"hello" && s.node.mux.held == 5
+        s.node.consumed(1, 5)
+        assert s.node.mux.held == 0
+    }
+}
+
+test "a clock that is set back" {
+    provide { secp256k1.Native } {
+        let node = Connection.listen(node_keys(2), [20; 32], [ECHO], Limits {}, 5000)
+        let events: Vec<Event> = []
+        node.tick(1000, mut events)?
+        assert events.len() == 0 && !node.is_closed()
+    }
+}

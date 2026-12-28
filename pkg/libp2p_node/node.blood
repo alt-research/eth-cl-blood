@@ -1,0 +1,301 @@
+/// The sockets of a node, and the task that serves them all with one thread.
+namespace libp2p.node
+
+/// How often a host has to be told the time, in milliseconds.
+pub const TICK: u64 = 700
+
+/// The most that is read from one socket or written to it before it's the turn of the others.
+const READ_SIZE: u64 = 131_072
+const WRITE_SIZE: u64 = 1_048_576
+
+/// How many connections are taken before the others get their turn.
+const MOST_AT_ONCE: u64 = 16
+
+const LISTENER: u64 = 18_446_744_073_709_551_000
+
+/// The socket at the place of a connection. It is -1 if there is none.
+@derive(Copy)
+priv struct Socket {
+    fd: i32 = -1
+    conn: Conn = Conn { place: 0, turn: 0 }
+    /// Not while it is being dialed.
+    is_up: bool = false
+    /// The poller says when it takes more bytes.
+    is_full: bool = false
+}
+
+pub struct Node {
+    pub host: Host
+    priv poller: std.sys.Poller
+    priv ready: Vec<std.sys.PollEvent>
+    priv sockets: Vec<Socket>
+    /// -1 if it takes no connections.
+    priv listener: i32
+    /// Not while the system has no sockets left.
+    priv is_listening: bool
+    /// The clock at the last tick, in milliseconds.
+    priv ticked: u64
+    /// Some have more to send than what was their turn.
+    priv is_busy: bool
+}
+
+/// The clock that hosts of nodes use, in milliseconds.
+pub fn clock() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// 32 bytes from the system.
+pub fn entropy() -> [u8; 32] needs { std.sys.Random } fails { std.sys.IoError } {
+    let bytes = try { std.sys.Random.bytes(32)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "entropy"),
+    }
+    let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut out, bytes)
+    out
+}
+
+/// Takes connections at an address if there is one. The host has to use the time of `clock`.
+pub fn Node.open(move host: Host, listen: Option<std.sys.SocketAddr>) -> Node
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let listener: i32 = -1
+    if listen is .Some(address) {
+        let fd = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 128 })?
+        let set = try std.sys.Net.set_nonblocking(fd, true)
+        listener = std.os.into_raw(move fd)
+        let added = try std.sys.Poll.register(mut poller, listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))
+        if !set.is_ok() || !added.is_ok() {
+            close_socket(listener)
+            let _ = try std.sys.Poll.close(mut poller)
+            fail std.sys.io(std.sys.IoKind.Invalid, "listener")
+        }
+    }
+    Node {
+        host, poller, ready: [], sockets: [], listener, is_listening: listener >= 0, ticked: clock(), is_busy: false,
+    }
+}
+
+/// The port that it listens on.
+pub fn Node.port(n: Node) -> Option<u16> needs { std.sys.Net } {
+    if n.listener < 0 { return .None }
+    let fd = std.os.from_raw(n.listener)
+    let port = try std.sys.Net.local_port(fd)
+    let _ = std.os.into_raw(move fd)
+    port.ok()
+}
+
+/// Something that wakes `turn` from another thread. Has to be released.
+pub fn Node.waker(mut n: Node) -> std.sys.Waker fails { std.sys.IoError } { n.poller.waker(std.sys.WAKE_TOKEN)? }
+
+/// Closes all sockets at once.
+pub fn Node.close(move n: Node) needs { std.sys.Net, std.sys.Poll } {
+    for socket in n.sockets { close_socket(socket.fd) }
+    close_socket(n.listener)
+    n.host.wipe()
+    let _ = try std.sys.Poll.close(mut n.poller)
+}
+
+priv fn close_socket(fd: i32) needs { std.sys.Net } { if fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(fd)) } }
+
+/// The call of the system for the address of the other end, which `std.sys.Net` doesn't have.
+/// Programs provide it once at their start.
+pub shareable extern service Ends {
+    fn getpeername(fd: i32, mut address: std.os.SockAddrIn, mut size: std.os.SockLen) -> i32 = "getpeername"
+}
+
+/// Where the other end of a socket is.
+priv fn peer_of(fd: i32) -> Option<std.sys.SocketAddr> needs { Ends } {
+    let address = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }
+    let size = std.os.SockLen { len: 128 }
+    let result = Ends.getpeername(fd, mut address, mut size)
+    if result != 0 { return .None }
+    (try std.os.sockaddr_decode(address, size.len)).ok()
+}
+
+priv fn token_of(conn: Conn) -> std.sys.Token { std.sys.Token { raw: (conn.turn.to_u64() << 32) + conn.place.to_u64() } }
+
+priv fn Node.add(mut n: Node, fd: i32, conn: Conn, is_up: bool) needs { std.sys.Net, std.sys.Poll } {
+    let place = conn.place.to_u64()
+    while n.sockets.len() <= place { n.sockets.push(Socket {}) }
+    n.sockets[place] = Socket { fd, conn, is_up, is_full: !is_up }
+    let interest = if is_up { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Writable) }
+    if !(try std.sys.Poll.register(mut n.poller, fd, token_of(conn), interest)).is_ok() { n.drop(conn, .Unreachable) }
+}
+
+/// Closes the socket of a connection and forgets both.
+priv fn Node.drop(mut n: Node, conn: Conn, why: Why) needs { std.sys.Net, std.sys.Poll } {
+    let place = conn.place.to_u64()
+    let socket = n.sockets[place]
+    if socket.fd < 0 || socket.conn != conn { return }
+    let _ = try std.sys.Poll.deregister(mut n.poller, socket.fd)
+    close_socket(socket.fd)
+    n.sockets[place] = Socket {}
+    n.host.remove(conn, why, n.ticked)
+}
+
+/// Starts to dial a node, whose id has to be `id` if that is known. The host has events when it is
+/// there, or if it can't be reached.
+pub fn Node.dial(mut n: Node, address: std.sys.SocketAddr, id: Option<libp2p.PeerId>) -> Conn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let conn = n.host.dial(libp2p.Multiaddr.from_tcp(address), id, entropy()?, clock())
+    match move try std.sys.Net.connect_start(address) {
+        .Ok(.Connected { fd }) => n.add(std.os.into_raw(move fd), conn, true),
+        .Ok(.InProgress { fd }) => n.add(std.os.into_raw(move fd), conn, false),
+        .Err(_) => n.host.remove(conn, .Unreachable, n.ticked),
+    }
+    conn
+}
+
+/// Sends what waits, waits for `wait` milliseconds at most until something comes or somebody uses
+/// the waker, and does all that has to be done then. After it the host may have events.
+pub fn Node.turn(mut n: Node, wait: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Ends, secp256k1.Native }
+    fails { std.sys.IoError } {
+    n.flush_all()
+    let now = clock()
+    let due = n.ticked + TICK
+    let rest = if n.is_busy || due <= now { 0 } else { std.num.min<u64>(due - now, wait) }
+    let _ = std.sys.Poll.wait(mut n.poller, mut n.ready, .Some(rest * 1_000_000))?
+    let ready = std.mem.take(mut n.ready)
+    let now = clock()
+    for event in ready {
+        if event.token.raw == LISTENER {
+            n.accept_some(now)?
+        } else if event.token != std.sys.WAKE_TOKEN {
+            n.serve_socket(event, now)
+        }
+    }
+    n.ready = ready
+    if passed(now, n.ticked) >= TICK {
+        n.ticked = now
+        n.host.tick(now)
+        n.listen_again()
+    }
+    n.flush_all()
+}
+
+priv fn Node.accept_some(mut n: Node, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, Ends } fails { std.sys.IoError } {
+    for _ in 0..MOST_AT_ONCE {
+        let listener = std.os.from_raw(n.listener)
+        let result = try std.sys.Net.accept_nonblocking(listener)
+        let _ = std.os.into_raw(move listener)
+        match move result {
+            .Ok(socket) => {
+                let fd = std.os.into_raw(move socket)
+                let address = peer_of(fd) ?? std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0), 0)
+                if n.host.may_accept(address) {
+                    let conn = n.host.accept(libp2p.Multiaddr.from_tcp(address), entropy()?, now)
+                    n.add(fd, conn, true)
+                } else {
+                    close_socket(fd)
+                }
+            }
+            .Err(e) => {
+                // One that has gone again already is no reason to stop, but if the system has no
+                // sockets left, it would say so again and again.
+                if e.kind is .WouldBlock { return }
+                let _ = try std.sys.Poll.deregister(mut n.poller, n.listener)
+                n.is_listening = false
+                return
+            }
+        }
+    }
+}
+
+priv fn Node.listen_again(mut n: Node) needs { std.sys.Poll } {
+    if n.is_listening || n.listener < 0 { return }
+    let token = std.sys.Token { raw: LISTENER }
+    n.is_listening = (try std.sys.Poll.register(mut n.poller, n.listener, token, std.sys.Interest.of(.Readable))).is_ok()
+}
+
+priv fn Node.serve_socket(mut n: Node, event: std.sys.PollEvent, now: u64)
+    needs { std.sys.Net, std.sys.Poll, secp256k1.Native } {
+    let place = event.token.raw & 0xffff_ffff
+    if place >= n.sockets.len() { return }
+    let socket = n.sockets[place]
+    let conn = socket.conn
+    if socket.fd < 0 || token_of(conn) != event.token { return }
+    if !socket.is_up {
+        if !event.writable && !event.hangup && !event.error { return }
+        let fd = std.os.from_raw(socket.fd)
+        let result = try std.sys.Net.connect_finish(fd)
+        let _ = std.os.into_raw(move fd)
+        if result.is_ok() {
+            n.sockets[place].is_up = true
+            n.flush(conn, now)
+        } else {
+            n.drop(conn, .Unreachable)
+        }
+        return
+    }
+    if event.readable || event.hangup || event.error { n.read(conn, now) }
+    if event.writable { n.flush(conn, now) }
+}
+
+priv fn Node.read(mut n: Node, conn: Conn, now: u64) needs { std.sys.Net, std.sys.Poll, secp256k1.Native } {
+    let place = conn.place.to_u64()
+    if n.host.is_over(conn) { return }
+    let fd = std.os.from_raw(n.sockets[place].fd)
+    let result = try std.sys.Net.recv_upto(fd, mut n.host.links[place].connection.input.bytes, READ_SIZE)
+    let _ = std.os.into_raw(move fd)
+    match result {
+        .Ok(0) => n.drop(conn, .Left),
+        .Ok(_) => n.host.advance(conn, now),
+        .Err(e) => if !(e.kind is .WouldBlock) { n.drop(conn, .Left) },
+    }
+}
+
+/// Sends for all connections that have something to send.
+priv fn Node.flush_all(mut n: Node) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    n.is_busy = false
+    let now = clock()
+    for conn in n.host.take_busy() { n.flush(conn, now) }
+}
+
+/// Sends what a connection has to say, as long as the socket takes it and it's its turn.
+priv fn Node.flush(mut n: Node, conn: Conn, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let place = conn.place.to_u64()
+    if place >= n.sockets.len() || n.sockets[place].conn != conn || n.sockets[place].fd < 0 { return }
+    let socket = n.sockets[place]
+    if !socket.is_up {
+        // It took too long to dial.
+        if n.host.is_over(conn) { n.drop(conn, .Unreachable) }
+        return
+    }
+    let is_full = false
+    let sent: u64 = 0
+    while sent < WRITE_SIZE {
+        n.host.fill(conn, now)
+        if n.host.output(conn).len() == 0 { break }
+        let fd = std.os.from_raw(socket.fd)
+        let result = try std.sys.Net.send_vectored2(fd, n.host.output(conn), [])
+        let _ = std.os.into_raw(move fd)
+        match result {
+            .Ok(count) => {
+                n.host.sent(conn, count)
+                sent += count
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    n.drop(conn, .Left)
+                    return
+                }
+                is_full = true
+                break
+            }
+        }
+    }
+    if n.host.is_over(conn) {
+        n.drop(conn, .Ended)
+        return
+    }
+    if sent >= WRITE_SIZE {
+        n.is_busy = true
+        n.host.touch(conn)
+    }
+    if is_full != socket.is_full {
+        n.sockets[place].is_full = is_full
+        let interest = std.sys.Interest.of(.Readable)
+        if is_full { interest = interest.with(.Writable) }
+        if !(try std.sys.Poll.modify(mut n.poller, socket.fd, token_of(conn), interest)).is_ok() { n.drop(conn, .Left) }
+    }
+}

@@ -245,6 +245,58 @@ These states have random participation and empty queues, hardly any effective ba
 
 What could be better: a registry whose epochs and balances lie apart from the keys would need less memory for the pass, and several threads could share it. Neither is built.
 
+## Votes and operations that wait for a block
+
+`pkg/pools` keeps what gossip has checked until a block has it. It checks no signature again, and has no clock: the node says when a slot or a finalized state comes (`Pools.on_slot`, `Pools.on_finalized`).
+
+**Votes** are kept by their data, the block that decided the committees (a state on another branch can't use them), and the committee. A signature may be in a sum only once. So sums stay as they came, at most 16 for each committee, and none that is within another. Votes that came alone fill the gaps of the largest sum. After three slots, those that are left are put together, which takes less memory. What the gossip rules find out about a vote (`Voters`: the places, the committee and its length, who decided it, the signature or the key) is all that the pools ask for. A test in `apps/speed`, which knows both, takes votes of each kind from one through the other into a state.
+
+**The choice** takes the best attestation again and again. What a vote is worth depends on the flags that its validator has already, on chain or by a vote that was just chosen. That worth can only fall, so only the attestation that looks best has to be counted anew before it is taken. In Electra's form, all committees with the same data are one attestation. Choosing the best eight is hard in general, and this doesn't promise to find them. The tests compare it with a slow and simple version of the same steps on random pools of each fork.
+
+What made it faster:
+
+- **Each slot remembers who still can earn something.** On a chain, nobody loses what they have earned, so the next choice looks only at those. If a state isn't on the same branch, the slot starts anew.
+- **64 members at a time.** Most members of a committee have the same balance and lack the same flags. They are counted by their bits, and only the others one by one.
+- **Short lists.** Balances come from the list that the end of an epoch leaves in `transition.Context`, not from the registry. That made the choice for the next slot seven times as fast.
+
+**From Izar on**, each vote has a signature of its own, also in a block. Nothing is put together, and the block's room for signatures is what counts: first the votes for the slot before, then those that are in time for the source, then those of the last epoch, and only votes that bring their validator something.
+
+**Floods.** Everything has a bound: 256 different votes for a slot, 256 groups of sync votes and 64 answers of payload committees for a slot, 64 bids for a slot, 16,384 exits and as many changes of withdrawal keys, 1,024 slashings of proposers and 64 of attesters. Beyond that, different votes and sync votes give way to those with more voters, bids to higher ones, and slashings of attesters to those of more validators. Of the rest, nothing more is taken. So whoever votes for many different things pushes out others who do, but not what many voted for.
+
+**Slashings of attesters** are chosen by the balance that they slash. From Izar on, only the part about validators who signed both votes goes into a block, since every signature takes room.
+
+## Making blocks
+
+`produce.make_block` puts a block together and runs the whole transition on it. So a proposer can't sign a block that others refuse for anything but its transactions and blobs. If something from the pools doesn't fit, the block is made again with only what is signed right, and then with nothing from the pools: an empty block is better than none. `Made.why` says what was wrong.
+
+Checking the signatures of the contents again is off, since each was checked when it came. If one is wrong all the same, others refuse the block. `Wish.checks_all` turns the check on.
+
+A block whose payload a builder has is made in the same way until Fulu. A payload that only has the parts of the builder's header stands in for the real one, so the same transition checks the header. From Gloas on, the block has a bid, and the proposer's own payload comes back as an envelope to sign.
+
+`DepositTree` keeps the deposit contract's tree for blocks that have to bring deposits with proofs, and forgets what is final (EIP-4881). The execution layer took that over in Electra, so a public network needs it only for old blocks.
+
+With a million validators, on one thread of a busy machine. The pools have the votes of two epochs (for each committee up to 16 sums of the right vote and of three wrong ones each), the sync committee's, 100 exits and 100 changes of withdrawal keys:
+
+| | Fulu | Gloas |
+|---|---|---|
+| Choose the contents for the first time | 56 ms | 59 ms |
+| Choose them again for the same slot | 20 ms | 21 ms |
+| In the next slot: forget old votes | 4.0 ms | 3.8 ms |
+| In the next slot: choose the contents | 34 ms | 38 ms |
+| Make the block with its root | 19 ms | 19 ms |
+| – the reveal's signature | 1.4 ms | 1.7 ms |
+| – the transition | 11 ms | 10 ms |
+| – the state's root | 5.3 ms | 7.2 ms |
+| Make it, and check all signatures again | 82 ms | 74 ms |
+
+These are the best of three to five runs. In the choice, about 5 ms go to comparing all sums with what their members lack, and in the next slot as much to those lacks. In the transition, eight attestations give flags to about 250,000 validators. The very first choice of all goes through the committees of 64 slots, and the first one of an epoch reads all balances if the end of the epoch happened elsewhere. The choice can run while the execution client builds its payload, so what a proposer waits for is the making of the block.
+
+## Networks
+
+`network_config.read_folder` reads the files that public networks publish. What would lead a node off the chain is refused: forks out of order, two forks with the same version, a constant with another value than the client has, a setting that is there twice, a first state with another validators' root. What is only odd goes into `Network.notes` for the log: settings that nobody here knows, forks that this client doesn't have, and settings that don't fit others that they follow from. `Network.unknown_from` is the epoch of the first fork that the client doesn't have, up to which it can follow the chain.
+
+Mainnet, Sepolia and Hoodi need no files. `conformance networks` compares them with the published ones. A file that calls itself by one of these names, but differs, still counts, and a note says where it differs.
+
 ## Signatures
 
 BLS is [blst](https://github.com/supranational/blst), called through a narrow binding of our own. Blood's own package `bls` refuses every point at infinity and has no batches with random factors, and Ethereum needs both.
@@ -367,6 +419,24 @@ The link makes a new connection for each call. Blood's client with connections t
 | Read it from an answer with 6 blobs | 0.49 ms | 1.9 ms |
 
 Both payloads have a block access list of 64 KiB. The machine was busy with other work.
+
+## The validator client
+
+`pkg/validator_core` has everything that needs neither a network nor a clock: duties, times, signing roots, the checks of what a node gives, and the way to a signature. `apps/validator` adds the nodes, the clock, the files and the tasks.
+
+**One way to a signature.** A key signs only a `Permit`. The module of signing roots gives blocks and votes as `Slashable` and everything else as `Harmless`. A `Harmless` becomes a `Permit` at once. A `Slashable` does only in `Guard.approve`, which needs an `Approved` of `slashing_protection`, and that is made when the disk has the message. So a program that signs a vote before it has written it down doesn't compile. If the disk refuses a write, the program ends, since nobody knows then what the disk has.
+
+**Nothing from a node is believed.** The slot comes from our own clock. A vote has to be of the duty's slot and committee, its target has to be the epoch of the slot, and its source an earlier one. A block has to be of the slot, the proposer and the reveal that were asked for, on an earlier parent, and must pay whom the options say. From Gloas on, its payload has to be the one that it promises.
+
+**Never twice.** What was done in the last 64 slots is remembered for each kind of duty, slot and validator. Slashing protection outlasts a restart. After one, the program starts with the next slot, as nobody knows what was done in the one that is running. If the record's last write was cut off, no blocks and votes are signed until the next epoch. A second program is refused by locks on the folder of the record and on that of the keys.
+
+**Nobody waits for the slow one.** Each kind of duty has a task of its own, and each node two. A question goes to the best node. The next one is asked too once it has failed, or after 400 ms, and for blocks after 1.5 s. The first answer that passes the checks counts. What was signed goes to all nodes at the same time.
+
+**Doppelgangers.** With `--doppelganger-detection`, a key signs nothing until the network was silent about it for the whole epoch after the one in which the program began. Only an answer of a node counts for that. If somebody else is heard of, the program ends, whichever of its keys it is.
+
+**Izar.** `pkg/xmss` makes keys and signs with them, `pkg/vrf` has the secrets that take the place of the RANDAO signature, and `Guard.take_leaves` hands out the leaves, each of which may sign only once. The disk has each as used before. The program itself doesn't use them yet, and does nothing in the epochs from Izar on.
+
+**Tests.** The program's effects are services, so a test gives it a made-up network, a disk in memory and a clock that jumps. Six seconds take no time then, and each test runs through many slots: nodes that are slow, hang, lie, contradict each other or are on another branch, a disk that refuses a write, a program that is stopped between writing and sending, and a fork in between. One test runs the whole program over real connections with real signatures. Another puts every question to our own `beacon_api`, for each fork from Electra to Heze, and compares both sides. `conformance validators` compares the signing roots and duties with the messages in the official tests of blocks and gossip.
 
 ## What a node keeps on disk
 
@@ -541,3 +611,122 @@ Times, the best of five runs while other programs kept the machine busy (`speed 
 | Sign, verify, agree on a point | 38 to 48, 46 to 65, 45 to 54 µs |
 
 Not written: the topics that the specification sketches, whose messages are ignored.
+
+## Connections between nodes
+
+| Package | What it does | What it may do |
+|---|---|---|
+| `pkg/libp2p` | Addresses, names of peers, multistream-select, Noise, yamux, identify and ping: `Connection` is one whole connection | Nothing |
+| `pkg/libp2p_gossip` | Gossipsub 1.0 to 1.2: `Gossip` is the router of all topics and peers | Nothing |
+| `pkg/libp2p_reqresp` | The consensus layer's requests and responses as bytes, with a limit for each kind and fork | Nothing |
+| `pkg/libp2p_node` | `Host` brings these together for all connections. `Node` has the sockets, and `Service` runs a `Node` in a task of its own. | Network, clock, random numbers, tasks |
+
+All but `Node` and `Service` are values that get bytes and the time and give bytes and events, so the tests connect whole networks in one thread, cut their bytes at any place and say what time it is. The caller says which streams it wants and how much of a response it has used.
+
+**Encryption.** The library's X25519 and ChaCha20-Poly1305 say of themselves that secrets don't change how long they take. We haven't checked that. The key of the node signs the key for Noise once, at the start.
+
+**One slow or hostile peer can't hold up the others.** Everything that waits has a limit in bytes:
+
+- A stream has a window of 256 KiB, or 1 MiB for a response, and all streams of a connection may hold 32 MiB. A window grows again only when the caller has used the bytes. A peer that sends more than its window loses the connection.
+- 128 KiB are encrypted ahead for each connection. The rest waits as it is, so a small message can pass a large response, because the streams take turns.
+- A peer may have two requests of a kind open, and as many of ours. After ten seconds without progress a request has failed.
+- At most 32 MiB of responses wait for a slow reader, however many it has asked for, and 512 MiB for all peers together. Then a caller hears that there is no room, and later that some of it was taken. A stream on which the peer takes nothing for ten seconds is given up.
+- `libp2p.reqresp.Limiter` says how long an answer has to wait when a peer asks for more than its quota. The caller has to ask it, since only the caller knows how much an answer will be.
+- Gossip that waits for a peer is limited to 32 MiB and to two seconds, or five for our own messages. After that the peer has it from somebody else. Messages without a verdict and those that are kept for others have 128 MiB each.
+- What was announced as longer than its kind can be is refused before anything of it is unpacked.
+
+**One connection for each peer.** If two nodes dial each other at the same time, both keep the one that was dialed by the node with the smaller name. So they agree without a word.
+
+**Gossip.** Peers get scores with the formulas that Lighthouse has published and Teku uses too. Unlike in Teku, it costs nothing here if a peer delivers too few messages, since wrong numbers for that would punish good peers. Once a minute a mesh for blocks, payloads or columns swaps its slowest peer if that is 40 ms slower than the quickest, as in libp2p-rattle.
+
+Times, each the best of five, from six runs on an AMD EPYC 7B12 with 32 threads (`speed libp2p`, lowest priority). Other programs made a load of 15, so the runs differ much:
+
+| | |
+|---|---|
+| Open a connection until streams can be opened, both nodes together | 0.54 to 0.93 ms |
+| One stream in memory, encrypted and decrypted by one thread | 520 to 930 MB/s |
+| Write, and read, a response of 8 MB that can't be compressed | 1.5 to 2.4 GB/s each |
+| A response of 32 MB between two nodes over loopback, one thread for each, until the caller has it | 303 to 417 MB/s |
+| Check a gossip message of 240 bytes, unpack it and pass it on to 7 peers | 1.2 to 2.3 µs |
+| Each further copy of it | 0.3 to 0.6 µs |
+| The same for 100 KB | 101 to 113 µs |
+| Each further copy | 68 to 69 µs |
+
+With a load of 21 the response between two nodes came with 228 to 331 MB/s.
+
+The times for gossip leave out encryption and the checks of the consensus layer. A long copy costs so much because its name is the hash of what is packed in it. IDONTWANT keeps most such copies away.
+
+Not written: mplex, and exchange of peers through gossipsub, which the consensus layer doesn't use. No other libp2p program was at hand for a test together with ours.
+
+## Connections over QUIC
+
+`pkg/libp2p_quic` is the second way to a peer. With QUIC, encryption and streams come from one protocol over UDP, so a connection is there at least one round trip earlier, and a lost packet holds up only the streams that it was for. Many nodes offer both ways.
+
+| | |
+|---|---|
+| `Endpoint` | All connections over QUIC of a node. It gets packets and the time, and gives packets, events and the next time at which something is to be done. It has no socket and no clock. |
+| `Connection` | The streams of one of them, with the functions and events of `libp2p.Connection` |
+| `Port` | The one UDP socket of an endpoint. Packets are read and written in batches. |
+| `Wire` | A connection over either transport, so that a node can treat all alike |
+| `read_certificate` | Who the peer is, or why its certificate is refused |
+
+**What is trusted.** [ngtcp2](https://github.com/ngtcp2/ngtcp2) 1.27.1 speaks QUIC, and [OpenSSL](https://github.com/openssl/openssl) 3.5.10 does TLS 1.3. `tools/get_quic.sh` builds both without what isn't used. Between them and Blood is `shim.c`, 1,250 lines of C. Bytes are copied at this border in both directions, so C never keeps an address of Blood's memory. Connections and keys are linear values there, and the compiler refuses a program that doesn't free them. The C code decides nothing: it takes any certificate, and Blood refuses it before the next packet goes out. ngtcp2 stops the whole program if one of its own checks fails, which is better than to go on with wrong memory. One such check is that time never goes back, so `shim.c` sees to that.
+
+**Certificates.** Each side shows one certificate that it has signed itself. An extension in it has the key of the node and its signature over the certificate's key. This is read in Blood: DER in its strict form, one certificate of at most 8 KiB, version 3, valid now, its own signature right, libp2p's extension there once and its signature right, no other critical extension, and only the algorithms of TLS 1.3. After that the peer has a name, which has to be the expected one. Peers with keys of other kinds than secp256k1 are named but not taken, since no Ethereum node has one.
+
+**Strangers cost little.** Everything has a limit:
+
+- 200 connections, 32 of them getting ready, and 8 from one address, or from one network of IPv6 (/64).
+- From 16 open handshakes on, or two from one address, a peer first has to come back with a token, which it only gets if its address is right. For that this side keeps nothing.
+- Before an address has proved itself, it gets at most three times as many bytes as it has sent. A first packet of less than 1,200 bytes gets no answer.
+- A peer may have 128 streams open, 256 KiB on the way on each and 8 MiB on all together, until the caller has used some of it. At most 64 KiB of a stream that aren't sent yet are in C, and the rest waits in Blood. A stream on which the peer takes nothing for ten seconds is given up.
+- A handshake may take ten seconds, and a peer that is silent for 30 seconds is gone.
+- A connection that has ended is remembered for a moment. Packets that still come are answered with the last one again, ever more seldom.
+
+**After a restart** a node has the same secret for telling peers that it has forgotten them, so they don't wait until the connection is silent for too long. The secret is made from the node's key.
+
+**With others.** eth-cl-rattle v0.5.1, whose QUIC and TLS are its own, was dialed by `apps/quic_probe` and has dialed it, both on one machine. Each side found out who the other is, and the Rattle node asked for identify and got its answer. No other client was tried.
+
+**How it is tested.** Whole networks run in one thread, and lose, repeat, reorder, cut and change packets. `check_shim.sh` runs the C code alone with sanitizers for addresses, leaks and undefined behavior, also with both libraries built like that; memory and random numbers fail there at each place in turn. For each of the checks and limits above, a mistake was put in on purpose, and a test has noticed it.
+
+Times, the best of five, from three runs on an AMD EPYC 7B12 with 32 threads and a load of 10 from other programs (`quic_probe speed`, lowest priority). The same program gave TCP the same work:
+
+| | QUIC | TCP with Noise and yamux |
+|---|---|---|
+| Open a connection until streams can be opened, both sides together | 1.5 ms | 0.54 to 0.55 ms |
+| One stream of 32 MB in memory, encrypted and decrypted by one thread | 401 to 436 MB/s | 746 to 771 MB/s |
+| The same over loopback, one thread for each side | 519 to 601 MB/s | 744 to 996 MB/s |
+
+So QUIC costs more in all of this: one thread does about 660 handshakes in a second, both sides counted, and moves a little more than half as many bytes. What it saves is time on the way. OpenSSL and ngtcp2 take about 70% of a handshake, a fifth of that for a key exchange that quantum computers can't undo (X25519MLKEM768), and reading both certificates takes about 17%. Each packet of at most 1,452 bytes is encrypted by itself, while Noise has records of 64 KB. With a load of 19, QUIC took 2.1 to 2.4 ms for a handshake, and these shares are from then.
+
+Not written: moving a connection to another address of this side, QUIC version 2, and data in the first packet. A socket for all addresses of a machine that has several doesn't know at which of them a packet came in, so the answer may leave from another one. IPv6 was tested without a network.
+
+## Fast confirmation
+
+A block is final after two epochs. The fast confirmation rule says after about a slot which block can no longer be replaced. It holds if votes arrive within their slot and at most a quarter of the balance is dishonest. The execution client gets the answer as its safe block.
+
+**One pass over the votes.** The specs go through committees, and through all votes, again for each block and each question. But a validator has one last vote, and it attests at most twice in the slots that matter, which are those of the last slot's epoch and of the epoch before. So one pass over the validators makes all the sums: the votes for each block, the balance of all who attest from a slot on until now, that of the slots that stayed empty before a block, and the votes for the current target. Whoever attests twice is counted in the later slot, so that the sums of ranges are right for every range that ends now. After that, each block takes a few additions. There are at most three sets of balances: those of the two checkpoints, and those of the head.
+
+If a block's parent is from before these two epochs, everyone's balance counts as what could vote against it. Before Izar that is what the specs say too, since such a range has a whole epoch in it. From Izar on it makes the rule a little more careful.
+
+**What stays between slots.** The balances at a checkpoint, and the slot in which each validator attests, one byte for each epoch. They only change with the epoch, the branch, or a slashing in the head's chain.
+
+**Where a node isn't like the specs' examples.**
+
+- `on_slot` can be called more than once in a slot. The variables move on once, and what is confirmed can become more.
+- If a node was off when an epoch started, nobody has confirmed the chain again. It goes back to the final block then, and waits for the next epoch. The official cases of Fulu, which were looked through for it, have a call in each slot, so they don't say anything about this.
+- If something fails, or the confirmed block is no longer in the store, only what is final counts.
+
+**Tests.** The official cases are passed with and without forgetting what is final. A slow version has the names and the steps of the functions in the specs, and is compared after each slot on random chains: with votes that are late or missing, empty slots, branches, slashings, optimistic payloads, late payloads, and upgrades to Gloas and to Izar in the middle. In half of the slots, each number that a decision could ask for is compared too, since most wrong numbers don't change what is confirmed. In half of the chains, the rule's variables are sometimes set to other blocks and checkpoints, for conditions that hardly ever decide by themselves. A third kind of test tries the promise itself, in a network with two views: honest validators see one, and the node with the rule sees the other. To the node, the dishonest ones vote for the head. To the others, they vote for a rival, which they often keep back until it has more votes. Almost half of the proposers help them. What was confirmed once has to stay in the chain of those who vote.
+
+Then 63 mistakes were made on purpose, one at a time, and at least one test notices each. The first version of the tests had missed 15 of the first 43. The comparison of all numbers, and tests that set up single conditions, came from that. One of the 15 changed nothing at all, because the code was of no use, and that code is gone.
+
+Times with a million validators in Fulu, `speed confirmation`, one thread of a machine on which other programs were busy, the middle of each kind of slot over two epochs, in the best and the worst of seven runs:
+
+| Call | Time |
+|---|---|
+| In most slots | 14 to 15 ms |
+| In the first slot of an epoch, with the balances of a new checkpoint, and confirming the chain again | 44 to 73 ms |
+| In the slot after it, with the seats of a new epoch and the balances of the head | 55 to 76 ms |
+
+What could be better: the votes for each block are in fork choice already, if they are weighed with the same checkpoint. Then most slots would only need the seats. That isn't built.

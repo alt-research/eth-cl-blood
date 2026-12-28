@@ -1,0 +1,600 @@
+/// The rule as the specs write it, compared with ours on random chains of real blocks.
+///
+/// Each `slow_` function has the name and the steps of the one in the specs, and goes through all
+/// committees and votes again whenever those do.
+namespace fast_confirmation
+
+/// A validator's latest message.
+priv struct Said {
+    slot: u64
+    root: [u8; 32]
+    is_payload_there: bool
+}
+
+/// A state, as far as the rule looks at it.
+priv struct Registry {
+    /// Active in the state's epoch. From Izar on: in the epoch's core.
+    is_active: Vec<bool>
+    is_slashed: Vec<bool>
+    balances: Vec<u64>
+}
+
+priv struct Slow {
+    confirmed_root: [u8; 32]
+    previous_observed: types.Checkpoint
+    current_observed: types.Checkpoint
+    greatest_unrealized: types.Checkpoint
+    previous_slot_head: [u8; 32]
+    current_slot_head: [u8; 32]
+    said: Vec<Option<Said>>
+    equivocating: Vec<bool>
+    /// The committees that were asked for in this decision. They are the only thing that isn't
+    /// computed again, since that alone would take most of the time.
+    committees: Vec<(u64, Vec<u64>)>
+}
+
+priv fn slow_start(store: fork_choice.Store, count: u64) -> Slow {
+    let start = store.finalized
+    Slow {
+        confirmed_root: start.root, previous_observed: start, current_observed: start, greatest_unrealized: start
+        previous_slot_head: start.root, current_slot_head: start.root
+        said: Vec.filled(count, .None), equivocating: Vec.filled(count, false), committees: []
+    }
+}
+
+priv fn slow_hear(mut slow: Slow, store: fork_choice.Store, ballot: Ballot) {
+    let data = ballot.attestation.data
+    let is_gloas = store.rules_of(.Phase0).fork_at(data.target.epoch) >= .Gloas
+    for i in ballot.voters {
+        if slow.equivocating[i] { continue }
+        let is_new = match slow.said[i] {
+            .None => true,
+            .Some(old) => if is_gloas { data.slot > old.slot } else { data.target.epoch > old.slot / SLOTS },
+        }
+        if is_new { slow.said[i] = .Some(Said { slot: data.slot, root: data.beacon_block_root, is_payload_there: data.index == 1 }) }
+    }
+}
+
+priv fn slow_place(store: fork_choice.Store, root: [u8; 32]) -> u64 fails { transition.Invalid } {
+    let .Some(place) = store.find(root) else { fail transition.Invalid { why: "the slow version doesn't know a block" } }
+    place
+}
+
+priv fn slow_block_epoch(store: fork_choice.Store, root: [u8; 32]) -> u64 fails { transition.Invalid } { store.blocks[slow_place(store, root)?].slot / SLOTS }
+
+priv fn slow_is_ancestor(store: fork_choice.Store, root: [u8; 32], ancestor: [u8; 32]) -> bool fails { transition.Invalid } {
+    let slot = store.blocks[slow_place(store, ancestor)?].slot
+    let .Some(found) = store.ancestor(block_at(slow_place(store, root)?), slot) else { return false }
+    store.blocks[found.place].root == ancestor
+}
+
+priv fn slow_checkpoint_for_block(store: fork_choice.Store, root: [u8; 32], epoch: u64) -> types.Checkpoint fails { transition.Invalid } {
+    let .Some(found) = store.checkpoint_block(slow_place(store, root)?, epoch) else { fail transition.Invalid { why: "no checkpoint" } }
+    types.Checkpoint { epoch, root: store.blocks[found].root }
+}
+
+priv fn slow_ancestor_roots(store: fork_choice.Store, root: [u8; 32], terminal: [u8; 32]) -> Vec<[u8; 32]> fails { transition.Invalid } {
+    let at = root
+    let roots: Vec<[u8; 32]> = []
+    let end = store.blocks[slow_place(store, terminal)?].slot
+    while store.blocks[slow_place(store, at)?].slot > end {
+        roots.push(at)
+        at = store.blocks[slow_place(store, at)?].parent_root
+        if at == terminal {
+            roots.reverse()
+            return roots
+        }
+    }
+    []
+}
+
+/// The state after a block, moved on to an epoch if it is from before that.
+priv fn slow_registry(store: fork_choice.Store, root: [u8; 32], epoch: u64) -> Registry needs { bls.Blst } fails { transition.Invalid } {
+    let place = slow_place(store, root)?
+    let s = store.rules_of(store.blocks[place].fork).to_owned()
+    let state = ssz.Live.share<types.BeaconState>(store.state(place))
+    let c = store_context()
+    let registry = Registry { is_active: [], is_slashed: [], balances: [] }
+    try {
+        if state.slot < epoch * SLOTS { transition.process_slots(mut state, mut s, mut c, epoch * SLOTS)? }
+        let now = transition.get_current_epoch(state, s)
+        for i in 0..state.validators.len() {
+            let v = state.validators.at(i)
+            registry.is_active.push(!s.has(.Izar) && transition.is_active_validator(v, now))
+            registry.is_slashed.push(v.slashed)
+            registry.balances.push(v.effective_balance)
+        }
+        if s.has(.Izar) { for i in state.attesting_sets.at(now % s.attesting_set_epochs).core.items { registry.is_active[i] = true } }
+        ssz.Live.release(move state)
+    } catch {
+        transition.Invalid { why } => {
+            ssz.Live.release(move state)
+            fail transition.Invalid { why }
+        }
+    }
+    registry
+}
+
+priv fn slow_pulled_up_head_state(mut store: fork_choice.Store) -> Registry needs { bls.Blst } fails { transition.Invalid } {
+    let head = store.head()?.place
+    slow_registry(store, store.blocks[head].root, store.current_epoch())?
+}
+
+priv fn slow_slot_committee(mut slow: Slow, mut store: fork_choice.Store, slot: u64) -> Vec<u64> needs { bls.Blst } fails { transition.Invalid } {
+    for known in slow.committees { if known.0 == slot { return known.1.clone() } }
+    let place = store.head()?.place
+    let epoch = slot / SLOTS
+    if store.counts_core() {
+        let .Some(then) = store.ancestor(block_at(place), slot) else { fail transition.Invalid { why: "no block at a slot" } }
+        place = then.place
+    }
+    let s = store.rules_of(store.blocks[place].fork).to_owned()
+    let state = ssz.Live.share<types.BeaconState>(store.state(place))
+    let c = store_context()
+    let members: Vec<u64> = []
+    try {
+        if store.counts_core() && state.slot / SLOTS < epoch { transition.process_slots(mut state, mut s, mut c, epoch * SLOTS)? }
+        for index in 0..transition.get_committee_count_per_slot(state, s, epoch)? {
+            for member in transition.get_beacon_committee(state, s, slot, index)? { members.push(member) }
+        }
+        ssz.Live.release(move state)
+    } catch {
+        transition.Invalid { why } => {
+            ssz.Live.release(move state)
+            fail transition.Invalid { why }
+        }
+    }
+    slow.committees.push((slot, members.clone()))
+    members
+}
+
+/// Everyone in the committees from one slot to another, both included.
+priv fn slow_participants(mut slow: Slow, mut store: fork_choice.Store, start: u64, end: u64) -> Vec<bool> needs { bls.Blst } fails { transition.Invalid } {
+    let participants = Vec.filled(slow.said.len(), false)
+    for slot in start..end + 1 { for i in slow_slot_committee(mut slow, mut store, slot)? { participants[i] = true } }
+    participants
+}
+
+priv fn slow_total(source: Registry, who: Vec<bool>) -> u64 {
+    let sum: u64 = 0
+    for i in 0..who.len() { if who[i] { sum += source.balances[i] } }
+    std.num.max<u64>(sum, 1_000_000_000)
+}
+
+priv fn slow_total_active(source: Registry) -> u64 { slow_total(source, source.is_active) }
+
+/// The node that a message supports: its block, and what it says about the payload.
+priv fn slow_supported(store: fork_choice.Store, said: Said) -> Option<fork_choice.Node> {
+    let .Some(place) = store.find(said.root) else { return .None }
+    let block = store.blocks[place]
+    let status: fork_choice.Status = if !block.has_late_payload() || said.slot <= block.slot { .Pending } else if said.is_payload_there { .Full } else { .Empty }
+    .Some(fork_choice.Node { place, status })
+}
+
+priv fn slow_node_support_between_slots(mut slow: Slow, mut store: fork_choice.Store, source: Registry, nodes: Vec<fork_choice.Node>, start: u64, end: u64) -> u64
+    needs { bls.Blst } fails { transition.Invalid } {
+    let participants = slow_participants(mut slow, mut store, start, end)?
+    let sum: u64 = 0
+    for i in 0..participants.len() {
+        if !participants[i] || source.is_slashed[i] || !source.is_active[i] || slow.equivocating[i] { continue }
+        let .Some(said) = slow.said[i] else { continue }
+        let .Some(node) = slow_supported(store, said) else { continue }
+        if nodes.contains(node) { sum += source.balances[i] }
+    }
+    sum
+}
+
+priv fn slow_is_full_validator_set_covered(start: u64, end: u64) -> bool { (start + SLOTS - 1) / SLOTS < (end + 1) / SLOTS }
+
+priv fn slow_committee_weight(mut slow: Slow, mut store: fork_choice.Store, source: Registry, start: u64, end: u64) -> u64 needs { bls.Blst } fails { transition.Invalid } {
+    if start > end { return 0 }
+    if !store.counts_core() && slow_is_full_validator_set_covered(start, end) { return slow_total_active(source) }
+    let participants = slow_participants(mut slow, mut store, start, end)?
+    for i in 0..participants.len() { participants[i] = participants[i] && source.is_active[i] }
+    slow_total(source, participants)
+}
+
+priv fn slow_equivocation_score(mut slow: Slow, mut store: fork_choice.Store, source: Registry, start: u64, end: u64) -> u64 needs { bls.Blst } fails { transition.Invalid } {
+    let participants = slow_participants(mut slow, mut store, start, end)?
+    let sum: u64 = 0
+    for i in 0..participants.len() { if participants[i] && slow.equivocating[i] && source.is_active[i] { sum += source.balances[i] } }
+    sum
+}
+
+priv fn slow_adversarial_weight_between(mut slow: Slow, mut store: fork_choice.Store, source: Registry, start: u64, end: u64) -> u64 needs { bls.Blst } fails { transition.Invalid } {
+    let maximum = slow_committee_weight(mut slow, mut store, source, start, end)? / 100 * 25
+    let equivocated = slow_equivocation_score(mut slow, mut store, source, start, end)?
+    if maximum > equivocated { maximum - equivocated } else { 0 }
+}
+
+priv fn slow_adversarial_weight(mut slow: Slow, mut store: fork_choice.Store, source: Registry, root: [u8; 32]) -> u64 needs { bls.Blst } fails { transition.Invalid } {
+    let last = store.current_slot() - 1
+    let block = slow_place(store, root)?
+    let epoch = slow_block_epoch(store, root)?
+    let slot = store.blocks[block].slot
+    if epoch > slow_block_epoch(store, store.blocks[block].parent_root)? {
+        slow_adversarial_weight_between(mut slow, mut store, source, epoch * SLOTS, last)?
+    } else {
+        slow_adversarial_weight_between(mut slow, mut store, source, slot, last)?
+    }
+}
+
+priv fn slow_empty_slot_support_discount(mut slow: Slow, mut store: fork_choice.Store, source: Registry, root: [u8; 32]) -> u64 needs { bls.Blst } fails { transition.Invalid } {
+    let place = slow_place(store, root)?
+    let slot = store.blocks[place].slot
+    let parent = slow_place(store, store.blocks[place].parent_root)?
+    let parent_slot = store.blocks[parent].slot
+    if parent_slot + 1 == slot { return 0 }
+    let .Some(node) = store.ancestor(block_at(place), parent_slot) else { fail transition.Invalid { why: "no parent" } }
+    let support = slow_node_support_between_slots(mut slow, mut store, source, [block_at(parent), node], parent_slot + 1, slot - 1)?
+    let adversarial = slow_adversarial_weight_between(mut slow, mut store, source, parent_slot + 1, slot - 1)?
+    if support > adversarial { support - adversarial } else { 0 }
+}
+
+priv fn slow_attestation_score(slow: Slow, store: fork_choice.Store, root: [u8; 32], source: Registry) -> u64 fails { transition.Invalid } {
+    let sum: u64 = 0
+    for i in 0..slow.said.len() {
+        if !source.is_active[i] || source.is_slashed[i] || slow.equivocating[i] { continue }
+        let .Some(said) = slow.said[i] else { continue }
+        if store.find(said.root) is .Some(_) && slow_is_ancestor(store, said.root, root)? { sum += source.balances[i] }
+    }
+    sum
+}
+
+priv fn slow_proposer_score(store: fork_choice.Store, source: Registry) -> u64 {
+    let who: Vec<bool> = []
+    for i in 0..source.is_active.len() { who.push(source.is_active[i] && !source.is_slashed[i]) }
+    slow_total(source, who) / SLOTS * store.rules_of(.Phase0).proposer_score_boost / 100
+}
+
+priv fn slow_is_one_confirmed(mut slow: Slow, mut store: fork_choice.Store, source: Registry, root: [u8; 32]) -> bool needs { bls.Blst } fails { transition.Invalid } {
+    let place = slow_place(store, root)?
+    if store.is_optimistic(block_at(place)) { return false }
+    let support = slow_attestation_score(slow, store, root, source)?
+    let parent_slot = store.blocks[slow_place(store, store.blocks[place].parent_root)?].slot
+    let maximum = slow_committee_weight(mut slow, mut store, source, parent_slot + 1, store.current_slot() - 1)?
+    let discount = slow_empty_slot_support_discount(mut slow, mut store, source, root)?
+    let adversarial = slow_adversarial_weight(mut slow, mut store, source, root)?
+    transition.check(discount <= maximum, "the discount is larger than all votes")?
+    let threshold = (maximum + slow_proposer_score(store, source) + 2 * adversarial - discount) / 2
+    support > threshold
+}
+
+priv fn slow_source(store: fork_choice.Store, checkpoint: types.Checkpoint) -> Registry needs { bls.Blst } fails { transition.Invalid } {
+    let start = store.rules_of(.Phase0).start_of(.Izar)
+    let epoch = if store.counts_core() && checkpoint.epoch < start { start } else { checkpoint.epoch }
+    slow_registry(store, checkpoint.root, epoch)?
+}
+
+priv fn slow_is_confirmed_chain_safe(mut slow: Slow, mut store: fork_choice.Store, confirmed: [u8; 32]) -> bool needs { bls.Blst } fails { transition.Invalid } {
+    let observed = slow.current_observed
+    if observed != slow_checkpoint_for_block(store, confirmed, observed.epoch)? { return false }
+    let epoch = store.current_epoch()
+    let start = observed.root
+    if observed.epoch + 1 < epoch {
+        let ancestor = slow_checkpoint_for_block(store, confirmed, epoch - 1)?.root
+        start = if slow_block_epoch(store, ancestor)? + 1 == epoch { store.blocks[slow_place(store, ancestor)?].parent_root } else { ancestor }
+    }
+    let source = slow_source(store, slow.previous_observed)?
+    for root in slow_ancestor_roots(store, confirmed, start)? { if !slow_is_one_confirmed(mut slow, mut store, source, root)? { return false } }
+    true
+}
+
+priv fn slow_current_target(mut store: fork_choice.Store) -> types.Checkpoint needs { bls.Blst } fails { transition.Invalid } {
+    let head = store.head()?.place
+    slow_checkpoint_for_block(store, store.blocks[head].root, store.current_epoch())?
+}
+
+priv fn slow_current_target_score(slow: Slow, mut store: fork_choice.Store) -> u64 needs { bls.Blst } fails { transition.Invalid } {
+    let target = slow_current_target(mut store)?
+    let state = slow_pulled_up_head_state(mut store)?
+    let sum: u64 = 0
+    for i in 0..slow.said.len() {
+        if !state.is_active[i] || state.is_slashed[i] || slow.equivocating[i] { continue }
+        let .Some(said) = slow.said[i] else { continue }
+        if store.find(said.root) is .None { continue }
+        if target == slow_checkpoint_for_block(store, said.root, said.slot / SLOTS)? { sum += state.balances[i] }
+    }
+    sum
+}
+
+priv fn slow_honest_ffg_support(mut slow: Slow, mut store: fork_choice.Store) -> u64 needs { bls.Blst } fails { transition.Invalid } {
+    let start = store.current_epoch() * SLOTS
+    let now = store.current_slot()
+    let state = slow_pulled_up_head_state(mut store)?
+    let total = slow_total_active(state)
+    let support = slow_current_target_score(slow, mut store)?
+    let till_now = slow_committee_weight(mut slow, mut store, state, start, now - 1)?
+    let remaining = (total - till_now) / 100 * 75
+    let adversarial = slow_adversarial_weight_between(mut slow, mut store, state, start, now - 1)?
+    support.saturating_sub(adversarial) + remaining
+}
+
+priv fn slow_will_no_conflicting_checkpoint_be_justified(mut slow: Slow, mut store: fork_choice.Store) -> bool needs { bls.Blst } fails { transition.Invalid } {
+    if slow_current_target(mut store)? == store.unrealized_justified { return true }
+    let total = slow_total_active(slow_pulled_up_head_state(mut store)?)
+    3 * slow_honest_ffg_support(mut slow, mut store)? > total
+}
+
+priv fn slow_will_current_target_be_justified(mut slow: Slow, mut store: fork_choice.Store) -> bool needs { bls.Blst } fails { transition.Invalid } {
+    let total = slow_total_active(slow_pulled_up_head_state(mut store)?)
+    3 * slow_honest_ffg_support(mut slow, mut store)? >= 2 * total
+}
+
+priv fn slow_voting_source(store: fork_choice.Store, root: [u8; 32]) -> u64 fails { transition.Invalid } {
+    let block = store.blocks[slow_place(store, root)?]
+    if store.current_epoch() > block.slot / SLOTS { block.unrealized_justified.epoch } else { block.justified.epoch }
+}
+
+priv fn slow_unrealized(store: fork_choice.Store, root: [u8; 32]) -> types.Checkpoint fails { transition.Invalid } { store.blocks[slow_place(store, root)?].unrealized_justified }
+
+priv fn slow_find_latest_confirmed_descendant(mut slow: Slow, mut store: fork_choice.Store, latest: [u8; 32]) -> [u8; 32] needs { bls.Blst } fails { transition.Invalid } {
+    let head = store.blocks[store.head()?.place].root
+    let epoch = store.current_epoch()
+    let is_start = store.current_slot() % SLOTS == 0
+    let confirmed = latest
+    let previous_head = slow.previous_slot_head
+    if slow_block_epoch(store, confirmed)? + 1 == epoch
+        && store.find(previous_head) is .Some(_)
+        && slow_voting_source(store, previous_head)? + 2 >= epoch
+        && (is_start || slow_will_no_conflicting_checkpoint_be_justified(mut slow, mut store)?
+            && (slow_unrealized(store, previous_head)?.epoch + 1 >= epoch || slow_unrealized(store, head)?.epoch + 1 >= epoch)) {
+        let source = slow_source(store, slow.current_observed)?
+        for root in slow_ancestor_roots(store, head, confirmed)? {
+            if slow_block_epoch(store, root)? == epoch { break }
+            if !slow_is_ancestor(store, previous_head, root)? { break }
+            if !slow_is_one_confirmed(mut slow, mut store, source, root)? { break }
+            confirmed = root
+        }
+    }
+    if is_start || slow_unrealized(store, head)?.epoch + 1 >= epoch {
+        let source = slow_source(store, slow.current_observed)?
+        let tentative = confirmed
+        for root in slow_ancestor_roots(store, head, confirmed)? {
+            if slow_block_epoch(store, root)? > slow_block_epoch(store, tentative)? && !slow_will_current_target_be_justified(mut slow, mut store)? { break }
+            if !slow_is_one_confirmed(mut slow, mut store, source, root)? { break }
+            tentative = root
+        }
+        if slow_block_epoch(store, tentative)? == epoch
+            || slow_voting_source(store, tentative)? + 2 >= epoch && (is_start || slow_will_no_conflicting_checkpoint_be_justified(mut slow, mut store)?) {
+            confirmed = tentative
+        }
+    }
+    confirmed
+}
+
+priv fn slow_get_latest_confirmed(mut slow: Slow, mut store: fork_choice.Store) -> [u8; 32] needs { bls.Blst } fails { transition.Invalid } {
+    slow.committees.clear()
+    // It isn't in the chain of what is final.
+    if store.find(slow.confirmed_root) is .None { slow.confirmed_root = store.finalized.root }
+    let confirmed = slow.confirmed_root
+    let epoch = store.current_epoch()
+    let head = store.blocks[store.head()?.place].root
+    let is_start = store.current_slot() % SLOTS == 0
+    if slow_block_epoch(store, confirmed)? + 1 < epoch
+        || !slow_is_ancestor(store, head, confirmed)?
+        || is_start && !slow_is_confirmed_chain_safe(mut slow, mut store, confirmed)? {
+        confirmed = store.finalized.root
+    }
+    let observed = slow.current_observed
+    let observed_slot = store.blocks[slow_place(store, observed.root)?].slot
+    if is_start && observed_slot / SLOTS + 1 == epoch && observed == slow_unrealized(store, head)? && store.blocks[slow_place(store, confirmed)?].slot < observed_slot {
+        confirmed = observed.root
+    }
+    if slow_block_epoch(store, confirmed)? + 1 >= epoch { slow_find_latest_confirmed_descendant(mut slow, mut store, confirmed)? } else { confirmed }
+}
+
+priv fn slow_update_variables(mut slow: Slow, mut store: fork_choice.Store) needs { bls.Blst } fails { transition.Invalid } {
+    slow.previous_slot_head = slow.current_slot_head
+    slow.current_slot_head = store.blocks[store.head()?.place].root
+    if (store.current_slot() + 1) % SLOTS == 0 { slow.greatest_unrealized = store.unrealized_justified }
+    if store.current_slot() % SLOTS == 0 {
+        slow.previous_observed = slow.current_observed
+        slow.current_observed = slow.greatest_unrealized
+    }
+}
+
+// ── The comparison ──
+
+priv fn compare_with_slow(rule: FastConfirmation, slow: Slow, store: fork_choice.Store) -> Option<str> {
+    if rule.previous_observed != slow.previous_observed || rule.current_observed != slow.current_observed { return .Some("other observed checkpoints") }
+    if rule.greatest_unrealized != slow.greatest_unrealized { return .Some("another unrealized checkpoint") }
+    if rule.previous_slot_head != slow.previous_slot_head || rule.current_slot_head != slow.current_slot_head { return .Some("other heads") }
+    if rule.confirmed_root != slow.confirmed_root {
+        let ours = store.blocks[store.find(rule.confirmed_root) ?? 0].slot
+        let theirs = store.blocks[store.find(slow.confirmed_root) ?? 0].slot
+        return .Some("block $ours is confirmed, not $theirs")
+    }
+    .None
+}
+
+/// How often something happened, so that a test can say that it saw enough.
+@derive(Show)
+priv struct Seen {
+    slots: u64 = 0
+    /// The confirmed block moved on, by how many slots together, and to one of its own epoch.
+    moved: u64 = 0
+    distance: u64 = 0
+    in_epoch: u64 = 0
+    /// It went back to the final one, or started again when an epoch did.
+    lost: u64 = 0
+    restarted: u64 = 0
+    /// It stayed behind the head by more than a slot.
+    behind: u64 = 0
+    excluded: u64 = 0
+}
+
+/// Parts of all votes, for a block's chain, in percent.
+priv const MOODS: [u64; 8] = [100, 100, 96, 92, 88, 82, 74, 55]
+
+priv fn random_wants(mut dice: Dice, count: u64, percent: u64) -> Vec<bool> { Vec.from_fn(count) { _ => happens(mut dice, percent) } }
+
+priv fn slashing_of(ballot: Ballot, s: spec.Spec) -> types.AttesterSlashing {
+    let slashing = ssz.Ssz.zero<types.AttesterSlashing>(s)
+    let voters = ballot.voters.clone()
+    voters.sort_u64()
+    slashing.attestation_1.data = ballot.attestation.data
+    slashing.attestation_1.attesting_indices.items = voters.clone()
+    if s.has(.Izar) { for _ in voters { slashing.attestation_1.pq_signatures.items.push(ssz.Seq { items: [] }) } }
+    slashing.attestation_2 = slashing.attestation_1.clone()
+    slashing.attestation_2.data.beacon_block_root = [0xee; 32]
+    slashing
+}
+
+/// Lets a chain grow for some slots, with all kinds of trouble. Says what is wrong as soon as both
+/// ways differ.
+priv fn run_random_chain(mut store: fork_choice.Store, mut dice: Dice, secrets: Secrets, count: u64, slots: u64, mut seen: Seen) -> Option<str>
+    needs { bls.Blst } fails { transition.Invalid } {
+    let rule = FastConfirmation.new(store)
+    let slow = slow_start(store, count)
+    let waiting: Vec<Ballot> = []
+    let mood: u64 = 0
+    // Either forgets what is final, or gets other variables, which can be from before that.
+    let has_jolts = happens(mut dice, 50)
+    for slot in 1..slots {
+        let s = store.rules_of(store.rules_of(.Phase0).fork_at(slot / SLOTS)).to_owned()
+        if slot == 1 || happens(mut dice, 8) { mood = MOODS[roll(mut dice, 8)] }
+        if !has_jolts && happens(mut dice, 10) { store.prune() }
+        store.on_tick(slot * SLOT_MS)
+        // Votes of the last slot, but for a few that are late.
+        let late: Vec<Ballot> = []
+        let known: Vec<types.Attestation> = []
+        let found: Vec<types.AttesterSlashing> = []
+        let exposed: Vec<types.ProposerSlashing> = []
+        if happens(mut dice, 4) { exposed.push(two_headers(slot, roll(mut dice, count), s)) }
+        for ballot in std.mem.replace(mut waiting, []) {
+            if happens(mut dice, 3) { late.push(ballot.clone()); continue }
+            let is_taken = try { store.on_checked_attestation(ballot.attestation)?; true } catch { transition.Invalid { .. } => false }
+            if !is_taken { continue }
+            slow_hear(mut slow, store, ballot)
+            known.push(ballot.attestation.clone())
+            if happens(mut dice, 1) {
+                let few = ballot.clone()
+                few.voters.truncate(1 + roll(mut dice, 3))
+                let proof = slashing_of(few, s)
+                store.on_attester_slashing(proof)?
+                if happens(mut dice, 50) { found.push(move proof) }
+                for i in few.voters { slow.equivocating[i] = true }
+                seen.excluded += few.voters.len()
+            }
+        }
+        waiting = move late
+        // What the execution layer says can change.
+        if s.has(.Bellatrix) && !s.has(.Gloas) && happens(mut dice, 6) {
+            let place = store.blocks.len() - 1 - roll(mut dice, std.num.min<u64>(store.blocks.len(), 3))
+            store.blocks[place].payload = if store.blocks[place].payload == .Valid { .Optimistic } else { .Valid }
+        }
+
+        if has_jolts && happens(mut dice, 20) { jolt(mut rule, mut slow, mut store, mut dice) }
+        let before = store.find(slow.confirmed_root) ?? 0
+        rule.on_slot(mut store)?
+        slow_update_variables(mut slow, mut store)?
+        slow.confirmed_root = slow_get_latest_confirmed(mut slow, mut store)?
+        if compare_with_slow(rule, slow, store) is .Some(why) { return .Some("slot $slot: $why") }
+        if happens(mut dice, 50) {
+            let oldest = random_ancestor(mut store, mut dice)?
+            if compare_numbers(mut rule, mut slow, mut store, oldest)? is .Some(why) { return .Some("slot $slot: $why") }
+        }
+        let after = store.find(slow.confirmed_root) ?? 0
+        let head = store.head()?.place
+        seen.slots += 1
+        if store.blocks[after].slot > store.blocks[before].slot {
+            seen.moved += 1
+            seen.distance += store.blocks[after].slot - store.blocks[before].slot
+            if store.blocks[after].slot / SLOTS == slot / SLOTS { seen.in_epoch += 1 }
+            let observed = store.blocks[store.find(slow.current_observed.root) ?? 0].slot
+            if slot % SLOTS == 0 && store.blocks[before].slot < observed && observed <= store.blocks[after].slot { seen.restarted += 1 }
+        }
+        if store.blocks[after].slot < store.blocks[before].slot { seen.lost += 1 }
+        if store.blocks[after].slot + 1 < store.blocks[head].slot { seen.behind += 1 }
+
+        // A block on the head, or elsewhere, or both, or none.
+        let trouble = roll(mut dice, 100)
+        let wishes: Vec<Wish> = []
+        if trouble < 88 { wishes.push(Wish { parent: head, slot, is_full: false, attestations: known, slashings: move found, exposed: move exposed, mark: 0 }) }
+        if trouble >= 80 && trouble < 94 {
+            let other = store.blocks.len() - 1 - roll(mut dice, std.num.min<u64>(store.blocks.len(), 5))
+            wishes.push(Wish { parent: other, slot, is_full: false, attestations: [], slashings: [], exposed: [], mark: 1 })
+        }
+        for wish in mut wishes {
+            wish.is_full = wish.parent > 0 && store.blocks[wish.parent].has_late_payload() && store.has_payload(wish.parent) && happens(mut dice, 75)
+            if propose(store, secrets, wish) is .Some(signed) {
+                let place = add_block(mut store, signed)?
+                if store.blocks[place].has_late_payload() && happens(mut dice, 85) { store.blocks[place].payload = .Valid }
+            }
+        }
+        if happens(mut dice, 25) {
+            // The same slot again, with the new blocks.
+            rule.on_slot(mut store)?
+            slow.confirmed_root = slow_get_latest_confirmed(mut slow, mut store)?
+            if compare_with_slow(rule, slow, store) is .Some(why) { return .Some("slot $slot again: $why") }
+            let oldest = random_ancestor(mut store, mut dice)?
+            if compare_numbers(mut rule, mut slow, mut store, oldest)? is .Some(why) { return .Some("slot $slot again: $why") }
+        }
+
+        // Most vote for the head.
+        let new_head = store.head()?
+        let wants = random_wants(mut dice, count, mood)
+        for ballot in move cast(mut store, new_head.place, slot, new_head.status == .Full, wants)? { waiting.push(ballot) }
+        let other = store.blocks.len() - 1 - roll(mut dice, std.num.min<u64>(store.blocks.len(), 4))
+        for i in 0..count { wants[i] = !wants[i] && happens(mut dice, 60) }
+        for ballot in move cast(mut store, other, slot, store.has_payload(other) && happens(mut dice, 50), wants)? { waiting.push(ballot) }
+    }
+    .None
+}
+
+priv fn compare_random_chain(s: spec.Spec, seed: u64, count: u64, slots: u64, mut seen: Seen) -> Option<str> needs { bls.Blst } {
+    let dice = Dice { state: seed * 1_000_003 + s.fork.index() }
+    let secrets = make_secrets()
+    match (try first_store(s, count, true, mut dice, secrets)) {
+        .Err(transition.Invalid { why }) => .Some("no start: $why"),
+        .Ok(store) => {
+            let wrong = try { run_random_chain(mut store, mut dice, secrets, count, slots, mut seen)? } catch { transition.Invalid { why } => .Some("failed: $why") }
+            store.release()
+            wrong
+        }
+    }
+}
+
+priv fn compare_random_chains(s: spec.Spec, from: u64, seeds: u64) needs { bls.Blst } {
+    let seen = Seen {}
+    for seed in from..from + seeds {
+        let wrong = compare_random_chain(s, seed, 96, 48, mut seen)
+        if wrong is .Some(why) { dbg("seed $seed: $why") }
+        assert wrong == .None
+    }
+    // Chains with enough of everything.
+    assert seen.moved > 5 * seeds && seen.in_epoch > 2 * seeds && seen.distance > seen.moved
+    assert seen.lost > 0 && seen.restarted > 0 && seen.behind > 0 && seen.excluded > 0
+}
+
+/// A network on which another fork starts after some epochs.
+priv fn with_upgrade(from: spec.Fork, to: spec.Fork, epoch: u64) -> spec.Spec {
+    let s = network(from)
+    s.epochs[to.index()] = epoch
+    s
+}
+
+test "Altair: random chains are confirmed as the specs say" {
+    provide { bls.Blst } { compare_random_chains(network(.Altair), 1, 10) }
+}
+
+test "Electra: random chains are confirmed as the specs say" {
+    provide { bls.Blst } { compare_random_chains(network(.Electra), 1, 10) }
+}
+
+test "Gloas: random chains are confirmed as the specs say" {
+    provide { bls.Blst } { compare_random_chains(network(.Gloas), 1, 10) }
+}
+
+test "Izar: random chains are confirmed as the specs say" {
+    provide { bls.Blst } { compare_random_chains(network(.Izar), 1, 10) }
+}
+
+test "from Fulu to Gloas: random chains are confirmed as the specs say" {
+    provide { bls.Blst } { compare_random_chains(with_upgrade(.Fulu, .Gloas, 3), 1, 10) }
+}
+
+test "from Heze to Izar: random chains are confirmed as the specs say" {
+    provide { bls.Blst } { compare_random_chains(with_upgrade(.Heze, .Izar, 3), 1, 10) }
+}
