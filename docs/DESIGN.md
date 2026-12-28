@@ -164,17 +164,17 @@ What made it faster:
 
 The context also learns the next epoch's balances here, so the first block of an epoch needn't go through the validators.
 
-An epoch of a million validators, on one thread of a machine that was half busy, medians of nine runs:
+An epoch of a million validators, on one thread of a machine that was a third busy, medians of nine runs:
 
 | `speed epochs` | The end of the epoch | The root after it |
 |---|---|---|
-| Altair | 58 ms | 30 ms |
+| Altair | 55 ms | 29 ms |
 | Electra | 53 ms | 29 ms |
-| Fulu | 54 ms | 29 ms |
-| Gloas | 103 ms | 31 ms |
-| Izar | 86 ms | 30 ms |
+| Fulu | 55 ms | 29 ms |
+| Gloas | 100 ms | 31 ms |
+| Izar | 81 ms | 30 ms |
 
-These states have random participation and empty queues, hardly any effective balance changes, and no new sync committee is due. The pass over the validators takes 36 to 42 ms of each. In Gloas, the committees that watch payloads take another 47 ms, most of it for the shuffle. In Izar, the proposers take 10 ms and the attesting set 19 ms. All rewards and scores together take 1 to 6 ms.
+These states have random participation and empty queues, hardly any effective balance changes, and no new sync committee is due. In another run, with times of its own for each part, the pass over the validators took 36 to 42 ms of each. In Gloas, the committees that watch payloads took another 47 ms, most of it for the shuffle. In Izar, the proposers took 10 ms and the attesting set 19 ms. All rewards and scores together took 1 to 6 ms.
 
 What could be better: a registry whose epochs and balances lie apart from the keys would need less memory for the pass, and several threads could share it. Neither is built.
 
