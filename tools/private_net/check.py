@@ -9,7 +9,7 @@ import time
 from network import Trouble
 
 # What has to be reached for the validators of nodes that were there all the time.
-LEAST = {"blocks": 0.95, "votes": 0.95, "target": 0.95, "head": 0.90, "sync": 0.90, "same head": 0.90, "payloads": 0.95}
+LEAST = {"blocks": 0.95, "votes": 0.95, "target": 0.95, "head": 0.90, "sync": 0.90, "ptc": 0.90, "same head": 0.90, "payloads": 0.95}
 
 
 def bits(text, is_list=False):
@@ -26,11 +26,12 @@ class Watch:
         spec = first.beacon("/eth/v1/config/spec")["data"]
         self.per_epoch = int(spec["SLOTS_PER_EPOCH"])
         self.slot_time = int(spec["SLOT_DURATION_MS"]) / 1000
+        self.gloas = int(spec.get("GLOAS_FORK_EPOCH", 2**64 - 1))
         self.start = int(first.beacon("/eth/v1/beacon/genesis")["data"]["genesis_time"])
         self.count = [len(net_keys(node)) for node in net.nodes]
         self.heads = {}
         self.final = {}
-        self.committees, self.duties, self.sync = {}, {}, {}
+        self.committees, self.duties, self.sync, self.ptc = {}, {}, {}, {}
         self.away = {}
 
     # ── Time ──
@@ -76,6 +77,9 @@ class Watch:
                     self.duties[epoch] = {int(duty["slot"]): int(duty["validator_index"]) for duty in lists}
                     seats = node.beacon(f"/eth/v1/beacon/states/head/sync_committees?epoch={epoch}")["data"]["validators"]
                     self.sync[epoch] = [int(v) for v in seats]
+                if epoch >= self.gloas and slot not in self.ptc:
+                    seats = node.beacon(f"/eth/v1/beacon/states/head/ptc?slot={slot}")["data"]["validators"]
+                    self.ptc[slot] = [int(v) for v in seats]
             except (Trouble, TypeError) as error:
                 print(f"slot {slot}: node {node.number} doesn't answer: {error}")
 
@@ -115,7 +119,7 @@ class Watch:
                 slot -= 1
             return blocks[slot][0]
 
-        tally = {name: [[0, 0] for _ in nodes] for name in ("blocks", "votes", "target", "head", "sync")}
+        tally = {name: [[0, 0] for _ in nodes] for name in ("blocks", "votes", "target", "head", "sync", "ptc")}
         delays, forks = {}, []
         calm = [epoch for epoch in range(first, last + 1) if epoch not in apart]
         voted = {}
@@ -154,6 +158,15 @@ class Watch:
                 for place, validator in enumerate(self.sync[epoch]):
                     tally["sync"][self.owner(validator)][0] += place in given
                     tally["sync"][self.owner(validator)][1] += 1
+                # The next block says who has seen this one's payload in time.
+                if slot in self.ptc and slot + 1 in blocks:
+                    seen = set()
+                    for vote in blocks[slot + 1][2]["body"].get("payload_attestations", []):
+                        if vote["data"]["payload_present"]:
+                            seen |= set(bits(vote["aggregation_bits"]))
+                    for place, validator in enumerate(self.ptc[slot]):
+                        tally["ptc"][self.owner(validator)][0] += place in seen
+                        tally["ptc"][self.owner(validator)][1] += 1
             for members in self.committees[epoch].values():
                 for validator in members:
                     owner = self.owner(validator)
@@ -167,7 +180,7 @@ class Watch:
         print(f"\nepochs {calm[0]} to {calm[-1]}{' without ' + ', '.join(map(str, sorted(apart))) if apart else ''}, slots of {self.slot_time:g} s,"
               f" forks: {', '.join(f'{name} from slot {slot}' for name, slot in forks)}")
         print("%-24s" % "" + "".join("%-28s" % f"node {node.number}: {node.kinds['beacon']}, {node.kinds['validator']}" for node in nodes))
-        names = {"blocks": "blocks of its turns", "votes": "votes in blocks", "target": "  for the right target", "head": "  for the right head", "sync": "sync messages in blocks"}
+        names = {"blocks": "blocks of its turns", "votes": "votes in blocks", "target": "  for the right target", "head": "  for the right head", "sync": "sync messages in blocks", "ptc": "votes on payloads"}
         for name, title in names.items():
             print("%-24s" % title + "".join("%-28s" % ("%d of %d (%.1f %%)" % (got, due, 100 * got / due) if due else "-") for got, due in tally[name]))
             for i, (got, due) in enumerate(tally[name]):
