@@ -1,0 +1,297 @@
+/// The signatures of one committee for the same message.
+///
+/// A signature may be in a sum only once, so two sums that share a validator can't be put together.
+/// What comes in as a sum is therefore kept as it is, and votes that came alone stay alone as long
+/// as the largest sum doesn't have them: they fill its gaps.
+namespace pools
+
+/// What became of something new.
+@derive(Copy, Eq, Show)
+pub enum Added {
+    New
+    /// There is nothing in it that wasn't there before.
+    Known
+    /// No block can have it any more.
+    Old
+    /// There is so much of this that only something better is taken.
+    NoRoom
+    /// It doesn't fit to what others said of the same.
+    Wrong
+}
+
+/// Signatures that are put together already.
+priv struct Sum {
+    places: Places
+    signature: bls.Signature
+}
+
+priv struct Single {
+    place: u64
+    signature: bls.Signature
+}
+
+/// How many sums of one committee are kept.
+priv const MOST_SUMS: u64 = 16
+
+pub struct Group {
+    /// How many members the committee has.
+    pub length: u64
+    /// None of them is within another one. The first one has the most signatures.
+    priv sums: Vec<Sum>
+    priv singles: Vec<Single>
+    priv single_places: Places
+}
+
+/// A place in a committee and what its vote is worth.
+@derive(Copy)
+priv struct Want {
+    place: u64
+    worth: u64
+}
+
+/// Some signatures of a group, all of different members.
+priv struct Choice {
+    /// How many members the committee has.
+    length: u64
+    places: Places
+    worth: u64
+    signatures: Vec<bls.Signature>
+}
+
+pub fn Group.new(length: u64) -> Group {
+    Group { length, sums: [], singles: [], single_places: Places.none(length) }
+}
+
+/// Adds the signature of one member.
+pub fn Group.add_single(mut group: Group, place: u64, signature: bls.Signature) -> Added {
+    if place >= group.length { return .Wrong }
+    if group.single_places.has(place) || (group.sums.len() > 0 && group.sums[0].places.has(place)) { return .Known }
+    let _ = group.single_places.add(place)
+    group.singles.push(Single { place, signature })
+    .New
+}
+
+/// Adds signatures that are put together already.
+pub fn Group.add_sum<S>(mut group: Group, bits: ssz.Bits<S>, signature: bls.Signature) -> Added needs { bls.Blst } {
+    if bits.len != group.length { return .Wrong }
+    let places = Places.from_bits(bits)
+    // Votes with rogue keys can cancel out. Other clients refuse such a sum.
+    if places.count == 0 || signature.is_infinity() { return .Wrong }
+    keep_sum(mut group, Sum { places: move places, signature })
+}
+
+priv fn keep_sum(mut group: Group, move sum: Sum) -> Added needs { bls.Blst } {
+    let count = sum.places.count
+    let is_largest = group.sums.is_empty() || count > group.sums[0].places.count
+    // One that only has votes which are there alone is still good for making those fewer.
+    if !is_largest && is_within(sum.places, group.single_places) { return .Known }
+    for known in group.sums { if is_within(sum.places, known.places) { return .Known } }
+    group.sums.retain { known => !is_within(known.places, sum.places) }
+    if group.sums.len() >= MOST_SUMS {
+        // Two without a common member make one.
+        for known in mut group.sums {
+            if !meets(known.places, sum.places) {
+                unite(mut known.places, sum.places)
+                known.signature = bls.Signature.sum([known.signature, sum.signature])
+                lead(mut group)
+                return .New
+            }
+        }
+        let last: u64 = 0
+        for i in 0..group.sums.len() { if group.sums[i].places.count < group.sums[last].places.count { last = i } }
+        if group.sums[last].places.count >= count { return .NoRoom }
+        let _ = group.sums.swap_remove(last) ?? Sum { places: Places.none(0), signature: sum.signature }
+    }
+    group.sums.push(move sum)
+    lead(mut group)
+    .New
+}
+
+/// Puts the largest sum first, and forgets what it has of the single votes.
+priv fn lead(mut group: Group) {
+    let best: u64 = 0
+    for i in 0..group.sums.len() { if group.sums[i].places.count > group.sums[best].places.count { best = i } }
+    if best > 0 { group.sums.swap(0, best) }
+    if group.singles.is_empty() || !meets(group.sums[0].places, group.single_places) { return }
+    let largest = group.sums[0].places.clone()
+    group.singles.retain { single => !largest.has(single.place) }
+    group.single_places = Places.none(group.length)
+    for single in group.singles { let _ = group.single_places.add(single.place) }
+}
+
+/// Puts all single votes together, which takes less room.
+priv fn fold(mut group: Group) needs { bls.Blst } {
+    if group.singles.len() < 2 { return }
+    let points: Vec<bls.Signature> = Vec.with_capacity(group.singles.len())
+    for single in group.singles { points.push(single.signature) }
+    let sum = Sum { places: group.single_places.clone(), signature: bls.Signature.sum(points) }
+    group.singles.clear()
+    group.single_places = Places.none(group.length)
+    if !sum.signature.is_infinity() { let _ = keep_sum(mut group, move sum) }
+}
+
+/// The most members whose votes are known, in one sum or alone.
+pub fn Group.count(group: Group) -> u64 {
+    group.singles.len() + (if group.sums.is_empty() { 0 } else { group.sums[0].places.count })
+}
+
+/// Whether anyone's vote is there in any form.
+priv fn is_there(group: Group, place: u64) -> bool {
+    if group.single_places.has(place) { return true }
+    for sum in group.sums { if sum.places.has(place) { return true } }
+    false
+}
+
+/// Signatures of different members that are worth the most: the best sum, again and again the best
+/// one that shares nobody with those before it, and then single votes in the gaps.
+priv fn choose_from(group: Group, wants: [Want]) -> Choice {
+    let choice = Choice { length: group.length, places: Places.none(group.length), worth: 0, signatures: [] }
+    loop {
+        let best: u64 = 0
+        let found: Option<u64> = .None
+        for i in 0..group.sums.len() {
+            if choice.places.count > 0 && meets(group.sums[i].places, choice.places) { continue }
+            let worth: u64 = 0
+            for want in wants { if group.sums[i].places.has(want.place) { worth += want.worth } }
+            if worth > best {
+                best = worth
+                found = .Some(i)
+            }
+        }
+        let .Some(i) = found else { break }
+        unite(mut choice.places, group.sums[i].places)
+        choice.signatures.push(group.sums[i].signature)
+        choice.worth += best
+    }
+    if group.singles.is_empty() { return choice }
+    let gaps = Places.none(group.length)
+    for want in wants {
+        if want.worth > 0 && group.single_places.has(want.place) && !choice.places.has(want.place) {
+            let _ = gaps.add(want.place)
+            choice.worth += want.worth
+        }
+    }
+    if gaps.count == 0 { return choice }
+    for single in group.singles {
+        if gaps.has(single.place) {
+            let _ = choice.places.add(single.place)
+            choice.signatures.push(single.signature)
+        }
+    }
+    choice
+}
+
+/// As many signatures of different members as this finds.
+priv fn choose_most(group: Group) -> Choice {
+    let wants: Vec<Want> = Vec.with_capacity(group.length)
+    for place in 0..group.length { wants.push(Want { place, worth: 1 }) }
+    choose_from(group, wants)
+}
+
+// The rest are tests.
+
+/// A key that everyone may know, for tests.
+priv fn test_signature(number: u64, message: [u8]) -> bls.Signature needs { bls.Blst } {
+    let bytes: [u8; 32] = [0; 32]
+    std.bytes.store_u64_le_slice(mut bytes, 8, number + 1)
+    let .Some(key) = bls.SecretKey.read(bytes) else { return bls.Signature.sum([]) }
+    let signature = key.sign(message)
+    key.wipe()
+    signature
+}
+
+priv fn test_bits(length: u64, places: [u64]) -> ssz.Bits<types.shape.AggregationBits> {
+    let bits: ssz.Bits<types.shape.AggregationBits> = ssz.Bits { bytes: Vec.zeroed_u8((length + 7) / 8), len: length }
+    for place in places { transition.set_bit(mut bits, place, true) }
+    bits
+}
+
+priv fn test_sum(places: [u64]) -> bls.Signature needs { bls.Blst } {
+    let all: Vec<bls.Signature> = []
+    for place in places { all.push(test_signature(place, b"vote")) }
+    bls.Signature.sum(all)
+}
+
+priv fn add_test_sum(mut group: Group, places: [u64]) -> Added needs { bls.Blst } {
+    group.add_sum(test_bits(group.length, places), test_sum(places))
+}
+
+/// Whether a choice has these places, and the right signatures for them.
+priv fn is_choice(choice: Choice, places: [u64]) -> bool needs { bls.Blst } {
+    for place in places { if !choice.places.has(place) { return false } }
+    choice.places.count == places.len() && bls.Signature.sum(choice.signatures) == test_sum(places)
+}
+
+test "single votes fill the gaps of sums" {
+    provide { bls.Blst } {
+        let group = Group.new(20)
+        for place in [3u64, 4, 5] { assert group.add_single(place, test_signature(place, b"vote")) == .New }
+        assert group.add_single(4, test_signature(4, b"vote")) == .Known
+        assert group.add_single(20, test_signature(4, b"vote")) == .Wrong
+        assert is_choice(choose_most(group), [3, 4, 5]) && group.count() == 3
+        // The sum takes the place of the votes that it has.
+        assert add_test_sum(mut group, [1, 2, 3, 4]) == .New
+        assert group.singles.len() == 1 && group.count() == 5
+        assert is_choice(choose_most(group), [1, 2, 3, 4, 5])
+        assert group.add_single(4, test_signature(4, b"vote")) == .Known
+        // Another sum with one of the same members can't be added to it, but one without can.
+        assert add_test_sum(mut group, [4, 6, 7]) == .New
+        assert is_choice(choose_most(group), [1, 2, 3, 4, 5])
+        assert add_test_sum(mut group, [8, 9]) == .New
+        assert is_choice(choose_most(group), [1, 2, 3, 4, 5, 8, 9])
+        // What is worth more comes first.
+        let wants = [Want { place: 6, worth: 5 }, Want { place: 1, worth: 3 }, Want { place: 5, worth: 1 }, Want { place: 9, worth: 1 }]
+        let choice = choose_from(group, wants)
+        assert choice.worth == 7 && is_choice(choice, [4, 6, 7, 8, 9, 5])
+        assert choose_from(group, [Want { place: 0, worth: 9 }]).worth == 0
+    }
+}
+
+test "smaller sums give way to larger ones" {
+    provide { bls.Blst } {
+        let group = Group.new(40)
+        assert add_test_sum(mut group, [1, 2]) == .New
+        assert add_test_sum(mut group, [1, 2]) == .Known
+        assert add_test_sum(mut group, [2]) == .Known
+        assert add_test_sum(mut group, [1, 2, 3]) == .New && group.sums.len() == 1
+        assert group.add_sum(test_bits(39, [1]), test_sum([1])) == .Wrong
+        assert group.add_sum(test_bits(40, []), test_sum([])) == .Wrong
+        assert group.add_sum(test_bits(40, [1, 7]), test_sum([])) == .Wrong
+        // Votes that are known alone make a small sum useless, but not the largest one.
+        for place in [10u64, 11, 12, 13, 14] { assert group.add_single(place, test_signature(place, b"vote")) == .New }
+        assert add_test_sum(mut group, [10, 11]) == .Known
+        assert add_test_sum(mut group, [10, 11, 12, 13]) == .New
+        assert group.singles.len() == 1 && group.sums[0].places.count == 4
+        assert is_choice(choose_most(group), [1, 2, 3, 10, 11, 12, 13, 14])
+    }
+}
+
+test "a full group keeps the best" {
+    provide { bls.Blst } {
+        // All have member 0, so no two of them can be put together.
+        let group = Group.new(100)
+        for i in 1..=MOST_SUMS { assert add_test_sum(mut group, [0, i, i + 20]) == .New }
+        assert group.sums.len() == MOST_SUMS
+        assert add_test_sum(mut group, [0, 50]) == .NoRoom
+        assert add_test_sum(mut group, [0, 50, 51]) == .NoRoom
+        assert add_test_sum(mut group, [0, 50, 51, 52]) == .New
+        assert group.sums.len() == MOST_SUMS && group.sums[0].places.count == 4
+        // One that shares nobody finds a place with another.
+        assert add_test_sum(mut group, [60, 61]) == .New && group.sums.len() == MOST_SUMS
+        assert is_choice(choose_most(group), [0, 50, 51, 52, 60, 61])
+    }
+}
+
+test "folded votes are one sum" {
+    provide { bls.Blst } {
+        let group = Group.new(30)
+        for place in 0..9u64 { assert group.add_single(place, test_signature(place, b"vote")) == .New }
+        fold(mut group)
+        assert group.singles.is_empty() && group.sums.len() == 1 && group.count() == 9
+        assert is_choice(choose_most(group), [0, 1, 2, 3, 4, 5, 6, 7, 8])
+        assert group.add_single(5, test_signature(5, b"vote")) == .Known
+        assert group.add_single(9, test_signature(9, b"vote")) == .New
+        fold(mut group)
+        assert group.singles.len() == 1 && is_there(group, 9) && is_there(group, 0) && !is_there(group, 10)
+    }
+}

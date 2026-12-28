@@ -1,0 +1,161 @@
+/// All pools together, and what they give a block.
+namespace pools
+
+pub struct Pools {
+    /// Until Izar.
+    pub attestations: Attestations
+    /// From Izar on.
+    pub votes: SignedVotes
+    pub operations: Operations
+    pub sync: SyncVotes
+    pub payloads: PayloadVotes
+    pub bids: Bids
+}
+
+/// The part of a block's body that comes from the pools.
+pub struct Contents {
+    pub proposer_slashings: Vec<types.ProposerSlashing>
+    pub attester_slashings: Vec<types.AttesterSlashing>
+    pub attestations: Vec<types.Attestation>
+    pub voluntary_exits: Vec<types.SignedVoluntaryExit>
+    pub sync_aggregate: types.SyncAggregate
+    pub bls_to_execution_changes: Vec<types.SignedBlsToExecutionChange>
+    pub payload_attestations: Vec<types.PayloadAttestation>
+}
+
+pub fn Pools.new() -> Pools {
+    Pools {
+        attestations: Attestations.new()
+        votes: SignedVotes.new()
+        operations: Operations.new()
+        sync: SyncVotes.new()
+        payloads: PayloadVotes.new()
+        bids: Bids.new()
+    }
+}
+
+/// Nothing at all, which is always valid.
+pub fn Contents.none(s: spec.Spec) -> Contents {
+    Contents {
+        proposer_slashings: []
+        attester_slashings: []
+        attestations: []
+        voluntary_exits: []
+        sync_aggregate: no_sync(s)
+        bls_to_execution_changes: []
+        payload_attestations: []
+    }
+}
+
+/// The best contents of a block for the state's slot. `state` is that of the block's parent, moved
+/// on to the slot. From Gloas on it also knows the parent's payload, if the block builds on that:
+/// what the payload asked for can make an exit invalid.
+///
+/// No signature is checked here. Each has been when it came, but the state can have forgotten a
+/// fork that some were made for. `Contents.keep_signed` finds those.
+pub fn Pools.choose(mut pools: Pools, state: types.BeaconState, s: spec.Spec, mut c: transition.Context) -> Contents needs { bls.Blst } fails { transition.Invalid } {
+    let unchecked = s.clone()
+    unchecked.checks_signatures = false
+    let contents = Contents.none(s)
+    let last = state.slot.saturating_sub(1)
+    if s.has(.Altair) && !s.has(.Izar) && state.slot > 0 {
+        let root = transition.get_block_root_at_slot(state, s, last)?
+        contents.sync_aggregate = pools.sync.choose(s, last, root)
+        // The committee of a slot without a block has nothing to say.
+        if s.has(.Gloas) && state.latest_block_header.slot == last { contents.payload_attestations = pools.payloads.choose(s, last, root) }
+    }
+    choose_operations(pools.operations, state, unchecked, mut c, mut contents)
+    contents.attestations = if s.has(.Izar) {
+        // What the slashings leave.
+        let room = s.max_attestation_signatures_per_block
+        for it in contents.attester_slashings {
+            room = room.saturating_sub(it.attestation_1.attesting_indices.items.len() + it.attestation_2.attesting_indices.items.len())
+        }
+        pools.votes.choose(state, unchecked, mut c, room)?
+    } else {
+        pools.attestations.choose(state, unchecked, mut c)?
+    }
+    contents
+}
+
+/// The votes for a slot or of a committee, or all of them.
+pub fn Pools.list_votes(pools: Pools, s: spec.Spec, slot: Option<u64>, committee: Option<u64>) -> Vec<types.Attestation> needs { bls.Blst } {
+    if s.has(.Izar) { pools.votes.list(s, slot, committee) } else { pools.attestations.list(s, slot, committee) }
+}
+
+/// Forgets what is of no use to blocks from a slot on.
+pub fn Pools.on_slot(mut pools: Pools, s: spec.Spec, slot: u64) needs { bls.Blst } {
+    pools.attestations.prune(s, slot)
+    pools.votes.prune(s, slot)
+    pools.sync.prune(slot)
+    pools.payloads.prune(slot)
+    pools.bids.prune(slot)
+}
+
+/// Forgets what the last finalized state has done.
+pub fn Pools.on_finalized(mut pools: Pools, finalized: types.BeaconState, s: spec.Spec) { pools.operations.prune(finalized, s) }
+
+/// Whether something that was checked alone also has the right signatures. Forgets them.
+priv fn settle(state: types.BeaconState, mut c: transition.Context, seed: [u8; 32], is_valid: bool) -> bool needs { bls.Blst } {
+    let is_signed = is_valid && try { c.verify_claims(state, seed)?; true } catch { transition.Invalid { .. } => false }
+    c.drop_claims()
+    is_signed
+}
+
+/// Notes that everyone with a bit has to have signed the attestation.
+priv fn expect_attestation(state: types.BeaconState, s: spec.Spec, mut c: transition.Context, attestation: types.Attestation) fails { transition.Invalid } {
+    let indexed = transition.get_indexed_attestation(state, s, mut c, attestation)?
+    transition.is_valid_indexed_attestation(state, s, mut c, indexed)?
+}
+
+/// The same for what the payload committee says, and for the sync committee.
+priv fn expect_payload_vote(state: types.BeaconState, s: spec.Spec, mut c: transition.Context, attestation: types.PayloadAttestation) fails { transition.Invalid } {
+    let indices = transition.get_payload_attesting_indices(state, s, attestation)?
+    transition.expect_payload_attesters(state, s, mut c, indices, attestation.data, attestation.signature)?
+}
+
+priv fn expect_sync(state: types.BeaconState, s: spec.Spec, mut c: transition.Context, aggregate: types.SyncAggregate) fails { transition.Invalid } {
+    let committee = transition.get_sync_committee_indices(state, s, mut c)?
+    let signers: Vec<u64> = []
+    for i in 0..committee.len() { if aggregate.sync_committee_bits.get(i) { signers.push(committee[i]) } }
+    let last = state.slot.saturating_sub(1)
+    let domain = transition.get_domain(state, s, transition.DOMAIN_SYNC_COMMITTEE, transition.compute_epoch_at_slot(last, s))
+    let message = transition.signing_root_of(transition.get_block_root_at_slot(state, s, last)?, domain)
+    c.expect(s, transition.Signers.Validators { indices: move signers }, message, aggregate.sync_committee_signature)
+}
+
+/// Takes out what has a wrong signature, by checking each one alone. It is slow, and only for when
+/// a check of all together has failed. The state is as for `Pools.choose`, and the seed as for
+/// `transition.Context.verify_claims`.
+pub fn Contents.keep_signed(mut contents: Contents, state: types.BeaconState, s: spec.Spec, mut c: transition.Context, seed: [u8; 32]) needs { bls.Blst } {
+    c.drop_claims()
+    let checked = s.clone()
+    checked.checks_signatures = true
+    contents.proposer_slashings.retain { it =>
+        let is_valid = try { let _ = transition.check_proposer_slashing(state, checked, mut c, it)?; true } catch { transition.Invalid { .. } => false }
+        settle(state, mut c, seed, is_valid)
+    }
+    contents.attester_slashings.retain { it =>
+        let is_valid = try { let _ = transition.check_attester_slashing(state, checked, mut c, it)?; true } catch { transition.Invalid { .. } => false }
+        settle(state, mut c, seed, is_valid)
+    }
+    contents.attestations.retain { it =>
+        let is_valid = try { expect_attestation(state, checked, mut c, it)?; true } catch { transition.Invalid { .. } => false }
+        settle(state, mut c, seed, is_valid)
+    }
+    contents.voluntary_exits.retain { it =>
+        let is_valid = try { transition.check_voluntary_exit(state, checked, mut c, it)?; true } catch { transition.Invalid { .. } => false }
+        settle(state, mut c, seed, is_valid)
+    }
+    contents.bls_to_execution_changes.retain { it =>
+        let is_valid = try { transition.check_bls_to_execution_change(state, checked, mut c, it)?; true } catch { transition.Invalid { .. } => false }
+        settle(state, mut c, seed, is_valid)
+    }
+    contents.payload_attestations.retain { it =>
+        let is_valid = try { expect_payload_vote(state, checked, mut c, it)?; true } catch { transition.Invalid { .. } => false }
+        settle(state, mut c, seed, is_valid)
+    }
+    if !s.has(.Altair) || s.has(.Izar) || transition.count_bits(contents.sync_aggregate.sync_committee_bits) == 0 { return }
+    let is_valid = try { expect_sync(state, checked, mut c, contents.sync_aggregate)?; true } catch { transition.Invalid { .. } => false }
+    if !settle(state, mut c, seed, is_valid) { contents.sync_aggregate = no_sync(s) }
+}

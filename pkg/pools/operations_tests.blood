@@ -1,0 +1,251 @@
+/// Tests of the pools for all that aren't votes for blocks.
+namespace pools
+
+priv fn exit_of(validator: u64) -> types.SignedVoluntaryExit {
+    types.SignedVoluntaryExit { message: types.VoluntaryExit { epoch: 0, validator_index: validator }, signature: [0; 96] }
+}
+
+/// Two votes of some validators for the same epoch.
+priv fn double_vote(s: spec.Spec, signers: [u64], kind: u64) -> types.AttesterSlashing {
+    let first = ssz.Ssz.zero<types.IndexedAttestation>(s)
+    first.data = some_data(kind)
+    for index in signers {
+        first.attesting_indices.items.push(index)
+        if s.has(.Izar) { first.pq_signatures.items.push(ssz.Seq { items: Vec.filled(2_264, index.to_u8()) }) }
+    }
+    let second = first.clone()
+    second.data = some_data(kind + 1_000)
+    types.AttesterSlashing { attestation_1: first, attestation_2: second }
+}
+
+priv fn double_proposal(s: spec.Spec, proposer: u64) -> types.ProposerSlashing {
+    let slashing = ssz.Ssz.zero<types.ProposerSlashing>(s)
+    slashing.signed_header_1.message.proposer_index = proposer
+    slashing.signed_header_2.message.proposer_index = proposer
+    slashing.signed_header_2.message.body_root = [1; 32]
+    slashing
+}
+
+/// A state whose validators may leave.
+priv fn old_state(s: spec.Spec, count: u64) -> types.BeaconState {
+    let state = transition.example_state(s, count)
+    state.slot = (s.shard_committee_period + 10) * s.slots_per_epoch
+    for i in 0..count {
+        let hash = std.crypto.sha256([i.to_u8(); 48])
+        hash[0] = transition.BLS_WITHDRAWAL_PREFIX
+        state.validators.edit(i) { mut v => v.withdrawal_credentials = hash }
+    }
+    if s.has(.Izar) {
+        let epoch = state.slot / s.slots_per_epoch
+        for at in 0..3u64 { state.attesting_sets.edit(at) { mut set => set.epoch = epoch - (epoch - at) % 3 } }
+        state.attesting_sets.edit((epoch + 1) % 3) { mut set => set.epoch = epoch + 1 }
+    }
+    move state
+}
+
+test "operations are chosen as the state takes them" {
+    for fork in spec.FORKS {
+        let s = spec.Spec.minimal(fork)
+        s.checks_signatures = false
+        s.attester_slashings_disabled_epoch = spec.FAR_FUTURE
+        let state = old_state(s, 100)
+        let c = transition.Context.new(std.crypto.SipKey.from_bytes([3; 16]))
+        let known = Operations.new()
+        for i in 0..30u64 { assert known.add_exit(exit_of(i)) == .New && known.add_exit(exit_of(i)) == .Known }
+        assert known.has_exit(29) && !known.has_exit(30)
+        for i in 40..70u64 {
+            let change = types.BlsToExecutionChange { validator_index: i, from_bls_pubkey: [i.to_u8(); 48], to_execution_address: [1; 20] }
+            // One of them has the wrong key.
+            if i == 41 { change.from_bls_pubkey[0] = 0 }
+            assert known.add_change(types.SignedBlsToExecutionChange { message: change, signature: [0; 96] }) == .New
+        }
+        assert known.has_change(41) && !known.has_change(39)
+        assert known.add_proposer_slashing(double_proposal(s, 3)) == .New && known.add_proposer_slashing(double_proposal(s, 3)) == .Known
+        assert known.add_proposer_slashing(double_proposal(s, 80)) == .New && known.has_proposer_slashing(80) && !known.has_proposer_slashing(81)
+        // Validator 80 is slashed already, and 4 waits for a withdrawal.
+        state.validators.edit(80) { mut v => v.slashed = true }
+        if s.has(.Electra) { state.pending_partial_withdrawals.push(types.PendingPartialWithdrawal { validator_index: 4, amount: 5, withdrawable_epoch: 9 }) }
+        assert known.add_attester_slashing(double_vote(s, [5, 6], 0)) == .New
+        assert known.add_attester_slashing(double_vote(s, [6], 1)) == .Known
+        assert known.add_attester_slashing(double_vote(s, [3, 6, 7, 8], 2)) == .New
+        assert known.add_attester_slashing(double_vote(s, [], 2)) == .Wrong
+        assert !known.is_new_slashing(double_vote(s, [5, 8], 2)) && known.is_new_slashing(double_vote(s, [5, 9], 2))
+
+        let contents = Contents.none(s)
+        choose_operations(known, state, s, mut c, mut contents)
+        assert contents.proposer_slashings.len() == 1 && contents.proposer_slashings[0].signed_header_1.message.proposer_index == 3
+        if s.has(.Izar) {
+            // Each validator once, and nobody leaves by a message of its own.
+            assert contents.attester_slashings.len() == 2 && contents.voluntary_exits.is_empty() && contents.bls_to_execution_changes.is_empty()
+            assert contents.attester_slashings[0].attestation_1.attesting_indices.items == [6, 7, 8]
+            assert contents.attester_slashings[1].attestation_2.attesting_indices.items == [5]
+            assert contents.attester_slashings[1].attestation_2.pq_signatures.items[0].items[0] == 5
+        } else {
+            assert contents.attester_slashings.len() == (if s.has(.Electra) { 1 } else { 2 })
+            assert contents.attester_slashings[0].attestation_1.attesting_indices.items == [3, 6, 7, 8]
+            let leaving: Vec<u64> = []
+            for it in contents.voluntary_exits { leaving.push(it.message.validator_index) }
+            assert leaving.len() == s.max_voluntary_exits && leaving[..3].to_vec() == [0, 1, 2]
+            assert !leaving.contains(3) && leaving.contains(4) != s.has(.Electra) && leaving.contains(5) == s.has(.Electra) && !leaving.contains(6)
+            assert contents.bls_to_execution_changes.len() == (if s.has(.Capella) { s.max_bls_to_execution_changes } else { 0 })
+            for it in contents.bls_to_execution_changes { assert it.message.validator_index != 41 }
+        }
+        // The state takes all of them.
+        try {
+            for it in contents.proposer_slashings { transition.process_proposer_slashing(mut state, s, mut c, it)? }
+            for it in contents.attester_slashings { transition.process_attester_slashing(mut state, s, mut c, it)? }
+            for it in contents.voluntary_exits { transition.process_voluntary_exit(mut state, s, mut c, it)? }
+            for it in contents.bls_to_execution_changes { transition.process_bls_to_execution_change(mut state, s, mut c, it)? }
+        } catch { transition.Invalid { why } => assert why == "" }
+        // After it is final, they are gone.
+        let before = known.list_exits().len()
+        known.prune(state, s)
+        assert known.list_exits().len() == before - contents.voluntary_exits.len() - (if s.has(.Electra) && !s.has(.Izar) { 4 } else { 5 })
+        assert known.list_changes().len() == 30 - contents.bls_to_execution_changes.len()
+        assert known.list_proposer_slashings().is_empty() && known.list_attester_slashings().len() == (if s.has(.Electra) && !s.has(.Izar) { 1 } else { 0 })
+        ssz.Live.release(move state)
+    }
+}
+
+test "attesters aren't slashed while a network has that off" {
+    let s = spec.Spec.minimal(.Fulu)
+    s.checks_signatures = false
+    let state = old_state(s, 20)
+    let c = transition.Context.new(std.crypto.SipKey.from_bytes([3; 16]))
+    let known = Operations.new()
+    assert known.add_attester_slashing(double_vote(s, [5, 6], 0)) == .New
+    for (start, count) in [(0u64, 0u64), (spec.FAR_FUTURE, 1)] {
+        s.attester_slashings_disabled_epoch = start
+        let contents = Contents.none(s)
+        choose_operations(known, state, s, mut c, mut contents)
+        assert contents.attester_slashings.len() == count
+    }
+    ssz.Live.release(move state)
+}
+
+test "a flood of slashings leaves the largest" {
+    let s = spec.Spec.minimal(.Deneb)
+    let known = Operations.new()
+    assert known.add_attester_slashing(double_vote(s, [1, 2, 3], 0)) == .New
+    for i in 1..MOST_ATTESTER_SLASHINGS { assert known.add_attester_slashing(double_vote(s, [10 * i], i)) == .New }
+    assert known.add_attester_slashing(double_vote(s, [9_999], 99)) == .NoRoom
+    assert known.add_attester_slashing(double_vote(s, [9_998, 9_999], 99)) == .New
+    assert known.list_attester_slashings().len() == MOST_ATTESTER_SLASHINGS && !known.is_new_slashing(double_vote(s, [2], 0))
+    for i in 0..MOST_PROPOSER_SLASHINGS { assert known.add_proposer_slashing(double_proposal(s, i)) == .New }
+    assert known.add_proposer_slashing(double_proposal(s, MOST_PROPOSER_SLASHINGS)) == .NoRoom
+    // Large slashings of Izar are sent in parts.
+    let izar = spec.Spec.minimal(.Izar)
+    let many: Vec<u64> = []
+    for i in 0..150u64 { many.push(i) }
+    let parts = parts_of(izar, double_vote(izar, many, 0))
+    assert izar.max_attester_slashing_signatures_per_block == 64 && parts.len() == 5
+    assert parts[4].attestation_2.attesting_indices.items.len() == 22 && parts[4].attestation_2.pq_signatures.items.len() == 22
+    assert parts[1].attestation_1.attesting_indices.items[0] == 32 && parts[1].attestation_1.pq_signatures.items[0].items[0] == 32
+    assert parts_of(s, double_vote(s, many, 0)).len() == 1
+}
+
+test "answers of a payload committee" {
+    provide { bls.Blst } {
+        let s = spec.Spec.minimal(.Gloas)
+        let pool = PayloadVotes.new()
+        let yes = types.PayloadAttestationData { beacon_block_root: [7; 32], slot: 40, payload_present: true, blob_data_available: true }
+        let no = types.PayloadAttestationData { payload_present: false, ..yes }
+        assert pool.add(s, yes, [], test_signature(0, b"vote")) == .Wrong && pool.add(s, yes, [s.ptc_seats()], test_signature(0, b"vote")) == .Wrong
+        // One with two seats counts twice.
+        assert pool.add(s, no, [0, 5], test_signature(1, b"vote")) == .New && pool.add(s, no, [0, 5], test_signature(1, b"vote")) == .Known
+        for seat in [2u64, 3, 4] { assert pool.add(s, yes, [seat], test_signature(seat, b"vote")) == .New }
+        assert pool.add(s, types.PayloadAttestationData { slot: 41, ..yes }, [1], test_signature(1, b"vote")) == .New
+        let chosen = pool.choose(s, 40, [7; 32])
+        assert chosen.len() == 2 && chosen[0].data.payload_present && !chosen[1].data.payload_present
+        assert transition.count_bits(chosen[0].aggregation_bits) == 3 && chosen[0].aggregation_bits.get(4) && chosen[0].signature == test_sum([2, 3, 4]).write()
+        assert chosen[1].aggregation_bits.get(0) && chosen[1].aggregation_bits.get(5) && chosen[1].signature == test_sum([1, 1]).write()
+        assert pool.choose(s, 40, [8; 32]).is_empty() && pool.list(s, .None).len() == 3 && pool.list(s, .Some(41)).len() == 1
+        s.max_payload_attestations = 1
+        assert pool.choose(s, 40, [7; 32]).len() == 1
+        // Votes for many blocks don't fill the pool, and old ones go.
+        for i in 0..200u64 { let _ = pool.add(s, types.PayloadAttestationData { beacon_block_root: ssz.number_chunk(i), ..yes }, [1], test_signature(1, b"vote")) }
+        assert pool.len() == MOST_ANSWERS_PER_SLOT + 1
+        pool.prune(41)
+        assert pool.len() == MOST_ANSWERS_PER_SLOT + 1
+        pool.prune(42)
+        assert pool.len() == 1
+    }
+}
+
+test "signatures of the sync committee" {
+    provide { bls.Blst } {
+        let s = spec.Spec.minimal(.Altair)
+        let size = s.sync_committee_size / 4
+        let pool = SyncVotes.new()
+        let message = types.SyncCommitteeMessage { slot: 40, beacon_block_root: [7; 32], validator_index: 3, signature: [0; 96] }
+        assert pool.choose(s, 40, [7; 32]).sync_committee_signature == transition.INFINITY_SIGNATURE
+        assert pool.add_message(s, message, [], test_signature(3, b"vote")) == .Wrong
+        assert pool.add_message(s, message, [4 * size], test_signature(3, b"vote")) == .Wrong
+        // One is there twice in the first part, and once in the last.
+        assert pool.add_message(s, message, [1, 2, 3 * size], test_signature(3, b"vote")) == .New
+        assert pool.add_message(s, message, [1, 2, 3 * size], test_signature(3, b"vote")) == .Known
+        let contribution = ssz.Ssz.zero<types.SyncCommitteeContribution>(s)
+        contribution.slot = 40
+        contribution.beacon_block_root = [7; 32]
+        contribution.subcommittee_index = 1
+        assert pool.add_contribution(s, contribution, test_sum([])) == .Wrong
+        transition.set_bit(mut contribution.aggregation_bits, 0, true)
+        transition.set_bit(mut contribution.aggregation_bits, 3, true)
+        assert pool.add_contribution(s, contribution, test_sum([8, 9])) == .New && pool.add_contribution(s, contribution, test_sum([8, 9])) == .Known
+        contribution.subcommittee_index = 4
+        assert pool.add_contribution(s, contribution, test_sum([8, 9])) == .Wrong
+
+        let aggregate = pool.choose(s, 40, [7; 32])
+        let places: Vec<u64> = []
+        for i in 0..s.sync_committee_size { if aggregate.sync_committee_bits.get(i) { places.push(i) } }
+        assert places == [1, 2, size, size + 3, 3 * size]
+        assert aggregate.sync_committee_signature == test_sum([3, 3, 3, 8, 9]).write()
+        assert transition.count_bits(pool.choose(s, 41, [7; 32]).sync_committee_bits) == 0 && transition.count_bits(pool.choose(s, 40, [8; 32]).sync_committee_bits) == 0
+        let .Some(own) = pool.contribution(s, 40, [7; 32], 0) else { assert false; return }
+        assert own.signature == test_sum([3, 3]).write() && transition.count_bits(own.aggregation_bits) == 2 && own.subcommittee_index == 0
+        assert pool.contribution(s, 40, [7; 32], 2) is .None
+
+        // A flood of other blocks leaves what more than one signed.
+        for i in 0..1000u64 {
+            message.beacon_block_root = ssz.number_chunk(i)
+            assert pool.add_message(s, message, [size * 2], test_signature(3, b"vote")) == .New
+        }
+        assert pool.len() == MOST_SYNC_GROUPS_PER_SLOT && transition.count_bits(pool.choose(s, 40, [7; 32]).sync_committee_bits) >= 4
+        pool.prune(42)
+        assert pool.len() == MOST_SYNC_GROUPS_PER_SLOT
+        pool.prune(43)
+        assert pool.len() == 0
+    }
+}
+
+test "bids, the highest first" {
+    let s = spec.Spec.minimal(.Gloas)
+    let pool = Bids.new()
+    let signed = ssz.Ssz.zero<types.SignedExecutionPayloadBid>(s)
+    signed.message.slot = 40
+    for (builder, value, expected) in [(1u64, 50u64, Added.New), (2, 70, .New), (3, 60, .New), (1, 50, .Known), (1, 40, .Known), (1, 65, .New), (4, 70, .New)] {
+        signed.message.builder_index = builder
+        signed.message.value = value
+        assert pool.add(signed) == expected
+    }
+    let order: Vec<(u64, u64)> = []
+    for it in pool.list(40, [0; 32], [0; 32]) { order.push((it.message.builder_index, it.message.value)) }
+    assert order == [(2, 70), (4, 70), (1, 65), (3, 60)] && pool.highest(40, [0; 32], [0; 32]) == .Some(70)
+    assert pool.highest(41, [0; 32], [0; 32]) is .None && pool.highest(40, [1; 32], [0; 32]) is .None && pool.list(40, [0; 32], [1; 32]).is_empty()
+    // A slot keeps the highest.
+    for i in 100..300u64 {
+        signed.message.builder_index = i
+        signed.message.value = i % 60
+        let _ = pool.add(signed)
+    }
+    assert pool.len() == MOST_BIDS_PER_SLOT && pool.highest(40, [0; 32], [0; 32]) == .Some(70)
+    signed.message.builder_index = 999
+    signed.message.value = 1
+    assert pool.add(signed) == .NoRoom
+    signed.message.slot = 41
+    assert pool.add(signed) == .New
+    pool.prune(41)
+    assert pool.len() == 1
+    pool.prune(42)
+    assert pool.len() == 0
+}

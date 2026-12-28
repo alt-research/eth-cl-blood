@@ -1,0 +1,251 @@
+/// Which votes a block takes until Izar: those that bring its proposer the most.
+///
+/// What a vote is worth depends on what its validator has earned already, on chain or by a vote
+/// that was just chosen. So this takes the best attestation again and again, and counts anew what
+/// the others are worth after it. No worth can grow by that, so only the one that looks best has to
+/// be counted anew before it is taken.
+namespace pools
+
+/// A committee's members while votes are chosen. Empty until someone asks for them.
+priv struct Seats {
+    members: Vec<u64>
+    /// The flags that each has.
+    have: Vec<u8>
+    /// The increments of balance of each. Zero if nobody asked yet.
+    stakes: Vec<u64>
+}
+
+/// The committees of a slot.
+priv struct Board {
+    seats: Vec<Seats>
+    /// How often someone in them got flags.
+    version: u64
+}
+
+/// The votes of one committee in an attestation.
+priv struct Part {
+    /// The committee's place in its entry.
+    at: u64
+    index: u64
+    choice: Choice
+}
+
+/// An attestation that a block could have.
+priv struct Candidate {
+    slot_at: u64
+    entry_at: u64
+    flags: u8
+    /// What it was worth at a version of its board.
+    worth: u64
+    version: u64
+    /// Before Electra, there is only one.
+    parts: Vec<Part>
+}
+
+/// Who has earned the reward in Phase0, where the state only has the attestations.
+priv struct Credited {
+    previous: Vec<u8>
+    current: Vec<u8>
+}
+
+/// The flags that votes would earn in a block for the state's slot, or `None` if the block can't
+/// have them. These are the rules of `transition.process_attestation`. In Phase0, one flag stands
+/// for the reward.
+pub fn earned_flags(state: types.BeaconState, s: spec.Spec, data: types.AttestationData, decision: [u8; 32]) -> Option<u8> {
+    let epoch = data.target.epoch
+    let is_current = epoch == transition.get_current_epoch(state, s)
+    if !is_current && epoch != transition.get_previous_epoch(state, s) { return .None }
+    if epoch != transition.compute_epoch_at_slot(data.slot, s) { return .None }
+    if data.slot.saturating_add(s.min_attestation_inclusion_delay) > state.slot { return .None }
+    let delay = state.slot - data.slot
+    if !s.has(.Deneb) && delay > s.slots_per_epoch { return .None }
+    if s.has(.Electra) && data.index >= (if s.has(.Gloas) { 2 } else { 1 }) { return .None }
+    if transition.decision_root(state, s, epoch) != .Some(decision) { return .None }
+    if !s.has(.Altair) {
+        let justified = if is_current { state.current_justified_checkpoint } else { state.previous_justified_checkpoint }
+        return if data.source == justified { .Some(1) } else { .None }
+    }
+    try {
+        .Some(transition.get_attestation_participation_flags(state, s, data, delay, state.latest_block_header.slot)?)
+    } catch { transition.Invalid { .. } => .None }
+}
+
+/// What each set of flags is worth to the proposer, for an increment of balance.
+priv fn worth_of_flags(s: spec.Spec) -> [u64; 8] {
+    let worths: [u64; 8] = [0; 8]
+    for flags in 1..8u8 {
+        for i in 0..3 {
+            if flags & transition.flag(i) != 0 { worths[flags.to_u64()] += transition.PARTICIPATION_FLAG_WEIGHTS[i] }
+        }
+    }
+    if !s.has(.Altair) { worths[1] = 1 }
+    worths
+}
+
+priv fn credited_in_phase0(state: types.BeaconState, s: spec.Spec, mut c: transition.Context) -> Credited fails { transition.Invalid } {
+    if s.has(.Altair) { return Credited { previous: [], current: [] } }
+    let count = state.validators.len()
+    let credited = Credited { previous: Vec.zeroed_u8(count), current: Vec.zeroed_u8(count) }
+    credit_all(state.previous_epoch_attestations.to_vec(), state, s, mut c, mut credited.previous)?
+    credit_all(state.current_epoch_attestations.to_vec(), state, s, mut c, mut credited.current)?
+    credited
+}
+
+priv fn credit_all(pending: Vec<types.PendingAttestation>, state: types.BeaconState, s: spec.Spec, mut c: transition.Context, mut flags: Vec<u8>) fails { transition.Invalid } {
+    let attestation = ssz.Ssz.zero<types.Attestation>(s)
+    for it in pending {
+        attestation.data = it.data
+        attestation.aggregation_bits = it.aggregation_bits.clone()
+        for index in transition.get_attesting_indices(state, s, mut c, attestation)? { flags[index] = 1 }
+    }
+}
+
+/// Looks up the members of a committee, whose epoch has its committees at `place` in the context.
+priv fn seats_of(state: types.BeaconState, s: spec.Spec, c: transition.Context, place: u64, slot: u64, index: u64, credited: Credited) -> Seats {
+    let members: Vec<u64> = []
+    c.add_committee(place, slot, index, s, mut members)
+    let is_current = transition.compute_epoch_at_slot(slot, s) == transition.get_current_epoch(state, s)
+    let have: Vec<u8> = Vec.with_capacity(members.len())
+    for member in members {
+        have.push(if !s.has(.Altair) {
+            if is_current { credited.current[member] } else { credited.previous[member] }
+        } else if is_current {
+            state.current_epoch_participation.at(member)
+        } else {
+            state.previous_epoch_participation.at(member)
+        })
+    }
+    let stakes = Vec.filled(members.len(), 0u64)
+    Seats { members, have, stakes }
+}
+
+/// The best votes of a committee, if each earns some flags.
+priv fn best_votes(votes: Group, mut seats: Seats, flags: u8, worths: [u64; 8], state: types.BeaconState, s: spec.Spec) -> Choice {
+    let wants: Vec<Want> = []
+    for place in 0..seats.members.len() {
+        let gain = flags & ~seats.have[place]
+        if gain == 0 || !is_there(votes, place) { continue }
+        if seats.stakes[place] == 0 {
+            let balance = state.validators.with(seats.members[place]) { validator => validator.effective_balance }
+            seats.stakes[place] = balance / s.effective_balance_increment
+        }
+        wants.push(Want { place, worth: seats.stakes[place] * worths[gain.to_u64()] })
+    }
+    choose_from(votes, wants)
+}
+
+/// Whether a committee's votes were worth nothing on this chain already, and nobody else's came
+/// since then. That stays so, since validators don't lose flags.
+priv fn is_settled(committee: Committee, state: types.BeaconState, s: spec.Spec, flags: u8) -> bool {
+    let .Some(settled) = committee.settled else { return false }
+    if flags & ~settled.flags != 0 { return false }
+    try { transition.get_block_root_at_slot(state, s, settled.slot)? == settled.root } catch { transition.Invalid { .. } => false }
+}
+
+/// Everything that a block could have, with what it's worth if it's the only one.
+priv fn find_candidates(
+    mut pool: Attestations,
+    mut boards: Vec<Board>,
+    worths: [u64; 8],
+    state: types.BeaconState,
+    s: spec.Spec,
+    mut c: transition.Context,
+) -> Vec<Candidate> fails { transition.Invalid } {
+    let credited = credited_in_phase0(state, s, mut c)?
+    let last_slot = state.latest_block_header.slot
+    let last_root = transition.get_block_root_at_slot(state, s, last_slot)?
+    let candidates: Vec<Candidate> = []
+    for slot_at in 0..pool.slots.len() {
+        boards.push(Board { seats: [], version: 0 })
+        for entry_at in 0..pool.slots[slot_at].entries.len() {
+            let data = pool.slots[slot_at].entries[entry_at].data
+            let .Some(flags) = earned_flags(state, s, data, pool.slots[slot_at].entries[entry_at].decision) else { continue }
+            if flags == 0 { continue }
+            let place = c.find_committees(state, s, data.target.epoch)?
+            while boards[slot_at].seats.len() < c.committees_per_slot(place) { boards[slot_at].seats.push(Seats { members: [], have: [], stakes: [] }) }
+            let joint = Candidate { slot_at, entry_at, flags, worth: 0, version: 0, parts: [] }
+            for at in 0..pool.slots[slot_at].entries[entry_at].committees.len() {
+                let index = pool.slots[slot_at].entries[entry_at].committees[at].index
+                // Before Electra, the data names the committee.
+                if index >= boards[slot_at].seats.len() || (!s.has(.Electra) && index != data.index) { continue }
+                if is_settled(pool.slots[slot_at].entries[entry_at].committees[at], state, s, flags) { continue }
+                if boards[slot_at].seats[index].members.is_empty() { boards[slot_at].seats[index] = seats_of(state, s, c, place, data.slot, index, credited) }
+                if boards[slot_at].seats[index].members.len() != pool.slots[slot_at].entries[entry_at].committees[at].votes.length { continue }
+                let choice = best_votes(pool.slots[slot_at].entries[entry_at].committees[at].votes, mut boards[slot_at].seats[index], flags, worths, state, s)
+                let worth = choice.worth
+                if worth == 0 {
+                    pool.slots[slot_at].entries[entry_at].committees[at].settled = .Some(Settled { slot: last_slot, root: last_root, flags })
+                    continue
+                }
+                let part = Part { at, index, choice: move choice }
+                if s.has(.Electra) {
+                    joint.worth += worth
+                    joint.parts.push(move part)
+                } else {
+                    candidates.push(Candidate { slot_at, entry_at, flags, worth, version: 0, parts: [move part] })
+                }
+            }
+            if joint.worth > 0 { candidates.push(move joint) }
+        }
+    }
+    candidates
+}
+
+/// Counts anew what a candidate is worth.
+priv fn count_again(mut candidate: Candidate, entry: Entry, mut board: Board, worths: [u64; 8], state: types.BeaconState, s: spec.Spec) {
+    candidate.version = board.version
+    candidate.worth = 0
+    let old = std.mem.take(mut candidate.parts)
+    for part in old {
+        let choice = best_votes(entry.committees[part.at].votes, mut board.seats[part.index], candidate.flags, worths, state, s)
+        if choice.worth == 0 { continue }
+        candidate.worth += choice.worth
+        candidate.parts.push(Part { at: part.at, index: part.index, choice: move choice })
+    }
+}
+
+/// The best votes for a block for the state's slot. `state` is that of the block's parent, moved on
+/// to the slot. From Gloas on, it also knows the parent's payload, if the block builds on that.
+///
+/// The pool remembers which committees had nothing to offer on this chain, so that the next choice
+/// passes over them.
+pub fn Attestations.choose(mut pool: Attestations, state: types.BeaconState, s: spec.Spec, mut c: transition.Context) -> Vec<types.Attestation> needs { bls.Blst } fails { transition.Invalid } {
+    let worths = worth_of_flags(s)
+    let boards: Vec<Board> = []
+    let candidates = find_candidates(mut pool, mut boards, worths, state, s, mut c)?
+    let most = if s.has(.Electra) { s.max_attestations_electra } else { s.max_attestations }
+    // In Phase0, the state only has room for so many attestations of an epoch.
+    let room_for_epoch = s.max_attestations * s.slots_per_epoch
+    let old_room = if s.has(.Altair) { std.u64.MAX } else { room_for_epoch.saturating_sub(state.previous_epoch_attestations.len()) }
+    let new_room = if s.has(.Altair) { std.u64.MAX } else { room_for_epoch.saturating_sub(state.current_epoch_attestations.len()) }
+    let epoch = transition.get_current_epoch(state, s)
+
+    let chosen: Vec<types.Attestation> = []
+    while chosen.len() < most {
+        let best: u64 = 0
+        for i in 0..candidates.len() { if candidates[i].worth > candidates[best].worth { best = i } }
+        if candidates.is_empty() || candidates[best].worth == 0 { break }
+        let slot_at = candidates[best].slot_at
+        let entry_at = candidates[best].entry_at
+        if candidates[best].version != boards[slot_at].version {
+            count_again(mut candidates[best], pool.slots[slot_at].entries[entry_at], mut boards[slot_at], worths, state, s)
+            continue
+        }
+        let data = pool.slots[slot_at].entries[entry_at].data
+        let has_room = if data.target.epoch == epoch { new_room > 0 } else { old_room > 0 }
+        let joined = if has_room { join_votes(s, data, candidates[best].parts) } else { Option<types.Attestation>.None }
+        let .Some(attestation) = joined else {
+            candidates[best].worth = 0
+            continue
+        }
+        chosen.push(move attestation)
+        if data.target.epoch == epoch { new_room = new_room.saturating_sub(1) } else { old_room = old_room.saturating_sub(1) }
+        for part in candidates[best].parts { give_flags(mut boards[slot_at].seats[part.index], part.choice.places, candidates[best].flags) }
+        boards[slot_at].version += 1
+    }
+    chosen
+}
+
+priv fn give_flags(mut seats: Seats, places: Places, flags: u8) {
+    for place in 0..seats.have.len() { if places.has(place) { seats.have[place] = seats.have[place] | flags } }
+}
