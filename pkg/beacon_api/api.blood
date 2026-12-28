@@ -1,0 +1,228 @@
+/// Takes requests apart and leads them to those who answer.
+namespace beacon_api
+
+/// The form of a body.
+@derive(Copy, Eq)
+priv enum Form { Json, Ssz }
+
+priv const JSON: str = "application/json"
+priv const SSZ: str = "application/octet-stream"
+priv const NEWS: str = "text/event-stream"
+
+/// A request that has been looked at.
+priv struct Call {
+    /// What stands where its row has stars.
+    places: Vec<str>
+    query: Vec<(str, str)>
+    /// The form in which the client wants the answer.
+    form: Form
+    /// The settings of the network.
+    s: spec.Spec
+    /// The fork that the request says that its body is of.
+    version: Option<str>
+    body: std.bytes.Bytes
+    /// The form of the body.
+    body_form: Form
+}
+
+/// The first value of a parameter.
+priv fn first_of(call: Call, title: str) -> Option<str> {
+    for (found, value) in call.query {
+        if found == title { return .Some(value.clone()) }
+    }
+    .None
+}
+
+/// All values of a parameter. Some clients write them with commas, and some repeat the name.
+priv fn all_of(call: Call, title: str) -> Vec<str> {
+    let all: Vec<str> = []
+    for (found, value) in call.query {
+        if found == title { for part in value.split(",") { all.push(part.clone()) } }
+    }
+    all
+}
+
+/// A number that the query may have.
+priv fn maybe(call: Call, title: str) -> Option<u64> fails { web.Refusal } {
+    let .Some(text) = first_of(call, title) else { return .None }
+    let .Some(found) = number(text) else { fail bad("Invalid $title: ${short(text)}") }
+    .Some(found)
+}
+
+/// A number that the query must have.
+priv fn needed(call: Call, title: str) -> u64 fails { web.Refusal } {
+    let .Some(found) = maybe(call, title)? else { fail bad("$title is missing") }
+    found
+}
+
+/// The epoch of a slot.
+priv fn epoch_at(call: Call, slot: u64) -> u64 { slot / call.s.slots_per_epoch }
+
+/// The rules at a slot.
+priv fn rules_at(call: Call, slot: u64) -> spec.Spec { call.s.at(call.s.fork_at(epoch_at(call, slot))) }
+
+/// Answers the requests for the Beacon API. What `desk` remembers is only for speed.
+pub layer Api(desk: Shared<Mutex<Memory>>): web.Handler needs { Chain, web.Out } {
+    fn allow(head: web.Head) -> u64 {
+        match find_row(head.method, head.path) {
+            .Row(i, _) => most_of(ROUTES[i].2),
+            _ => most_of(.Nothing),
+        }
+    }
+
+    fn answer(move request: web.Request, mut answer: web.Answer) {
+        try { respond(move request, mut answer, desk)? } catch { web.Refusal { status, why } => answer.refuse(status, why) }
+    }
+}
+
+priv fn respond(move request: web.Request, mut a: web.Answer, desk: Shared<Mutex<Memory>>) needs { Chain, web.Out } fails { web.Refusal } {
+    let web.Request { head, body } = move request
+    let (row, places) = match find_row(head.method, head.path) {
+        .Row(i, places) => (i, places),
+        .Garbled => fail bad("the address can't be read"),
+        .Nothing => fail unknown("there is no such endpoint"),
+        .Other(others) => {
+            a.refuse(405, "this endpoint takes only $others")
+            a.field("Allow", others)
+            return
+        }
+    }
+    let (path, gives, takes) = ROUTES[row]
+    let query = try { read_query(head.query)? } catch { std.Malformed { .. } => fail bad("the address can't be read") }
+    let body_form: Form = .Json
+    if takes != .Nothing && !(takes == .Maybe && body.len() == 0) {
+        body_form = form_of(head.field("content-type") ?? "", takes)?
+        if body_form == .Json && body.len() == 0 { fail bad("the body is missing") }
+    }
+    let form: Form = .Json
+    if head.field("accept") is .Some(accept) { form = wanted_form(accept, gives)? }
+    let call = Call {
+        places, query, form, s: Chain.settings(),
+        version: match head.field("eth-consensus-version") { .Some(text) => .Some(text.to_owned()), .None => .None },
+        body: move body, body_form,
+    }
+    act(path, call, mut a, desk)?
+}
+
+/// The form of a body by its `Content-Type` field.
+priv fn form_of(said: str, takes: Takes) -> Form fails { web.Refusal } {
+    let end = std.text.find_sub_in(said, 0, said.len(), ";") ?? said.len()
+    let kind = std.text.trim(said[..end])
+    if kind.eq_ignore_ascii_case(JSON) { return .Json }
+    if kind.eq_ignore_ascii_case(SSZ) && (takes == .Both || takes == .Block) { return .Ssz }
+    fail web.Refusal { status: 415, why: if said.len() == 0 { "the request doesn't say what its body is" } else { "Content type not supported" } }
+}
+
+/// The form that a client likes best of those that there are, by its `Accept` field.
+priv fn wanted_form(accept: str, gives: Gives) -> Form fails { web.Refusal } {
+    match gives {
+        .Nothing => return .Json,
+        .News => { if wish(accept, NEWS) > 0 { return .Json } }
+        .Json => { if wish(accept, JSON) > 0 { return .Json } }
+        .Both => {
+            let (json, ssz) = (wish(accept, JSON), wish(accept, SSZ))
+            if ssz > json { return .Ssz }
+            if json > 0 { return .Json }
+        }
+    }
+    fail web.Refusal { status: 406, why: "Accepted media type not supported" }
+}
+
+/// Starts an answer in JSON with `{"data":`. Whoever adds the data closes it with `}`.
+priv fn open_data(mut a: web.Answer) {
+    a.kind(JSON)
+    a.body.push_str("{\"data\":")
+}
+
+/// The same for something of a block or a state.
+priv fn open_known(mut a: web.Answer, version: Option<spec.Fork>, is_optimistic: bool, is_finalized: bool) {
+    a.kind(JSON)
+    a.body.push_byte('{')
+    if version is .Some(fork) {
+        a.field("Eth-Consensus-Version", fork.name())
+        put_text(mut a.body, "version", fork.name())
+    }
+    put_flag(mut a.body, "execution_optimistic", is_optimistic)
+    put_flag(mut a.body, "finalized", is_finalized)
+    name(mut a.body, "data")
+}
+
+/// Answers with SSZ that is there already.
+priv fn give_ssz(mut a: web.Answer, version: Option<spec.Fork>, move bytes: Vec<u8>) {
+    a.kind(SSZ)
+    if version is .Some(fork) { a.field("Eth-Consensus-Version", fork.name()) }
+    a.body = std.bytes.Bytes.from_vec(move bytes)
+}
+
+/// Answers with a value in the form that the client wants.
+priv fn give<T: ssz.Ssz>(mut a: web.Answer, form: Form, s: spec.Spec, value: T, is_optimistic: bool, is_finalized: bool) {
+    if form == .Ssz {
+        give_ssz(mut a, .Some(s.fork), ssz.encode(value, s))
+        return
+    }
+    open_known(mut a, .Some(s.fork), is_optimistic, is_finalized)
+    ssz.Ssz.json(value, s, mut a.body)
+    a.body.push_byte('}')
+}
+
+/// Answers with a value whose encoding the node has.
+priv fn give_stored<T: ssz.Ssz>(mut a: web.Answer, form: Form, s: spec.Spec, move bytes: Vec<u8>, is_optimistic: bool, is_finalized: bool) fails { web.Refusal } {
+    if form == .Ssz {
+        give_ssz(mut a, .Some(s.fork), move bytes)
+        return
+    }
+    give(mut a, form, s, read_stored<T>(s, bytes)?, is_optimistic, is_finalized)
+}
+
+/// Reads what the node has stored.
+priv fn read_stored<T: ssz.Ssz>(s: spec.Spec, bytes: Vec<u8>) -> T fails { web.Refusal } {
+    try { ssz.Ssz.read<T>(s, bytes)? } catch { ssz.Fault { .. } => fail broken("the stored data can't be read") }
+}
+
+priv fn act(path: str, call: Call, mut a: web.Answer, desk: Shared<Mutex<Memory>>) needs { Chain, web.Out } fails { web.Refusal } {
+    match path {
+        "GET /eth/v1/node/health" => tell_health(call, mut a)?,
+        "GET /eth/v1/node/version" => tell_version(mut a),
+        "GET /eth/v2/node/version" => tell_versions(mut a),
+        "GET /eth/v1/node/syncing" => tell_syncing(mut a),
+        "GET /eth/v1/node/identity" => tell_identity(mut a),
+        "GET /eth/v1/node/peers" => tell_peers(call, mut a)?,
+        "GET /eth/v1/node/peers/*" => tell_peer(call, mut a)?,
+        "GET /eth/v1/node/peer_count" => tell_peer_count(mut a),
+        "GET /eth/v1/beacon/genesis" => tell_genesis(call, mut a)?,
+        "GET /eth/v1/beacon/headers" => tell_headers(call, mut a)?,
+        "GET /eth/v1/beacon/headers/*" => tell_header(call, mut a)?,
+        "GET /eth/v1/beacon/blocks/*/root" => tell_block_root(call, mut a)?,
+        "GET /eth/v2/beacon/blocks/*" => tell_block(call, mut a)?,
+        "GET /eth/v2/beacon/blocks/*/attestations" => tell_attestations(call, mut a)?,
+        "GET /eth/v1/beacon/execution_payload_envelopes/*" => tell_envelope(call, mut a)?,
+        "GET /eth/v2/debug/beacon/states/*" => tell_state(call, mut a)?,
+        "GET /eth/v1/beacon/states/*/root" => tell_state_root(call, mut a)?,
+        "GET /eth/v1/beacon/states/*/fork" => tell_fork(call, mut a)?,
+        "GET /eth/v1/beacon/states/*/finality_checkpoints" => tell_checkpoints(call, mut a)?,
+        "GET /eth/v1/config/spec" => tell_settings(call, mut a),
+        "GET /eth/v1/config/fork_schedule" => tell_forks(call, mut a),
+        "GET /eth/v1/config/deposit_contract" => tell_deposit_contract(call, mut a),
+        "GET /eth/v1/beacon/states/*/validators" | "POST /eth/v1/beacon/states/*/validators" => tell_validators(call, mut a)?,
+        "GET /eth/v1/beacon/states/*/validators/*" => tell_validator(call, mut a)?,
+        "GET /eth/v1/beacon/states/*/validator_balances" | "POST /eth/v1/beacon/states/*/validator_balances" => tell_balances(call, mut a)?,
+        "POST /eth/v1/beacon/states/*/validator_identities" => tell_identities(call, mut a)?,
+        "POST /eth/v1/beacon/states/*/builders" => tell_builders(call, mut a)?,
+        "GET /eth/v1/beacon/states/*/randao" => tell_randao(call, mut a)?,
+        "GET /eth/v1/beacon/states/*/committees" => tell_committees(call, mut a, desk)?,
+        "GET /eth/v1/beacon/states/*/sync_committees" => tell_sync_committees(call, mut a)?,
+        "GET /eth/v1/beacon/states/*/ptc" => tell_payload_committee(call, mut a)?,
+        "GET /eth/v1/beacon/states/*/pending_deposits" => tell_pending_deposits(call, mut a)?,
+        "GET /eth/v1/beacon/states/*/pending_partial_withdrawals" => tell_pending_withdrawals(call, mut a)?,
+        "GET /eth/v1/beacon/states/*/pending_consolidations" => tell_pending_consolidations(call, mut a)?,
+        "GET /eth/v1/beacon/states/*/proposer_lookahead" => tell_lookahead(call, mut a)?,
+        "GET /eth/v1/beacon/states/*/builder_pending_payments" => tell_builder_payments(call, mut a)?,
+        "GET /eth/v1/beacon/states/*/builder_pending_withdrawals" => tell_builder_withdrawals(call, mut a)?,
+        "GET /eth/v1/validator/duties/proposer/*" => tell_block_duties(call, mut a, 1)?,
+        "GET /eth/v2/validator/duties/proposer/*" => tell_block_duties(call, mut a, 2)?,
+        "POST /eth/v1/validator/duties/attester/*" => tell_vote_duties(call, mut a, desk)?,
+        "POST /eth/v1/validator/duties/sync/*" => tell_sync_duties(call, mut a)?,
+        "POST /eth/v1/validator/duties/ptc/*" => tell_payload_duties(call, mut a)?,
+        _ => fail not_done(),
+    }
+}

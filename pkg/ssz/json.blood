@@ -1,0 +1,349 @@
+/// How values look in JSON, as the Beacon API has them: numbers are decimal text, and bytes and bits
+/// are the hexadecimal digits of their encoding after 0x.
+///
+/// Values are written straight into the text, and read without a tree of the JSON in between.
+namespace ssz
+
+// ── Writing ──
+
+/// Writes two hexadecimal digits for each byte.
+@overflow(wrap)
+pub fn push_digits(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.reserve(bytes.len() * 2)
+    let i: u64 = 0
+    // Four bytes at once: each goes to a lane of 16 bits, and there each half to a byte.
+    while i + 4 <= bytes.len() {
+        let x = std.bytes.load_u32_le(bytes, i).to_u64()
+        x = (x | (x << 16)) & 0x0000_ffff_0000_ffff
+        x = (x | (x << 8)) & 0x00ff_00ff_00ff_00ff
+        let halves = ((x >> 4) & 0x000f_000f_000f_000f) | ((x & 0x000f_000f_000f_000f) << 8)
+        // From ten on, letters follow 39 places after the digits.
+        let letters = ((halves + 0x0606_0606_0606_0606) >> 4) & 0x0101_0101_0101_0101
+        out.push_u64_le(halves + 0x3030_3030_3030_3030 + letters * 39)
+        i += 4
+    }
+    while i < bytes.len() {
+        out.push_hex(bytes[i].to_u64(), 2, .Lower)
+        i += 1
+    }
+}
+
+/// Writes bytes as text, with 0x before their digits.
+pub fn push_hex(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_str("\"0x")
+    push_digits(mut out, bytes)
+    out.push_byte('"')
+}
+
+/// Writes a number as text.
+@inline
+pub fn push_number(mut out: std.bytes.Bytes, x: u64) {
+    out.push_byte('"')
+    out.push_u64(x)
+    out.push_byte('"')
+}
+
+/// Writes the number of 256 bits that stands in these bytes, the lowest first, as text.
+pub fn push_wide(mut out: std.bytes.Bytes, bytes: [u8; 32]) {
+    // Nine digits at a time, the last ones first.
+    let words: [u32; 8] = [0; 8]
+    for i in 0..8u64 { words[i] = std.bytes.load_u32_le(bytes, i * 4) }
+    let parts: Vec<u64> = []
+    let is_zero = false
+    while !is_zero {
+        let rest: u64 = 0
+        is_zero = true
+        for k in 0..8u64 {
+            let i = 7 - k
+            let part = (rest << 32) | words[i].to_u64()
+            words[i] = (part / 1_000_000_000).to_u32()
+            rest = part % 1_000_000_000
+            if words[i] != 0 { is_zero = false }
+        }
+        parts.push(rest)
+    }
+    out.push_byte('"')
+    out.push_u64(parts[parts.len() - 1])
+    for k in 1..parts.len() {
+        let part = parts[parts.len() - 1 - k]
+        let unit: u64 = 100_000_000
+        while unit > 0 {
+            out.push_byte(48 + (part / unit % 10).to_u8())
+            unit = unit / 10
+        }
+    }
+    out.push_byte('"')
+}
+
+/// The value as JSON.
+pub fn to_json<T: Ssz>(x: T, s: spec.Spec) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    Ssz.json(x, s, mut out)
+    out
+}
+
+/// How far a long value has been written. So it can be written in parts, each of which is sent
+/// before the next one is made.
+pub struct Walk {
+    /// How long the text may be before the writer stops for now.
+    pub most: u64
+    /// Whether the value has been written to its end.
+    pub is_done: bool
+    /// The member to go on with, counted among those that the fork has.
+    priv member: u64
+    /// Its items that are done.
+    priv item: u64
+    /// The next member while the writer passes over them.
+    priv next: u64
+    priv is_full: bool
+    /// Whether this part has a member already. Each part takes up at least one, so that the end is
+    /// reached with any limit.
+    priv is_moving: bool
+}
+
+pub fn Walk.new(most: u64) -> Walk { Walk { most, is_done: false, member: 0, item: 0, next: 0, is_full: false, is_moving: false } }
+
+/// How many items are written before the writer looks how long the text is.
+priv const ITEMS_AT_ONCE: u64 = 256
+
+/// Writes the items of a list from where the walk is. Afterwards the walk is full, or at the next
+/// member.
+priv fn walk_list(count: u64, mut walk: Walk, mut out: std.bytes.Bytes, some: |u64, u64, mut std.bytes.Bytes| -> ()) {
+    if walk.item == 0 { out.push_byte('[') }
+    while walk.item < count {
+        let to = std.num.min(walk.item + ITEMS_AT_ONCE, count)
+        some(walk.item, to, mut out)
+        walk.item = to
+        if to < count && out.len() >= walk.most {
+            walk.is_full = true
+            return
+        }
+    }
+    out.push_byte(']')
+    walk.item = 0
+}
+
+/// Writes the next part of a value that stands alone. Call it until the walk is done.
+pub fn push_part<T: Live + ?Discard>(x: T, s: spec.Spec, mut walk: Walk, mut out: std.bytes.Bytes) {
+    walk.is_full = false
+    Live.json(x, s, mut walk, mut out)
+    // A list doesn't know whether others come after it, but here none do.
+    if !walk.is_full { walk.is_done = true }
+}
+
+// ── Reading ──
+
+/// Something isn't as it should be. `path` leads to it, such as `.message.slot` or `[3]`, and is
+/// empty for the value itself.
+@derive(Eq, Show)
+pub struct Misread { pub path: str }
+
+/// The text in quotation marks. Escapes in it stay as they are, since nothing here needs any.
+priv fn text_of(at: std.json.Cursor) -> [u8] fails { Misread } {
+    try { at.as_str_raw()? } catch { std.json.Bad { .. } => fail Misread { path: "" } }
+}
+
+/// The number that some digits are. It may not have a sign or zeros before it.
+pub fn digits_to_number(text: [u8]) -> Option<u64> {
+    if text.len() == 0 || text.len() > 20 || (text[0] == '0' && text.len() > 1) { return .None }
+    let number: u64 = 0
+    for digit in text {
+        if digit < '0' || digit > '9' { return .None }
+        let unit = (digit - 48).to_u64()
+        if number > (std.u64.MAX - unit) / 10 { return .None }
+        number = number * 10 + unit
+    }
+    .Some(number)
+}
+
+/// The bytes whose digits these are, after 0x.
+pub fn digits_to_bytes(text: [u8]) -> Option<Vec<u8>> {
+    if text.len() < 2 || text[0] != '0' || text[1] != 'x' { return .None }
+    let digits = try { std.bytes.to_str_ascii(text[2..])? } catch { std.Malformed { .. } => return .None }
+    try { .Some(std.enc.hex_decode_vec(digits)?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn read_number(at: std.json.Cursor) -> u64 fails { Misread } {
+    digits_to_number(text_of(at)?) ?? { fail Misread { path: "" } }
+}
+
+pub fn read_bytes(at: std.json.Cursor) -> Vec<u8> fails { Misread } {
+    digits_to_bytes(text_of(at)?) ?? { fail Misread { path: "" } }
+}
+
+/// Reads a number of 256 bits, and gives it with the lowest byte first.
+pub fn read_wide(at: std.json.Cursor) -> [u8; 32] fails { Misread } {
+    let text = text_of(at)?
+    if text.len() == 0 || text.len() > 78 || (text[0] == '0' && text.len() > 1) { fail Misread { path: "" } }
+    let value: [u8; 32] = [0; 32]
+    for digit in text {
+        if digit < '0' || digit > '9' { fail Misread { path: "" } }
+        // Ten times what there is, and the digit.
+        let carry = (digit - 48).to_u32()
+        for i in 0..32u64 {
+            let part = value[i].to_u32() * 10 + carry
+            value[i] = (part & 255).to_u8()
+            carry = part >> 8
+        }
+        if carry != 0 { fail Misread { path: "" } }
+    }
+    value
+}
+
+/// Reads the items of a list or a vector into `items`, which is empty before.
+priv fn read_items<T: Ssz + ?Discard>(s: spec.Spec, kind: Kind, at: std.json.Cursor, mut items: Vec<T>) fails { Misread } {
+    let most: Option<u64> = match kind {
+        .Vector(count) => .Some(count),
+        .List(count) => .Some(count),
+        .Progressive(limit) => limit,
+    }
+    let list = at
+    if !(try { list.kind()? is .Array } catch { std.json.Bad { .. } => false }) { fail Misread { path: "" } }
+    while try { list.next_elem()? } catch { std.json.Bad { .. } => fail Misread { path: "" } } is .Some(item) {
+        // Nothing is read that has no room.
+        if most is .Some(limit) && items.len() >= limit { fail Misread { path: "" } }
+        let place = items.len()
+        items.push(try { Ssz.from_json<T>(s, item)? } catch { Misread { path } => fail Misread { path: "[$place]$path" } })
+    }
+    if kind is .Vector(count) && items.len() != count { fail Misread { path: "" } }
+}
+
+/// Reads a value from the text of a whole document.
+pub fn of_json<T: Ssz>(s: spec.Spec, text: [u8]) -> T from {} fails { Misread } {
+    let whole = std.json.Cursor.new(text)
+    let first = try { whole.next_doc()? } catch { std.json.Bad { .. } => fail Misread { path: "" } }
+    let .Some(value) = first else { fail Misread { path: "" } }
+    if !whole.at_end() { fail Misread { path: "" } }
+    Ssz.from_json<T>(s, value)?
+}
+
+// ── What the generated code calls ──
+
+@inline
+priv fn push_plain_name(mut out: std.bytes.Bytes, name: str) {
+    out.push_byte('"')
+    out.push_str(name)
+    out.push_str("\":")
+}
+
+/// Writes the name of a member and what stands before it.
+@inline
+priv fn push_name(mut out: std.bytes.Bytes, name: str) {
+    if out.byte(out.len() - 1) != '{' { out.push_byte(',') }
+    push_plain_name(mut out, name)
+}
+
+@inline
+pub fn ssz.internal.json_open(mut out: std.bytes.Bytes) { out.push_byte('{') }
+
+@inline
+pub fn ssz.internal.json_close(mut out: std.bytes.Bytes) { out.push_byte('}') }
+
+@inline
+pub fn ssz.internal.json_member<T: Ssz>(x: T, s: spec.Spec, name: str, mut out: std.bytes.Bytes) {
+    push_name(mut out, name)
+    Ssz.json(x, s, mut out)
+}
+
+/// The same for a number of 256 bits.
+pub fn ssz.internal.json_wide<T: Ssz>(x: T, s: spec.Spec, name: str, mut out: std.bytes.Bytes) {
+    push_name(mut out, name)
+    let bytes: Vec<u8> = []
+    Ssz.write(x, s, mut bytes)
+    let wide: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut wide, bytes)
+    push_wide(mut out, wide)
+}
+
+/// Starts to pass over the members.
+priv fn enter(mut walk: Walk) -> bool {
+    walk.is_full = false
+    walk.is_moving = false
+    walk.next = 0
+    walk.member == 0 && walk.item == 0 && !walk.is_done
+}
+
+/// Whether the walk goes into the next member now.
+priv fn is_next(mut walk: Walk, out: std.bytes.Bytes) -> bool {
+    let place = walk.next
+    walk.next += 1
+    if walk.is_full || place < walk.member { return false }
+    if walk.is_moving && out.len() >= walk.most {
+        walk.is_full = true
+        return false
+    }
+    walk.is_moving = true
+    true
+}
+
+/// Writes the name of the member that comes now. A part may start with it, so what stands before
+/// it depends on the walk.
+priv fn push_next_name(walk: Walk, mut out: std.bytes.Bytes, name: str) {
+    if walk.member > 0 { out.push_byte(',') }
+    push_plain_name(mut out, name)
+}
+
+/// Leaves a member behind, unless it isn't complete.
+priv fn pass(mut walk: Walk) { if !walk.is_full { walk.member += 1 } }
+
+/// Whether all of them are written.
+priv fn leave(mut walk: Walk) -> bool {
+    if !walk.is_full { walk.is_done = true }
+    walk.is_done
+}
+
+pub fn ssz.internal.json_begin(mut walk: Walk, mut out: std.bytes.Bytes) { if enter(mut walk) { out.push_byte('{') } }
+
+pub fn ssz.internal.json_step<T: Ssz>(x: T, s: spec.Spec, name: str, mut walk: Walk, mut out: std.bytes.Bytes) {
+    if !is_next(mut walk, out) { return }
+    push_next_name(walk, mut out, name)
+    Ssz.json(x, s, mut out)
+    pass(mut walk)
+}
+
+pub fn ssz.internal.json_step_live<T: Live + ?Discard>(x: T, s: spec.Spec, name: str, mut walk: Walk, mut out: std.bytes.Bytes) {
+    if !is_next(mut walk, out) { return }
+    if walk.item == 0 { push_next_name(walk, mut out, name) }
+    Live.json(x, s, mut walk, mut out)
+    pass(mut walk)
+}
+
+pub fn ssz.internal.json_end(mut walk: Walk, mut out: std.bytes.Bytes) { if leave(mut walk) { out.push_byte('}') } }
+
+/// The members of an object that weren't looked at yet.
+@derive(Copy)
+pub struct ssz.internal.Members { pub at: std.json.Cursor }
+
+pub fn ssz.internal.json_members(at: std.json.Cursor) -> ssz.internal.Members fails { Misread } {
+    if !(try { at.kind()? is .Object } catch { std.json.Bad { .. } => false }) { fail Misread { path: "" } }
+    ssz.internal.Members { at }
+}
+
+/// Reads the value of a member.
+priv fn of_member<T: Ssz>(s: spec.Spec, value: std.json.Cursor, name: str, is_wide: bool) -> T from {} fails { Misread } {
+    if is_wide {
+        let wide = try { read_wide(value)? } catch { Misread { .. } => fail Misread { path: ".$name" } }
+        return try { Ssz.read<T>(s, wide)? } catch { Fault { .. } => fail Misread { path: ".$name" } }
+    }
+    try { Ssz.from_json<T>(s, value)? } catch { Misread { path } => fail Misread { path: ".$name$path" } }
+}
+
+/// Finds and reads a member. They mostly come in the order in which they are asked for, so those
+/// that weren't looked at yet come first, and then all from the start.
+priv fn find_member<T: Ssz>(s: spec.Spec, whole: std.json.Cursor, mut members: ssz.internal.Members, name: str, is_wide: bool) -> T from {} fails { Misread } {
+    while (try members.at.next_field()) is .Ok(.Some(member)) {
+        if member.key_eq(name) { return of_member<T>(s, member.value, name, is_wide)? }
+    }
+    match try whole.get_field(name) {
+        .Ok(.Some(value)) => of_member<T>(s, value, name, is_wide)?,
+        _ => fail Misread { path: ".$name" },
+    }
+}
+
+pub fn ssz.internal.json_find<T: Ssz>(s: spec.Spec, whole: std.json.Cursor, mut members: ssz.internal.Members, name: str) -> T from {} fails { Misread } {
+    find_member<T>(s, whole, mut members, name, false)?
+}
+
+pub fn ssz.internal.json_find_wide<T: Ssz>(s: spec.Spec, whole: std.json.Cursor, mut members: ssz.internal.Members, name: str) -> T from {} fails { Misread } {
+    find_member<T>(s, whole, mut members, name, true)?
+}
