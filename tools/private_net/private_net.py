@@ -42,6 +42,8 @@ def read_line():
     parser.add_argument("--preset", choices=["minimal", "mainnet"], default="minimal")
     for fork, default in zip(FORKS, ("0", "0", "never", "never", "never")):
         parser.add_argument(f"--{fork}", default=default, metavar="EPOCH", help="(default: %(default)s)")
+    parser.add_argument("--stall", metavar="TRICKS[/DEEDS]", help="each beacon node gets a stand-in for a relay and a builder, which does this in "
+                        "one slot after another: good,late,forged/honest,keeps. See stall --help for all of them")
     parser.add_argument("--lead", type=int, default=20, help="seconds until the chain starts (default: %(default)s)")
     parser.add_argument("--epochs", type=int, default=6, help="how many epochs are counted, from the next one on (default: %(default)s)")
     parser.add_argument("--away", metavar="FIRST-LAST", help="run: node 2 is stopped in these epochs")
@@ -54,7 +56,7 @@ def find_programs(options, kinds):
     for pair in options.program:
         name, _, path = pair.partition("=")
         files[name] = path
-    needed = {"genesis"}
+    needed = {"genesis", "stall"} if options.stall else {"genesis"}
     for kind in kinds:
         needed |= {f"{kind['beacon']}-beacon", f"{kind['validator']}-validator", kind["execution"]}
     for name in needed | {"trusted-setup"}:
@@ -81,7 +83,7 @@ def read_kinds(text):
 
 def make(options):
     kinds = read_kinds(options.nodes)
-    net = Network(options.folder, options.port, find_programs(options, kinds), kinds)
+    net = Network(options.folder, options.port, find_programs(options, kinds), kinds, stall=options.stall)
     if os.path.exists(net.folder):
         raise Trouble(f"{net.folder} is there already")
     settings = ["--validators", options.validators, "--slot-ms", str(options.slot_ms), "--preset", options.preset]

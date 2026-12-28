@@ -1,0 +1,173 @@
+/// The program `stall`: a relay and a builder for one node of a private network.
+namespace stall
+
+priv const USAGE: str = """
+    usage: stall FOLDER --beacon URL --engine URL --rpc URL --jwt FILE --port N --engine-port N [OPTIONS]
+
+    Sells payloads to the beacon node of a private network, whose folder has config.yaml and
+    genesis.ssz: as a relay until Fulu, and as a builder from Gloas on. The node gets
+      --builder http://127.0.0.1:PORT --allow-private-builder-urls true
+      --execution-endpoint http://127.0.0.1:ENGINE-PORT
+    since the stall hears there what to build. Its payloads pay their fees to 0x5a5a...5a.
+
+      --beacon URL         the node's Beacon API
+      --engine URL         the execution client's Engine API, and --jwt the file with its secret
+      --rpc URL            its JSON-RPC, where the stall sends a transaction in each slot
+      --port N             where the stall sells
+      --engine-port N      where it stands in for the execution client
+      --value GWEI         what it pays (1000000)
+      --tricks A,B,...     what it does with questions in one slot after another, over and over:
+                           good, empty, broken, late, forged, elsewhere, mad or blobs (good)
+      --deeds A,B,...      the same for signed blocks: honest, refuses or keeps (honest)
+      --chain-id N         the number of the execution chain (1337)
+
+    Its keys are known to everybody. As a builder, its secret is the number 6000, which `genesis state`
+    has to know. It's only for tests.
+
+    """
+
+pub struct Trouble { pub why: str }
+
+pub struct Options {
+    pub folder: str
+    pub beacon: str = ""
+    pub engine: str = ""
+    pub rpc: str = ""
+    pub jwt: str = ""
+    pub port: u64 = 0
+    pub engine_port: u64 = 0
+    pub value: u64 = 1_000_000
+    pub tricks: Vec<Trick> = [.Good]
+    pub deeds: Vec<Deed> = [.Honest]
+    pub chain_id: u64 = 1_337
+}
+
+priv fn number_in(name: str, text: str) -> u64 fails { Trouble } { (try std.num.parse_u64(text)).ok() ?? fail Trouble { why: "$name needs a number" } }
+
+pub fn read_options(line: Vec<str>) -> Options fails { Trouble } {
+    if line.is_empty() || line[0].starts_with("--") || line.len() % 2 == 0 { fail Trouble { why: "the folder of the network comes first, and then options with their values" } }
+    let options = Options { folder: line[0].clone() }
+    for i in 0..line.len() / 2 {
+        let name = line[2 * i + 1].clone()
+        let value = line[2 * i + 2].clone()
+        match name {
+            "--beacon" => { options.beacon = value }
+            "--engine" => { options.engine = value }
+            "--rpc" => { options.rpc = value }
+            "--jwt" => { options.jwt = value }
+            "--port" => { options.port = number_in(name, value)? }
+            "--engine-port" => { options.engine_port = number_in(name, value)? }
+            "--value" => { options.value = number_in(name, value)? }
+            "--chain-id" => { options.chain_id = number_in(name, value)? }
+            "--tricks" => {
+                options.tricks = []
+                for word in value.split(",") {
+                    let place = TRICKS.find_index({ one => "$one".lower().ends_with(".$word") }) ?? fail Trouble { why: "there is no trick $word" }
+                    options.tricks.push(TRICKS[place])
+                }
+            }
+            "--deeds" => {
+                options.deeds = []
+                for word in value.split(",") {
+                    let place = DEEDS.find_index({ one => "$one".lower().ends_with(".$word") }) ?? fail Trouble { why: "there is no deed $word" }
+                    options.deeds.push(DEEDS[place])
+                }
+            }
+            _ => fail Trouble { why: "there is no option $name" },
+        }
+    }
+    if options.beacon == "" || options.engine == "" || options.rpc == "" || options.jwt == "" { fail Trouble { why: "--beacon, --engine, --rpc and --jwt are needed" } }
+    if options.port == 0 || options.engine_port == 0 || options.port > 65_535 || options.engine_port > 65_535 { fail Trouble { why: "--port and --engine-port are needed" } }
+    if options.chain_id > 1_000_000_000 { fail Trouble { why: "--chain-id is too large" } }
+    options
+}
+
+/// Opens the book with what the network's folder says.
+priv fn open_book(options: Options) -> Book needs { std.sys.Fs, bls.Blst } fails { Trouble } {
+    let config = (try std.sys.Fs.read("${options.folder}/config.yaml")).ok() ?? fail Trouble { why: "${options.folder}/config.yaml can't be read" }
+    let genesis = (try std.sys.Fs.read("${options.folder}/genesis.ssz")).ok() ?? fail Trouble { why: "${options.folder}/genesis.ssz can't be read" }
+    try {
+        let network = network_config.read_config(config)?
+        let state = move network.read_genesis(genesis)?
+        let (time, root) = (state.genesis_time, state.genesis_validators_root)
+        ssz.Live.release(move state)
+        Book { network: network.s, start_ms: time * 1_000, root, api: options.beacon.clone(), tricks: options.tricks.clone(), deeds: options.deeds.clone(), value: options.value }
+    } catch { network_config.BadConfig { why } => fail Trouble { why } }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.num.max<i64>(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64() }
+
+priv fn sleep_until(time: u64) needs { std.sys.Clock } {
+    let now = now_ms()
+    if now < time { std.sys.Clock.sleep(std.time.millis((time - now).to_i64())) }
+}
+
+/// Moves ether in each slot, and says what the stall has done.
+priv fn look_after(options: Options, book: Shared<Mutex<Book>>) needs { secp256k1.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio } {
+    let (start, duration) = Shared.with_mutex(book) { mut all => (all.start_ms, all.network.slot_duration_ms) }
+    let told: u64 = 0
+    while true {
+        let now = now_ms()
+        let slot = if now < start { 0 } else { (now - start) / duration }
+        if slot > 0 && move_money(options.rpc, options.chain_id) is .Some(why) { say("slot $slot: no ether moves: $why") }
+        // Half a slot later, all is over that has to do with it.
+        sleep_until(start + slot * duration + duration * 3 / 4)
+        let lines: Vec<str> = Shared.with_mutex(book) { mut all =>
+            let lines: Vec<str> = []
+            for (of, trick) in all.asked { if of == slot { lines.push("slot $slot: asked, and $trick") } }
+            for (of, root) in all.signed { if of == slot { lines.push("slot $slot: signed 0x${std.enc.hex_32(root)}, and ${all.deeds[slot % all.deeds.len()]}") } }
+            for said in all.said { lines.push(said.clone()) }
+            all.said = []
+            if all.told.len() > told { lines.push("slot $slot: told ${all.told.len() - told} times what validators want") }
+            told = all.told.len()
+            lines
+        }
+        for line in lines { say(line) }
+
+        sleep_until(start + (slot + 1) * duration + duration / 8)
+    }
+}
+
+/// Listens at a port of this machine until the program ends.
+priv fn serve(port: u64) needs { web.Out, web.Handler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let opened: Result<web.Server, std.sys.IoError> = move try web.Server.open(port.to_u16(), web.Settings { address: .Some(std.sys.SocketAddr.localhost(0).ip()), workers: 6 })
+    match move opened {
+        .Ok(server) => web.Server.run(move server),
+        .Err(error) => say("port $port can't be used: $error"),
+    }
+}
+
+priv fn run(options: Options) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks, bls.Blst, secp256k1.Native, http.Client } fails { Trouble } {
+    let secret = (try std.sys.Fs.read(options.jwt)).ok() ?? fail Trouble { why: "${options.jwt} can't be read" }
+    let link = Shared.new_mutex(move try { engine_link.Link.open(options.engine, std.text.from_utf8_lossy(secret))? } catch { bad => fail Trouble { why: "the execution client can't be used: $bad" } })
+    defer Shared.release_mutex_with(move link) { move one => engine_link.Link.close(move one) }
+    let book = Shared.new_mutex(open_book(options)?)
+    defer Shared.release_mutex(move book)
+    let orders: Shared<Mutex<Vec<Order>>> = Shared.new_mutex([])
+    defer Shared.release_mutex(move orders)
+    say("the stall opens")
+    scope {
+        let shop = fork { provide { web.Out.Socket, Kitchen(link, orders) } { provide { Shop(book) } { serve(options.port) } } }
+        let proxy = fork { provide { web.Out.Socket, Proxy(options.engine, orders) } { serve(options.engine_port) } }
+        look_after(options, book)
+        std.tasks.Task.join_ok(move shop)
+        std.tasks.Task.join_ok(move proxy)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, bls.Blst, secp256k1.Native, http.DnsLookup, http.ClientFetch(engine_link.client_config()) } {
+        let line = std.os.args()
+        if line.is_empty() || line.contains("--help") {
+            say(USAGE)
+            return if line.is_empty() { 2 } else { 0 }
+        }
+        try { run(read_options(line)?)? } catch { Trouble { why } => {
+            std.sys.Stdio.eprintln("stall: $why")
+            return 1
+        } }
+        0
+    }
+}

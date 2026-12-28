@@ -61,12 +61,14 @@ def born(pid):
 
 
 class Node:
-    PARTS = ("execution", "beacon", "validator")
+    PARTS = ("execution", "stall", "beacon", "validator")
 
     def __init__(self, net, number, kinds):
         self.net, self.number, self.kinds = net, number, kinds
         first = net.port + 10 * (number - 1)
         self.rpc, self.engine, self.api, self.tcp, self.udp, self.quic = range(first, first + 6)
+        # The stand-in for builders, and where it stands between the beacon node and its execution client.
+        self.shop, self.proxy = first + 6, first + 7
         self.home = os.path.join(net.folder, f"node{number}")
         self.jwt = self.file("jwt.hex")
 
@@ -144,6 +146,10 @@ class Node:
     def start_execution(self):
         self.start("execution", programs.EXECUTION[self.kinds["execution"]](self.net, self, self.net.files))
 
+    def start_stall(self):
+        if self.net.stall:
+            self.start("stall", programs.stall(self.net, self, self.net.files))
+
     def start_beacon(self):
         friends = []
         for other in self.net.nodes:
@@ -175,6 +181,7 @@ class Node:
     def start_all(self):
         self.start_execution()
         self.wait("the execution client", 30, lambda: self.execution("eth_blockNumber"))
+        self.start_stall()
         self.start_beacon()
         self.wait("the beacon node", 30, self.record)
         self.start_validator()
@@ -194,9 +201,11 @@ class Node:
 class Network:
     """What `net.json` in the folder keeps between two commands."""
 
-    def __init__(self, folder, port, files, kinds, running=None):
+    def __init__(self, folder, port, files, kinds, running=None, stall=None):
         self.folder, self.port, self.files = os.path.abspath(folder), port, files
         self.kinds, self.running, self.processes = kinds, running or {}, []
+        # What the stand-in for builders does in one slot after another, as "TRICKS" or "TRICKS/DEEDS", if there is one.
+        self.stall = stall
         self.nodes = [Node(self, i + 1, kind) for i, kind in enumerate(kinds)]
 
     def file(self, name):
@@ -204,7 +213,7 @@ class Network:
 
     def save(self):
         with open(self.file("net.json.new"), "w") as file:
-            json.dump({"port": self.port, "files": self.files, "kinds": self.kinds, "running": self.running}, file, indent=1)
+            json.dump({"port": self.port, "files": self.files, "kinds": self.kinds, "stall": self.stall, "running": self.running}, file, indent=1)
         os.replace(self.file("net.json.new"), self.file("net.json"))
 
     @staticmethod
@@ -214,11 +223,12 @@ class Network:
                 kept = json.load(file)
         except OSError:
             raise Trouble(f"there is no network in {folder}") from None
-        return Network(folder, kept["port"], kept["files"], kept["kinds"], kept["running"])
+        return Network(folder, kept["port"], kept["files"], kept["kinds"], kept["running"], kept.get("stall"))
 
     def check_ports(self):
         for node in self.nodes:
             for port, kind in [(node.rpc, socket.SOCK_STREAM), (node.engine, socket.SOCK_STREAM), (node.api, socket.SOCK_STREAM),
+                               (node.shop, socket.SOCK_STREAM), (node.proxy, socket.SOCK_STREAM),
                                (node.tcp, socket.SOCK_STREAM), (node.udp, socket.SOCK_DGRAM), (node.quic, socket.SOCK_DGRAM)]:
                 with socket.socket(socket.AF_INET, kind) as probe:
                     if kind == socket.SOCK_STREAM:
@@ -251,7 +261,7 @@ class Network:
             raise Trouble(f"the execution clients make different first blocks from genesis.json: {', '.join(sorted(hashes))}")
         with open(self.file("first_block.json"), "w") as file:
             json.dump(firsts[0], file)
-        self.genesis("state", self.folder, self.file("first_block.json"))
+        self.genesis("state", self.folder, self.file("first_block.json"), *([programs.STALL_SECRET] if self.stall else []))
 
     def start(self):
         """Starts what isn't running: first all beacon nodes, then their validators."""
@@ -259,6 +269,8 @@ class Network:
             if not node.is_up("execution"):
                 node.start_execution()
                 node.wait("the execution client", 30, lambda node=node: node.execution("eth_blockNumber"))
+            if self.stall and not node.is_up("stall"):
+                node.start_stall()
             if not node.is_up("beacon"):
                 node.start_beacon()
                 node.wait("the beacon node", 30, node.record)

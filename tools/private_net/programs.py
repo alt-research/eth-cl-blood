@@ -4,10 +4,13 @@ Each function gets the network, the node and the programs' files, and gives back
 Everything listens on 127.0.0.1 only, and nothing looks for other machines.
 """
 
+import json
 import os
 
 HOST = "127.0.0.1"
 FEE_RECIPIENT = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8"
+# The secret key of `stall` as a builder.
+STALL_SECRET = "6000"
 
 
 # ── Execution clients: `node.rpc` for questions, `node.engine` for the consensus client ──
@@ -35,7 +38,9 @@ def rattle_beacon(net, node, files, friends):
             "--gossipsub-port", str(node.tcp), "--discovery.port", str(node.udp), "--quic-port", str(node.quic),
             "--listen-address", HOST, "--discovery.advertise-ip", HOST, "--disable-upnp",
             "--http-address", HOST, "--api-port", str(node.api),
-            "--execution-endpoint", f"http://{HOST}:{node.engine}", "--execution-jwt-secret", node.jwt]
+            "--execution-endpoint", f"http://{HOST}:{node.proxy if net.stall else node.engine}", "--execution-jwt-secret", node.jwt]
+    if net.stall:
+        line += ["--builder", f"http://{HOST}:{node.shop}", "--allow-private-builder-urls", "true"]
     return line + (["--bootnodes", ",".join(friends)] if friends else [])
 
 
@@ -45,8 +50,21 @@ def blood_beacon(net, node, files, friends):
             "--gossipsub-port", str(node.tcp), "--discovery.port", str(node.udp), "--quic-port", str(node.quic),
             "--listen-address", HOST, "--discovery.advertise-ip", HOST,
             "--http-address", HOST, "--api-port", str(node.api),
-            "--execution-endpoint", f"http://{HOST}:{node.engine}", "--execution-jwt-secret", node.jwt]
+            "--execution-endpoint", f"http://{HOST}:{node.proxy if net.stall else node.engine}", "--execution-jwt-secret", node.jwt]
+    if net.stall:
+        line += ["--builder", f"http://{HOST}:{node.shop}", "--allow-private-builder-urls", "true"]
     return line + (["--bootnodes", ",".join(friends)] if friends else [])
+
+
+# ── The stand-in for a relay and a builder, which hears from the execution client's calls what to build ──
+
+
+def stall(net, node, files):
+    tricks, _, deeds = net.stall.partition("/")
+    with open(node.file("builders.json"), "w") as file:
+        json.dump({"builders": [{"url": f"http://{HOST}:{node.shop}"}]}, file)
+    return [files["stall"], net.folder, "--beacon", f"http://{HOST}:{node.api}", "--engine", f"http://{HOST}:{node.engine}", "--rpc", f"http://{HOST}:{node.rpc}",
+            "--jwt", node.jwt, "--port", str(node.shop), "--engine-port", str(node.proxy), "--tricks", tricks, "--deeds", deeds or "honest"]
 
 
 # ── Validator clients ──
@@ -61,7 +79,8 @@ def rattle_validator(net, node, files):
 def blood_validator(net, node, files):
     return [files["blood-validator"], "run", "--nodes", f"http://{HOST}:{node.api}", "--data", node.folder("validator"),
             "--keys", node.file("keys"), "--passwords", node.file("secrets"),
-            "--fee-recipient", FEE_RECIPIENT, "--init-slashing-protection", "--graffiti", f"node {node.number}"]
+            "--fee-recipient", FEE_RECIPIENT, "--init-slashing-protection", "--graffiti", f"node {node.number}"] + (
+                ["--builder-proposals", "--builders", node.file("builders.json")] if net.stall else [])
 
 
 # From Izar on, validators want to know which leaves of their keys are used, before their first start.

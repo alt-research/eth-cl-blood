@@ -1,0 +1,363 @@
+/// What the stall sells, and what it does with those who ask and those who have signed.
+namespace stall
+
+/// What it does with a question for a bid.
+@derive(Copy, Eq, Show)
+pub enum Trick {
+    Good
+    /// Says that it has none.
+    Empty
+    /// Says that something is wrong with it.
+    Broken
+    /// Comes when nobody waits any more.
+    Late
+    /// Signs something else.
+    Forged
+    /// Sells a payload that builds on another one.
+    Elsewhere
+    /// Sends nonsense.
+    Mad
+    /// Sells more blobs than the payload has.
+    Blobs
+}
+
+pub const TRICKS: [Trick; 8] = [.Good, .Empty, .Broken, .Late, .Forged, .Elsewhere, .Mad, .Blobs]
+
+/// What it does with a signed block that takes its bid.
+@derive(Copy, Eq, Show)
+pub enum Deed {
+    /// Gives or publishes the payload.
+    Honest
+    /// Doesn't take the block.
+    Refuses
+    /// Takes the block, and does nothing.
+    Keeps
+}
+
+pub const DEEDS: [Deed; 3] = [.Honest, .Refuses, .Keeps]
+
+/// The secrets of its keys as a relay and as a builder.
+priv const RELAY: u64 = 5_000
+priv const BUILDER: u64 = 6_000
+/// What it has as a builder, in gwei.
+priv const BALANCE: u64 = 100_000_000_000
+/// How long it waits before it answers too late, in milliseconds.
+priv const TOO_LATE_MS: u64 = 3_000
+/// How many of its sales, questions and words it remembers.
+priv const MOST: u64 = 256
+priv const ANSWER_MS: u64 = 10_000
+
+pub struct Book {
+    pub network: spec.Spec
+    /// When the chain began, in milliseconds since 1970, and with which validators.
+    pub start_ms: u64
+    pub root: [u8; 32]
+    /// Where the node's API is, like `http://127.0.0.1:5052`.
+    pub api: str = ""
+    /// What it does in one slot after another, over and over.
+    pub tricks: Vec<Trick> = [.Good]
+    pub deeds: Vec<Deed> = [.Honest]
+    /// What it pays, in gwei.
+    pub value: u64 = 0
+    /// All that it was told of validators, in the order in which it came.
+    pub told: Vec<str> = []
+    /// The slots of all questions, and what it did with each.
+    pub asked: Vec<(u64, Trick)> = []
+    /// What it has sold, with its slot.
+    pub sold: Vec<(u64, engine.BuiltPayload)> = []
+    /// The roots of the signed blocks that came to it, and their slots.
+    pub signed: Vec<(u64, [u8; 32])> = []
+    /// What the node said of blocks and payloads that the stall has published.
+    pub said: Vec<str> = []
+}
+
+/// A payload, and what was wanted of it.
+pub struct Baked {
+    pub prev_randao: [u8; 32]
+    pub fee_recipient: [u8; 20]
+    pub built: engine.BuiltPayload
+}
+
+/// Where the stall gets its payloads from.
+pub shareable service Oven {
+    /// The payload for a time in seconds since 1970, on the one with this hash. It may wait a moment for that.
+    fn find(s: spec.Spec, time: u64, parent: [u8; 32]) -> Option<Baked>
+}
+
+priv fn keep<T>(mut all: Vec<T>, move one: T) {
+    if all.len() >= MOST { let _ = all.try_remove(0) }
+    all.push(one)
+}
+
+// ── Its keys ──
+
+priv fn secret_bytes(secret: u64) -> [u8; 32] {
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..8 { bytes[31 - i] = (secret >> (8 * i) & 0xff).to_u8() }
+    bytes
+}
+
+priv fn sign(secret: u64, message: [u8; 32]) -> [u8; 96] needs { bls.Blst } {
+    let bytes: [u8; 96] = [0; 96]
+    if move bls.SecretKey.read(secret_bytes(secret)) is .Some(key) {
+        bytes = key.sign(message).write()
+        bls.SecretKey.wipe(move key)
+    }
+    bytes
+}
+
+priv fn public_key(secret: u64) -> [u8; 48] needs { bls.Blst } {
+    let bytes: [u8; 48] = [0; 48]
+    if move bls.SecretKey.read(secret_bytes(secret)) is .Some(key) {
+        bytes = key.public_key().write()
+        bls.SecretKey.wipe(move key)
+    }
+    bytes
+}
+
+/// What makes the stall a builder: a deposit for its key. `purpose` is `DOMAIN_DEPOSIT` for one of before Gloas, which the
+/// upgrade takes from the queue, and `DOMAIN_BUILDER_DEPOSIT` for a request.
+pub fn builder_deposit(s: spec.Spec, purpose: [u8; 4]) -> types.DepositData needs { bls.Blst } {
+    let message = types.DepositMessage { pubkey: public_key(BUILDER), withdrawal_credentials: [0x44; 32], amount: BALANCE }
+    message.withdrawal_credentials[0] = transition.BUILDER_WITHDRAWAL_PREFIX
+    let domain = transition.compute_domain(purpose, s.version_of(.Phase0), ssz.ZERO_ROOT, s)
+    types.DepositData {
+        pubkey: message.pubkey, withdrawal_credentials: message.withdrawal_credentials, amount: message.amount, signature: sign(BUILDER, transition.compute_signing_root(message, domain, s))
+    }
+}
+
+// ── Questions ──
+
+pub layer Shop(book: Shared<Mutex<Book>>): web.Handler needs { Oven, bls.Blst, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    fn allow(head: web.Head) -> u64 fails { web.Refusal } { 20_000_000 }
+
+    fn answer(move request: web.Request, mut answer: web.Answer) {
+        let parts = request.head.path.split("/")
+        let what = if parts.len() > 4 { parts[4].clone() } else { "" }
+        match what {
+            "status" => {}
+            "validators" | "builder_preferences" => {
+                let text = std.text.from_utf8_lossy(request.body.view_of())
+                Shared.with_mutex(book) { mut all => keep<str>(mut all.told, text) }
+            }
+            "header" if parts.len() == 8 => sell_header(book, parts, mut answer),
+            "execution_payload_bid" if parts.len() >= 8 => sell_bid(book, parts, mut answer),
+            "blinded_blocks" => reveal(book, request.body.view_of(), mut answer),
+            "beacon_blocks" => publish(book, request.body.view_of(), mut answer),
+            _ => answer.refuse(404, "nobody sells that here"),
+        }
+    }
+}
+
+priv fn Book.rules_at(book: Book, slot: u64) -> spec.Spec { book.network.at(book.network.fork_at(slot / book.network.slots_per_epoch)) }
+
+priv fn hash_in(text: str) -> [u8; 32] {
+    let bytes: [u8; 32] = [0; 32]
+    if text.starts_with("0x") && text.len() == 66 { let _ = std.slice.copy_bytes(mut bytes, digits(text[2..])) }
+    bytes
+}
+
+/// A question for a bid.
+priv struct Question { s: spec.Spec, slot: u64, trick: Trick, value: u64, baked: Baked }
+
+/// Notes a question and finds the payload for it. Nothing if it's answered already.
+priv fn hear(book: Shared<Mutex<Book>>, parts: Vec<str>, mut answer: web.Answer) -> Option<Question> needs { Oven, std.sys.Clock } {
+    let slot = std.num.parse_u64(parts[5]) ?? 0
+    let (s, time, trick, value) = Shared.with_mutex(book) { mut all =>
+        let trick = all.tricks[slot % all.tricks.len()]
+        keep<(u64, Trick)>(mut all.asked, (slot, trick))
+        (all.rules_at(slot), all.start_ms / 1_000 + slot * all.network.slot_duration_ms / 1_000, trick, all.value)
+    }
+    match trick {
+        .Empty => { answer.status = 204 }
+        .Broken => answer.refuse(500, "the stall is broken"),
+        .Late => {
+            std.sys.Clock.sleep(std.time.millis(TOO_LATE_MS.to_i64()))
+            answer.refuse(500, "too late")
+        }
+        .Mad => {
+            answer.kind("application/octet-stream")
+            answer.body.push_str("one two three")
+        }
+        _ => {
+            let found = Oven.find(s, time, hash_in(parts[6]))
+            if found is .None { answer.refuse(500, "nobody has said what to build") }
+            let .Some(baked) = found else { return .None }
+            Shared.with_mutex(book) { mut all => keep<(u64, engine.BuiltPayload)>(mut all.sold, (slot, baked.built.clone())) }
+            return .Some(Question { s, slot, trick, value, baked })
+        }
+    }
+    .None
+}
+
+priv fn give<T: ssz.Ssz>(s: spec.Spec, signed: T, mut answer: web.Answer) {
+    answer.kind("application/octet-stream")
+    answer.field("Eth-Consensus-Version", s.fork.name())
+    answer.body.push_bytes(ssz.encode(signed, s))
+}
+
+/// The bid of a relay, until Fulu.
+priv fn sell_header(book: Shared<Mutex<Book>>, parts: Vec<str>, mut answer: web.Answer) needs { Oven, bls.Blst, std.sys.Clock } {
+    let .Some(Question { s, trick, value, baked, .. }) = hear(book, parts, mut answer) else { return }
+    let built = baked.built
+    let signed = ssz.Ssz.zero<types.SignedBuilderBid>(s)
+    signed.message.header = transition.header_of(built.payload, s)
+    signed.message.blob_kzg_commitments.items = built.blobs.commitments.clone()
+    signed.message.execution_requests = built.requests.clone()
+    signed.message.value = builder_link.Wei.of_gwei(value).to_bytes()
+    signed.message.pubkey = public_key(RELAY)
+    if trick == .Elsewhere { signed.message.header.parent_hash = [1; 32] }
+    if trick == .Blobs {
+        // The point at infinity.
+        let zeros: [u8; 48] = [0; 48]
+        zeros[0] = 0xc0
+        signed.message.blob_kzg_commitments.items.push(zeros)
+    }
+    signed.signature = sign(RELAY, builder_link.builder_root(signed.message, s))
+    if trick == .Forged { signed.message.value[0] ^= 1 }
+    give<types.SignedBuilderBid>(s, signed, mut answer)
+}
+
+/// The bid of a builder, from Gloas on. `book` has its network.
+pub fn offer(book: Shared<Mutex<Book>>, slot: u64, parent: [u8; 32], baked: Baked, value: u64) -> types.SignedExecutionPayloadBid needs { bls.Blst } {
+    let (s, root) = Shared.with_mutex(book) { mut all => (all.rules_at(slot), all.root) }
+    let signed = ssz.Ssz.zero<types.SignedExecutionPayloadBid>(s)
+    signed.message.parent_block_hash = baked.built.payload.parent_hash
+    signed.message.parent_block_root = parent
+    signed.message.block_hash = baked.built.payload.block_hash
+    signed.message.prev_randao = baked.prev_randao
+    signed.message.fee_recipient = baked.fee_recipient
+    signed.message.gas_limit = baked.built.payload.gas_limit
+    signed.message.slot = slot
+    signed.message.value = value
+    signed.message.blob_kzg_commitments.items = baked.built.blobs.commitments.clone()
+    signed.message.execution_requests_root = ssz.Ssz.root(baked.built.requests, s)
+    signed.signature = sign_as_builder(s, root, signed.message)
+    signed
+}
+
+priv fn sign_as_builder<T: ssz.Ssz>(s: spec.Spec, root: [u8; 32], x: T) -> [u8; 96] needs { bls.Blst } {
+    sign(BUILDER, transition.compute_signing_root(x, transition.compute_domain(transition.DOMAIN_BEACON_BUILDER, s.version_of(s.fork), root, s), s))
+}
+
+priv fn sell_bid(book: Shared<Mutex<Book>>, parts: Vec<str>, mut answer: web.Answer) needs { Oven, bls.Blst, std.sys.Clock } {
+    let .Some(Question { s, slot, trick, value, baked }) = hear(book, parts, mut answer) else { return }
+    let signed = offer(book, slot, hash_in(parts[7]), baked, value)
+    if trick == .Forged { signed.message.value += 1 }
+    if trick == .Elsewhere { signed.message.parent_block_hash = [1; 32] }
+    give<types.SignedExecutionPayloadBid>(s, signed, mut answer)
+}
+
+// ── Signed blocks ──
+
+/// What the stall says to the node.
+priv fn tell(book: Shared<Mutex<Book>>, method: str, target: str, fields: Vec<web.Field>, body: [u8]) -> (u64, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let api = Shared.with_mutex(book) { mut all => all.api.clone() }
+    let opened: Result<web.Client, web.Failure> = move try web.Client.open(api, web.Limits {})
+    let .Ok(client) = move opened else { return (0, "the node has no address") }
+    let answer: Result<web.Reply, web.Failure> = try client.call(method, target, fields, body, ANSWER_MS)
+    client.close()
+    match answer {
+        .Ok(reply) => (reply.status, std.text.from_utf8_lossy(reply.body.view_of())),
+        .Err(why) => (0, "$why"),
+    }
+}
+
+priv fn fields_of(s: spec.Spec) -> Vec<web.Field> {
+    [web.Field { name: "Eth-Consensus-Version", value: s.fork.name() }, web.Field { name: "Content-Type", value: "application/octet-stream" }]
+}
+
+/// What came with a signed block.
+priv struct Signed<T> { s: spec.Spec, slot: u64, deed: Deed, block: T }
+
+/// Reads a signed block. A signed block starts with the place of the block, which starts with its slot.
+priv fn read_signed<T: ssz.Ssz + std.Clone>(book: Shared<Mutex<Book>>, body: [u8], mut answer: web.Answer) -> Option<Signed<T>> {
+    if body.len >= 108 {
+        let slot = std.bytes.load_u64_le(body, 100)
+        let (s, deed) = Shared.with_mutex(book) { mut all => (all.rules_at(slot), all.deeds[slot % all.deeds.len()]) }
+        let read: Result<T, ssz.Fault> = try ssz.Ssz.read<T>(s, body)
+        if read is .Ok(block) { return .Some(Signed<T> { s, slot, deed, block: block.clone() }) }
+    }
+    answer.refuse(400, "that is no block")
+    .None
+}
+
+/// Notes a signed block, and finds the payload that it takes.
+priv fn find_sold(book: Shared<Mutex<Book>>, slot: u64, root: [u8; 32], hash: [u8; 32], mut answer: web.Answer) -> Option<engine.BuiltPayload> {
+    let found: Option<engine.BuiltPayload> = Shared.with_mutex(book) { mut all =>
+        keep<(u64, [u8; 32])>(mut all.signed, (slot, root))
+        for (_, built) in all.sold { if built.payload.block_hash == hash { return .Some(built.clone()) } }
+        .None
+    }
+    if found is .None { answer.refuse(400, "nobody has sold that") }
+    found
+}
+
+@derive(ssz.Ssz)
+priv struct Bundle {
+    commitments: ssz.Seq<[u8; 48], types.shape.BlobCommitments>
+    proofs: ssz.Seq<[u8; 48], types.shape.ContentsProofs>
+    blobs: ssz.Seq<ssz.Seq<u8, types.shape.Blob>, types.shape.ContentsBlobs>
+}
+
+@derive(ssz.Ssz)
+priv struct WithBlobs {
+    execution_payload: types.ExecutionPayload
+    blobs_bundle: Bundle
+}
+
+priv fn note(book: Shared<Mutex<Book>>, slot: u64, what: str, said: (u64, str)) {
+    Shared.with_mutex(book) { mut all => keep<str>(mut all.said, "slot $slot: the node says ${said.0} to $what${if said.1 == "" { "" } else { ": ${said.1}" }}") }
+}
+
+/// Takes a signed blinded block. Until Electra, the answer has the payload. From Fulu on, the stall publishes the block.
+priv fn reveal(book: Shared<Mutex<Book>>, body: [u8], mut answer: web.Answer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let .Some(Signed { s, slot, deed, block: signed }) = read_signed<types.SignedBlindedBeaconBlock>(book, body, mut answer) else { return }
+    let .Some(built) = find_sold(book, slot, ssz.Ssz.root(signed.message, s), signed.message.body.execution_payload_header.block_hash, mut answer) else { return }
+    if deed == .Refuses {
+        answer.refuse(400, "it isn't for sale any more")
+        return
+    }
+    let blobs: Vec<ssz.Seq<u8, types.shape.Blob>> = []
+    for blob in built.blobs.blobs { blobs.push(ssz.Seq { items: blob.clone() }) }
+    let whole = WithBlobs {
+        execution_payload: built.payload.clone()
+        blobs_bundle: Bundle { commitments: ssz.Seq { items: built.blobs.commitments.clone() }, proofs: ssz.Seq { items: built.blobs.proofs.clone() }, blobs: ssz.Seq { items: blobs } }
+    }
+    // Before Fulu, one that keeps it gives something else.
+    if deed == .Keeps { whole.execution_payload.gas_used ^= 1 }
+    if !s.has(.Fulu) {
+        give<WithBlobs>(s, whole, mut answer)
+        return
+    }
+    answer.status = 202
+    if deed == .Keeps { return }
+    let own = builder_link.Answer { status: 200, form: .Ssz, version: .Some(s.fork.name()), body: ssz.encode(whole, s) }
+    let opened: Result<builder_link.Revealed, builder_link.Trouble> = try builder_link.read_revealed(s, own, signed)
+    let .Ok(builder_link.Revealed { block, proofs, blobs: all }) = opened else { return }
+    let contents = types.SignedBlockContents { signed_block: block, kzg_proofs: ssz.Seq { items: proofs }, blobs: ssz.Seq { items: all } }
+    note(book, slot, "the block", tell(book, "POST", "/eth/v2/beacon/blocks", fields_of(s), ssz.encode(contents, s)))
+}
+
+/// Takes a signed block with a bid of the stall, and publishes the payload.
+priv fn publish(book: Shared<Mutex<Book>>, body: [u8], mut answer: web.Answer) needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let .Some(Signed { s, slot, deed, block: signed }) = read_signed<types.SignedBeaconBlock>(book, body, mut answer) else { return }
+    let bid = signed.message.body.signed_execution_payload_bid.message
+    let root = ssz.Ssz.root(signed.message, s)
+    let .Some(built) = find_sold(book, slot, root, bid.block_hash, mut answer) else { return }
+    if deed != .Honest { return }
+    let network_root = Shared.with_mutex(book) { mut all => all.root }
+    let sealed = ssz.Ssz.zero<types.SignedExecutionPayloadEnvelope>(s)
+    sealed.message = types.ExecutionPayloadEnvelope {
+        payload: built.payload.clone(), execution_requests: built.requests.clone(), builder_index: bid.builder_index, beacon_block_root: root, parent_beacon_block_root: bid.parent_block_root
+    }
+    sealed.signature = sign_as_builder(s, network_root, sealed.message)
+    let fields = fields_of(s)
+    fields.push(web.Field { name: "Eth-Blob-Data-Included", value: "false" })
+    // The block comes to the stall at the same time as to the network, so the node may not have used it yet.
+    for _ in 0..200 {
+        if tell(book, "GET", "/eth/v1/beacon/blocks/0x${std.enc.hex_32(root)}/root", [], []).0 == 200 { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    note(book, slot, "the payload", tell(book, "POST", "/eth/v1/beacon/execution_payload_envelopes", fields, ssz.encode(sealed, s)))
+}

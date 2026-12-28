@@ -1,93 +1,23 @@
-/// A stand-in for a relay until Fulu, and for a builder from Gloas on. It sells the payloads that the stand-in for the
-/// execution client would build, with another mark in them, and it can be bad in many ways.
+/// Gives the stand-in for builders (`stall`) the payloads that the stand-in for the execution client would build, with another
+/// mark in them.
 namespace beacon
-
-/// What it does with a question for a bid.
-@derive(Copy, Eq, Show)
-priv enum Trick {
-    Good
-    /// Says that it has none.
-    Empty
-    /// Says that something is wrong with it.
-    Broken
-    /// Comes when nobody waits any more.
-    Late
-    /// Signs something else.
-    Forged
-    /// Sells a payload that builds on another one.
-    Elsewhere
-    /// Sends nonsense.
-    Mad
-    /// Sells more blobs than the payload has.
-    Blobs
-}
-
-/// What it does with a signed block that takes its bid.
-@derive(Copy, Eq, Show)
-priv enum Deed {
-    /// Gives or publishes the payload.
-    Honest
-    /// Doesn't take the block.
-    Refuses
-    /// Takes the block, and does nothing.
-    Keeps
-}
-
-/// The sums that make its keys: see `key_with`.
-priv const RELAY: u64 = 5_000
-priv const BUILDER: u64 = 6_000
-
-priv struct StallBook {
-    network: spec.Spec
-    /// Where the node's API is.
-    api: u64 = 0
-    mood: Trick = .Good
-    deed: Deed = .Honest
-    /// What it pays, in gwei.
-    value: u64 = 0
-    /// All that it was told of validators, in the order in which it came.
-    told: Vec<str> = []
-    /// The slots of all questions.
-    asked: Vec<u64> = []
-    /// What it has sold, with its slot.
-    sold: Vec<(u64, engine.BuiltPayload)> = []
-    /// The roots of the signed blocks that came to it.
-    signed: Vec<[u8; 32]> = []
-    /// What the node said of blocks and payloads that the stall has published.
-    said: Vec<str> = []
-}
-
-@derive(ssz.Ssz)
-priv struct StallBlobs {
-    commitments: ssz.Seq<[u8; 48], types.shape.BlobCommitments>
-    proofs: ssz.Seq<[u8; 48], types.shape.ContentsProofs>
-    blobs: ssz.Seq<ssz.Seq<u8, types.shape.Blob>, types.shape.ContentsBlobs>
-}
-
-@derive(ssz.Ssz)
-priv struct StallPayload {
-    execution_payload: types.ExecutionPayload
-    blobs_bundle: StallBlobs
-}
 
 /// The mark of its payloads.
 priv const STALL_MARK: Vec<u8> = [0x5a]
 
-priv fn bytes_32(text: str) -> [u8; 32] { read_32(text) ?? [0; 32] }
-
-/// Makes a payload for a slot on another one, from what the execution client was told of it. That may come a little later than the question.
-priv fn stall_payload(s: spec.Spec, orders: Shared<Mutex<BakerBook>>, slot_time: u64, parent: [u8; 32]) -> Option<(engine.PayloadAttributes, engine.BuiltPayload)> needs { std.tasks.Tasks } {
+/// Makes a payload from what the execution client was told. That may come a little later than the question.
+priv fn stall_payload(s: spec.Spec, orders: Shared<Mutex<BakerBook>>, time: u64, parent: [u8; 32]) -> Option<stall.Baked> needs { std.sys.Clock } {
     for _ in 0..60 {
-        if stall_payload_now(s, orders, slot_time, parent) is .Some(found) { return .Some(found) }
-        nap(5)
+        if stall_payload_now(s, orders, time, parent) is .Some(found) { return .Some(found) }
+        std.sys.Clock.sleep(std.time.millis(5))
     }
     .None
 }
 
-priv fn stall_payload_now(s: spec.Spec, orders: Shared<Mutex<BakerBook>>, slot_time: u64, parent: [u8; 32]) -> Option<(engine.PayloadAttributes, engine.BuiltPayload)> {
+priv fn stall_payload_now(s: spec.Spec, orders: Shared<Mutex<BakerBook>>, time: u64, parent: [u8; 32]) -> Option<stall.Baked> {
     let all = Shared.with_mutex(orders) { mut book => book.orders.clone() }
     for (choice, attributes) in all {
-        if choice.head != parent || attributes.timestamp != slot_time { continue }
+        if choice.head != parent || attributes.timestamp != time { continue }
         let built = bake(s, choice, attributes, number_after(orders, parent))
         // Relays don't sell empty payloads. From Gloas on, those of the stall have no blobs.
         if s.has(.Gloas) {
@@ -98,221 +28,15 @@ priv fn stall_payload_now(s: spec.Spec, orders: Shared<Mutex<BakerBook>>, slot_t
         built.payload.extra_data.items = STALL_MARK.clone()
         built.payload.block_hash = payload_hash.block_hash(s, built.payload, attributes.parent_beacon_block_root, built.requests)
         note_number(orders, built.payload)
-        return .Some((attributes.clone(), built))
+        return .Some(stall.Baked { prev_randao: attributes.prev_randao, fee_recipient: attributes.suggested_fee_recipient, built })
     }
     .None
 }
 
-priv fn network_signature<T: ssz.Ssz>(s: spec.Spec, key: u64, x: T, purpose: [u8; 4]) -> [u8; 96] needs { bls.Blst } {
-    signed_with(key, transition.compute_signing_root(x, transition.compute_domain(purpose, s.version_of(s.fork), [9; 32], s), s))
-}
-
-priv layer Stall(book: Shared<Mutex<StallBook>>, orders: Shared<Mutex<BakerBook>>): web.Handler
-    needs { bls.Blst, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
-    fn allow(head: web.Head) -> u64 fails { web.Refusal } { 20_000_000 }
-
-    fn answer(move request: web.Request, mut answer: web.Answer) {
-        let parts = request.head.path.split("/")
-        let what = if parts.len() > 4 { parts[4].clone() } else { "" }
-        match what {
-            "status" => {}
-            "validators" | "builder_preferences" => {
-                let text = std.text.from_utf8_lossy(request.body.view_of())
-                Shared.with_mutex(book) { mut all => all.told.push(text) }
-            }
-            "header" => stall_header(book, orders, parts, mut answer),
-            "execution_payload_bid" => stall_bid(book, orders, parts, mut answer),
-            "blinded_blocks" => stall_reveal(book, request.body.view_of(), mut answer),
-            "beacon_blocks" => stall_publish(book, request.body.view_of(), mut answer),
-            _ => answer.refuse(404, "nobody sells that here"),
-        }
-    }
-}
-
-/// Notes a question. Gives the rules, the time of the slot, how to behave, and what to pay.
-priv fn stall_asked(book: Shared<Mutex<StallBook>>, slot: u64) -> (spec.Spec, u64, Trick, u64) {
-    Shared.with_mutex(book) { mut all =>
-        all.asked.push(slot)
-        let network = all.network
-        (network.at(network.fork_at(slot / network.slots_per_epoch)), (1_700_000_000_000 + slot * network.slot_duration_ms) / 1_000, all.mood, all.value)
-    }
-}
-
-/// Behaves badly if that needs no bid. Whether that is all.
-priv fn stall_fails(mood: Trick, mut answer: web.Answer) -> bool needs { std.tasks.Tasks } {
-    match mood {
-        .Empty => { answer.status = 204 }
-        .Broken => answer.refuse(500, "the stall is broken"),
-        .Late => {
-            nap(3_000)
-            answer.refuse(500, "too late")
-        }
-        .Mad => {
-            answer.kind("application/octet-stream")
-            answer.body.push_str("one two three")
-        }
-        _ => return false,
-    }
-    true
-}
-
-priv fn stall_header(book: Shared<Mutex<StallBook>>, orders: Shared<Mutex<BakerBook>>, parts: Vec<str>, mut answer: web.Answer) needs { bls.Blst, std.tasks.Tasks } {
-    let slot = std.num.parse_u64(parts[5]) ?? 0
-    let (s, time, mood, value) = stall_asked(book, slot)
-    if stall_fails(mood, mut answer) { return }
-    let .Some((_, built)) = stall_payload(s, orders, time, bytes_32(parts[6])) else {
-        answer.refuse(500, "nobody has said what to build")
-        return
-    }
-    Shared.with_mutex(book) { mut all => all.sold.push((slot, built.clone())) }
-    let signed = ssz.Ssz.zero<types.SignedBuilderBid>(s)
-    signed.message.header = transition.header_of(built.payload, s)
-    signed.message.blob_kzg_commitments.items = built.blobs.commitments.clone()
-    signed.message.execution_requests = built.requests.clone()
-    signed.message.value = builder_link.Wei.of_gwei(value).to_bytes()
-    signed.message.pubkey = key_with(RELAY)
-    if mood == .Elsewhere { signed.message.header.parent_hash = [1; 32] }
-    if mood == .Blobs { signed.message.blob_kzg_commitments.items.push(ZERO_POINT) }
-    signed.signature = signed_with(RELAY, builder_link.builder_root(signed.message, s))
-    if mood == .Forged { signed.message.value[0] ^= 1 }
-    answer.kind("application/octet-stream")
-    answer.field("Eth-Consensus-Version", s.fork.name())
-    answer.body.push_bytes(ssz.encode(signed, s))
-}
-
-/// Takes a signed blinded block. Until Electra, the answer has the payload. From Fulu on, the stall publishes the block.
-priv fn stall_reveal(book: Shared<Mutex<StallBook>>, body: [u8], mut answer: web.Answer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
-    let (network, deed, api) = Shared.with_mutex(book) { mut all => (all.network.clone(), all.deed, all.api) }
-    // A signed block starts with the place of the block, which starts with its slot.
-    if body.len < 108 {
-        answer.refuse(400, "that is no block")
-        return
-    }
-    let slot = std.bytes.load_u64_le(body, 100)
-    let s = network.at(network.fork_at(slot / network.slots_per_epoch))
-    let read: Result<types.SignedBlindedBeaconBlock, ssz.Fault> = try ssz.Ssz.read<types.SignedBlindedBeaconBlock>(s, body)
-    let .Ok(signed) = read else {
-        answer.refuse(400, "that is no block")
-        return
-    }
-    let root = ssz.Ssz.root(signed.message, s)
-    let hash = signed.message.body.execution_payload_header.block_hash
-    let found: Option<engine.BuiltPayload> = Shared.with_mutex(book) { mut all =>
-        all.signed.push(root)
-        for (_, built) in all.sold { if built.payload.block_hash == hash { return .Some(built.clone()) } }
-        .None
-    }
-    let .Some(built) = found else {
-        answer.refuse(400, "nobody has sold that")
-        return
-    }
-    if deed == .Refuses {
-        answer.refuse(400, "it isn't for sale any more")
-        return
-    }
-    let blobs: Vec<ssz.Seq<u8, types.shape.Blob>> = []
-    for blob in built.blobs.blobs { blobs.push(ssz.Seq { items: blob.clone() }) }
-    let whole = StallPayload {
-        execution_payload: built.payload.clone()
-        blobs_bundle: StallBlobs { commitments: ssz.Seq { items: built.blobs.commitments.clone() }, proofs: ssz.Seq { items: built.blobs.proofs.clone() }, blobs: ssz.Seq { items: blobs } }
-    }
-    if deed == .Keeps {
-        // Before Fulu, it gives something else.
-        if s.has(.Fulu) { answer.status = 202 } else { whole.execution_payload.gas_used = 1 }
-    }
-    let bytes = ssz.encode(whole, s)
-    if !s.has(.Fulu) {
-        answer.kind("application/octet-stream")
-        answer.field("Eth-Consensus-Version", s.fork.name())
-        answer.body.push_bytes(bytes)
-        return
-    }
-    answer.status = 202
-    if deed == .Keeps { return }
-    let said = builder_link.Answer { status: 200, form: .Ssz, version: .Some(s.fork.name()), body: bytes }
-    let opened: Result<builder_link.Revealed, builder_link.Trouble> = try builder_link.read_revealed(s, said, signed)
-    let .Ok(builder_link.Revealed { block, proofs, blobs: all }) = opened else { return }
-    let contents = types.SignedBlockContents { signed_block: block, kzg_proofs: ssz.Seq { items: proofs }, blobs: ssz.Seq { items: all } }
-    let said = ask_raw(api, "POST", "/eth/v2/beacon/blocks", stall_fields(s), ssz.encode(contents, s))
-    Shared.with_mutex(book) { mut all => all.said.push(words_in(said)) }
+priv layer Leftovers(orders: Shared<Mutex<BakerBook>>): stall.Oven needs { std.sys.Clock } {
+    fn find(s: spec.Spec, time: u64, parent: [u8; 32]) -> Option<stall.Baked> { stall_payload(s, orders, time, parent) }
 }
 
 priv fn stall_fields(s: spec.Spec) -> Vec<web.Field> {
     [web.Field { name: "Eth-Consensus-Version", value: s.fork.name() }, web.Field { name: "Content-Type", value: "application/octet-stream" }]
-}
-
-/// A bid of the stall as a builder, from Gloas on.
-priv fn stall_offer(s: spec.Spec, slot: u64, root: [u8; 32], attributes: engine.PayloadAttributes, built: engine.BuiltPayload, value: u64) -> types.SignedExecutionPayloadBid needs { bls.Blst } {
-    let signed = ssz.Ssz.zero<types.SignedExecutionPayloadBid>(s)
-    signed.message.parent_block_hash = built.payload.parent_hash
-    signed.message.parent_block_root = root
-    signed.message.block_hash = built.payload.block_hash
-    signed.message.prev_randao = attributes.prev_randao
-    signed.message.fee_recipient = attributes.suggested_fee_recipient
-    signed.message.gas_limit = built.payload.gas_limit
-    signed.message.slot = slot
-    signed.message.value = value
-    signed.message.execution_requests_root = ssz.Ssz.root(built.requests, s)
-    signed.signature = network_signature(s, BUILDER, signed.message, transition.DOMAIN_BEACON_BUILDER)
-    signed
-}
-
-priv fn stall_bid(book: Shared<Mutex<StallBook>>, orders: Shared<Mutex<BakerBook>>, parts: Vec<str>, mut answer: web.Answer) needs { bls.Blst, std.tasks.Tasks } {
-    let slot = std.num.parse_u64(parts[5]) ?? 0
-    let (s, time, mood, value) = stall_asked(book, slot)
-    if stall_fails(mood, mut answer) { return }
-    let .Some((attributes, built)) = stall_payload(s, orders, time, bytes_32(parts[6])) else {
-        answer.refuse(500, "nobody has said what to build")
-        return
-    }
-    Shared.with_mutex(book) { mut all => all.sold.push((slot, built.clone())) }
-    let signed = stall_offer(s, slot, bytes_32(parts[7]), attributes, built, value)
-    if mood == .Forged { signed.message.value += 1 }
-    if mood == .Elsewhere { signed.message.parent_block_hash = [1; 32] }
-    answer.kind("application/octet-stream")
-    answer.field("Eth-Consensus-Version", s.fork.name())
-    answer.body.push_bytes(ssz.encode(signed, s))
-}
-
-/// Takes a signed block with a bid of the stall, and publishes the payload.
-priv fn stall_publish(book: Shared<Mutex<StallBook>>, body: [u8], mut answer: web.Answer) needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
-    let (network, deed, api) = Shared.with_mutex(book) { mut all => (all.network.clone(), all.deed, all.api) }
-    if body.len < 108 {
-        answer.refuse(400, "that is no block")
-        return
-    }
-    let slot = std.bytes.load_u64_le(body, 100)
-    let s = network.at(network.fork_at(slot / network.slots_per_epoch))
-    let read: Result<types.SignedBeaconBlock, ssz.Fault> = try ssz.Ssz.read<types.SignedBeaconBlock>(s, body)
-    let .Ok(signed) = read else {
-        answer.refuse(400, "that is no block")
-        return
-    }
-    let bid = signed.message.body.signed_execution_payload_bid.message
-    let root = ssz.Ssz.root(signed.message, s)
-    let found: Option<engine.BuiltPayload> = Shared.with_mutex(book) { mut all =>
-        all.signed.push(root)
-        for (_, built) in all.sold { if built.payload.block_hash == bid.block_hash { return .Some(built.clone()) } }
-        .None
-    }
-    let .Some(built) = found else {
-        answer.refuse(400, "nobody has sold that")
-        return
-    }
-    if deed != .Honest { return }
-    let sealed = ssz.Ssz.zero<types.SignedExecutionPayloadEnvelope>(s)
-    sealed.message = types.ExecutionPayloadEnvelope {
-        payload: built.payload.clone(), execution_requests: built.requests.clone(), builder_index: bid.builder_index, beacon_block_root: root, parent_beacon_block_root: bid.parent_block_root
-    }
-    sealed.signature = network_signature(s, BUILDER, sealed.message, transition.DOMAIN_BEACON_BUILDER)
-    let fields = stall_fields(s)
-    fields.push(web.Field { name: "Eth-Blob-Data-Included", value: "false" })
-    // The block and its bid come at the same time, so that the node may not have used the block yet.
-    for _ in 0..200 {
-        let known = ask_raw(api, "GET", "/eth/v1/beacon/blocks/${hex_of(root)}/root", [], [])
-        if known.0 == 200 { break }
-        std.sys.Clock.sleep(std.time.millis(10))
-    }
-    let said = ask_raw(api, "POST", "/eth/v1/beacon/execution_payload_envelopes", fields, ssz.encode(sealed, s))
-    Shared.with_mutex(book) { mut all => all.said.push(words_in(said)) }
 }
