@@ -1,0 +1,146 @@
+/// Stores the blocks, the states and what belongs to them of the official tests in a real folder,
+/// and looks whether all of it is still there after the folder was opened again and tidied.
+namespace conformance
+
+/// Blocks of many forks in few files, so that packing has something to do.
+priv const KEPT_WINDOWS: storage.Windows = storage.Windows { blocks: 16, columns: 4, states: 4096 }
+priv const KEEP_EVERYTHING: storage.Keep = storage.Keep { blocks: 0, blobs: 0, columns: 0, states: 0 }
+
+priv fn open_kept(folder: str) -> storage.Store needs { std.sys.Fs, std.sys.Random } fails { storage.Trouble } {
+    storage.Store.open(folder, [1; 32], KEPT_WINDOWS)?
+}
+
+/// Whether each item is there with the same bytes, or the name of the first one that isn't.
+priv fn find_missing(reader: storage.Reader, items: Vec<storage.Item>) -> Option<str> needs { std.sys.Fs } fails { storage.Trouble } {
+    for item in items {
+        let .Some(bytes) = reader.get(item.kind, item.root, item.index)? else { return .Some("${item.kind} ${item.slot} is missing") }
+        if bytes != item.bytes { return .Some("${item.kind} ${item.slot} is something else") }
+    }
+    .None
+}
+
+/// Stores a state and says what is wrong if it doesn't come back.
+priv fn keep_state(mut store: storage.Store, s: spec.Spec, bytes: Vec<u8>) -> Option<str>
+    needs { std.sys.Fs } fails { storage.Trouble, ssz.Fault } {
+    let state = ssz.Live.read<types.BeaconState>(s, bytes)?
+    defer ssz.Live.release(move state)
+    let root = ssz.Live.root(mut state, s)
+    if store.reader.write_state(s, ssz.Ssz.root(state.latest_block_header, s), root, state)? is .Some(draft) {
+        if !store.put_state(move draft)? { return .Some("the state wasn't stored") }
+    }
+    if store.reader.state_bytes(root)? != .Some(bytes.clone()) { return .Some("the state is something else") }
+    .None
+}
+
+/// One case with blocks: what is wrong, if anything.
+priv fn check_kept_case(network: spec.Spec, place: str, folder: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, snappy.Error, ssz.Fault, yaml.Error, BadInput, storage.Trouble } {
+    let s = read_network(network, place)?
+    let Yaml { doc, top } = read_yaml(place, "meta.yaml")?
+    let items: Vec<storage.Item> = []
+    let slots: Vec<(u64, [u8; 32], [u8; 32])> = []
+    for i in 0..number_at(doc, top, "blocks_count")? {
+        let bytes = read_packed(place, "blocks_$i")?
+        // Blocks are read by the rules of their slot, since a case may go through an upgrade.
+        let block = ssz.Ssz.read<types.SignedBeaconBlock>(s, bytes)?
+        let root = ssz.Ssz.root(block.message, s)
+        slots.push((block.message.slot, root, block.message.parent_root))
+        items.push(storage.Item.block(root, bytes)?)
+    }
+    let states: Vec<Vec<u8>> = [read_packed(place, "pre")?]
+    if std.sys.Fs.exists("$place/post.ssz_snappy")? { states.push(read_packed(place, "post")?) }
+    {
+        let store = open_kept(folder)?
+        defer storage.Store.close(move store)
+        for item in items { let _ = store.put([item.clone()])? }
+        for state in states { if keep_state(mut store, s, state)? is .Some(why) { return .Some(why) } }
+        if find_missing(store.reader, items)? is .Some(why) { return .Some(why) }
+    }
+    let store = open_kept(folder)?
+    defer storage.Store.close(move store)
+    if find_missing(store.reader, items)? is .Some(why) { return .Some("after a start, $why") }
+    if items.is_empty() { return .None }
+    // The last block is final. The others stay if they are before it on its chain.
+    let (slot, root, _) = slots[slots.len() - 1]
+    let next = root
+    let final_items: Vec<storage.Item> = []
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        if slots[i].1 == next && !final_items.any({ item => item.root == next }) {
+            final_items.push(items[i].clone())
+            next = slots[i].2
+        }
+    }
+    if store.reader.report().finalized is .None { store.finalize(slot, root, [])? }
+    store.tidy(KEEP_EVERYTHING)?
+    store.tidy(KEEP_EVERYTHING)?
+    if find_missing(store.reader, final_items)? is .Some(why) { return .Some("after finality, $why") }
+    // As our own type, by the fork of its slot.
+    let read = store.reader.read<types.SignedBeaconBlock>(s, .Block, root, 0)?
+    if read is .Some(block) && ssz.Ssz.root(block.message, s) == root { .None } else { .Some("the block has another root") }
+}
+
+/// Values of a type in `ssz_static`, each for a slot of its own.
+priv fn check_kept_values(kind: storage.Kind, place: str, folder: str, mut tally: Tally)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+    for suite in std.sys.Fs.list(place)? {
+        let outcome: Option<str> = try {
+            let items: Vec<storage.Item> = []
+            for case in std.sys.Fs.list("$place/${suite.name}")? {
+                let i = items.len()
+                let index = match kind { .Envelope => 0, _ => i % 128 }
+                items.push(storage.Item.of(kind, ssz.number_chunk(i + 1), i / 3, index, read_packed("$place/${suite.name}/${case.name}", "serialized")?))
+            }
+            let store = open_kept("$folder/${suite.name}")?
+            defer storage.Store.close(move store)
+            let _ = store.put(items)?
+            find_missing(store.reader, items)?
+        } catch {
+            storage.Trouble.Damaged { path, at } => .Some("damage in $path at $at")
+            e => .Some("one of its files doesn't read, or can't be stored")
+        }
+        tally.note("$place/${suite.name}", outcome)?
+    }
+}
+
+/// `args` are the folder with the tests, a folder that doesn't exist yet, and what narrows them down.
+pub fn run_storage(args: Vec<str>) -> Tally needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+    let (tests, folder) = (args[1].clone(), args[2].clone())
+    let sum = Tally {}
+    if std.sys.Fs.exists(folder)? {
+        sum.note(folder, .Some("this folder is there already"))?
+        return sum
+    }
+    for preset in wanted(tests, args, 3)? {
+        for name in wanted("$tests/$preset", args, 4)? {
+            let .Some(fork) = spec.Fork.from_name(name) else { continue }
+            let s = if preset == "mainnet" { spec.Spec.mainnet(fork) } else { spec.Spec.minimal(fork) }
+            let tally = Tally {}
+            for runner in ["sanity/blocks", "finality/finality", "random/random"] {
+                let place = "$tests/$preset/$name/$runner/pyspec_tests"
+                if !std.sys.Fs.exists(place)? { continue }
+                for case in std.sys.Fs.list(place)? {
+                    let outcome: Option<str> = try { check_kept_case(s, "$place/${case.name}", folder)? } catch {
+                        storage.Trouble.Refused { why } => .Some("refused: $why")
+                        storage.Trouble.Damaged { path, at } => .Some("damage in $path at $at")
+                        BadInput { what } => .Some("the test has no $what")
+                        ssz.Fault { at } => .Some("a file doesn't decode at $at")
+                        e => .Some("one of its files doesn't read, or can't be stored")
+                    }
+                    tally.note("$place/${case.name}", outcome)?
+                    let _ = std.sys.Fs.remove_tree(folder)?
+                }
+            }
+            for (type_name, kind) in [("BlobSidecar", storage.Kind.Blob), ("DataColumnSidecar", storage.Kind.Column), ("SignedExecutionPayloadEnvelope", storage.Kind.Envelope)] {
+                let place = "$tests/$preset/$name/ssz_static/$type_name"
+                if std.sys.Fs.exists(place)? { check_kept_values(kind, place, folder, mut tally)? }
+                if std.sys.Fs.exists(folder)? { let _ = std.sys.Fs.remove_tree(folder)? }
+            }
+            std.sys.Stdio.write_out("$preset $name storage: passed ${tally.passed}, failed ${tally.failed}, not run ${tally.not_run}\n")?
+            sum.add(tally)
+        }
+    }
+    sum
+}
