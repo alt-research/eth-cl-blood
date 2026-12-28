@@ -31,8 +31,40 @@ pub enum Command {
     Stop
 }
 
+/// What becomes of a command.
+pub enum Told {
+    Taken
+    /// So much waits already that there is no room for it, and it comes back. The node goes on also as long as nobody
+    /// takes its events, so there is room soon.
+    Full(Command)
+    /// The task is over.
+    Over
+}
+
+/// What waits between a node and the rest of the program.
+pub struct Backlog {
+    /// Commands that the node hasn't obeyed yet, and the bytes in them.
+    pub commands: u64
+    pub bytes: u64
+    /// The most commands that have ever waited, and for how many there was no room.
+    pub most: u64
+    pub refused: u64
+    /// Lists of events that the program hasn't taken yet.
+    pub news: u64
+}
+
 /// How many lists of events may wait before nothing more is read from the network.
 const MOST_NEWS: u64 = 64
+
+/// How many commands may wait, and with how many bytes together. If nothing waits, there is room for any one.
+pub const MOST_COMMANDS: u64 = 8192
+pub const MOST_COMMAND_BYTES: u64 = 64 << 20
+
+/// How many events a node may keep that nobody takes before it obeys no more commands.
+const MOST_KEPT_EVENTS: u64 = 8192
+
+/// How long a node that isn't listened to waits for commands before it tries again, in nanoseconds.
+const NAP: u64 = 5_000_000
 
 /// The other end of a node's task.
 pub struct Service {
@@ -41,6 +73,11 @@ pub struct Service {
     priv waker: std.sys.Waker
     /// The node until its task takes it, since tasks can't be given what they own.
     priv node: std.sync.Channel<Node>
+    /// What `Backlog` says of the commands.
+    priv count: std.sync.Atomic<u64>
+    priv bytes: std.sync.Atomic<u64>
+    priv most: std.sync.Atomic<u64>
+    priv refused: std.sync.Atomic<u64>
 }
 
 pub fn Service.new(move node: Node) -> Service
@@ -59,17 +96,72 @@ pub fn Service.new(move node: Node) -> Service
             }
             Service {
                 commands: std.sync.Channel.new<Command>(0), news: std.sync.Channel.new<Vec<Event>>(MOST_NEWS), waker,
-                node: place,
+                node: place, count: std.sync.Atomic.new(0u64), bytes: std.sync.Atomic.new(0u64),
+                most: std.sync.Atomic.new(0u64), refused: std.sync.Atomic.new(0u64),
             }
         }
     }
 }
 
-/// Tells the node something, without waiting for it. False if its task is over.
-pub fn Service.tell(s: Service, move command: Command) -> bool {
-    let is_sent = s.commands.try_send(move command) is .Ok(_)
+/// How many bytes of its own a command has. The others have next to nothing.
+priv fn size_of(command: Command) -> u64 {
+    match command {
+        .Respond { ssz, .. } => ssz.len(),
+        .RespondFramed { frames, .. } => frames.len(),
+        .Refuse { message, .. } => message.len(),
+        .Publish { ssz, .. } => ssz.len(),
+        .Ask { asks, .. } => {
+            let sum: u64 = 0
+            for ask in asks { sum += ask.ssz.len() }
+            sum
+        }
+        _ => 0,
+    }
+}
+
+/// Tells the node something, without waiting for it. There is always room for `Stop`.
+pub fn Service.tell(s: Service, move command: Command) -> Told {
+    let size = size_of(command)
+    let count = s.count.fetch_add(1, .AcqRel)
+    let bytes = s.bytes.fetch_add(size, .AcqRel)
+    let is_full = count >= MOST_COMMANDS || size > 0 && bytes > 0 && bytes.saturating_add(size) > MOST_COMMAND_BYTES
+    if is_full && !(command is .Stop) {
+        s.obeyed(size)
+        let _ = s.refused.fetch_add(1, .Relaxed)
+        return .Full(move command)
+    }
+    if count >= s.most.load(.Relaxed) { s.most.store(count + 1, .Relaxed) }
+    if !(s.commands.try_send(move command) is .Ok(_)) {
+        s.obeyed(size)
+        return .Over
+    }
     s.waker.wake()
-    is_sent
+    .Taken
+}
+
+/// Tells the node something, and waits until there is room for it. False if the task is over.
+pub fn Service.tell_in_turn(s: Service, move command: Command) -> bool needs { std.sys.Clock } {
+    let left = move command
+    loop {
+        match move s.tell(move left) {
+            .Taken => return true,
+            .Over => return false,
+            .Full(back) => { left = move back }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn Service.obeyed(s: Service, size: u64) {
+    let _ = s.count.fetch_sub(1, .AcqRel)
+    let _ = s.bytes.fetch_sub(size, .AcqRel)
+}
+
+pub fn Service.backlog(s: Service) -> Backlog {
+    Backlog {
+        commands: s.count.load(.Acquire), bytes: s.bytes.load(.Acquire), most: s.most.load(.Relaxed),
+        refused: s.refused.load(.Relaxed), news: s.news.len(),
+    }
 }
 
 /// Waits for the next events. Nothing comes any more once the task is over.
@@ -107,23 +199,36 @@ pub fn Service.run(s: Service)
 
 priv fn Service.serve(s: Service, mut node: Node)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Ends, libp2p.quic.Engine, secp256k1.Native } fails { std.sys.IoError } {
-    let commands: Vec<Command> = []
+    // Events that there was no room for.
+    let kept: Vec<Event> = []
     let is_running = true
     while is_running {
-        node.turn(TICK)?
-        let _ = s.commands.drain(mut commands)
-        for command in move std.mem.take(mut commands) {
+        // Nothing is read from the network as long as the rest of the program is behind, so that the peers have to
+        // wait too. But commands are obeyed: the program can be waiting for room for one.
+        if kept.is_empty() { node.turn(TICK)? }
+        let commands: Vec<Command> = []
+        if kept.len() < MOST_KEPT_EVENTS { let _ = s.commands.drain(mut commands) }
+        for command in move commands {
+            let size = size_of(command)
             if command is .Stop {
                 node.host.disconnect_all(clock())
                 is_running = false
             } else { node.obey(move command)? }
+            s.obeyed(size)
         }
-        let events = node.host.take_events()
-        if events.len() == 0 { continue }
-        // Nothing is read from the network as long as the rest of the program is behind, so that
-        // the peers have to wait too.
-        if !(s.news.send(move events) is .Ok(_)) { break }
+        kept.append_move(node.host.take_events())
+        if kept.is_empty() { continue }
+        match move s.news.try_send(std.mem.take(mut kept)) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => {
+                kept = move item
+                if is_running { std.sys.Clock.sleep(std.time.Duration { ns: NAP.to_i64() }) }
+            }
+            .Err(.Closed { .. }) => break,
+        }
     }
+    // The last events come, too, if anybody takes them.
+    if !kept.is_empty() { let _ = s.news.send(move kept) }
     node.turn(0)?
 }
 

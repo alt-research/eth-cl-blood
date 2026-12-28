@@ -225,7 +225,7 @@ priv fn run_both(move a: Node, move b: Node, tcp: Option<u16>, quic: Option<u16>
     }
     assert is_right
     // Nobody listens any more.
-    assert !first.tell(.Stop)
+    assert first.tell(.Stop) is .Over && !first.tell_in_turn(.Stop) && first.backlog().commands == 0
     while first.next() is .Some(_) {}
     first.release()
     second.release()
@@ -243,7 +243,7 @@ priv fn talk(first: Service, second: Service, tcp: Option<u16>, quic: Option<u16
     let at_second: Vec<Event> = []
     let _ = first.tell(.Subscribe { digest: DIGEST, topic: .Block, config: block_config() })
     let _ = second.tell(.Subscribe { digest: DIGEST, topic: .Block, config: block_config() })
-    if !first.tell(.Dial { tcp: at_tcp, quic: at_quic, id: .Some(id) }) { return false }
+    if !(first.tell(.Dial { tcp: at_tcp, quic: at_quic, id: .Some(id) }) is .Taken) { return false }
     if !await_news(first, mut at_first, "subscribed") || !await_news(second, mut at_second, "subscribed") { return false }
     let .Dialing { conn, tcp: first_at, quic: second_at, id: other } = at_first[0] else { return false }
     if first_at != at_tcp || second_at != at_quic || other != .Some(id) { return false }
@@ -396,5 +396,81 @@ test "a call that takes too long" {
         a.close()
         for fd in sockets { close_socket(fd) }
         close_socket(raw)
+    }
+}
+
+/// Something to ask a peer that isn't there, which fails at once.
+priv fn ask_nobody(request: u64) -> Command { Command.Ask { conn: Conn { place: 7, turn: 7 }, request, asks: [blocks(1)] } }
+
+priv fn publish(size: u64) -> Command { Command.Publish { digest: DIGEST, topic: .Block, ssz: Vec.filled(size, 0u8) } }
+
+test "commands that nobody obeys" {
+    provide { std.sys.Host, Ends, libp2p.quic.Engine.Missing, secp256k1.Native } {
+        let s = make_service(make_node(1, same))
+        let part = MOST_COMMAND_BYTES / 4
+        for _ in 0..4 { assert s.tell(publish(part)) is .Taken }
+        assert match move s.tell(publish(1)) {
+            .Full(.Publish { ssz, .. }) => ssz.len() == 1,
+            _ => false,
+        }
+        // Those without bytes of their own still have room.
+        for i in 0..MOST_COMMANDS - 4 { assert s.tell(.Cancel { conn: Conn { place: 1, turn: 1 }, request: i }) is .Taken }
+        assert s.tell(.Cancel { conn: Conn { place: 1, turn: 1 }, request: 0 }) is .Full(.Cancel { .. })
+        assert s.tell(.Stop) is .Taken
+        let backlog = s.backlog()
+        assert backlog.commands == MOST_COMMANDS + 1 && backlog.bytes == 4 * part && backlog.most == MOST_COMMANDS + 1 && backlog.refused == 2 && backlog.news == 0
+        s.release()
+        // One that is larger than the room for all.
+        let other = make_service(make_node(2, same))
+        assert other.tell(publish(MOST_COMMAND_BYTES + 1)) is .Taken && other.tell(publish(1)) is .Full(_) && other.tell(publish(0)) is .Taken
+        other.release()
+    }
+}
+
+/// Waits until the node has obeyed all commands.
+priv fn await_quiet(s: Service) -> bool needs { std.sys.Clock } {
+    for _ in 0..10_000 {
+        if s.backlog().commands == 0 { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+/// Tells a node more and more as long as nobody takes its events. All come later, one after the other.
+priv fn tell_without_listening(s: Service) -> str needs { std.sys.Clock } {
+    let count: u64 = 0
+    while s.backlog().news < MOST_NEWS || count < 2 * MOST_NEWS {
+        if !s.tell_in_turn(ask_nobody(count)) { return "it has ended" }
+        count += 1
+        if !await_quiet(s) { return "it obeys nothing after $count" }
+    }
+    while s.tell(ask_nobody(count)) is .Taken {
+        count += 1
+        if count > 10 * MOST_COMMANDS { return "there is always room" }
+    }
+    if s.backlog().commands < MOST_COMMANDS / 2 { return "there is no room for a few" }
+    let next: u64 = 0
+    while next < count {
+        let .Some(events) = s.next_within(10_000) else { return "only $next of $count come" }
+        for event in events {
+            if !(event is .Failed { request, failure: .NotAsked, .. }) || request != next { return "after $next comes $event" }
+            next += 1
+        }
+    }
+    if s.tell_in_turn(ask_nobody(count)) && await_quiet(s) { "" } else { "there is no room after that" }
+}
+
+test "a program that doesn't listen can still tell the node something" {
+    provide { std.sys.Host, Ends, libp2p.quic.Engine.Missing, std.tasks.PoolTasks, secp256k1.Native } {
+        let s = make_service(make_node(1, same))
+        let why = scope {
+            let task = fork { s.run()? }
+            let why = tell_without_listening(s)
+            let _ = s.tell(.Stop)
+            if task.join().is_ok() { why } else { "the node fails" }
+        }
+        std.r#test.assert_eq_str("", why, "")
+        while s.next() is .Some(_) {}
+        s.release()
     }
 }
