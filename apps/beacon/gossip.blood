@@ -1,0 +1,135 @@
+/// The messages that all nodes pass on to each other: between the network, which only knows their
+/// topics, and the chain, which knows whether they are right.
+namespace beacon
+
+/// How many messages of the network may wait for the chain's word. If there are more, the oldest gets
+/// none, and the network drops it after a while. The chain's queues hold fewer.
+priv const MOST_PENDING: u64 = 32_768
+
+/// How many epochs the head may be behind before a node stops asking for messages of now. It couldn't
+/// place them.
+priv const EPOCHS_BEHIND: u64 = 2
+
+/// A message that the chain looks at.
+@derive(Copy)
+priv struct Awaited {
+    /// 0 for none.
+    ticket: u64
+    id: libp2p.gossip.MessageId
+    /// Who sent it.
+    contact: u64
+}
+
+/// Reads a message of a topic. Nothing if it isn't one.
+pub fn read_message(topic: libp2p.gossip.Topic, bytes: [u8], s: spec.Spec) -> Option<Message> {
+    try {
+        match topic {
+            .Block => .Some(.Block(ssz.Ssz.read(s, bytes)?)),
+            .Aggregate => .Some(.Aggregate(ssz.Ssz.read(s, bytes)?)),
+            .Exit => .Some(.Exit(ssz.Ssz.read(s, bytes)?)),
+            .ProposerSlashing => .Some(.ProposerSlashing(ssz.Ssz.read(s, bytes)?)),
+            .AttesterSlashing => .Some(.AttesterSlashing(ssz.Ssz.read(s, bytes)?)),
+            .CredentialsChange => .Some(.CredentialsChange(ssz.Ssz.read(s, bytes)?)),
+            .Contribution => .Some(.Contribution(ssz.Ssz.read(s, bytes)?)),
+            .Payload => .Some(.Envelope(ssz.Ssz.read(s, bytes)?)),
+            .PayloadVote => .Some(.PayloadVote(ssz.Ssz.read(s, bytes)?)),
+            .Bid => .Some(.Bid(ssz.Ssz.read(s, bytes)?)),
+            .Preferences => .Some(.Preferences(ssz.Ssz.read(s, bytes)?)),
+            .Column(subnet) => .Some(.Column { column: ssz.Ssz.read(s, bytes)?, subnet }),
+            .Vote(subnet) => if s.has(.Electra) {
+                .Some(.Vote { attestation: ssz.Ssz.read(s, bytes)?, subnet })
+            } else {
+                .Some(.OldVote { attestation: ssz.Ssz.read(s, bytes)?, subnet })
+            },
+            .SyncMessage(subnet) => .Some(.SyncMessage { message: ssz.Ssz.read(s, bytes)?, subnet }),
+            .LightFinality | .LightOptimistic => .None,
+        }
+    } catch { ssz.Fault { .. } => .None }
+}
+
+/// The slot whose rules a message has to follow, if it is about one.
+pub fn Message.slot(message: Message, s: spec.Spec) -> Option<u64> {
+    match message {
+        .Block(signed) => .Some(signed.message.slot),
+        .Envelope(signed) => .Some(signed.message.payload.slot_number),
+        .Column { column, .. } => .Some(if s.has(.Gloas) { column.slot } else { column.signed_block_header.message.slot }),
+        .OldVote { attestation, .. } => .Some(attestation.data.slot),
+        .Vote { attestation, .. } => .Some(attestation.data.slot),
+        .Aggregate(signed) => .Some(signed.message.aggregate.data.slot),
+        .PayloadVote(vote) => .Some(vote.data.slot),
+        .SyncMessage { message: one, .. } => .Some(one.slot),
+        .Contribution(signed) => .Some(signed.message.contribution.slot),
+        .Bid(signed) => .Some(signed.message.slot),
+        .Exit(_) | .ProposerSlashing(_) | .AttesterSlashing(_) | .CredentialsChange(_) | .Preferences(_) => .None,
+    }
+}
+
+pub fn Front.tell_network(mut f: Front, id: libp2p.gossip.MessageId, verdict: libp2p.gossip.Verdict) {
+    match verdict {
+        .Accept => f.counts.accepted += 1,
+        .Ignore => f.counts.ignored += 1,
+        .Reject => f.counts.rejected += 1,
+    }
+    f.command(.Report { id, verdict })
+}
+
+/// Takes a message of the network, and gives it to the chain.
+pub fn Front.take_message(mut f: Front, conn: libp2p.node.Conn, id: libp2p.gossip.MessageId, digest: [u8; 4], topic: libp2p.gossip.Topic, bytes: Vec<u8>) {
+    f.counts.messages += 1
+    let .Some(era) = f.station.era_named(digest) else { return f.tell_network(id, .Ignore) }
+    let s = f.station.rules_of(era.fork)
+    let .Some(message) = read_message(topic, bytes, s) else {
+        f.counts.unreadable += 1
+        return f.tell_network(id, .Reject)
+    }
+    if message.slot(s) is .Some(slot) {
+        // What is on the wrong side of a fork would be read by other rules than it was written by.
+        if f.station.era_at_slot(slot).fork != era.fork { return f.tell_network(id, .Ignore) }
+    }
+    f.tickets += 1
+    let ticket = f.tickets
+    let contact = if f.at(conn) is .Some(i) { f.peers[i].number } else { 0 }
+    f.pending[ticket % MOST_PENDING] = Awaited { ticket, id, contact }
+    f.out.news.push(News { ticket, origin: .Gossip, message, size: bytes.len() })
+}
+
+/// The message that the chain calls by a ticket, if it is still known.
+pub fn Front.pending_of(f: Front, ticket: u64) -> Option<Awaited> {
+    let pending = f.pending[ticket % MOST_PENDING]
+    if ticket != 0 && pending.ticket == ticket { .Some(pending) } else { .None }
+}
+
+/// Hears that the chain had no room for a message.
+pub fn Front.on_told(mut f: Front, ticket: u64) { if f.pending_of(ticket) is .Some(pending) { f.tell_network(pending.id, .Ignore) } }
+
+pub fn Front.on_judged(mut f: Front, ticket: u64, judgement: Judgement) {
+    let .Some(pending) = f.pending_of(ticket) else { return }
+    f.tell_network(pending.id, match judgement {
+        .Accept => .Accept,
+        .Ignore => .Ignore,
+        .Reject => .Reject,
+    })
+}
+
+/// Follows the topics of now, once the node is near the head.
+pub fn Front.follow_topics(mut f: Front, epoch: u64) {
+    let reach = EPOCHS_BEHIND * f.station.network.slots_per_epoch
+    let is_near = f.head.1 + reach >= f.slot || f.search.report().is_synced
+    // A node that follows them goes on with that if the chain stands still.
+    if !is_near && f.topics.is_empty() { return }
+    let wanted: Vec<([u8; 4], libp2p.gossip.Topic)> = []
+    for era in f.station.followed(epoch) { for topic in f.station.topics(era, epoch) { wanted.push((era.digest, topic)) } }
+    if wanted == f.topics { return }
+    let pace = libp2p.gossip.Pace { slot: f.station.network.slot_duration_ms, slots_per_epoch: f.station.network.slots_per_epoch }
+    for (digest, topic) in f.topics { if !wanted.contains((digest, topic)) { f.out.commands.push(.Unsubscribe { digest, topic }) } }
+    for (digest, topic) in wanted {
+        if f.topics.contains((digest, topic)) { continue }
+        f.out.commands.push(.Subscribe { digest, topic, config: topic.config(pace, VOTES_OF_SUBNET) })
+    }
+    if f.topics.is_empty() { f.out.lines.push("following ${wanted.len()} topics") }
+    f.topics = wanted
+}
+
+/// How many votes a subnet has in a slot at least, in a network with enough validators for all
+/// committees.
+priv const VOTES_OF_SUBNET: f64 = 128.0

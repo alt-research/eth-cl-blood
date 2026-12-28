@@ -1,0 +1,290 @@
+/// The blocks that are asked for: between `sync`, which knows whom to ask for what, the network, and the
+/// chain, which applies them.
+namespace beacon
+
+/// What a peer has sent for the chain.
+pub enum Load {
+    Block(types.SignedBeaconBlock)
+    Envelope(types.SignedExecutionPayloadEnvelope)
+    Column(types.DataColumnSidecar)
+    /// The chain has it.
+    Away
+}
+
+/// A part that the chain has, with all in it that the chain doesn't need.
+priv struct Kept {
+    id: u64
+    units: Vec<sync.Unit<Load>>
+}
+
+/// Does what the search wants until it wants nothing more.
+pub fn Front.go_on(mut f: Front) {
+    while move f.search.next(f.wall) is .Some(action) {
+        match move action {
+            .Ask(request) => f.ask_for(request),
+            .Stop { peer, request } => {
+                let .Some(at) = f.asked.find_index() { asked => asked.purpose == .Search && asked.search == request } else { continue }
+                let number = f.asked[at].number
+                let _ = f.asked.try_remove(at)
+                if f.at_number(peer) is .Some(i) { f.command(.Cancel { conn: f.peers[i].conn, request: number }) }
+            }
+            .Take(part) => f.take_part(move part),
+            .Lost { .. } => {}
+            .Leave(leave) => if f.at_number(leave.peer) is .Some(i) {
+                f.out.lines.push("leaving the peer ${f.name_of_peer(i)}: too many faults")
+                f.leave(i, if leave.ban_ms > 0 { libp2p.reqresp.BANNED } else { libp2p.reqresp.BAD_SCORE }, std.num.max<u64>(leave.ban_ms, REST_FULL_MS))
+            },
+        }
+    }
+    f.hand_parts()
+}
+
+pub fn Front.name_of_peer(f: Front, i: u64) -> str {
+    let id = if f.peers[i].id is .Some(id) { id.text() } else { "without a name" }
+    if f.peers[i].agent == "" { id } else { "$id (${f.peers[i].agent})" }
+}
+
+/// When `tick` has something to do for the search, on the clock since 1970.
+pub fn Front.wake_at(f: Front) -> u64 { f.search.wake_at() }
+
+// ── Requests ──
+
+pub fn Front.ask_for(mut f: Front, request: sync.Request) {
+    let .Some(i) = f.at_number(request.peer) else { return f.search.on_end(request.id, .Cut, f.wall) }
+    let bytes: Vec<u8> = []
+    let protocol: libp2p.reqresp.Protocol = match request.kind {
+        .Blocks => {
+            push_u64(mut bytes, request.from)
+            push_u64(mut bytes, request.count)
+            push_u64(mut bytes, 1)
+            .BlocksByRange
+        }
+        .Envelopes => {
+            push_u64(mut bytes, request.from)
+            push_u64(mut bytes, request.count)
+            .PayloadsByRange
+        }
+        .Columns => {
+            push_u64(mut bytes, request.from)
+            push_u64(mut bytes, request.count)
+            // Where the list begins.
+            for byte in [20u8, 0, 0, 0] { bytes.push(byte) }
+            request.columns.for_each_set() { column => push_u64(mut bytes, column) }
+            .ColumnsByRange
+        }
+        .BlockRoots => {
+            for one in request.wanted { bytes.push_bytes(one.root) }
+            .BlocksByRoot
+        }
+        .EnvelopeRoots => {
+            for one in request.wanted { bytes.push_bytes(one.root) }
+            .PayloadsByRoot
+        }
+        .ColumnRoots => {
+            push_columns_by_root(mut bytes, request.wanted)
+            .ColumnsByRoot
+        }
+    }
+    let number = f.next_number()
+    f.asked.push(Asked {
+        number, contact: request.peer, purpose: .Search, search: request.id, kind: request.kind, most_bytes: request.most_bytes, bytes: 0, blocks: []
+        sides: [], code: .None
+    })
+    let ask = f.ask_of(protocol, bytes)
+    f.command(.Ask { conn: f.peers[i].conn, request: number, asks: [ask] })
+}
+
+/// A list of `DataColumnsByRootIdentifier` in SSZ: first where each of them begins, and each has its
+/// root, where its list begins, and the list.
+priv fn push_columns_by_root(mut out: Vec<u8>, wanted: [sync.Wanted]) {
+    let at = 4 * wanted.len()
+    for one in wanted {
+        for k in 0..4 { out.push((at >> (8 * k) & 255).to_u8()) }
+        at += 36 + 8 * one.columns.count_ones()
+    }
+    for one in wanted {
+        out.push_bytes(one.root)
+        for byte in [36u8, 0, 0, 0] { out.push(byte) }
+        one.columns.for_each_set() { column => push_u64(mut out, column) }
+    }
+}
+
+/// Takes a chunk of an answer that the search waits for.
+pub fn Front.take_found(mut f: Front, at: u64, digest: [u8; 4], bytes: Vec<u8>) {
+    let size = bytes.len()
+    if f.asked[at].bytes + size > f.asked[at].most_bytes { return f.stop_found(at, .Full) }
+    f.asked[at].bytes += size
+    f.search.on_chunk(f.asked[at].search, f.wall)
+    let .Some(era) = f.station.era_named(digest) else { return f.stop_found(at, .Broken) }
+    let s = f.station.rules[era.fork.index()]
+    let is_read = match f.asked[at].kind {
+        .Blocks | .BlockRoots => {
+            let read: Result<types.SignedBeaconBlock, ssz.Fault> = try ssz.Ssz.read(s, bytes)
+            if read is .Ok(signed) && f.station.era_at_slot(signed.message.slot).fork == era.fork {
+                let facts = sync.Facts.of(signed.message, ssz.Ssz.root(signed.message, s), f.station.network)
+                f.asked[at].blocks.push(sync.BlockItem { facts, size, data: Load.Block(signed) })
+                true
+            } else { false }
+        }
+        .Envelopes | .EnvelopeRoots => {
+            let read: Result<types.SignedExecutionPayloadEnvelope, ssz.Fault> = try ssz.Ssz.read(s, bytes)
+            if read is .Ok(signed) && s.has(.Gloas) && f.station.era_at_slot(signed.message.payload.slot_number).fork == era.fork {
+                f.asked[at].sides.push(sync.SideItem { root: signed.message.beacon_block_root, slot: signed.message.payload.slot_number, size, data: Load.Envelope(signed) })
+                true
+            } else { false }
+        }
+        .Columns | .ColumnRoots => {
+            let read: Result<types.DataColumnSidecar, ssz.Fault> = try ssz.Ssz.read(s, bytes)
+            if read is .Ok(column) && s.has(.Fulu) {
+                let header = column.signed_block_header.message
+                let (root, slot) = if s.has(.Gloas) { (column.beacon_block_root, column.slot) } else { (ssz.Ssz.root(header, s), header.slot) }
+                if f.station.era_at_slot(slot).fork != era.fork { false } else {
+                    f.asked[at].sides.push(sync.SideItem { root, slot, index: column.index, size, data: Load.Column(column) })
+                    true
+                }
+            } else { false }
+        }
+    }
+    if !is_read { f.stop_found(at, .Broken) }
+}
+
+/// Reads no more of an answer.
+pub fn Front.stop_found(mut f: Front, at: u64, end: sync.End) {
+    let stopped = f.asked.try_remove(at)
+    let .Some(asked) = stopped else { return }
+    if f.at_number(asked.contact) is .Some(i) { f.command(.Cancel { conn: f.peers[i].conn, request: asked.number }) }
+    f.give_found(asked, end)
+}
+
+pub fn Front.end_found(mut f: Front, move asked: Asked, failure: Option<libp2p.node.Failure>) {
+    let end: sync.End = match failure {
+        .None => match asked.code {
+            .None => .Done,
+            .Some(.RateLimited) => .Busy,
+            .Some(.ResourceUnavailable) | .Some(.BlobsNotFound) => .Missing,
+            .Some(_) => .Refused,
+        },
+        .Some(.Unknown) => .Refused,
+        .Some(.Cut) | .Some(.TooSlow) => .Cut,
+        .Some(.NotAsked) => .Busy,
+        .Some(.Malformed(_)) => .Broken,
+    }
+    f.give_found(asked, end)
+}
+
+pub fn Front.give_found(mut f: Front, move asked: Asked, end: sync.End) {
+    let Asked { search, kind, blocks, sides, .. } = move asked
+    match kind {
+        .Blocks | .BlockRoots => f.search.on_blocks(search, move blocks, end, f.wall),
+        _ => f.search.on_sides(search, move sides, end, f.wall),
+    }
+}
+
+// ── Parts ──
+
+/// Keeps a part, and has the chain apply what is in it.
+pub fn Front.take_part(mut f: Front, move part: sync.Part<Load>) {
+    let sync.Part { id, units, .. } = move part
+    let given: Vec<Unit> = []
+    for i in 0..units.len() {
+        let unit = Unit { block: .None, root: units[i].facts.root, envelope: .None, columns: [] }
+        if move std.mem.take(mut units[i].block) is .Some(load) {
+            if move load is .Block(signed) { unit.block = .Some(signed) }
+            units[i].block = .Some(.Away)
+        }
+        if move std.mem.take(mut units[i].envelope) is .Some(load) {
+            if move load is .Envelope(signed) { unit.envelope = .Some(signed) }
+            units[i].envelope = .Some(.Away)
+        }
+        for k in 0..units[i].columns.len() {
+            if move std.mem.replace(mut units[i].columns[k].data, Load.Away) is .Column(column) { unit.columns.push(column) }
+        }
+        given.push(unit)
+    }
+    f.kept.push(Kept { id, units: move units })
+    f.parts.push(Part { id, units: given, size: 0 })
+}
+
+/// Gives the chain as many parts as it has room for.
+pub fn Front.hand_parts(mut f: Front) {
+    while f.parts_out < MOST_PARTS {
+        let .Some(part) = f.parts.try_remove(0) else { return }
+        f.parts_out += 1
+        f.out.parts.push(part)
+    }
+}
+
+/// Hears how a part went, and puts what the chain gives back where it was.
+pub fn Front.on_part_done(mut f: Front, id: u64, done: u64, flaw: Option<Flaw>, move rest: Vec<Unit>) {
+    f.parts_out = f.parts_out.saturating_sub(1)
+    let .Some(at) = f.kept.find_index() { kept => kept.id == id } else { return }
+    let .Some(kept) = move f.kept.try_remove(at) else { return }
+    let Kept { units, .. } = move kept
+    let left: Vec<sync.Unit<Load>> = []
+    let skipped: u64 = 0
+    for unit in move units {
+        if skipped < done { skipped += 1 } else { left.push(move unit) }
+    }
+    let i: u64 = 0
+    for back in move rest {
+        if i >= left.len() { break }
+        let Unit { block, envelope, columns, .. } = back
+        if left[i].block is .Some(_) { if block is .Some(signed) { left[i].block = .Some(.Block(signed)) } }
+        if left[i].envelope is .Some(_) { if envelope is .Some(signed) { left[i].envelope = .Some(.Envelope(signed)) } }
+        let k: u64 = 0
+        for column in move columns {
+            if k < left[i].columns.len() { left[i].columns[k].data = .Column(column) }
+            k += 1
+        }
+        i += 1
+    }
+    let why: Option<sync.Flaw> = match flaw {
+        .None => .None,
+        .Some(.Block) => .Some(.Block),
+        .Some(.Signature) => .Some(.Signature),
+        .Some(.Envelope) => .Some(.Envelope),
+        .Some(.Columns(wrong)) => .Some(.Columns(wrong)),
+        .Some(.Missing) | .Some(.Unready) => .Some(.Unready),
+    }
+    if why is .Some(flaw) { f.out.lines.push("a part of the chain can't be applied after $done blocks: $flaw") }
+    f.search.on_part(id, done, why, move left, f.wall)
+}
+
+/// Whether the chain has this block in a part.
+pub fn Front.is_in_part(f: Front, root: [u8; 32]) -> bool { f.kept.any() { kept => kept.units.any() { unit => unit.facts.root == root } } }
+
+priv fn as_facts(facts: Facts) -> sync.Facts {
+    sync.Facts {
+        slot: facts.slot, root: facts.root, parent: facts.parent, blobs: facts.blobs, has_envelope: facts.has_envelope
+        payload: if facts.has_envelope { facts.payload } else { ssz.ZERO_ROOT }, parent_payload: if facts.has_envelope { facts.parent_payload } else { ssz.ZERO_ROOT }
+    }
+}
+
+// ── What the chain says ──
+
+/// Takes something that the chain says.
+pub fn Front.learn_of_chain(mut f: Front, move event: Event) {
+    match event {
+        .Judged { ticket, judgement } => f.on_judged(ticket, judgement),
+        .Added { facts, .. } => if !f.is_in_part(facts.root) { f.search.on_block(as_facts(facts), f.wall) },
+        .PayloadAdded { root } => if !f.is_in_part(root) { f.search.on_payload(root, f.wall) },
+        .ColumnAdded { root, index } => if !f.is_in_part(root) { f.search.on_column(root, index, f.wall) },
+        .Need { need, ticket, facts, columns } => {
+            let _ = match need {
+                .Block(root) => f.search.look_up(root, if f.pending_of(ticket) is .Some(pending) { pending.contact } else { 0 }, f.wall),
+                .Envelope(_) => if facts is .Some(known) { f.search.want(as_facts(known), true, columns, f.wall) } else { false },
+                .Columns { .. } => if facts is .Some(known) { f.search.want(as_facts(known), false, columns, f.wall) } else { false },
+            }
+        }
+        .Head { root, slot, is_optimistic } => {
+            f.head = (root, slot)
+            f.is_optimistic = is_optimistic
+        }
+        .Final { checkpoint, slot } => {
+            f.finalized = checkpoint
+            f.search.on_final(checkpoint.epoch, slot, checkpoint.root, f.wall)
+        }
+        .PartDone { id, done, flaw, rest } => f.on_part_done(id, done, flaw, rest),
+        .Accepted { .. } | .Refused { .. } | .Lost { .. } | .Execution { .. } | .Failed { .. } => {}
+    }
+}
