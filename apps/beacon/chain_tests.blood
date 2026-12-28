@@ -1,0 +1,204 @@
+/// The whole chain with real tasks, files, signatures and columns, and an execution client that isn't
+/// there. Nothing here waits without a limit.
+namespace beacon
+
+/// What a test wants from a run.
+priv struct Plan {
+    /// Stops after so many milliseconds. Without it, once the head is right.
+    stop_ms: Option<u64>
+    seed: u64
+    /// Whether the last block should count as optimistic.
+    is_optimistic: bool
+}
+
+priv struct Outcome {
+    /// What went wrong.
+    trouble: str
+    /// How long the end took, and all of it, in milliseconds.
+    end_ms: u64
+    took_ms: u64
+    is_done: bool
+    lines: Vec<str>
+}
+
+/// The longest that a run may take, and its end, in milliseconds. The machine may have much to do.
+priv const LONGEST_RUN_MS: u64 = 20_000
+priv const LONGEST_END_MS: u64 = 8000
+
+/// A block with all that belongs to it. Unlike a `World`, tasks can borrow these.
+priv struct Parcel {
+    root: [u8; 32]
+    signed: types.SignedBeaconBlock
+    envelope: Option<types.SignedExecutionPayloadEnvelope>
+    columns: Vec<types.DataColumnSidecar>
+}
+
+pub fn World.parcels(w: World) -> Vec<Parcel> {
+    let all: Vec<Parcel> = []
+    for i in 1..w.made.len_linear() {
+        all.push(Parcel { root: w.made[i].root, signed: w.made[i].signed.clone(), envelope: w.made[i].envelope.clone(), columns: w.made[i].columns.clone() })
+    }
+    all
+}
+
+/// Sends all blocks and what belongs to them in a random order.
+priv fn send_all(chain: Chain, all: [Parcel], seed: u64) needs { std.sys.Clock, std.tasks.Tasks } {
+    let dice = seed + 1
+    let parts: Vec<(u64, u64)> = []
+    for i in 0..all.len { for kind in 0..3 { parts.push((i, kind)) } }
+    while !parts.is_empty() {
+        let k = roll_with(mut dice, std.num.min<u64>(parts.len(), 12))
+        let .Some((i, kind)) = parts.try_remove(k) else { return }
+        let made = all[i]
+        if kind == 0 { let _ = chain.tell(News { ticket: 0, origin: .Asked, message: .Block(made.signed.clone()), size: 1000 }) }
+        if kind == 1 && made.envelope is .Some(envelope) { let _ = chain.tell(News { ticket: 0, origin: .Asked, message: .Envelope(envelope.clone()), size: 1000 }) }
+        if kind == 2 { for column in made.columns { let _ = chain.tell(News { ticket: 0, origin: .Asked, message: .Column { column: column.clone(), subnet: 0 }, size: 1000 }) } }
+        if roll_with(mut dice, 8) == 0 { nap(roll_with(mut dice, 4)) }
+    }
+}
+
+/// Takes the chain's events and brings what it needs, until it ends.
+priv fn help(chain: Chain, all: [Parcel]) needs { std.sys.Clock } {
+    while chain.outbox.next(50) is .Some(events) {
+        for event in events {
+            let .Need(need) = event else { continue }
+            for made in all {
+                match need {
+                    .Block(root) => if made.root == root { let _ = chain.tell(News { ticket: 0, origin: .Asked, message: .Block(made.signed.clone()), size: 1000 }) },
+                    .Envelope(root) => if made.root == root && made.envelope is .Some(envelope) { let _ = chain.tell(News { ticket: 0, origin: .Asked, message: .Envelope(envelope.clone()), size: 1000 }) },
+                    .Columns { root, columns } => {
+                        if made.root != root { continue }
+                        for column in made.columns { if columns.get(column.index) { let _ = chain.tell(News { ticket: 0, origin: .Asked, message: .Column { column: column.clone(), subnet: 0 }, size: 1000 }) } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Looks at the board all the time, as a server of the Beacon API does. What is wrong with it.
+priv fn watch(chain: Chain, is_over: Atomic<bool>) -> str needs { std.tasks.Tasks } {
+    let slot: u64 = 0
+    while !is_over.load(.Acquire) {
+        let view = chain.board.view()
+        let found = view.places.find { place => place.root == view.head }
+        if found.is_none() { return "the head isn't among the blocks" }
+        if view.head_slot < slot { return "the head went back" }
+        slot = view.head_slot
+        for place in view.places {
+            if place.is_canonical && place.slot > view.head_slot { return "a block after the head is in its chain" }
+        }
+        // The state may be gone by now if its block has just become final.
+        if move chain.board.state(view.head) is .Some(state) {
+            let is_right = state.slot == view.head_slot
+            ssz.Live.release(move state)
+            if !is_right { return "a state isn't that of its block" }
+        }
+        nap(1)
+    }
+    ""
+}
+
+/// Opens the folder, runs the chain with all tasks around it, and closes it.
+priv fn run_chain(folder: str, w: World, last: u64, client: Shared<Mutex<Client>>, plan: Plan) -> Outcome
+    needs { bls.Blst, kzg.Ckzg, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let outcome = Outcome { trouble: "", end_ms: 0, took_ms: 0, is_done: false, lines: [] }
+    let anchor = Anchor { state: share_state(w.made[0].state), block: w.made[0].signed.clone() }
+    let begun = clock_ms()
+    let opened = match move (try Chain.open(folder, test_settings(w), .Some(move anchor), [3; 32])) {
+        .Ok(pair) => move pair,
+        .Err(_) => {
+            outcome.trouble = "the chain can't be opened"
+            return outcome
+        }
+    }
+    let (chain, lines) = move opened
+    outcome.lines = lines
+    chain.ahead_ms.store(w.time_of(w.made[last].slot + 1, 100).to_i64() - std.sys.Clock.wall().ns / 1_000_000, .Relaxed)
+    let parcels = w.parcels()
+    let is_over: Atomic<bool> = Atomic.new(false)
+    scope {
+        let run = fork { provide { Moody(client) } { chain.run() } }
+        let helper = fork { help(chain, parcels) }
+        let watcher = fork { watch(chain, is_over) }
+        let sender = fork { send_all(chain, parcels, plan.seed) }
+        let other = fork { send_all(chain, parcels, plan.seed + 100) }
+        loop {
+            nap(1)
+            let time = clock_ms() - begun
+            let view = chain.board.view()
+            let is_right = view.head == w.made[last].root && view.is_optimistic == plan.is_optimistic
+            outcome.is_done = is_right
+            if plan.stop_ms is .Some(limit) {
+                if time >= limit { break }
+                continue
+            }
+            if is_right { break }
+            if time > LONGEST_RUN_MS {
+                outcome.trouble = "after $time ms the head is ${w.name_of(view.head)}, optimistic: ${view.is_optimistic}"
+                break
+            }
+        }
+        outcome.took_ms = clock_ms() - begun
+        let before = clock_ms()
+        chain.stop()
+        let why = std.tasks.Task.join_ok(move run)
+        outcome.end_ms = clock_ms() - before
+        is_over.store(true, .Release)
+        std.tasks.Task.join_ok(move helper)
+        std.tasks.Task.join_ok(move sender)
+        std.tasks.Task.join_ok(move other)
+        let seen = std.tasks.Task.join_ok(move watcher)
+        if outcome.trouble == "" { outcome.trouble = why ?? seen }
+        if outcome.trouble == "" && outcome.end_ms > LONGEST_END_MS { outcome.trouble = "the end took ${outcome.end_ms} ms" }
+    }
+    Chain.close(move chain)
+    outcome
+}
+
+test "the chain with its tasks finds the head, whatever the execution client does" {
+    provide {
+        bls.Blst, kzg.Ckzg, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks
+    } {
+        for (fork, is_silent) in [(spec.Fork.Electra, false), (.Fulu, false), (.Gloas, false), (.Electra, true), (.Gloas, true)] {
+            let (w, last) = long_world(fork, 28)?
+            defer World.release(move w)
+            let folder = std.r#test.TempDir.with_prefix("chain")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let client = Shared.new_mutex(a_client(if is_silent { .Silent } else { .Well }, 3))
+            defer Shared.release_mutex(move client)
+            Shared.with_mutex(client) { mut one => one.slow_ms = 10 }
+            let outcome = run_chain(folder.join("node")?, w, last, client, Plan { stop_ms: .None, seed: 1, is_optimistic: is_silent })
+            std.r#test.assert_eq_str("$fork, silent: $is_silent", outcome.trouble, "")
+            // Once more: all is there without anybody sending it.
+            let again = run_chain(folder.join("node")?, w, last, client, Plan { stop_ms: .Some(0), seed: 2, is_optimistic: is_silent })
+            std.r#test.assert_eq_str("$fork, silent: $is_silent, once more", "${again.trouble}${std.text.join(again.lines, "; ")}", "")
+            assert again.is_done
+        }
+    }
+}
+
+test "a stop at any moment ends soon, and the next start goes on" {
+    provide {
+        bls.Blst, kzg.Ckzg, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks
+    } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let (w, last) = long_world(fork, 40)?
+            defer World.release(move w)
+            for seed in 0..3 {
+                let folder = std.r#test.TempDir.with_prefix("chain")?
+                defer std.r#test.TempDir.close_quiet(move folder)
+                let client = Shared.new_mutex(a_client(.Well, seed))
+                defer Shared.release_mutex(move client)
+                Shared.with_mutex(client) { mut one => one.slow_ms = 10 }
+                let dice = seed + 9
+                for turn in 0..6 {
+                    let outcome = run_chain(folder.join("node")?, w, last, client, Plan { stop_ms: .Some(20 + roll_with(mut dice, 300)), seed: turn, is_optimistic: false })
+                    std.r#test.assert_eq_str("$fork, seed $seed, turn $turn", "${outcome.trouble}${std.text.join(outcome.lines, "; ")}", "")
+                }
+                let outcome = run_chain(folder.join("node")?, w, last, client, Plan { stop_ms: .None, seed: 77, is_optimistic: false })
+                std.r#test.assert_eq_str("$fork, seed $seed, the last time", "${outcome.trouble}${std.text.join(outcome.lines, "; ")}", "")
+            }
+        }
+    }
+}
