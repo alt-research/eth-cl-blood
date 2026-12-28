@@ -1,0 +1,108 @@
+/// What the node remembers of builders, without a network or a chain.
+namespace beacon
+
+priv fn a_market() -> Market { Market.new(spec.Spec.minimal(.Fulu), [5; 32]) }
+
+/// A block for tests of what came before: `missing` says that its payload never came, though it named one.
+priv fn a_place(slot: u64, parent: u64, builds_on: u8, has_envelope: bool) -> Place {
+    Place {
+        root: [slot.to_u8(); 32], parent: [parent.to_u8(); 32], slot, proposer: 0, payload: [slot.to_u8() + 100; 32], parent_payload: [builds_on; 32], state_root: [0; 32], state_slot: slot
+        has_envelope, blobs: 0, seen_ms: 0, has_columns: true, has_payload: true, is_valid: true, is_canonical: true, is_full: true
+    }
+}
+
+priv fn a_view(move places: Vec<Place>) -> View {
+    let none = types.Checkpoint { epoch: 0, root: [0; 32] }
+    View {
+        slot: 0, genesis_time_ms: 0, genesis_validators_root: [0; 32], head: [0; 32], head_slot: 0, is_full: true, is_optimistic: false, is_execution_there: true, justified: none
+        finalized: none, places
+    }
+}
+
+test "empty slots and payloads that never came are found, the newest first" {
+    // The payload of slot 4 never came, so the block of slot 7 goes on from that of slot 3, and nothing came from slot 5 to 6.
+    let view = a_view([a_place(1, 0, 0, true), a_place(3, 1, 101, true), a_place(4, 3, 103, true), a_place(7, 4, 103, true)])
+    assert slots_before(view, 8, [7; 32], [107; 32], 32) == [.Filled, .Missed, .Missed, .Withheld, .Filled, .Missed, .Filled]
+    // The new block may leave out the payload of the one before.
+    assert slots_before(view, 9, [7; 32], [103; 32], 32) == [.Missed, .Withheld, .Missed, .Missed, .Withheld, .Filled, .Missed, .Filled]
+    assert slots_before(view, 8, [7; 32], [107; 32], 3) == [.Filled, .Missed, .Missed]
+    assert slots_before(view, 8, [99; 32], [107; 32], 3).is_empty()
+    assert slots_before(view, 0, [7; 32], [107; 32], 3).is_empty()
+    // Before Gloas, a payload comes with its block, whatever its name is.
+    let old = a_view([a_place(1, 0, 0, false), a_place(2, 1, 55, false)])
+    assert slots_before(old, 3, [2; 32], [1; 32], 32) == [.Filled, .Filled]
+}
+
+/// A relay that only counts.
+priv struct Calls {
+    calls: Vec<u64>
+    answer: Option<builder_link.Trouble>
+}
+
+priv layer CountingRelay(tally: Shared<Mutex<Calls>>): Relay {
+    fn status() fails { builder_link.Trouble } {}
+
+    fn register(s: spec.Spec, signed: Vec<types.SignedValidatorRegistration>) fails { builder_link.Trouble } {
+        let answer = Shared.with_mutex(tally) { mut all =>
+            all.calls.push(signed.len())
+            all.answer.clone()
+        }
+        if answer is .Some(trouble) { fail trouble.clone() }
+    }
+
+    fn find_bid(s: spec.Spec, slot: u64, wanted: builder_link.Wanted, until_ms: u64) -> builder_link.GoodBid fails { builder_link.NoBid } { fail .Nothing }
+
+    fn reveal(s: spec.Spec, signed: types.SignedBlindedBeaconBlock, form: builder_link.Form, until_ms: u64) -> builder_link.Outcome fails { builder_link.Trouble } { fail nobody() }
+}
+
+priv fn due_in(market: Market) -> u64 { Shared.with_mutex(market.ledger) { mut all => all.due.len() } }
+
+test "registrations wait for a relay that is away, and not for one that refuses them" {
+    let s = spec.Spec.minimal(.Fulu)
+    for (answer, calls, left, is_up) in [
+        (Option<builder_link.Trouble>.None, [1_000u64, 1_000, 500], 0u64, true)
+        (.Some(builder_link.Trouble.Away { why: "gone" }), [1_000, 0, 0], 2_500, false)
+        (.Some(builder_link.Trouble.Refused { status: 503, words: "" }), [1_000, 0, 0], 2_500, false)
+        (.Some(builder_link.Trouble.Refused { status: 429, words: "" }), [1_000, 0, 0], 2_500, false)
+        (.Some(builder_link.Trouble.Refused { status: 400, words: "" }), [1_000, 0, 0], 1_500, true)
+    ] {
+        let market = a_market()
+        defer Market.release(move market)
+        market.is_relay_up.store(true, .Release)
+        Shared.with_mutex(market.ledger) { mut all => for _ in 0..2_500 { all.due.push(ssz.Ssz.zero<types.SignedValidatorRegistration>(s)) } }
+        let tally: Shared<Mutex<Calls>> = Shared.new_mutex(Calls { calls: [], answer: answer.clone() })
+        let line = provide { CountingRelay(tally) } { send_registrations(market, s) }
+        let seen = Shared.with_mutex(tally) { mut all => all.calls.clone() }
+        Shared.release_mutex(move tally)
+        let wanted: Vec<u64> = []
+        for count in calls { if count > 0 { wanted.push(count) } }
+        assert seen == wanted && due_in(market) == left && line.is_some() == answer.is_some()
+        assert market.is_relay_up.load(.Acquire) == is_up
+    }
+}
+
+test "of a slot with a signed blinded block, no other one may go out" {
+    let market = a_market()
+    defer Market.release(move market)
+    assert market.is_open(7) && market.may_publish(7, [1; 32])
+    assert market.promise(7, [1; 32])
+    assert !market.is_open(7) && market.may_publish(7, [1; 32]) && !market.may_publish(7, [2; 32]) && market.is_open(8)
+    // The same one can come again.
+    assert market.promise(7, [1; 32]) && !market.promise(7, [2; 32])
+}
+
+test "only some blocks and hosts are remembered, and the relay's host stays" {
+    let market = a_market()
+    defer Market.release(move market)
+    for i in 0..100u64 {
+        market.want_host(builder_link.Address.of_builder("http://b$i.example")?)
+        market.note_deal(Deal { slot: i, root: [i.to_u8(); 32], builders: ["b"], url: .None, form: .Json, is_signed: false })
+    }
+    market.want_host(builder_link.Address.of_builder("http://b99.example/other")?)
+    let hosts: Vec<str> = Shared.with_mutex(market.ledger) { mut all => [one.address.host.clone() for one in all.hosts] }
+    assert hosts.len() == MOST_HOSTS && hosts[0] == "b0.example" && hosts[1] == "b37.example" && hosts[MOST_HOSTS - 1] == "b99.example"
+    assert market.find_deal([99; 32]) is .Some(_) && market.find_deal([84; 32]) is .Some(_) && market.find_deal([83; 32]) is .None
+    assert market.trusts("b", 99)
+    market.blame("b", 99)
+    assert !market.trusts("b", 100) && !market.trusts("b", 107) && market.trusts("b", 108)
+}
