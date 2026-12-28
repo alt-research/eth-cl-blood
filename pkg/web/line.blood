@@ -1,0 +1,151 @@
+/// One connection of a server, and the ways in which bytes go over it.
+namespace web
+
+/// How a server treats its clients. Times are in milliseconds.
+pub struct Settings {
+    /// Where to listen besides this machine. Without it, only programs on this machine get in.
+    pub address: Option<std.sys.IpAddr> = .None
+    /// The names and addresses, without ports, that a client may call this server by. An empty
+    /// list allows all. It keeps web pages out that a browser on this machine shows, and whose
+    /// own name leads here.
+    pub hosts: Vec<str> = []
+    /// How many requests are answered at once.
+    pub workers: u64 = 8
+    /// How many more may wait for that.
+    pub most_waiting: u64 = 256
+    /// How many clients may be here. Others have to wait until one goes.
+    pub most_clients: u64 = 256
+    /// How many of them may listen to news.
+    pub most_listeners: u64 = 64
+    pub most_head: u64 = 16_384
+    /// How many bytes the bodies of all requests may take while they come in.
+    pub most_coming: u64 = 268_435_456
+    /// How many bytes of all answers may wait to be sent. An answer longer than `long` is
+    /// refused past that.
+    pub most_going: u64 = 1_073_741_824
+    pub long: u64 = 67_108_864
+    /// How many bytes of news may wait for one listener. One who doesn't read them is cut off.
+    pub most_news: u64 = 4_194_304
+    /// How long a client may be silent between two requests.
+    pub idle: u64 = 75_000
+    /// How long a head may take.
+    pub head_time: u64 = 10_000
+    /// How long a body or an answer may take, whatever its size,
+    pub part_time: u64 = 20_000
+    /// and how many bytes have to go over in each second after that.
+    pub least_rate: u64 = 65_536
+    /// The same for answers that are sent while they are made, since these keep a worker.
+    pub flow_rate: u64 = 524_288
+    /// How often listeners get at least a comment, so that both sides see whether the other is there.
+    pub comment: u64 = 15_000
+    /// How long clients have to take their last answers when the server stops.
+    pub farewell: u64 = 5_000
+}
+
+/// What all tasks of a server look at.
+priv struct Common {
+    /// 0 while the server runs, 1 when it should stop, 2 when it can't wait any longer.
+    stop: Atomic<u64>
+    /// How many answers keep a worker because they are sent while they are made.
+    flows: Atomic<u64>
+    /// How many bytes of answers wait to be sent.
+    going: Atomic<u64>
+    /// All topics that somebody listens to.
+    wanted: Atomic<u64>
+    settings: Settings
+}
+
+/// What a connection is busy with.
+@derive(Copy, Eq, Show)
+priv enum Doing {
+    /// Requests come in, or could.
+    Reading
+    Writing
+    Listening
+    /// All was said. What still comes is thrown away, until the other side closes too: else the
+    /// system would tell it of an error, and it might never see the last answer.
+    Leaving
+}
+
+priv linear struct Line {
+    fd: std.os.Fd
+    slot: u64
+    intake: Intake
+    doing: Doing
+    /// When it began with that, or with this head, in nanoseconds.
+    since: u64
+    /// When bytes last went over the line, in nanoseconds.
+    moved: u64
+    /// The head of an answer or of a chunk, the rest of it, and how much of both was sent.
+    front: std.bytes.Bytes
+    rest: std.bytes.Bytes
+    sent: u64
+    /// How many bytes of the answer were sent before those.
+    before: u64
+    /// Whether the connection is closed after this answer.
+    goes: bool
+    topics: u64
+    /// How many bytes of a body came of a request that isn't whole yet.
+    coming: u64
+    /// How much of `Common.going` is this one's.
+    going: u64
+    /// Whether the poller looks for bytes to read, and for space to write.
+    looks: (bool, bool)
+}
+
+/// The result of an attempt to send.
+@derive(Copy, Eq, Show)
+priv enum Sent { All, Some, Gone }
+
+/// Sends as much of both parts as the system takes at once. `sent` counts the bytes of both.
+priv fn send_parts(fd: std.os.Fd, front: [u8], rest: [u8], mut sent: u64) -> Sent needs { std.sys.Net } {
+    while sent < front.len() + rest.len() {
+        let count = try {
+            std.sys.Net.send_vectored2(fd, front[std.num.min(sent, front.len())..], rest[sent.saturating_sub(front.len())..])?
+        } catch { std.sys.IoError { kind, .. } => return if kind is .WouldBlock { .Some } else { .Gone } }
+        if count == 0 { return .Gone }
+        sent += count
+    }
+    .All
+}
+
+priv fn send_some(mut line: Line) -> Sent needs { std.sys.Net } {
+    send_parts(line.fd, line.front.view_of(), line.rest.view_of(), mut line.sent)
+}
+
+/// Whether what goes over the line takes too long, if so many bytes did since it began.
+priv fn is_slow(now: u64, since: u64, bytes: u64, time: u64, rate: u64) -> bool {
+    let passed = now.saturating_sub(since) / 1_000_000
+    passed > time && (passed - time) / 1000 > bytes / rate
+}
+
+/// Closes the connection, whatever it is doing.
+priv fn close_line(move line: Line) needs { std.sys.Net } { std.sys.Net.close_quiet(forget_line(move line)) }
+
+priv fn forget_line(move line: Line) -> std.os.Fd {
+    let Line { fd, .. } = move line
+    move fd
+}
+
+/// What reading once gave.
+@derive(Copy, Eq, Show)
+priv enum Got {
+    Bytes
+    Nothing
+    /// The other side has closed, or is gone.
+    End
+}
+
+/// Reads once what came. A long body goes straight to its place.
+priv fn receive(mut line: Line) -> Got needs { std.sys.Net } {
+    try {
+        let count = if wanted_bytes(line.intake) is .Some(left) {
+            let came = std.sys.Net.recv_upto(line.fd, mut line.intake.body.bytes, std.num.min(left, 1_048_576))?
+            line.intake.body.next = .Bytes(left - came)
+            came
+        } else {
+            std.sys.Net.recv_upto(line.fd, mut line.intake.input, 65_536)?
+        }
+        if count == 0 { .End } else { .Bytes }
+    } catch { std.sys.IoError { kind, .. } => if kind is .WouldBlock { .Nothing } else { .End } }
+}

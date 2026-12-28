@@ -64,3 +64,9 @@ The code here is written anew from the [consensus specs](https://github.com/ethe
 | | Lodestar `flatFileStore` | The columns of a block together, with a bit for each index that is there. Nothing is taken for slots that were pruned. |
 | | Nimbus (`e2store`, era files) | Records that can be read without an index, an index at the end of a finished file, and what a node has to know at its start kept short. |
 | | ethlambda `crates/storage` | One whole state and one difference are enough to get a state back. |
+| HTTP server | eth-cl-rattle `crates/http`, `crates/beacon_api` (`connection.rs`, `hosts.rs`), `bin/beacon/src/server.rs` | One place watches all connections. Listeners have a limit of their own, or they would keep everybody else out. A client that is silent goes when others wait for its place. Answers that wait to be sent share one limit, and small ones always get through. A server on this machine answers only to names that it knows, or a web page could ask it. |
+| | Blood's `pkg/http` | Two lengths, or a length beside chunks, end the connection. Its answers are whole in memory before they are sent, so we have a server of our own. |
+| Beacon API | [beacon-APIs](https://github.com/ethereum/beacon-APIs) | The routes, their names and codes. |
+| | eth-cl-rattle `crates/beacon_api` | Answers are written straight into the bytes that go out. The names in a request are sorted first, so that one pass over the registry finds them all. |
+| | Lighthouse `beacon_node/http_api` | 202 for a block that went out but can't be imported. The answer to a list names each thing that failed, by its place. A validator is done when its effective balance is zero. |
+| | Nimbus `beacon_chain/rpc`, `ncli/resttest-rules.json` | Duties leave out validators that the state doesn't know. Whether a validator was seen is only known for the last epoch, this one and the next. Which codes tools expect for broken questions. |
