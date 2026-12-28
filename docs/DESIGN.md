@@ -602,7 +602,11 @@ Something may still be wrong in all this. So if anything is left to do and someb
 
 ### Limits
 
-Every request says how many bytes its answer may have, and these count as taken from the moment when it is sent. The chain may take 256 MiB and single blocks 128 MiB. Only what the program needs next may take more, and at most 80 MiB, so that a full memory can't stop everything. If it still does, what is needed last makes room. There are never more than 96 requests.
+Every request says how many bytes its answer may have, and these count as taken from the moment when it is sent. The chain may take 256 MiB and single blocks 128 MiB. Only what the program needs next may take more, and at most 80 MiB, so that a full memory can't stop everything. If it still does, what is needed last makes room. Of the searches for single blocks, the first that doesn't wait for another one may take more, and each ends after a minute. There are never more than 96 requests.
+
+### Numbers that make no sense
+
+Peers and checkpoint servers can send any number, and in Blood a sum that wraps stops the program. So slots, blobs and places of columns are checked where they come in: a block of a slot that hasn't come yet, with more blobs than any fork plans, or not later than the block that it builds on is refused. If it came as an answer, that costs its peer 10 points. One slot more than the clock says is fine, since clocks differ. The oldest slot of a peer counts as at most the next one. After that, all sums over slots and bytes here stay small. The tests give the largest numbers to each function that takes some, and play 1,500 rounds of random answers with odd numbers in them.
 
 ### Checkpoints
 
