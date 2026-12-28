@@ -1,0 +1,167 @@
+/// Tests of the votes that a block takes from Izar on.
+namespace pools
+
+/// Whether a vote is in one of the attestations.
+priv fn is_chosen(chosen: Vec<types.Attestation>, attesters: Vec<Vec<u64>>, data: types.AttestationData, attester: u64) -> bool {
+    for i in 0..chosen.len() { if chosen[i].data == data && attesters[i].contains(attester) { return true } }
+    false
+}
+
+test "every vote from Izar on is worth something, and the state takes it" {
+    let count: u64 = 300
+    let dice = Dice { seed: 11 }
+    for round in 0..12u64 {
+        let s = spec.Spec.minimal(.Izar)
+        s.checks_signatures = false
+        let room = [400u64, 20, 400, 150][round % 4]
+        s.max_orbit_attestation_signatures_per_block = [500u64, 500, 30, 40][round % 4]
+        s.max_attestations_izar = if round < 8 { 16 } else { 5 }
+        let state = state_with_flags(s, count, mut dice)
+        let c = transition.Context.new(std.crypto.SipKey.from_bytes([3; 16]))
+        try {
+            let pool = SignedVotes.new()
+            let first = transition.compute_start_slot_at_epoch(4, s)?
+            for slot in first..state.slot {
+                for variant in 0..2u64 {
+                    let data = right_data(state, s, slot)?
+                    let decision = transition.decision_root(state, s, data.target.epoch) ?? [0; 32]
+                    if variant > 0 {
+                        match roll(mut dice, 5) {
+                            0 => { data.beacon_block_root = [1; 32] },
+                            1 => { data.target.root = [2; 32] },
+                            2 => { data.source.root = [3; 32] },
+                            3 => {
+                                decision = [4; 32]
+                                data.beacon_block_root = [4; 32]
+                            },
+                            _ => { data.index = 1 },
+                        }
+                    }
+                    let place = c.find_committees(state, s, data.target.epoch)?
+                    for index in 0..c.committees_per_slot(place) {
+                        let members: Vec<u64> = []
+                        c.add_committee(place, slot, index, s, mut members)
+                        for at in 0..members.len() {
+                            if roll(mut dice, 3) == 0 { continue }
+                            let vote = ssz.Ssz.zero<types.SingleAttestation>(s)
+                            vote.committee_index = index
+                            vote.attester_index = members[at]
+                            vote.data = data
+                            vote.pq_signature.items = Vec.filled(2_264, members[at].to_u8())
+                            let key: [u8; 40] = [members[at].to_u8(); 40]
+                            // A few voted with a key that isn't theirs any more.
+                            if roll(mut dice, 20) == 0 { key[0] = key[0] ^ 1 }
+                            let duty = Duty { decision, committee: index, length: members.len() }
+                            assert pool.add(vote, duty, at, key) == .New
+                            assert pool.add(vote, duty, at, key) == .Known
+                        }
+                    }
+                }
+            }
+            let chosen = pool.choose(state, s, mut c, room)?
+            assert !chosen.is_empty() && chosen.len() <= s.max_attestations_izar
+            let before_old = state.previous_epoch_participation.to_vec()
+            let before_new = state.current_epoch_participation.to_vec()
+            let attesters: Vec<Vec<u64>> = []
+            let signatures: u64 = 0
+            let from_orbit: u64 = 0
+            let last_class: u64 = 0
+            for attestation in chosen {
+                let indices = transition.get_attesting_indices(state, s, mut c, attestation)?
+                indices.sort_u64()
+                // Each signature is at the place of its validator.
+                assert indices.len() == attestation.pq_signatures.items.len()
+                for i in 0..indices.len() { assert attestation.pq_signatures.items[i].items[0] == indices[i].to_u8() }
+                let class = class_of(state, s, attestation.data)
+                assert class >= last_class
+                last_class = class
+                let is_current = attestation.data.target.epoch == transition.get_current_epoch(state, s)
+                let flags = transition.get_attestation_participation_flags(state, s, attestation.data, state.slot - attestation.data.slot, state.latest_block_header.slot)?
+                for index in indices {
+                    let had = if is_current { state.current_epoch_participation.at(index) } else { state.previous_epoch_participation.at(index) }
+                    assert flags & ~had != 0
+                    if index >= count / 2 { from_orbit += 1 }
+                }
+                signatures += indices.len()
+                attesters.push(move indices)
+                transition.process_attestation(mut state, s, mut c, attestation, state.latest_block_header.slot)?
+            }
+            assert signatures <= room && from_orbit <= s.max_orbit_attestation_signatures_per_block
+            // What was left out had no room, or would have brought nothing.
+            let is_full = signatures == room || chosen.len() == s.max_attestations_izar
+            for entry in pool.entries {
+                if is_full || earned_flags(state, s, entry.data, entry.decision) is .None { continue }
+                let flags = earned_flags(state, s, entry.data, entry.decision) ?? 0
+                for vote in entry.votes {
+                    if vote.key[0] != vote.key[1] {
+                        assert !is_chosen(chosen, attesters, entry.data, vote.attester)
+                        continue
+                    }
+                    let is_current = entry.data.target.epoch == transition.get_current_epoch(state, s)
+                    let has = if is_current { state.current_epoch_participation.at(vote.attester) } else { state.previous_epoch_participation.at(vote.attester) }
+                    let is_orbit_full = from_orbit == s.max_orbit_attestation_signatures_per_block && vote.attester >= count / 2
+                    assert is_orbit_full || flags & ~has == 0
+                }
+            }
+            assert before_old != state.previous_epoch_participation.to_vec() || before_new != state.current_epoch_participation.to_vec()
+        } catch { transition.Invalid { why } => assert why == "" }
+        ssz.Live.release(move state)
+    }
+}
+
+test "signed votes that don't fit are refused" {
+    let s = spec.Spec.minimal(.Izar)
+    let pool = SignedVotes.new()
+    let duty = Duty { decision: [1; 32], committee: 2, length: 10 }
+    let vote = ssz.Ssz.zero<types.SingleAttestation>(s)
+    vote.committee_index = 2
+    vote.data = some_data(0)
+    assert pool.add(vote, duty, 10, [0; 40]) == .Wrong
+    assert pool.add(vote, Duty { committee: 1, ..duty }, 1, [0; 40]) == .Wrong
+    assert pool.len() == 0
+    assert pool.add(vote, duty, 1, [0; 40]) == .New
+    assert pool.add(vote, Duty { decision: [2; 32], ..duty }, 2, [0; 40]) == .Wrong
+    assert pool.add(vote, Duty { length: 11, ..duty }, 2, [0; 40]) == .Wrong
+    vote.attester_index = 5
+    assert pool.add(vote, duty, 2, [0; 40]) == .New
+    // A flood of votes for other data leaves the one that two voted for.
+    for block in 1..1000u64 {
+        vote.data = some_data(block)
+        assert pool.add(vote, duty, 1, [0; 40]) == .New
+    }
+    assert pool.len() == MOST_DATA_PER_SLOT
+    vote.data = some_data(0)
+    assert pool.add(vote, duty, 1, [0; 40]) == .Known
+    assert pool.list(s, .Some(40), .Some(2)).len() == MOST_DATA_PER_SLOT && pool.list(s, .Some(41), .None).is_empty() && pool.list(s, .None, .Some(1)).is_empty()
+    pool.prune(s, 55)
+    assert pool.len() == MOST_DATA_PER_SLOT
+    pool.prune(s, 56)
+    assert pool.len() == 0 && pool.add(vote, duty, 3, [0; 40]) == .Old
+}
+
+/// Whether a vote by whoever sits at `seat` is chosen, if it says that it is of the first seat.
+priv fn is_taken(state: types.BeaconState, s: spec.Spec, seat: u64) -> bool fails { transition.Invalid } {
+    let c = transition.Context.new(std.crypto.SipKey.from_bytes([3; 16]))
+    let slot = state.slot - 1
+    let members = transition.get_beacon_committee(state, s, slot, 0)?
+    let vote = ssz.Ssz.zero<types.SingleAttestation>(s)
+    vote.attester_index = members[seat]
+    vote.data = right_data(state, s, slot)?
+    let duty = Duty { decision: transition.decision_root(state, s, vote.data.target.epoch) ?? [0; 32], committee: 0, length: members.len() }
+    let pool = SignedVotes.new()
+    assert pool.add(vote, duty, 0, state.validators.at(members[seat]).pq_pubkey) == .New
+    pool.choose(state, s, mut c, 100)?.len() == 1
+}
+
+test "a vote at another's place isn't chosen" {
+    let dice = Dice { seed: 12 }
+    let s = spec.Spec.minimal(.Izar)
+    s.checks_signatures = false
+    let state = state_with_flags(s, 300, mut dice)
+    // Nobody has voted yet.
+    state.previous_epoch_participation.replace(Vec.zeroed_u8(300))
+    state.current_epoch_participation.replace(Vec.zeroed_u8(300))
+    let taken = try { [is_taken(state, s, 0)?, is_taken(state, s, 1)?] } catch { transition.Invalid { .. } => [false, true] }
+    ssz.Live.release(move state)
+    assert taken == [true, false]
+}

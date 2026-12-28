@@ -1,0 +1,115 @@
+/// Tests of what signs from Izar on, with small keys.
+namespace validator_core
+
+/// A key and a tree of a made-up seed: 32 leaves and 64 slots.
+priv fn small_secrets(number: u8) -> keystore.PqSecrets {
+    let key_seed = std.crypto.Secret.new<[u8; 32]>([number; 32])
+    let vrf_seed = std.crypto.Secret.new<[u8; 32]>([number + 100; 32])
+    let public_key: [u8; 40] = [0; 40]
+    if xmss.Key.generate(key_seed, 5) is .Some(key) {
+        public_key = key.public_key()
+        key.wipe()
+    }
+    let vrf_root: [u8; 40] = [0; 40]
+    if vrf.Tree.generate(vrf_seed, 6) is .Some(tree) {
+        vrf_root = tree.root()
+        tree.wipe()
+    }
+    keystore.PqSecrets.new(move key_seed, move vrf_seed, public_key, vrf_root)
+}
+
+/// What lies beside such a keystore.
+priv fn caches_of(secrets: keystore.PqSecrets) -> (Vec<u8>, Vec<u8>) {
+    let key_cache: Vec<u8> = []
+    if xmss.Key.generate(secrets.key_seed, 5) is .Some(key) {
+        key_cache = key.cache()
+        key.wipe()
+    }
+    let tree_cache: Vec<u8> = []
+    if vrf.Tree.generate(secrets.vrf_seed, 6) is .Some(tree) {
+        tree_cache = tree.cache()
+        tree.wipe()
+    }
+    (key_cache, tree_cache)
+}
+
+priv fn small_key(number: u8) -> PqKey fails { WrongCache } {
+    let secrets = small_secrets(number)
+    defer secrets.wipe()
+    let (key_cache, tree_cache) = caches_of(secrets)
+    PqKey.open(secrets, key_cache, tree_cache, 0)?
+}
+
+test "a post-quantum key signs what is permitted, each time at a leaf of its own" {
+    provide { std.sys.MemFs } {
+        let chain = chain_of_all_forks()
+        let key = small_key(1)?
+        defer key.wipe()
+        let guard = Guard.open("/data", chain, .OldOrNew)?
+        defer Guard.close(move guard)
+        assert key.leaves() == 32 && guard.count_new_key(key.public_key(), key.leaves())? is .None
+        let slot = first_slot_of(.Izar) + 1
+        let epoch = chain.epoch_of(slot)
+        // A vote goes through slashing protection, and then to a leaf.
+        let vote = chain.vote(data_of(slot, epoch - 1, epoch))
+        let .Ok(permit) = guard.approve([(key.name(), vote)])?[0] else { std.test.fail_msg("no permit"); return }
+        for wanted in 0..2u32 {
+            let leaves = guard.take_leaves([key.public_key()])?
+            leaves.drain_with { move one =>
+                let .Ok(leaf) = move one else { std.test.fail_msg("no leaf"); return }
+                let signature = key.sign(permit, move leaf) ?? []
+                assert xmss.verify(key.public_key(), transition.padded(root_of_message(vote.message())), signature)
+                assert std.bytes.load_u32_le(signature, 0).swap_bytes() == wanted
+            }
+            assert key.prepare()
+        }
+        // Not before Izar, and nothing of another key's, with its permit or its leaf.
+        let (own, other) = (key.public_key(), small_secrets(2))
+        defer other.wipe()
+        let payload_vote = ssz.Ssz.zero<types.PayloadAttestationData>(chain.spec)
+        payload_vote.slot = slot
+        let later = chain.payload_vote(payload_vote)
+        payload_vote.slot = first_slot_of(.Izar) - 1
+        let before = chain.payload_vote(payload_vote)
+        assert key.sign(before.by(key.name()), Leaf { key: own, index: 5 }) is .None
+        assert key.sign(later.by(keystore.pq_name(other.public_key)), Leaf { key: own, index: 5 }) is .None
+        assert key.sign(later.by(key.name()), Leaf { key: other.public_key, index: 5 }) is .None
+        assert key.sign(later.by(key.name()), Leaf { key: own, index: 32 }) is .None
+        assert key.sign(later.by(key.name()), Leaf { key: own, index: 31 }) is .Some(_)
+        assert !key.prepare()
+    }
+}
+
+test "a key opens with the caches of its own only" {
+    let secrets = small_secrets(1)
+    defer secrets.wipe()
+    let other = small_secrets(2)
+    defer other.wipe()
+    let ((key_cache, tree_cache), (other_key, other_tree)) = (caches_of(secrets), caches_of(other))
+    assert opening(secrets, key_cache, tree_cache) is .None
+    assert opening(secrets, other_key, tree_cache) == .Some(.Key)
+    assert opening(secrets, key_cache, other_tree) == .Some(.Secrets)
+    assert opening(secrets, [], tree_cache) == .Some(.Key) && opening(secrets, key_cache, []) == .Some(.Secrets)
+}
+
+priv fn opening(secrets: keystore.PqSecrets, key_cache: [u8], tree_cache: [u8]) -> Option<WrongCache> {
+    try {
+        let key = PqKey.open(secrets, key_cache, tree_cache, 0)?
+        key.wipe()
+        .None
+    } catch { wrong => .Some(wrong) }
+}
+
+test "a block has to reveal the secret of its slot" {
+    let chain = chain_of_all_forks()
+    let key = small_key(3)?
+    defer key.wipe()
+    let block = ssz.Ssz.zero<types.BeaconBlock>(chain.spec_at(first_slot_of(.Izar)))
+    let .Some(reveal) = key.reveal(40) else { std.test.fail_msg("no proof"); return }
+    let .Some(other) = key.reveal(41) else { std.test.fail_msg("no proof"); return }
+    let .Secret(proof) = reveal else { std.test.fail_msg("a signature"); return }
+    assert proof.len() == 7
+    block.body.vrf_reveal.items = proof.clone()
+    assert reveals(block, reveal) && !reveals(block, other) && !reveals(block, .Signature([1; 96]))
+    assert key.reveal(64) is .None
+}

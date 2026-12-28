@@ -221,6 +221,58 @@ These states have random participation and empty queues, hardly any effective ba
 
 What could be better: a registry whose epochs and balances lie apart from the keys would need less memory for the pass, and several threads could share it. Neither is built.
 
+## Votes and operations that wait for a block
+
+`pkg/pools` keeps what gossip has checked until a block has it. It checks no signature again, and has no clock: the node says when a slot or a finalized state comes (`Pools.on_slot`, `Pools.on_finalized`).
+
+**Votes** are kept by their data, the block that decided the committees (a state on another branch can't use them), and the committee. A signature may be in a sum only once. So sums stay as they came, at most 16 for each committee, and none that is within another. Votes that came alone fill the gaps of the largest sum. After three slots, those that are left are put together, which takes less memory. What the gossip rules find out about a vote (`Voters`: the places, the committee and its length, who decided it, the signature or the key) is all that the pools ask for. A test in `apps/speed`, which knows both, takes votes of each kind from one through the other into a state.
+
+**The choice** takes the best attestation again and again. What a vote is worth depends on the flags that its validator has already, on chain or by a vote that was just chosen. That worth can only fall, so only the attestation that looks best has to be counted anew before it is taken. In Electra's form, all committees with the same data are one attestation. Choosing the best eight is hard in general, and this doesn't promise to find them. The tests compare it with a slow and simple version of the same steps on random pools of each fork.
+
+What made it faster:
+
+- **Each slot remembers who still can earn something.** On a chain, nobody loses what they have earned, so the next choice looks only at those. If a state isn't on the same branch, the slot starts anew.
+- **64 members at a time.** Most members of a committee have the same balance and lack the same flags. They are counted by their bits, and only the others one by one.
+- **Short lists.** Balances come from the list that the end of an epoch leaves in `transition.Context`, not from the registry. That made the choice for the next slot seven times as fast.
+
+**From Izar on**, each vote has a signature of its own, also in a block. Nothing is put together, and the block's room for signatures is what counts: first the votes for the slot before, then those that are in time for the source, then those of the last epoch, and only votes that bring their validator something.
+
+**Floods.** Everything has a bound: 256 different votes for a slot, 256 groups of sync votes and 64 answers of payload committees for a slot, 64 bids for a slot, 16,384 exits and as many changes of withdrawal keys, 1,024 slashings of proposers and 64 of attesters. Beyond that, different votes and sync votes give way to those with more voters, bids to higher ones, and slashings of attesters to those of more validators. Of the rest, nothing more is taken. So whoever votes for many different things pushes out others who do, but not what many voted for.
+
+**Slashings of attesters** are chosen by the balance that they slash. From Izar on, only the part about validators who signed both votes goes into a block, since every signature takes room.
+
+## Making blocks
+
+`produce.make_block` puts a block together and runs the whole transition on it. So a proposer can't sign a block that others refuse for anything but its transactions and blobs. If something from the pools doesn't fit, the block is made again with only what is signed right, and then with nothing from the pools: an empty block is better than none. `Made.why` says what was wrong.
+
+Checking the signatures of the contents again is off, since each was checked when it came. If one is wrong all the same, others refuse the block. `Wish.checks_all` turns the check on.
+
+A block whose payload a builder has is made in the same way until Fulu. A payload that only has the parts of the builder's header stands in for the real one, so the same transition checks the header. From Gloas on, the block has a bid, and the proposer's own payload comes back as an envelope to sign.
+
+`DepositTree` keeps the deposit contract's tree for blocks that have to bring deposits with proofs, and forgets what is final (EIP-4881). The execution layer took that over in Electra, so a public network needs it only for old blocks.
+
+With a million validators, on one thread of a busy machine. The pools have the votes of two epochs (for each committee up to 16 sums of the right vote and of three wrong ones each), the sync committee's, 100 exits and 100 changes of withdrawal keys:
+
+| | Fulu | Gloas |
+|---|---|---|
+| Choose the contents for the first time | 56 ms | 59 ms |
+| Choose them again for the same slot | 20 ms | 21 ms |
+| In the next slot: forget old votes | 4.0 ms | 3.8 ms |
+| In the next slot: choose the contents | 34 ms | 38 ms |
+| Make the block with its root | 19 ms | 19 ms |
+| – the reveal's signature | 1.4 ms | 1.7 ms |
+| – the transition | 11 ms | 10 ms |
+| – the state's root | 5.3 ms | 7.2 ms |
+| Make it, and check all signatures again | 82 ms | 74 ms |
+
+These are the best of three to five runs. In the choice, about 5 ms go to comparing all sums with what their members lack, and in the next slot as much to those lacks. In the transition, eight attestations give flags to about 250,000 validators. The very first choice of all goes through the committees of 64 slots, and the first one of an epoch reads all balances if the end of the epoch happened elsewhere. The choice can run while the execution client builds its payload, so what a proposer waits for is the making of the block.
+
+## Networks
+
+`network_config.read_folder` reads the files that public networks publish. What would lead a node off the chain is refused: forks out of order, two forks with the same version, a constant with another value than the client has, a setting that is there twice, a first state with another validators' root. What is only odd goes into `Network.notes` for the log: settings that nobody here knows, forks that this client doesn't have, and settings that don't fit others that they follow from. `Network.unknown_from` is the epoch of the first fork that the client doesn't have, up to which it can follow the chain.
+
+Mainnet, Sepolia and Hoodi need no files. `conformance networks` compares them with the published ones. A file that calls itself by one of these names, but differs, still counts, and a note says where it differs.
+
 ## Signatures
 
 BLS is [blst](https://github.com/supranational/blst), called through a narrow binding of our own. Blood's own package `bls` refuses every point at infinity and has no batches with random factors, and Ethereum needs both.
@@ -341,6 +393,24 @@ The link makes a new connection for each call. Blood's client with connections t
 | Read it from an answer with 6 blobs | 0.49 ms | 1.9 ms |
 
 Both payloads have a block access list of 64 KiB. The machine was busy with other work.
+
+## The validator client
+
+`pkg/validator_core` has everything that needs neither a network nor a clock: duties, times, signing roots, the checks of what a node gives, and the way to a signature. `apps/validator` adds the nodes, the clock, the files and the tasks.
+
+**One way to a signature.** A key signs only a `Permit`. The module of signing roots gives blocks and votes as `Slashable` and everything else as `Harmless`. A `Harmless` becomes a `Permit` at once. A `Slashable` does only in `Guard.approve`, which needs an `Approved` of `slashing_protection`, and that is made when the disk has the message. So a program that signs a vote before it has written it down doesn't compile. If the disk refuses a write, the program ends, since nobody knows then what the disk has.
+
+**Nothing from a node is believed.** The slot comes from our own clock. A vote has to be of the duty's slot and committee, its target has to be the epoch of the slot, and its source an earlier one. A block has to be of the slot, the proposer and the reveal that were asked for, on an earlier parent, and must pay whom the options say. From Gloas on, its payload has to be the one that it promises.
+
+**Never twice.** What was done in the last 64 slots is remembered for each kind of duty, slot and validator. Slashing protection outlasts a restart. After one, the program starts with the next slot, as nobody knows what was done in the one that is running. If the record's last write was cut off, no blocks and votes are signed until the next epoch. A second program is refused by locks on the folder of the record and on that of the keys.
+
+**Nobody waits for the slow one.** Each kind of duty has a task of its own, and each node two. A question goes to the best node. The next one is asked too once it has failed, or after 400 ms, and for blocks after 1.5 s. The first answer that passes the checks counts. What was signed goes to all nodes at the same time.
+
+**Doppelgangers.** With `--doppelganger-detection`, a key signs nothing until the network was silent about it for the whole epoch after the one in which the program began. Only an answer of a node counts for that. If somebody else is heard of, the program ends, whichever of its keys it is.
+
+**Izar.** `pkg/xmss` makes keys and signs with them, `pkg/vrf` has the secrets that take the place of the RANDAO signature, and `Guard.take_leaves` hands out the leaves, each of which may sign only once. The disk has each as used before. The program itself doesn't use them yet, and does nothing in the epochs from Izar on.
+
+**Tests.** The program's effects are services, so a test gives it a made-up network, a disk in memory and a clock that jumps. Six seconds take no time then, and each test runs through many slots: nodes that are slow, hang, lie, contradict each other or are on another branch, a disk that refuses a write, a program that is stopped between writing and sending, and a fork in between. One test runs the whole program over real connections with real signatures. Another puts every question to our own `beacon_api`, for each fork from Electra to Heze, and compares both sides. `conformance validators` compares the signing roots and duties with the messages in the official tests of blocks and gossip.
 
 ## What a node keeps on disk
 

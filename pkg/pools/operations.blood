@@ -1,0 +1,264 @@
+/// What a block can have once for each validator: exits, proofs that someone broke the rules, and
+/// withdrawal addresses.
+namespace pools
+
+/// How many of each kind are kept.
+priv const MOST_EXITS: u64 = 16_384
+priv const MOST_CHANGES: u64 = 16_384
+priv const MOST_PROPOSER_SLASHINGS: u64 = 1_024
+/// Each of these can name all validators of a slot.
+priv const MOST_ATTESTER_SLASHINGS: u64 = 64
+
+/// One message for each validator, in the order in which they came.
+priv struct ByValidator<T> {
+    validators: Vec<u64>
+    messages: Vec<T>
+}
+
+priv struct KnownSlashing {
+    slashing: types.AttesterSlashing
+    /// Who signed both of its attestations, in order.
+    both: Vec<u64>
+}
+
+pub struct Operations {
+    priv exits: ByValidator<types.SignedVoluntaryExit>
+    priv changes: ByValidator<types.SignedBlsToExecutionChange>
+    priv proposer_slashings: ByValidator<types.ProposerSlashing>
+    priv attester_slashings: Vec<KnownSlashing>
+}
+
+pub fn Operations.new() -> Operations {
+    Operations {
+        exits: ByValidator { validators: [], messages: [] }
+        changes: ByValidator { validators: [], messages: [] }
+        proposer_slashings: ByValidator { validators: [], messages: [] }
+        attester_slashings: []
+    }
+}
+
+priv fn add_once<T>(mut known: ByValidator<T>, validator: u64, move message: T, most: u64) -> Added {
+    for other in known.validators { if other == validator { return .Known } }
+    if known.validators.len() >= most { return .NoRoom }
+    known.validators.push(validator)
+    known.messages.push(move message)
+    .New
+}
+
+/// Keeps those whose validator the answer is true for.
+priv fn keep_if<T: std.Storable>(mut known: ByValidator<T>, is_kept: |u64| -> bool) {
+    let old = std.mem.take(mut known.messages)
+    let validators = std.mem.take(mut known.validators)
+    let at: u64 = 0
+    for message in move old {
+        if is_kept(validators[at]) {
+            known.validators.push(validators[at])
+            known.messages.push(move message)
+        }
+        at += 1
+    }
+}
+
+/// Adds a checked exit.
+pub fn Operations.add_exit(mut known: Operations, signed: types.SignedVoluntaryExit) -> Added {
+    add_once(mut known.exits, signed.message.validator_index, signed, MOST_EXITS)
+}
+
+/// Adds a checked change of a validator's withdrawal key to an address.
+pub fn Operations.add_change(mut known: Operations, signed: types.SignedBlsToExecutionChange) -> Added {
+    add_once(mut known.changes, signed.message.validator_index, signed, MOST_CHANGES)
+}
+
+pub fn Operations.add_proposer_slashing(mut known: Operations, slashing: types.ProposerSlashing) -> Added {
+    add_once(mut known.proposer_slashings, slashing.signed_header_1.message.proposer_index, slashing.clone(), MOST_PROPOSER_SLASHINGS)
+}
+
+/// Whether a checked slashing is about anyone whom no slashing so far is about. Gossip only passes
+/// on those.
+pub fn Operations.is_new_slashing(known: Operations, slashing: types.AttesterSlashing) -> bool { has_new(known, signers_of_both(slashing)) }
+
+priv fn has_new(known: Operations, both: Vec<u64>) -> bool {
+    for validator in both {
+        let is_known = false
+        for other in known.attester_slashings { is_known = is_known || is_in(other.both, validator) }
+        if !is_known { return true }
+    }
+    false
+}
+
+/// Adds a checked slashing. If there are too many, the one that is about the fewest goes.
+pub fn Operations.add_attester_slashing(mut known: Operations, slashing: types.AttesterSlashing) -> Added {
+    let both = signers_of_both(slashing)
+    if both.is_empty() { return .Wrong }
+    if !has_new(known, both) { return .Known }
+    if known.attester_slashings.len() >= MOST_ATTESTER_SLASHINGS {
+        let smallest: u64 = 0
+        for i in 0..known.attester_slashings.len() {
+            if known.attester_slashings[i].both.len() < known.attester_slashings[smallest].both.len() { smallest = i }
+        }
+        if known.attester_slashings[smallest].both.len() >= both.len() { return .NoRoom }
+        let _ = known.attester_slashings.try_remove(smallest)
+    }
+    known.attester_slashings.push(KnownSlashing { slashing: slashing.clone(), both: move both })
+    .New
+}
+
+/// The validators who signed both attestations. Their lists are in order.
+priv fn signers_of_both(slashing: types.AttesterSlashing) -> Vec<u64> {
+    let both: Vec<u64> = []
+    for index in slashing.attestation_1.attesting_indices.items {
+        if is_in(slashing.attestation_2.attesting_indices.items, index) { both.push(index) }
+    }
+    both
+}
+
+/// Leaves out everyone but some of those who signed, from Izar on.
+priv fn keep_only(attestation: types.IndexedAttestation, wanted: Vec<u64>) -> types.IndexedAttestation {
+    let kept = attestation.clone()
+    kept.attesting_indices.items.clear()
+    kept.pq_signatures.items.clear()
+    let count = std.num.min<u64>(attestation.attesting_indices.items.len(), attestation.pq_signatures.items.len())
+    for i in 0..count {
+        if !is_in(wanted, attestation.attesting_indices.items[i]) { continue }
+        kept.attesting_indices.items.push(attestation.attesting_indices.items[i])
+        kept.pq_signatures.items.push(attestation.pq_signatures.items[i].clone())
+    }
+    kept
+}
+
+/// The part of a slashing that is about some validators, who are in order.
+priv fn part_of(slashing: types.AttesterSlashing, wanted: Vec<u64>) -> types.AttesterSlashing {
+    types.AttesterSlashing { attestation_1: keep_only(slashing.attestation_1, wanted), attestation_2: keep_only(slashing.attestation_2, wanted) }
+}
+
+/// A slashing in parts that a block or a message has room for. From Izar on, each signature is
+/// apart, so there is no need to send those of validators who only signed one of the two.
+pub fn parts_of(s: spec.Spec, slashing: types.AttesterSlashing) -> Vec<types.AttesterSlashing> {
+    if !s.has(.Izar) { return [slashing.clone()] }
+    let most = std.num.max<u64>(s.max_attester_slashing_signatures_per_block / 2, 1)
+    let both = signers_of_both(slashing)
+    let parts: Vec<types.AttesterSlashing> = []
+    let from: u64 = 0
+    while from < both.len() {
+        let to = std.num.min<u64>(from + most, both.len())
+        parts.push(part_of(slashing, both[from..to].to_vec()))
+        from = to
+    }
+    parts
+}
+
+pub fn Operations.list_exits(known: Operations) -> Vec<types.SignedVoluntaryExit> { known.exits.messages.clone() }
+pub fn Operations.list_changes(known: Operations) -> Vec<types.SignedBlsToExecutionChange> { known.changes.messages.clone() }
+pub fn Operations.list_proposer_slashings(known: Operations) -> Vec<types.ProposerSlashing> { known.proposer_slashings.messages.clone() }
+
+pub fn Operations.list_attester_slashings(known: Operations) -> Vec<types.AttesterSlashing> {
+    let all: Vec<types.AttesterSlashing> = []
+    for it in known.attester_slashings { all.push(it.slashing.clone()) }
+    all
+}
+
+pub fn Operations.has_exit(known: Operations, validator: u64) -> bool { known.exits.validators.contains(validator) }
+pub fn Operations.has_change(known: Operations, validator: u64) -> bool { known.changes.validators.contains(validator) }
+pub fn Operations.has_proposer_slashing(known: Operations, validator: u64) -> bool { known.proposer_slashings.validators.contains(validator) }
+
+
+/// Puts those that a block for the state's slot can have into its contents. The caller sees to it
+/// that `s` doesn't check signatures, since gossip has done that.
+priv fn choose_operations(known: Operations, state: types.BeaconState, s: spec.Spec, mut c: transition.Context, mut contents: Contents) {
+    let slashed: Vec<u64> = []
+    for i in 0..known.proposer_slashings.messages.len() {
+        if contents.proposer_slashings.len() >= s.max_proposer_slashings { break }
+        let slashing = known.proposer_slashings.messages[i]
+        if try { let _ = transition.check_proposer_slashing(state, s, mut c, slashing)?; true } catch { transition.Invalid { .. } => false } {
+            contents.proposer_slashings.push(slashing.clone())
+            slashed.push(known.proposer_slashings.validators[i])
+        }
+    }
+    choose_slashings(known, state, s, mut c, mut contents, mut slashed)
+    // From Izar on, exits come from the execution layer, and nobody has an address to set.
+    if s.has(.Izar) { return }
+    // Those who wait for a withdrawal can't leave. Looking for them once is enough.
+    let waiting: Vec<u64> = []
+    if s.has(.Electra) && !known.exits.messages.is_empty() { state.pending_partial_withdrawals.each { _, it => waiting.push(it.validator_index) } }
+    waiting.sort_u64()
+    for signed in known.exits.messages {
+        if contents.voluntary_exits.len() >= s.max_voluntary_exits { break }
+        // Whoever is slashed leaves by that, and can't leave twice.
+        let validator = signed.message.validator_index
+        if slashed.contains(validator) || is_in(waiting, validator) { continue }
+        if try { transition.check_voluntary_exit(state, s, mut c, signed)?; true } catch { transition.Invalid { .. } => false } { contents.voluntary_exits.push(signed) }
+    }
+    if !s.has(.Capella) { return }
+    for signed in known.changes.messages {
+        if contents.bls_to_execution_changes.len() >= s.max_bls_to_execution_changes { break }
+        if try { transition.check_bls_to_execution_change(state, s, mut c, signed)?; true } catch { transition.Invalid { .. } => false } { contents.bls_to_execution_changes.push(signed) }
+    }
+}
+
+/// Those that slash the most balance, which is what the proposer is rewarded for. Nobody is slashed
+/// twice. For some time before Izar, a block may have none, even if some came before.
+priv fn choose_slashings(known: Operations, state: types.BeaconState, s: spec.Spec, mut c: transition.Context, mut contents: Contents, mut slashed: Vec<u64>) {
+    let epoch = transition.get_current_epoch(state, s)
+    if !s.slashes_attesters(epoch) { return }
+    let most = if s.has(.Izar) { s.max_attester_slashings_izar } else if s.has(.Electra) { s.max_attester_slashings_electra } else { s.max_attester_slashings }
+    // How many validators there is room for from Izar on, with two signatures each.
+    let room = if s.has(.Izar) { s.max_attester_slashing_signatures_per_block / 2 } else { std.u64.MAX }
+    let is_dead: Vec<bool> = Vec.filled(known.attester_slashings.len(), false)
+    while contents.attester_slashings.len() < most && room > 0 {
+        let best: u64 = 0
+        let found: Option<u64> = .None
+        for i in 0..known.attester_slashings.len() {
+            if is_dead[i] { continue }
+            let balance: u64 = 0
+            for index in known.attester_slashings[i].both { if !slashed.contains(index) { balance += balance_at_stake(state, index, epoch) } }
+            if balance > best {
+                best = balance
+                found = .Some(i)
+            }
+        }
+        let .Some(at) = found else { break }
+        is_dead[at] = true
+        let whole = known.attester_slashings[at].slashing
+        if try { let _ = transition.check_attester_slashing(state, s, mut c, whole)?; false } catch { transition.Invalid { .. } => true } { continue }
+        let wanted: Vec<u64> = []
+        for index in known.attester_slashings[at].both {
+            if room == wanted.len() { break }
+            if !slashed.contains(index) && balance_at_stake(state, index, epoch) > 0 { wanted.push(index) }
+        }
+        slashed.append_copy(wanted)
+        if s.has(.Izar) {
+            room -= wanted.len()
+            contents.attester_slashings.push(part_of(whole, wanted))
+        } else {
+            contents.attester_slashings.push(whole.clone())
+        }
+    }
+}
+
+/// The effective balance of a validator who can be slashed, else zero.
+priv fn balance_at_stake(state: types.BeaconState, index: u64, epoch: u64) -> u64 {
+    if index >= state.validators.len() { return 0 }
+    state.validators.with(index) { it => if transition.is_slashable_validator(it, epoch) { it.effective_balance } else { 0 } }
+}
+
+/// Whether a validator can be slashed now or later on, as far as a state knows. One that isn't
+/// there yet can be.
+priv fn can_be_slashed(state: types.BeaconState, index: u64, epoch: u64) -> bool {
+    index >= state.validators.len() || state.validators.with(index) { it => !it.slashed && epoch < it.withdrawable_epoch }
+}
+
+/// Forgets what the finalized state has done already, so that no block will ever need it again.
+pub fn Operations.prune(mut known: Operations, finalized: types.BeaconState, s: spec.Spec) {
+    let epoch = transition.get_current_epoch(finalized, s)
+    let count = finalized.validators.len()
+    keep_if(mut known.exits) { index => index >= count || finalized.validators.with(index) { it => it.exit_epoch == spec.FAR_FUTURE } }
+    keep_if(mut known.changes) { index =>
+        index >= count || finalized.validators.with(index) { it => it.withdrawal_credentials[0] == transition.BLS_WITHDRAWAL_PREFIX }
+    }
+    keep_if(mut known.proposer_slashings) { index => can_be_slashed(finalized, index, epoch) }
+    known.attester_slashings.retain { it =>
+        let is_useful = false
+        for index in it.both { is_useful = is_useful || can_be_slashed(finalized, index, epoch) }
+        is_useful
+    }
+}
