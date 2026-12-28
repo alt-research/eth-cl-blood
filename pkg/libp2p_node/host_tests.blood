@@ -1,0 +1,455 @@
+/// Hosts that talk to each other in memory.
+namespace libp2p.node
+
+const DIGEST: [u8; 4] = [1, 2, 3, 4]
+
+/// A connection between two of the hosts, or what is left of it.
+priv struct Wire { from: u64, there: Conn, to: u64, here: Conn }
+
+priv struct World {
+    hosts: Vec<Host>
+    wires: Vec<Wire>
+    now: u64
+    /// How many bytes one side gives to the other at once.
+    step: u64
+}
+
+priv fn make_host(number: u8, served: [libp2p.reqresp.Protocol]) -> Host needs { secp256k1.Native } fails { std.NotFound } {
+    let bytes: [u8; 32] = [number; 32]
+    let .Some(secret) = move secp256k1.SecretKey.read(bytes) else { fail std.NotFound {} }
+    let settings = Settings { agent: "node $number", addresses: [address(number)], served: served.to_vec() }
+    let h = Host.new(secret, [number + 100; 32], settings, spec.Spec.mainnet(.Fulu), libp2p.gossip.Config.new(libp2p.gossip.Pace {}), 0)
+    secret.wipe()
+    h.gossip.digests = [DIGEST]
+    h
+}
+
+priv fn address(number: u8) -> libp2p.Multiaddr {
+    libp2p.Multiaddr.from_tcp(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, 0, number, 1]), 9000))
+}
+
+priv fn world(count: u8) -> World needs { secp256k1.Native } fails { std.NotFound } {
+    let hosts: Vec<Host> = []
+    for i in 0..count { hosts.push(make_host(i + 1, [.StatusV2, .Ping, .BlocksByRange, .MetaDataV3])?) }
+    World { hosts, wires: [], now: 0, step: 100_000 }
+}
+
+priv fn random(world: World, number: u64) -> [u8; 32] { std.crypto.sha256("${world.now} ${world.wires.len()} $number") }
+
+priv fn dial(mut w: World, from: u64, to: u64) -> u64 {
+    let id = w.hosts[to].id
+    let first = random(w, 1)
+    let second = random(w, 2)
+    let there = w.hosts[from].dial(address(to.to_u8() + 1), .Some(id), first, w.now)
+    let here = w.hosts[to].accept(address(from.to_u8() + 1), second, w.now)
+    w.wires.push(Wire { from, there, to, here })
+    w.wires.len() - 1
+}
+
+/// Gives what one side has to the other, and says how much it was.
+priv fn pass(mut w: World, from: u64, there: Conn, to: u64, here: Conn) -> u64 needs { secp256k1.Native } {
+    w.hosts[from].fill(there, w.now)
+    let bytes = w.hosts[from].output(there)
+    let some = bytes[..std.num.min<u64>(bytes.len(), w.step)].to_vec()
+    w.hosts[from].sent(there, some.len())
+    if some.len() > 0 { w.hosts[to].receive(here, some, w.now) }
+    if w.hosts[from].is_over(there) && w.hosts[from].output(there).len() == 0 {
+        w.hosts[from].remove(there, .Ended, w.now)
+        w.hosts[to].closed(here, w.now)
+    }
+    some.len()
+}
+
+/// Carries bytes until all are quiet.
+priv fn carry(mut w: World) needs { secp256k1.Native } {
+    loop {
+        let count: u64 = 0
+        for wire in w.wires.clone() {
+            count += pass(mut w, wire.from, wire.there, wire.to, wire.here)
+            count += pass(mut w, wire.to, wire.here, wire.from, wire.there)
+        }
+        if count == 0 { break }
+    }
+}
+
+/// Lets some time go by, with all that happens in it.
+priv fn wait(mut w: World, time: u64) needs { secp256k1.Native } {
+    let end = w.now + time
+    while w.now < end {
+        w.now += 700
+        for h in 0..w.hosts.len() { w.hosts[h].tick(w.now) }
+        carry(mut w)
+    }
+}
+
+priv fn kinds(events: [Event]) -> Vec<str> {
+    let kinds: Vec<str> = []
+    for event in events {
+        kinds.push(match event {
+            .Dialing { .. } => "dialing",
+            .Connected { .. } => "connected",
+            .Disconnected { why, .. } => "disconnected $why",
+            .Identified { .. } => "identified",
+            .Message { .. } => "message",
+            .Subscribed { .. } => "subscribed",
+            .Unsubscribed { .. } => "unsubscribed",
+            .Asked { .. } => "asked",
+            .AskedBadly { .. } => "asked badly",
+            .Chunk { .. } => "chunk",
+            .Answered { .. } => "answered",
+            .Failed { failure, .. } => "failed $failure",
+        })
+    }
+    kinds
+}
+
+/// The names of what has happened to a host since the last time.
+priv fn news(mut w: World, host: u64) -> Vec<str> { kinds(w.hosts[host].take_events()) }
+
+priv fn block_config() -> libp2p.gossip.TopicConfig { libp2p.gossip.Topic.Block.config(libp2p.gossip.Pace {}, 100.0) }
+
+test "two nodes meet" {
+    provide { secp256k1.Native } {
+        let w = world(2)?
+        let _ = dial(mut w, 0, 1)
+        carry(mut w)
+        let first = w.hosts[0].take_events()
+        let second = w.hosts[1].take_events()
+        assert kinds(first) == ["connected", "identified"]
+        assert kinds(second) == ["connected", "identified"]
+        assert first[0] == .Connected { conn: w.wires[0].there, id: w.hosts[1].id, is_dialed: true }
+        assert second[0] == .Connected { conn: w.wires[0].here, id: w.hosts[0].id, is_dialed: false }
+        let .Identified { info, .. } = first[1] else { assert false }
+        assert info.agent == b"node 2" && info.addresses == [address(2)] && info.observed == .Some(address(1))
+        let names: Vec<str> = []
+        for name in info.protocols { names.push(std.bytes.to_str(name)?) }
+        assert names == [
+            "/ipfs/id/1.0.0", "/ipfs/ping/1.0.0", "/meshsub/1.2.0", "/meshsub/1.1.0", "/meshsub/1.0.0",
+            "/eth2/beacon_chain/req/status/2/ssz_snappy", "/eth2/beacon_chain/req/ping/1/ssz_snappy",
+            "/eth2/beacon_chain/req/beacon_blocks_by_range/2/ssz_snappy", "/eth2/beacon_chain/req/metadata/3/ssz_snappy",
+        ]
+        w.hosts[0].disconnect(w.wires[0].there, w.now)
+        carry(mut w)
+        assert news(mut w, 0) == ["disconnected Why.Ended"]
+        assert news(mut w, 1) == ["disconnected Why.Left"]
+        assert w.hosts[0].len() == 0
+    }
+}
+
+/// Three in a row, where the first and the last have no connection.
+test "messages go on after they were checked" {
+    provide { secp256k1.Native } {
+        let w = world(3)?
+        let _ = dial(mut w, 0, 1)
+        let _ = dial(mut w, 1, 2)
+        for h in 0..3 { assert w.hosts[h].gossip.subscribe(DIGEST, .Block, block_config(), 0) }
+        carry(mut w)
+        wait(mut w, 1400)
+        for h in 0..3 {
+            let expected = [1u64, 2, 1][h]
+            assert news(mut w, h).count({ name => name == "subscribed" }) == expected
+        }
+        assert w.hosts[0].gossip.publish(DIGEST, .Block, b"a block", w.now).is_some()
+        // Whoever has something to send says so.
+        assert w.hosts[0].take_busy() == [w.wires[0].there] && w.hosts[0].take_busy().len() == 0
+        carry(mut w)
+        assert w.hosts[2].take_events().len() == 0
+        let events = w.hosts[1].take_events()
+        assert events.len() == 1
+        let .Message { id, digest, topic, ssz, conn } = events[0] else { assert false }
+        assert digest == DIGEST && topic == .Block && ssz == b"a block" && conn == w.wires[0].here
+        w.hosts[1].gossip.report(id, .Accept, w.now)
+        carry(mut w)
+        assert news(mut w, 2) == ["message"]
+        assert w.hosts[0].take_events().len() == 0
+        w.hosts[2].gossip.unsubscribe(DIGEST, .Block, w.now)
+        carry(mut w)
+        assert news(mut w, 1) == ["unsubscribed"]
+    }
+}
+
+priv fn ask(protocol: libp2p.reqresp.Protocol, ssz: [u8], most: u64, limits: libp2p.reqresp.Limits) -> Ask {
+    Ask { protocol, ssz: ssz.to_vec(), most, rules: [libp2p.reqresp.Rule { digest: DIGEST, limits }] }
+}
+
+priv fn blocks(count: u64) -> Ask { ask(.BlocksByRange, [9; 24], count, libp2p.reqresp.Limits { least: 1, most: 10_485_760 }) }
+
+/// The first thing that has happened to a host, which has to be a request.
+priv fn asked(mut w: World, host: u64) -> (Conn, u32, Vec<u8>) fails { std.NotFound } {
+    let events = w.hosts[host].take_events()
+    if events.len() == 0 { fail std.NotFound {} }
+    let .Asked { conn, stream, ssz, .. } = events[0] else { fail std.NotFound {} }
+    (conn, stream, ssz.clone())
+}
+
+/// Two that know each other, with a connection that the first has dialed.
+priv fn friends() -> World needs { secp256k1.Native } fails { std.NotFound } {
+    let w = world(2)?
+    let _ = dial(mut w, 0, 1)
+    carry(mut w)
+    let _ = w.hosts[0].take_events()
+    let _ = w.hosts[1].take_events()
+    w
+}
+
+test "a request and its response" {
+    provide { secp256k1.Native } {
+        let w = friends()?
+        let conn = w.wires[0].there
+        w.hosts[0].ask(conn, 7, [blocks(2)], w.now)
+        carry(mut w)
+        let (from, stream, ssz) = asked(mut w, 1)?
+        assert ssz == [9u8; 24] && from == w.wires[0].here
+        assert w.hosts[1].respond(from, stream, DIGEST, b"first")
+        carry(mut w)
+        assert w.hosts[0].take_events() == [.Chunk { conn, request: 7, chunk: .Data { digest: DIGEST, ssz: b"first" } }]
+        assert w.hosts[1].respond(from, stream, DIGEST, b"second")
+        w.hosts[1].end_response(from, stream)
+        assert !w.hosts[1].respond(from, stream, DIGEST, b"third")
+        carry(mut w)
+        assert w.hosts[0].take_events() == [
+            .Chunk { conn, request: 7, chunk: .Data { digest: DIGEST, ssz: b"second" } }, .Answered { conn, request: 7 },
+        ]
+        // One of fewer chunks, one without any, and one that ends with an error.
+        for case in 0..3 {
+            w.hosts[0].ask(conn, 10 + case, [blocks(5)], w.now)
+            carry(mut w)
+            let (from, stream, _) = asked(mut w, 1)?
+            if case != 1 { assert w.hosts[1].respond(from, stream, DIGEST, b"first") }
+            if case == 2 {
+                w.hosts[1].refuse(from, stream, .ResourceUnavailable, b"gone")
+            } else {
+                w.hosts[1].end_response(from, stream)
+            }
+            carry(mut w)
+            let events = w.hosts[0].take_events()
+            if case == 0 { assert kinds(events) == ["chunk", "answered"] }
+            if case == 1 { assert kinds(events) == ["answered"] }
+            if case == 2 {
+                assert kinds(events) == ["chunk", "chunk", "answered"]
+                assert events[1] == .Chunk { conn, request: 12, chunk: .Error { code: .ResourceUnavailable, message: b"gone" } }
+            }
+        }
+        // Without a payload the request is there as soon as the stream is.
+        w.hosts[0].ask(conn, 20, [ask(.MetaDataV3, [], 1, libp2p.reqresp.Limits { least: 25, most: 25 })], w.now)
+        carry(mut w)
+        let (from, stream, ssz) = asked(mut w, 1)?
+        assert ssz.len() == 0 && w.hosts[1].respond(from, stream, [0; 4], [8; 25])
+        carry(mut w)
+        assert news(mut w, 0) == ["chunk", "answered"]
+        // The one that answers can end it late.
+        w.hosts[1].end_response(from, stream)
+        carry(mut w)
+        assert w.hosts[0].take_events().len() == 0 && w.hosts[1].take_events().len() == 0
+    }
+}
+
+test "versions of a request" {
+    provide { secp256k1.Native } {
+        let w = friends()?
+        let conn = w.wires[0].there
+        let old = ask(.StatusV1, [1; 84], 1, libp2p.reqresp.Limits { least: 84, most: 84 })
+        let new = ask(.StatusV2, [2; 92], 1, libp2p.reqresp.Limits { least: 92, most: 92 })
+        for case in 0..2 {
+            let asks: Vec<Ask> = [new.clone(), old.clone()]
+            if case == 1 { asks.swap(0, 1) }
+            w.hosts[0].ask(conn, 1, asks, w.now)
+            carry(mut w)
+            let (from, stream, ssz) = asked(mut w, 1)?
+            assert ssz == [2u8; 92] && w.hosts[1].respond(from, stream, DIGEST, [3; 92])
+            w.hosts[1].end_response(from, stream)
+            carry(mut w)
+            assert news(mut w, 0) == ["chunk", "answered"]
+        }
+        w.hosts[0].ask(conn, 2, [old], w.now)
+        carry(mut w)
+        assert news(mut w, 0) == ["failed Failure.Unknown"] && w.hosts[1].take_events().len() == 0
+        w.hosts[0].ask(conn, 3, [], w.now)
+        assert news(mut w, 0) == ["failed Failure.NotAsked"]
+    }
+}
+
+/// Two of a kind are the most, and both sides see to it.
+test "many requests at once" {
+    provide { secp256k1.Native } {
+        let w = friends()?
+        let conn = w.wires[0].there
+        for i in 0..3 { w.hosts[0].ask(conn, i, [blocks(1)], w.now) }
+        assert w.hosts[0].take_events() == [.Failed { conn, request: 2, failure: .NotAsked }]
+        w.hosts[0].ask(conn, 3, [ask(.Ping, [1; 8], 1, libp2p.reqresp.Limits { least: 8, most: 8 })], w.now)
+        carry(mut w)
+        let events = w.hosts[1].take_events()
+        assert kinds(events) == ["asked", "asked", "asked"]
+        // This side gives one up, and has room for another.
+        w.hosts[0].cancel(conn, 0)
+        w.hosts[0].ask(conn, 4, [blocks(1)], w.now)
+        carry(mut w)
+        assert news(mut w, 1) == ["asked"]
+        let .Asked { stream, conn: from, .. } = events[0] else { assert false }
+        assert !w.hosts[1].respond(from, stream, DIGEST, b"too late")
+        assert w.hosts[0].take_events().len() == 0
+        // The peer's own requests aren't counted with these.
+        w.hosts[1].ask(from, 1, [blocks(1)], w.now)
+        carry(mut w)
+        assert news(mut w, 0) == ["asked"]
+        // The end of the connection is the end of all.
+        w.hosts[1].disconnect(from, w.now)
+        carry(mut w)
+        assert news(mut w, 0) == ["failed Failure.Cut", "failed Failure.Cut", "failed Failure.Cut", "disconnected Why.Left"]
+        assert news(mut w, 1) == ["failed Failure.Cut", "disconnected Why.Ended"]
+        assert w.hosts[0].len() == 0 && w.hosts[1].len() == 0
+        w.hosts[0].ask(conn, 5, [blocks(1)], w.now)
+        assert news(mut w, 0) == ["failed Failure.NotAsked"]
+    }
+}
+
+test "a long response" {
+    provide { secp256k1.Native } {
+        let w = friends()?
+        let conn = w.wires[0].there
+        w.hosts[0].ask(conn, 1, [blocks(8)], w.now)
+        carry(mut w)
+        let (from, stream, _) = asked(mut w, 1)?
+        let block: Vec<u8> = []
+        let i: u64 = 0
+        while block.len() < 5_000_000 {
+            block.push_bytes(std.crypto.sha256("block $i"))
+            i += 1
+        }
+        let count: u64 = 0
+        while w.hosts[1].respond(from, stream, DIGEST, block) { count += 1 }
+        // More than what may wait isn't taken, but one chunk is always whole.
+        assert count == 7 && w.hosts[1].waiting(from, stream) > MOST_WAITING
+        carry(mut w)
+        assert w.hosts[1].waiting(from, stream) == 0
+        assert w.hosts[1].respond(from, stream, DIGEST, b"the last")
+        w.hosts[1].end_response(from, stream)
+        carry(mut w)
+        let events = w.hosts[0].take_events()
+        assert events.len() == 9
+        for event in events[..7] { assert event == .Chunk { conn, request: 1, chunk: .Data { digest: DIGEST, ssz: block.clone() } } }
+    }
+}
+
+test "responses that don't come" {
+    provide { secp256k1.Native } {
+        let w = friends()?
+        let conn = w.wires[0].there
+        w.hosts[0].ask(conn, 1, [blocks(3)], w.now)
+        carry(mut w)
+        let (from, stream, _) = asked(mut w, 1)?
+        wait(mut w, 9_000)
+        assert w.hosts[1].respond(from, stream, DIGEST, b"late")
+        // Each part gives it more time.
+        wait(mut w, 9_100)
+        assert news(mut w, 0) == ["chunk"]
+        wait(mut w, 2_100)
+        assert w.hosts[0].take_events() == [.Failed { conn, request: 1, failure: .TooSlow }]
+        assert !w.hosts[1].respond(from, stream, DIGEST, b"too late")
+        // One that breaks the rules.
+        w.hosts[0].ask(conn, 2, [blocks(3)], w.now)
+        carry(mut w)
+        let (from, stream, _) = asked(mut w, 1)?
+        assert w.hosts[1].respond(from, stream, [9; 4], b"of another fork")
+        carry(mut w)
+        assert w.hosts[0].take_events() == [.Failed { conn, request: 2, failure: .Malformed(.UnknownDigest([9; 4])) }]
+        assert !w.hosts[1].respond(from, stream, DIGEST, b"more")
+    }
+}
+
+/// Both stay in touch for a long time without anything to say.
+test "quiet connections stay" {
+    provide { secp256k1.Native } {
+        let w = friends()?
+        wait(mut w, 100_000)
+        assert w.hosts[0].take_events().len() == 0 && w.hosts[1].take_events().len() == 0
+        assert w.hosts[0].len() == 1
+        // Now nothing arrives any more.
+        let conn = w.wires[0].there
+        w.wires = []
+        let start = w.now
+        while !w.hosts[0].is_over(conn) && w.now < start + 60_000 { wait(mut w, 700) }
+        assert news(mut w, 0) == ["disconnected Why.Silent"]
+        assert w.now - start >= 20_000 && w.now - start <= 36_000
+    }
+}
+
+test "one connection for each peer" {
+    provide { secp256k1.Native } {
+        // Both dial at the same time, and whose bytes come first doesn't matter.
+        for step in [100_000u64, 1000, 77] {
+            for case in 0..2 {
+                let w = world(2)?
+                w.step = step
+                let _ = dial(mut w, case, 1 - case)
+                let _ = dial(mut w, 1 - case, case)
+                carry(mut w)
+                assert w.hosts[0].len() == 1 && w.hosts[1].len() == 1
+                let is_smaller = std.slice.cmp<u8>(w.hosts[0].id.view_of(), w.hosts[1].id.view_of()) is .Less
+                let kept: u64 = if is_smaller { 0 } else { 1 }
+                let i: u64 = if w.wires[0].from == kept { 0 } else { 1 }
+                let wire = w.wires[i].clone()
+                assert !w.hosts[wire.from].is_over(wire.there) && !w.hosts[wire.to].is_over(wire.here)
+                // Gossip goes over it.
+                for h in 0..2 { assert w.hosts[h].gossip.subscribe(DIGEST, .Block, block_config(), 0) }
+                carry(mut w)
+                for h in 0..2 { assert news(mut w, h).contains("subscribed") }
+            }
+        }
+        // Of two in the same direction the first stays.
+        let w = friends()?
+        let _ = dial(mut w, 0, 1)
+        carry(mut w)
+        assert w.hosts[0].len() == 1 && w.hosts[1].len() == 1
+        assert !w.hosts[0].is_over(w.wires[0].there) && w.hosts[0].is_over(w.wires[1].there)
+        // It can come again once it has gone.
+        w.hosts[0].disconnect(w.wires[0].there, w.now)
+        carry(mut w)
+        let _ = w.hosts[1].take_events()
+        let wire = dial(mut w, 0, 1)
+        carry(mut w)
+        assert news(mut w, 1) == ["connected", "identified"]
+        assert w.wires[wire].here != w.wires[0].here
+        // An old name of the connection means nothing.
+        w.hosts[1].disconnect(w.wires[0].here, w.now)
+        assert w.hosts[1].len() == 1 && w.hosts[1].take_events().len() == 0
+        // Nobody talks to themselves.
+        let alone = world(1)?
+        let _ = dial(mut alone, 0, 0)
+        carry(mut alone)
+        assert alone.hosts[0].len() == 0 && news(mut alone, 0).contains("disconnected Why.Twice")
+    }
+}
+
+test "a peer that isn't who it should be" {
+    provide { secp256k1.Native } {
+        let w = world(2)?
+        let other = make_host(9, [])?
+        let there = w.hosts[0].dial(address(2), .Some(other.id), [1; 32], 0)
+        let here = w.hosts[1].accept(address(1), [2; 32], 0)
+        w.wires.push(Wire { from: 0, there, to: 1, here })
+        carry(mut w)
+        assert w.hosts[0].len() == 0 && w.hosts[1].len() == 0
+        let events = w.hosts[0].take_events()
+        assert events.len() == 1 && events[0] is .Disconnected { why: .Broken(.Noise(_)), .. }
+    }
+}
+
+/// A connection that nobody goes on with doesn't stay.
+test "connections that don't get ready" {
+    provide { secp256k1.Native } {
+        let w = world(1)?
+        let there = w.hosts[0].dial(address(2), .None, [1; 32], 0)
+        let here = w.hosts[0].accept(address(2), [2; 32], 0)
+        wait(mut w, 9_800)
+        assert w.hosts[0].take_events().len() == 0
+        wait(mut w, 700)
+        assert w.hosts[0].is_over(there) && w.hosts[0].is_over(here)
+        let slow = Why.Broken(.TooSlow)
+        assert news(mut w, 0) == ["disconnected $slow", "disconnected $slow"]
+        w.hosts[0].remove(there, .Ended, w.now)
+        w.hosts[0].remove(here, .Ended, w.now)
+        w.hosts[0].remove(here, .Ended, w.now)
+        assert w.hosts[0].take_events().len() == 0 && w.hosts[0].len() == 0
+    }
+}

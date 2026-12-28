@@ -38,3 +38,6 @@ The code here is written anew from the [consensus specs](https://github.com/ethe
 | Requests and responses | eth-cl-rattle `crates/reqresp` | Limits for each kind of message from its SSZ type, and readers that take bytes in pieces of any size. |
 | | Lighthouse `beacon_node/lighthouse_network/src/rpc` | The compressed bytes have a limit too, made from the length that was announced. |
 | | Lodestar `packages/reqresp` | Its messages for tests, with their bytes. |
+| Nodes with their connections | eth-cl-rattle `crates/link` and `bin/beacon/src/network` | One table of streams for each connection, with a role for each stream. Two requests of a kind at once are the most. One connection for each peer, and gossip that comes before the router knows the peer has to wait. |
+| | go-libp2p-pubsub, rust-libp2p `protocols/gossipsub` | Only the newest stream with a peer's gossip is read. |
+| | Blood's `pkg/grpc/reactor_server.blood` | How to serve many sockets from one loop, and what to do when the system has none left. |
