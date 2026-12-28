@@ -49,6 +49,15 @@ private_net.py run NEW-FOLDER --preset mainnet --gloas 2 --epochs 4 --validators
 private_net.py run NEW-FOLDER --nodes rattle/rattle/eth-rattle,rattle/blood/eth-blood    # the validators and an execution client in Blood
 ```
 
+And some with beacon nodes and validators in Blood, also with 100 % of the blocks, votes, right heads and sync messages, and with the same head on both nodes in every slot:
+
+```sh
+private_net.py run NEW-FOLDER --nodes rattle/rattle/eth-rattle,blood/blood/eth-rattle --epochs 9 --fulu 2 --gloas 4 --heze 7
+private_net.py run NEW-FOLDER --nodes blood/blood/eth-rattle,blood/blood/eth-rattle --epochs 9 --fulu 2 --gloas 4 --heze 7
+private_net.py run NEW-FOLDER --nodes rattle/rattle/eth-rattle,blood/blood/eth-rattle --epochs 10 --away 3-4    # the node in Blood is away
+private_net.py run NEW-FOLDER --nodes rattle/rattle/eth-rattle,blood/blood/eth-rattle --preset mainnet --gloas 2 --epochs 4 --validators 64,64
+```
+
 ## What it checks
 
 Near the end of each slot it asks both beacon nodes for their head, their finality, the committees and the duties. At the end it reads the blocks of the counted epochs from both, and says for each node:

@@ -60,6 +60,10 @@ priv fn words_in(answer: (u64, Vec<u8>)) -> str { "${answer.0} ${std.text.from_u
 
 priv fn read_as<T: ssz.Ssz>(s: spec.Spec, bytes: [u8]) -> T fails { Trouble } { try { ssz.Ssz.read<T>(s, bytes)? } catch { ssz.Fault { .. } => fail Trouble { text: "the answer can't be read" } } }
 
+/// Sets the chain's clock to a time in a slot. It is set anew before each request, so that a slow machine doesn't
+/// get into the next slot.
+priv fn set_clock(w: World, chain: Chain, slot: u64, more_ms: u64) needs { std.sys.Clock } { chain.ahead_ms.store(w.time_of(slot, more_ms).to_i64() - std.sys.Clock.wall().ns / 1_000_000, .Relaxed) }
+
 /// Lets the node make the block of a slot, signs it as its proposer does, and hands it in. First somebody else signs it.
 priv fn make_own(w: World, chain: Chain, api: u64, slot: u64, proposer: u64) -> types.BeaconBlock
     needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { Trouble } {
@@ -71,6 +75,7 @@ priv fn make_own(w: World, chain: Chain, api: u64, slot: u64, proposer: u64) -> 
     let is_ssz = web.Field { name: "Content-Type", value: "application/octet-stream" }
     let is_json = web.Field { name: "Content-Type", value: "application/json" }
     let query = "$slot?randao_reveal=$reveal&graffiti=${hex_of([7; 32])}"
+    set_clock(w, chain, slot, 100)
     let made = if s.has(.Gloas) {
         ask_raw(api, "POST", "/eth/v4/validator/blocks/$query&include_payload=false", [version.clone(), accept.clone(), is_json], std.bytes.of_str("{\"min_bid\":\"0\",\"builder_boost_factor\":\"100\",\"builders\":[]}"))
     } else { ask_raw(api, "GET", "/eth/v3/validator/blocks/$query", [accept.clone()], []) }
@@ -86,16 +91,19 @@ priv fn make_own(w: World, chain: Chain, api: u64, slot: u64, proposer: u64) -> 
         signed.message = block.clone()
         signed.signature = w.signed_for(someone, slot, block, transition.DOMAIN_BEACON_PROPOSER)
         let body = if s.has(.Gloas) { ssz.encode(signed, s) } else { ssz.encode(types.SignedBlockContents { signed_block: signed, kzg_proofs: contents.kzg_proofs.clone(), blobs: contents.blobs.clone() }, s) }
+        set_clock(w, chain, slot, 100)
         let answer = ask_raw(api, "POST", "/eth/v2/beacon/blocks", [version.clone(), is_ssz.clone()], body)
         need(answer.0 == status, "the block of slot $slot, signed by $someone and not $proposer: ${words_in(answer)}")?
     }
     if s.has(.Gloas) {
+        set_clock(w, chain, slot, 100)
         let given = ask_raw(api, "GET", "/eth/v1/validator/execution_payload_envelopes/$slot/${hex_of(root)}", [accept.clone()], [])
         need(given.0 == 200, "the payload of slot $slot: ${words_in(given)}")?
         let sealed = ssz.Ssz.zero<types.SignedExecutionPayloadEnvelope>(s)
         sealed.message = read_as<types.ExecutionPayloadEnvelope>(s, given.1)?
         for (someone, status) in [((proposer + 1) % VALIDATORS, 400u64), (proposer, 200)] {
             sealed.signature = w.signed_for(someone, slot, sealed.message, transition.DOMAIN_BEACON_BUILDER)
+            set_clock(w, chain, slot, 100)
             let answer = ask_raw(api, "POST", "/eth/v1/beacon/execution_payload_envelopes", [version.clone(), is_ssz.clone(), web.Field { name: "Eth-Blob-Data-Included", value: "false" }], ssz.encode(sealed, s))
             need(answer.0 == status, "the payload of slot $slot, signed by $someone and not $proposer: ${words_in(answer)}")?
         }
@@ -113,7 +121,7 @@ priv fn make_own(w: World, chain: Chain, api: u64, slot: u64, proposer: u64) -> 
 }
 
 /// Makes two blocks. The votes for the first one are in the second.
-priv fn make_two(mut w: World, chain: Chain, last: u64, api: u64)
+priv fn make_two(mut w: World, chain: Chain, last: u64, api: u64, book: Shared<Mutex<BakerBook>>)
     needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { Trouble, transition.Invalid } {
     let first = w.made[last].slot + 1
     let s = w.rules_at(first)
@@ -129,8 +137,11 @@ priv fn make_two(mut w: World, chain: Chain, last: u64, api: u64)
     let missing = ask_raw(api, "GET", "/eth/v3/validator/blocks/$first?randao_reveal=0x${"00".repeat(96)}", [], [])
     need(missing.0 == 400, "a block with a wrong reveal: ${words_in(missing)}")?
     let wishes = "["
+    // From Gloas on, the second one says what it wants in another way.
+    let is_late = s.has(.Gloas)
     for i in 0..VALIDATORS {
-        if i > 0 { wishes.push(",") }
+        if is_late && i == proposers[1] && i != proposers[0] { continue }
+        if wishes.len() > 1 { wishes.push(",") }
         wishes.push("{\"validator_index\":\"$i\",\"fee_recipient\":\"0x5555555555555555555555555555555555555555\"}")
     }
     wishes.push("]")
@@ -146,9 +157,31 @@ priv fn make_two(mut w: World, chain: Chain, last: u64, api: u64)
         votes.push(json_text(attestation, s))
     }
     votes.push("]")
+    set_clock(w, chain, first, 100)
     let voted = ask_raw(api, "POST", "/eth/v2/beacon/pool/attestations", fields, std.bytes.of_str(votes))
     need(voted.0 == 200, "votes for the own block: ${words_in(voted)}")?
-    chain.ahead_ms.store(w.time_of(first + 1, 100).to_i64() - std.sys.Clock.wall().ns / 1_000_000, .Relaxed)
+    if is_late {
+        let wanted = ssz.Ssz.zero<types.SignedProposerPreferences>(s)
+        wanted.message = types.ProposerPreferences {
+            dependent_root: w.root_before(last, (first / s.slots_per_epoch - 1) * s.slots_per_epoch), proposal_slot: first + 1, validator_index: proposers[1], fee_recipient: [0x66; 20], target_gas_limit: 30_000_000
+        }
+        for (someone, status) in [(proposers[1] + 1, 400u64), (proposers[1], 200)] {
+            wanted.signature = w.signed_for(someone % VALIDATORS, first + 1, wanted.message, transition.DOMAIN_PROPOSER_PREFERENCES)
+            set_clock(w, chain, first, 100)
+            let said = ask_raw(api, "POST", "/eth/v1/validator/proposer_preferences", fields, std.bytes.of_str("[${json_text(wanted, s)}]"))
+            need(said.0 == status, "preferences signed by $someone: ${words_in(said)}")?
+        }
+    }
+    // Before the next slot, the client is told to build.
+    let orders = Shared.with_mutex(book) { mut all => all.orders.len() }
+    let asked = clock_ms()
+    while Shared.with_mutex(book, { mut all => all.orders.len() }) == orders {
+        // However slow the machine is, it stays shortly before the slot.
+        set_clock(w, chain, first, w.network.slot_duration_ms - 1_000)
+        need(clock_ms() - asked < POOL_MS, "the client isn't told to build in time")?
+        nap(5)
+    }
+    set_clock(w, chain, first + 1, 100)
     let begun = clock_ms()
     while chain.board.view().slot <= first {
         need(clock_ms() - begun < POOL_MS, "the chain's clock stands still")?
@@ -161,7 +194,7 @@ priv fn make_two(mut w: World, chain: Chain, last: u64, api: u64)
 }
 
 /// Runs a node that makes blocks. What was wrong.
-priv fn make_in_node(mut w: World, last: u64, place: str) -> str
+priv fn make_in_node(mut w: World, last: u64, place: str, book: Shared<Mutex<BakerBook>>) -> str
     needs {
         bls.Blst, kzg.Ckzg, secp256k1.Native, libp2p.quic.Engine, libp2p.node.Ends, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio
         std.sys.Dns, std.tasks.Tasks, Execution
@@ -179,7 +212,7 @@ priv fn make_in_node(mut w: World, last: u64, place: str) -> str
         if wait_for_head(chain, w.made[last].root) {
             let _ = wait_for_record(signs)
             trouble = try {
-                make_two(mut w, chain, last, signs.api_port.load(.Acquire))?
+                make_two(mut w, chain, last, signs.api_port.load(.Acquire), book)?
                 ""
             } catch {
                 Trouble { text } => text.clone(),
@@ -206,7 +239,7 @@ priv fn make_blocks_in(fork: spec.Fork)
     let place = folder.join("node")?
     let book: Shared<Mutex<BakerBook>> = Shared.new_mutex(BakerBook { orders: [] })
     defer Shared.release_mutex(move book)
-    let said = provide { Baker(book) } { make_in_node(mut w, last, place) }
+    let said = provide { Baker(book) } { make_in_node(mut w, last, place, book) }
     std.r#test.assert_eq_str("$fork", said, "")
 }
 
