@@ -17,8 +17,15 @@ const RST: u16 = 8
 /// What each side of a new stream may send before the other allows more.
 const FIRST_WINDOW: u64 = 262_144
 
+/// More than that no side can allow the other. Without an end the sum of many frames would wrap.
+const MOST_CREDIT: u64 = 0xffffffff
+
 /// Streams take turns, so nobody waits longer than for a frame of each other one.
 const LARGEST_FRAME: u64 = 16_384
+
+/// What the other side has to take of a stream in some time if so much waits. Less is as good as
+/// nothing: what waits would take up memory for as long as it likes.
+const LEAST_TAKEN: u64 = 65_536
 
 /// Streams that this side opened and the other side didn't answer yet.
 const MOST_UNANSWERED: u64 = 256
@@ -53,8 +60,10 @@ priv struct Stream {
     /// This side sends nothing more than what waits, and has said so.
     is_ending: bool
     has_ended: bool
-    /// Since when something waits that the other side doesn't allow.
-    stuck: Option<u64>
+    /// How many bytes this side has sent.
+    sent: u64
+    /// Since when more waits than the other side allows, and how many bytes it had allowed by then.
+    stuck: Option<(u64, u64)>
 }
 
 @derive(Eq, Show)
@@ -128,7 +137,7 @@ priv fn Yamux.add(mut m: Yamux, id: u32, is_ours: bool, window: u64) {
     m.ids.push(id)
     m.streams.push(Stream {
         id, is_ours, is_answered: !is_ours, window, allowed: window, held: 0, is_ended: false, credit: FIRST_WINDOW,
-        waiting: Queue.new(), is_ending: false, has_ended: false, stuck: .None,
+        waiting: Queue.new(), sent: 0, is_ending: false, has_ended: false, stuck: .None,
     })
     if is_ours { m.unanswered += 1 } else { m.theirs += 1 }
 }
@@ -171,7 +180,9 @@ pub fn Yamux.widen(mut m: Yamux, id: u32, window: u64) {
 priv fn Yamux.allow_more(mut m: Yamux, place: u64) {
     let stream = m.streams[place].id
     let window = m.streams[place].window
-    let more = window - m.streams[place].allowed - m.streams[place].held
+    // A frame that has begun counts whole, although the rest of it is still to come.
+    let coming = if m.reading == stream { m.left } else { 0 }
+    let more = window - m.streams[place].allowed - m.streams[place].held - coming
     if more >= window / 2 && !m.streams[place].is_ended {
         m.streams[place].allowed += more
         m.answer(WINDOW, 0, stream, more)
@@ -214,17 +225,21 @@ pub fn Yamux.waiting_in_all(m: Yamux) -> u64 {
     all
 }
 
-/// The streams on which the other side has taken nothing for a time in milliseconds, although
+/// The streams on which the other side has taken next to nothing for a time in milliseconds, although
 /// something waits. Has to be called more often than that.
 pub fn Yamux.stuck(mut m: Yamux, now: u64, limit: u64) -> Vec<u32> {
     let stuck: Vec<u32> = []
     for i in 0..m.streams.len() {
-        if m.streams[i].credit > 0 || m.streams[i].waiting.len() == 0 {
+        let needed = std.num.min<u64>(m.streams[i].waiting.len(), LEAST_TAKEN)
+        let allowed = m.streams[i].sent + m.streams[i].credit
+        if m.streams[i].credit >= needed {
             m.streams[i].stuck = .None
-        } else if m.streams[i].stuck is .Some(since) {
-            if passed(now, since) >= limit { stuck.push(m.streams[i].id) }
+        } else if m.streams[i].stuck is .Some((since, before)) {
+            if passed(now, since) >= limit {
+                if allowed - before < LEAST_TAKEN { stuck.push(m.streams[i].id) } else { m.streams[i].stuck = .Some((now, allowed)) }
+            }
         } else {
-            m.streams[i].stuck = .Some(now)
+            m.streams[i].stuck = .Some((now, allowed))
         }
     }
     stuck
@@ -279,6 +294,7 @@ priv fn Yamux.write_one(mut m: Yamux, place: u64, mut out: std.bytes.Bytes) -> b
     out.push_bytes(m.streams[place].waiting.view_of()[..size])
     m.streams[place].waiting.drop(size)
     m.streams[place].credit -= size
+    m.streams[place].sent += size
     if is_last {
         m.streams[place].has_ended = true
         if m.streams[place].is_ended { m.remove(place) }
@@ -370,8 +386,8 @@ priv fn Yamux.begin(mut m: Yamux, mut events: Vec<StreamEvent>) -> bool {
         return true
     }
     if kind == WINDOW {
+        if m.streams[place].credit + length > MOST_CREDIT { return false }
         m.streams[place].credit += length
-        if length > 0 { m.streams[place].stuck = .None }
         if flags & FIN != 0 && !m.streams[place].is_ended { m.end(place, mut events) }
         return true
     }
