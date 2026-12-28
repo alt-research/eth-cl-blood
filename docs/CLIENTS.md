@@ -55,10 +55,10 @@ The code here is written anew from the [consensus specs](https://github.com/ethe
 | Identify and ping | libp2p-rattle `crates/identify`, go-libp2p `p2p/protocol/identify`, rust-libp2p `protocols/identify` | Rust's node refuses messages of more than 4096 bytes, and Go's reads up to 8 KiB and may send a second one with a signed record. So this node stays below the smaller limit and takes the larger one. |
 | Gossip | libp2p-rattle `crates/gossipsub` | The router and its limits in bytes for all that waits. Slow peers give up their place in a mesh to quicker ones. |
 | | [go-libp2p-pubsub](https://github.com/libp2p/go-libp2p-pubsub), rust-libp2p `protocols/gossipsub` | How many IHAVE, IWANT and IDONTWANT a peer may send between two heartbeats. Messages that waited for a peer for too long aren't sent any more. |
-| | Lighthouse `beacon_node/lighthouse_network` | The weights and limits of the scores for each topic. |
-| Requests and responses | eth-cl-rattle `crates/reqresp` | Limits for each kind of message from its SSZ type, and readers that take bytes in pieces of any size. |
+| | Teku `networking/eth2` (`GossipScoringConfigurator`) | The weights and limits of the scores for each topic, in the formulas that Lighthouse has published. |
+| Requests and responses | eth-cl-rattle `crates/reqresp` | Limits for each kind of message from its SSZ type, and readers that take bytes in pieces of any size. A bucket for each kind of request needs only the time at which it will be full. |
 | | Lighthouse `beacon_node/lighthouse_network/src/rpc` | The compressed bytes have a limit too, made from the length that was announced. |
-| | Lodestar `packages/reqresp` | Its messages for tests, with their bytes. |
+| | Lodestar `packages/reqresp`, `packages/beacon-node/src/network/reqresp/rateLimit.ts` | Its messages for tests, with their bytes, and the quotas for light clients. |
 | Nodes with their connections | eth-cl-rattle `crates/link` and `bin/beacon/src/network` | One table of streams for each connection, with a role for each stream. Two requests of a kind at once are the most. One connection for each peer, and gossip that comes before the router knows the peer has to wait. |
 | | go-libp2p-pubsub, rust-libp2p `protocols/gossipsub` | Only the newest stream with a peer's gossip is read. |
 | | Blood's `pkg/grpc/reactor_server.blood` | How to serve many sockets from one loop, and what to do when the system has none left. |
@@ -70,3 +70,9 @@ The code here is written anew from the [consensus specs](https://github.com/ethe
 | | Lighthouse `consensus/proto_array` | Weights that change by differences. A verdict on a payload holds for every block with the same one. States of checkpoints are kept, a few of them. |
 | | Lodestar `src/fork_choice` | Three nodes for a block whose payload comes apart. Everything that can fail comes before the first change to the store. A bound on how many votes are moved one by one before all are counted again. |
 | | Teku `ethereum/spec` (`ForkChoiceUtilGloas`) | Which parts of the rules change with the payloads that come apart, and which stay. |
+| What a node keeps on disk | eth-cl-rattle `crates/store`, `bin/beacon` | A new file gets its name only after its bytes are on disk, and pointers come after all that they point to. Many small files cost an `fsync` each, so records of many slots are in one file. States as differences of balances and changed flags. For how long blocks are asked for in each fork. |
+| | Lighthouse `beacon_node/store` | Two kinds of storage with finality between them. A whole state seldom, and differences to it. Its differences lean on each other in layers, which takes less space for an archive. Ours lean on one whole state only. |
+| | Teku `storage` | A version and the network in the folder, compared before anything is opened, and an unknown version is refused. |
+| | Lodestar `flatFileStore` | The columns of a block together, with a bit for each index that is there. Nothing is taken for slots that were pruned. |
+| | Nimbus (`e2store`, era files) | Records that can be read without an index, an index at the end of a finished file, and what a node has to know at its start kept short. |
+| | ethlambda `crates/storage` | One whole state and one difference are enough to get a state back. |

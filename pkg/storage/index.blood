@@ -1,0 +1,459 @@
+/// What a node knows about its folder without reading it: which blocks there are, what belongs to
+/// each, in which file it is, and which blocks are final.
+///
+/// A slot's records are first in a log and later in a pack, see `store.blood`. What is in logs is
+/// `hot` and has an entry for each record. What is in packs has one entry for each block.
+///
+/// Only one name on disk says what is final: the finalized checkpoint. The chain below it follows
+/// from the parents that the blocks name, so nothing on disk can contradict it.
+namespace storage
+
+/// A root as the key of a map.
+@derive(Copy, Eq)
+priv struct Root { bytes: [u8; 32] }
+
+/// Roots are hashes already, so a part of one is a good hash.
+impl std.Hash for Root {
+    fn hash(x: Self) -> u64 { std.bytes.load_u64_le(x.bytes, 0) }
+}
+
+priv fn key(root: [u8; 32]) -> Root { Root { bytes: root } }
+
+/// A record in a log.
+@derive(Copy)
+priv struct Part {
+    kind: Kind
+    index: u64
+    /// The form and the generation of its file. That is a log, or a pack without a good index.
+    form: Form
+    generation: u64
+    at: u64
+    stored: u64
+}
+
+/// A block with something in logs.
+priv struct Hot {
+    slot: u64
+    /// Zeros as long as the block isn't there itself.
+    parent: [u8; 32]
+    has_block: bool
+    is_final: bool
+    parts: Vec<Part>
+}
+
+/// A log in use.
+@derive(Copy)
+priv struct Log {
+    generation: u64
+    length: u64
+    /// Whether nothing was written since the last tidying.
+    is_quiet: bool
+}
+
+/// The files of one kind for a range of slots.
+priv struct Shelf {
+    log: Option<Log>
+    pack: Option<Pack>
+    /// Other files with records that count: a pack whose index is damaged, for example.
+    others: Vec<(u64, Form)>
+    /// The highest generation of a file here.
+    newest: u64
+    /// Whether the chain that ends with the finalized block goes through the pack.
+    is_linked: bool
+}
+
+/// A place where nothing good was read. What belongs there may be stored again.
+@derive(Copy, Eq)
+priv struct Hole { kind: Kind, root: [u8; 32], index: u64 }
+
+/// Where a record is.
+priv enum Spot {
+    /// In a log.
+    Record { header: Header, at: u64, stored: u64 }
+    /// In a pack, among the rows of this group.
+    Row { header: Header, group: Group }
+}
+
+priv struct Index {
+    windows: Windows
+    /// The files of each kind, by the first slot.
+    shelves: Vec<Map<u64, Shelf>>
+    hot: Map<Root, Hot>
+    /// The blocks in `hot` by slot.
+    at_slot: Map<u64, Vec<[u8; 32]>>
+    /// The slots of the blocks in packs.
+    packed: Map<Root, u64>
+    finalized: Option<(u64, [u8; 32])>
+    /// The slot of the first block of the chain that ends with the finalized one. Nobody knows
+    /// yet which blocks before it are final.
+    low: u64
+    /// The first slot that is kept, for each kind.
+    oldest: Vec<u64>
+    holes: Vec<Hole>
+    /// The states by their roots.
+    states: Map<Root, Saved>
+    /// States that were found damaged and can be stored again.
+    bad_states: Vec<[u8; 32]>
+    /// Files of states that nothing can be made of. They go with the next tidying.
+    broken_states: Vec<str>
+    /// How many temporary files of states had a name so far.
+    drafts: u64
+    values: Map<str, Vec<u8>>
+    /// How many places were found where something is wrong.
+    damaged: u64
+}
+
+priv fn new_index(windows: Windows) -> Index {
+    let shelves: Vec<Map<u64, Shelf>> = []
+    for _ in KINDS { shelves.push(Map.new()) }
+    Index {
+        windows
+        shelves
+        hot: Map.new()
+        at_slot: Map.new()
+        packed: Map.new()
+        finalized: .None
+        low: 0
+        oldest: [0, 0, 0, 0]
+        holes: []
+        states: Map.new()
+        bad_states: []
+        broken_states: []
+        drafts: 0
+        values: Map.new()
+        damaged: 0
+    }
+}
+
+priv fn width_of(windows: Windows, kind: Kind) -> u64 {
+    match kind { .Block | .Envelope => windows.blocks, .Blob | .Column => windows.columns }
+}
+
+/// The first slot of the file that a slot belongs to.
+priv fn start_of(windows: Windows, kind: Kind, slot: u64) -> u64 {
+    slot - slot % width_of(windows, kind)
+}
+
+/// Adds a record in a log. An older one with the same name is forgotten.
+priv fn add_part(mut ix: Index, slot: u64, root: [u8; 32], parent: [u8; 32], part: Part) {
+    if !ix.hot.contains(key(root)) {
+        let is_final = ix.packed.contains(key(root))
+        ix.hot.insert(key(root), Hot { slot, parent: [0; 32], has_block: false, is_final, parts: [] })
+        ix.at_slot.push_entry(slot, root)
+    }
+    let _ = ix.hot.modify(key(root)) { mut hot =>
+        if part.kind == .Block {
+            hot.has_block = true
+            hot.parent = parent
+        }
+        hot.parts.retain { old => old.kind != part.kind || old.index != part.index }
+        hot.parts.push(part)
+    }
+    let hole = Hole { kind: part.kind, root, index: part.index }
+    ix.holes.retain { old => old != hole }
+}
+
+/// Notes that something is damaged, so that it can be stored again.
+priv fn note_hole(mut ix: Index, kind: Kind, root: [u8; 32], index: u64) {
+    let hole = Hole { kind, root, index }
+    if ix.holes.contains(hole) { return }
+    ix.holes.push(hole)
+    ix.damaged += 1
+}
+
+/// The slot of a block that something is stored for.
+priv fn slot_of(ix: Index, root: [u8; 32]) -> Option<u64> {
+    if ix.hot.get_view(key(root)) is .Some(hot) { return .Some(hot.slot) }
+    ix.packed.lookup(key(root))
+}
+
+/// The group of a block in a pack of a kind, with the generation of the pack.
+priv fn group_of(ix: Index, kind: Kind, root: [u8; 32]) -> Option<(Group, u64)> {
+    let .Some(slot) = slot_of(ix, root) else { return .None }
+    let .Some(shelf) = ix.shelves[place_of(kind)].get_view(start_of(ix.windows, kind, slot)) else { return .None }
+    let .Some(pack) = shelf.pack else { return .None }
+    let .Some(group) = group_at(pack, slot) else { return .None }
+    if group.root == root { .Some((group, pack.generation)) } else { .None }
+}
+
+/// Where something is. What is in a log counts before what is in a pack.
+priv fn find_spot(ix: Index, kind: Kind, root: [u8; 32], index: u64) -> Option<Spot> {
+    if ix.hot.get_view(key(root)) is .Some(hot) {
+        for part in hot.parts {
+            if part.kind == kind && part.index == index {
+                let start = start_of(ix.windows, kind, hot.slot)
+                let header = Header { kind: code_of(kind), form: part.form, start, generation: part.generation }
+                return .Some(.Record { header, at: part.at, stored: part.stored })
+            }
+        }
+    }
+    let .Some((group, generation)) = group_of(ix, kind, root) else { return .None }
+    if !has_index(group, index) { return .None }
+    let start = start_of(ix.windows, kind, group.slot)
+    .Some(.Row { header: Header { kind: code_of(kind), form: .Pack, start, generation }, group })
+}
+
+/// The indices of a kind that are there for a block.
+priv fn indices_of(ix: Index, kind: Kind, root: [u8; 32]) -> Vec<u64> {
+    [index for index in 0..INDICES if find_spot(ix, kind, root, index).is_some()]
+}
+
+/// Whether a value should be stored: it is new, recent enough, and its block can still be final.
+priv fn wants(ix: Index, kind: Kind, slot: u64, root: [u8; 32], index: u64) -> bool {
+    if slot < ix.oldest[place_of(kind)] { return false }
+    if ix.finalized is .Some((final_slot, _)) {
+        if slot <= final_slot && slot > ix.low && !is_final(ix, root) { return false }
+    }
+    find_spot(ix, kind, root, index).is_none() || ix.holes.contains(Hole { kind, root, index })
+}
+
+/// Whether a block is known to be final.
+priv fn is_final(ix: Index, root: [u8; 32]) -> bool {
+    if ix.packed.contains(key(root)) { return true }
+    if ix.hot.get_view(key(root)) is .Some(hot) { hot.is_final } else { false }
+}
+
+/// Goes from the finalized block to its parent and on, marks what is final, and forgets the
+/// blocks that lost: those after the first block of this chain that aren't on it.
+priv fn follow_chain(mut ix: Index) {
+    let .Some((final_slot, final_root)) = ix.finalized else { return }
+    ix.hot.for_each_mut { _, mut hot => hot.is_final = false }
+    ix.shelves[place_of(.Block)].for_each_mut { _, mut shelf => shelf.is_linked = false }
+    let root = final_root
+    let low = final_slot
+    let is_first = true
+    loop {
+        let .Some((slot, parent)) = step_down(ix, root) else { break }
+        // Slots only go down, so that no file can make this run in circles.
+        if slot > low || (slot == low && !is_first) { break }
+        let _ = ix.hot.modify(key(root)) { mut hot => hot.is_final = true }
+        link(mut ix, root)
+        is_first = false
+        low = slot
+        root = parent
+    }
+    ix.low = low
+    let lost: Vec<([u8; 32], u64)> = []
+    let known: Vec<[u8; 32]> = []
+    ix.hot.for_each { root, hot =>
+        if ix.packed.contains(root) { known.push(root.bytes) }
+        else if !hot.is_final && hot.slot <= final_slot && hot.slot > low { lost.push((root.bytes, hot.slot)) }
+    }
+    for root in known { let _ = ix.hot.modify(key(root)) { mut hot => hot.is_final = true } }
+    for (root, slot) in lost { forget(mut ix, root, slot) }
+}
+
+/// The slot and the parent of a block. For one in a pack, those of the pack's first block, since
+/// all blocks of a pack are on the same chain.
+priv fn step_down(ix: Index, root: [u8; 32]) -> Option<(u64, [u8; 32])> {
+    if ix.hot.get_view(key(root)) is .Some(hot) {
+        if hot.has_block { return .Some((hot.slot, hot.parent)) }
+    }
+    let .Some(slot) = ix.packed.lookup(key(root)) else { return .None }
+    let .Some(shelf) = ix.shelves[place_of(.Block)].get_view(start_of(ix.windows, .Block, slot)) else { return .None }
+    let .Some(pack) = shelf.pack else { return .None }
+    .Some((pack.groups[0].slot, pack.parent))
+}
+
+/// Notes that the pack of a block is on the chain.
+priv fn link(mut ix: Index, root: [u8; 32]) {
+    let .Some(slot) = ix.packed.lookup(key(root)) else { return }
+    let start = start_of(ix.windows, .Block, slot)
+    let _ = ix.shelves[place_of(.Block)].modify(start) { mut shelf => shelf.is_linked = true }
+}
+
+/// Forgets a block in logs with all that belongs to it.
+priv fn forget(mut ix: Index, root: [u8; 32], slot: u64) {
+    let _ = ix.hot.remove(key(root))
+    let is_empty = false
+    let _ = ix.at_slot.modify(slot) { mut roots =>
+        roots.retain { other => other != root }
+        is_empty = roots.is_empty()
+    }
+    if is_empty { let _ = ix.at_slot.remove(slot) }
+}
+
+/// The blocks in logs of some slots, in order.
+priv fn hot_in(ix: Index, from: u64, to: u64) -> Vec<[u8; 32]> {
+    let roots: Vec<[u8; 32]> = []
+    for slot in from..to {
+        if ix.at_slot.get_view(slot) is .Some(some) { for root in some { roots.push(root) } }
+    }
+    roots
+}
+
+/// The blocks of a slot. Below the finalized one there is one at most.
+priv fn roots_at(ix: Index, slot: u64) -> Vec<[u8; 32]> {
+    let roots: Vec<[u8; 32]> = []
+    if ix.shelves[place_of(.Block)].get_view(start_of(ix.windows, .Block, slot)) is .Some(shelf) {
+        if shelf.pack is .Some(pack) {
+            if group_at(pack, slot) is .Some(group) { roots.push(group.root) }
+        }
+    }
+    if ix.at_slot.get_view(slot) is .Some(some) {
+        for root in some {
+            if !roots.contains(root) && find_spot(ix, .Block, root, 0).is_some() { roots.push(root) }
+        }
+    }
+    roots
+}
+
+/// Puts a finished file in the place of the logs and packs with its slots.
+priv fn shelve(mut ix: Index, kind: Kind, start: u64, move pack: Option<Pack>) {
+    if kind == .Block {
+        if pack is .Some(new) { for group in new.groups { ix.packed.insert(key(group.root), group.slot) } }
+    }
+    for root in hot_in(ix, start, start + width_of(ix.windows, kind)) {
+        let slot: u64 = 0
+        let is_empty = false
+        let _ = ix.hot.modify(key(root)) { mut hot =>
+            slot = hot.slot
+            hot.parts.retain { part => part.kind != kind }
+            if kind == .Block { hot.has_block = false }
+            is_empty = hot.parts.is_empty()
+        }
+        if is_empty { forget(mut ix, root, slot) }
+    }
+    let newest: u64 = match pack { .Some(new) => new.generation, .None => 0 }
+    ix.shelves[place_of(kind)].insert(start, Shelf { log: .None, pack: move pack, others: [], newest, is_linked: false })
+}
+
+/// Makes room for the files of a window.
+priv fn with_shelf(mut ix: Index, kind: Kind, start: u64, generation: u64, f: |mut Shelf| -> ()) {
+    let i = place_of(kind)
+    if !ix.shelves[i].contains(start) {
+        ix.shelves[i].insert(start, Shelf { log: .None, pack: .None, others: [], newest: 0, is_linked: false })
+    }
+    let _ = ix.shelves[i].modify(start) { mut shelf =>
+        shelf.newest = std.num.max<u64>(shelf.newest, generation)
+        f(mut shelf)
+    }
+}
+
+/// Notes a log that is written to.
+priv fn put_log(mut ix: Index, kind: Kind, start: u64, log: Log) {
+    with_shelf(mut ix, kind, start, log.generation) { mut shelf =>
+        if shelf.log is .Some(old) && old.generation != log.generation { shelf.others.push((old.generation, .Log)) }
+        shelf.log = .Some(log)
+    }
+}
+
+/// Notes a file with records that isn't a log to write to, nor a pack with a good index.
+priv fn put_other(mut ix: Index, kind: Kind, start: u64, generation: u64, form: Form) {
+    with_shelf(mut ix, kind, start, generation) { mut shelf => shelf.others.push((generation, form)) }
+}
+
+/// Notes a pack.
+priv fn put_pack(mut ix: Index, kind: Kind, start: u64, move pack: Pack) {
+    if kind == .Block { for group in pack.groups { ix.packed.insert(key(group.root), group.slot) } }
+    let generation = pack.generation
+    let made: Option<Pack> = .Some(pack)
+    // Later files of this window get higher numbers than this, or the next start removes them.
+    with_shelf(mut ix, kind, start, generation) { mut shelf => std.mem.swap(mut shelf.pack, mut made) }
+}
+
+/// The names of the files of a window.
+priv fn names_of(ix: Index, kind: Kind, start: u64) -> Vec<str> {
+    let names: Vec<str> = []
+    if ix.shelves[place_of(kind)].get_view(start) is .Some(shelf) {
+        if shelf.log is .Some(log) { names.push(file_name(start, log.generation, .Log)) }
+        if shelf.pack is .Some(pack) { names.push(file_name(start, pack.generation, .Pack)) }
+        for (generation, form) in shelf.others { names.push(file_name(start, generation, form)) }
+    }
+    names
+}
+
+/// Forgets all of a kind that is in the file with this first slot.
+priv fn drop_shelf(mut ix: Index, kind: Kind, start: u64) {
+    let old: Vec<[u8; 32]> = []
+    if ix.shelves[place_of(kind)].get_view(start) is .Some(shelf) {
+        if shelf.pack is .Some(pack) { for group in pack.groups { old.push(group.root) } }
+    }
+    shelve(mut ix, kind, start, .None)
+    let _ = ix.shelves[place_of(kind)].remove(start)
+    if kind == .Block { for root in old { let _ = ix.packed.remove(key(root)) } }
+}
+
+/// Notes how long things are kept. Blocks that aren't final yet are kept in any case.
+priv fn set_oldest(mut ix: Index, keep: Keep) {
+    let blocks: u64 = match ix.finalized { .Some((slot, _)) => std.num.min<u64>(keep.blocks, slot), .None => 0 }
+    ix.oldest = [blocks, blocks, keep.blobs, keep.columns]
+}
+
+/// The windows of a kind that are older than what is kept.
+priv fn outdated(ix: Index, kind: Kind) -> Vec<u64> {
+    let width = width_of(ix.windows, kind)
+    [start for start in ix.shelves[place_of(kind)].keys_view() if start + width <= ix.oldest[place_of(kind)]]
+}
+
+/// The windows of a kind that can be packed: all of it is final, no log was written to since the
+/// last time this was asked, and nothing in it is known to be damaged or unknown to be final.
+priv fn finished(mut ix: Index, kind: Kind) -> Vec<u64> {
+    let ready: Vec<u64> = []
+    let .Some((final_slot, _)) = ix.finalized else { return ready }
+    let width = width_of(ix.windows, kind)
+    for start in ix.shelves[place_of(kind)].keys() {
+        if start + width > final_slot + 1 { continue }
+        let is_quiet = true
+        let has_logs = false
+        let is_linked = true
+        let _ = ix.shelves[place_of(kind)].modify(start) { mut shelf =>
+            has_logs = shelf.log.is_some() || shelf.others.len() > 0
+            if shelf.log is .Some(log) {
+                is_quiet = log.is_quiet
+                shelf.log = .Some(Log { is_quiet: true, ..log })
+            }
+            if kind == .Block && shelf.pack.is_some() { is_linked = shelf.is_linked }
+        }
+        if !has_logs || !is_quiet || !is_linked { continue }
+        let is_known = true
+        for root in hot_in(ix, start, start + width) {
+            if ix.hot.get_view(key(root)) is .Some(hot) {
+                if !hot.is_final && hot.parts.any({ part => part.kind == kind }) { is_known = false }
+            }
+        }
+        for hole in ix.holes {
+            if hole.kind == kind && start_of(ix.windows, kind, slot_of(ix, hole.root) ?? 0) == start { is_known = false }
+        }
+        if is_known { ready.push(start) }
+    }
+    ready
+}
+
+/// What goes into a new pack.
+priv struct Plan {
+    sources: Vec<Source>
+    /// The groups of the old pack, and which of their records are still wanted.
+    groups: Vec<(Group, [u64; 2])>
+    /// The old pack, if there is one.
+    from: Option<Header>
+    /// The generation of the new pack.
+    generation: u64
+}
+
+priv fn plan_pack(ix: Index, kind: Kind, start: u64) -> Plan {
+    let plan = Plan { sources: [], groups: [], from: .None, generation: 1 }
+    let code = code_of(kind)
+    for root in hot_in(ix, start, start + width_of(ix.windows, kind)) {
+        let .Some(hot) = ix.hot.get_view(key(root)) else { continue }
+        for part in hot.parts {
+            if part.kind != kind { continue }
+            let header = Header { kind: code, form: part.form, start, generation: part.generation }
+            plan.sources.push(Source { header, at: part.at, stored: part.stored, root, slot: hot.slot, index: part.index })
+        }
+    }
+    let .Some(shelf) = ix.shelves[place_of(kind)].get_view(start) else { return plan }
+    plan.generation = shelf.newest + 1
+    let .Some(pack) = shelf.pack else { return plan }
+    plan.from = .Some(Header { kind: code, form: .Pack, start, generation: pack.generation })
+    for group in pack.groups {
+        let bits = group.bits
+        if ix.hot.get_view(key(group.root)) is .Some(hot) {
+            for part in hot.parts {
+                if part.kind == kind { bits[part.index / 64] &= ~(1u64 << (part.index % 64)) }
+            }
+        }
+        if bits[0] | bits[1] != 0 { plan.groups.push((group, bits)) }
+    }
+    plan
+}

@@ -134,6 +134,27 @@ A state hashes its fields once (`ssz.Live.tree`), and the three branches that cl
 
 The official tests only have updates that are right. The refusals are tested on a made up chain in `pkg/light`, which has the few parts of states and blocks that clients look at.
 
+## Slots and blocks
+
+`transition.process_slots` and `process_block` change a state in place, and `state_transition` is both with the block's signature and state root. What many of their steps ask for stays in a `Context`: the proposer, the balance and the effective balances of an epoch, committees, the places of keys, and public keys as points. Each of these notes the block that decided about it, so one context can serve several branches.
+
+Processing doesn't check signatures. It leaves claims in the context, each with who signed what, and `Context.verify_claims` checks all of them in one batch. A caller that refuses a block drops them.
+
+Most of that check goes into adding up public keys, since a block of a large network has votes of more than 30,000 validators. The sum of a whole committee is kept, and the keys of those who didn't vote are taken off it. `Context.learn_committees` makes the sums of a slot while a client waits for the block.
+
+Made up states are small, so `conformance replay` also applies the blocks of a real network and compares each state root. It found two mistakes in what the context keeps from one epoch to the next, before the official tests ran again on that version. They notice the first one, with old effective balances, in 20 cases. The second one, in `learn_committees`, only shows when a client works ahead.
+
+| Blocks of real networks, one after the other, on one thread | Hoodi, 1.74 million validators | Sepolia, 2,089 validators |
+|---|---|---|
+| Blocks with the right state root and signatures | 403 of 403 | 423 of 423 |
+| A block, if nothing is done ahead | 71.0 ms (50.7 to 206.8) | 5.9 ms (4.9 to 9.9) |
+| A block, with its committees added up before | 24.5 ms (18.4 to 129.2) | 5.9 ms (4.8 to 9.8) |
+| Adding up the committees of a slot | 37.9 ms (31.3 to 49.8) | less than 0.1 ms |
+| The first block of an epoch, with the end of the last one | 361.5 ms (317.5 to 616.8) | 39.6 ms (33.6 to 43.8) |
+| Our Rattle client v0.1.0, all blocks | 56.0 ms (47.9 to 862.3) | 7.3 ms (6.0 to 110.5) |
+
+These are the middle and the range, without the first 32 blocks, which read public keys for the first time. Other programs ran on the machine, fewer of them while the Rattle client had its turn. Its times also have the reading of the block, which ours leave out. So on Hoodi ours is slower, unless the sums are made ahead.
+
 ## Upgrades
 
 The state has one type, so an upgrade changes it in place and says only what is new. Fields with a fixed number of entries are empty before their fork, so the upgrade has to make them. It has to give them their length too, which the encoding doesn't show: `fork` tests passed without it, and one of `transition` failed.
@@ -252,6 +273,89 @@ The link makes a new connection for each call. Blood's client with connections t
 
 Both payloads have a block access list of 64 KiB. The machine was busy with other work.
 
+## What a node keeps on disk
+
+`storage` keeps signed blocks, payload envelopes, blobs, data columns, states and small named values in files of its own. Blood has two databases, `kv` and `bsqlite`. Both write a large value at least twice, free the space of old ones only by writing the rest anew, and have one user at a time. What a node stores is mostly large, never changes, and gets old all at once. So files that only grow, and that go as a whole, are simpler and write less.
+
+### Files
+
+    format                              version, network, a random number, how many slots a file has
+    lock                                held by the program that has the folder open
+    values/000000000000-000003.log      named values, and which block is final
+    blocks/000015924224-000001.log      the newest blocks, in the order in which they came
+    blocks/000015923200-000002.pack     final blocks, in the order of their slots, with an index
+    envelopes/ blobs/ columns/          the same
+    states/000015924256-52ad84…60.state one state
+
+A name has the first slot of the file, and then how often its slots were written anew. Blocks have 1,024 slots in a file and columns 64.
+
+Each record has a head with a check of its own, a check of its body, its root, and its place. The checks (XXH64) start from the folder's random number, the file and the place. So a record that lands in the wrong place, or a file from another folder, is never taken for a good one. These checks find damage. They don't stop somebody who writes to the disk on purpose.
+
+### What is final
+
+Only one thing on disk says so: the finalized checkpoint, which is a named value. A node may set other values with it, such as the justified checkpoint, and they change together. Everything else follows from the parents that the blocks name, so no list of the chain can contradict the blocks. Blocks beside the chain are gone for readers at once. Their bytes go when their slots are packed.
+
+A node that starts from a checkpoint fills in the blocks before it from above. As long as there is a gap, nobody knows which blocks below it are final, and they stay in logs.
+
+### The order of writes
+
+Each step is on disk before the next one begins:
+
+1. A new file gets its content under a name that ends with `.part`, then `fsync`, then `rename`, then `fsync` of its folder. Only then is it used.
+2. A batch goes to the end of its log, then `fsync`, then it is reported as stored.
+3. The finalized checkpoint is on disk before anything goes because of it.
+4. A pack is on disk before the log goes that it was made from. If a crash brings the log back, the pack's higher number says that it isn't needed.
+5. States that are stored as a difference go first, then `fsync` of the folder, then the whole states that they needed.
+
+After a crash only the last batch of a log can be torn. Each record says how much of the file was on disk before its batch. So if something is wrong before that place, it is damage, and it is counted. Behind it, it is a torn tail, and it is cut off. Two things can't be told apart: a last batch that was damaged later looks torn, and a log that was cut exactly between two batches looks like one that was never longer.
+
+After an `fsync` that failed, nobody knows what the disk has, and trying again may answer that all is well. So the store then takes nothing more until it is opened again, and opening writes the last batch of each log once more. A write that the disk refuses, because it is full for example, is cut off, and the store goes on.
+
+Damaged records are never packed, since that would give them a new check. `Reader.damaged` names them, and storing them again mends the file.
+
+### States
+
+A state is stored whole if there is no whole one of its fork in the 8,192 slots before it. Else its file has only what differs from that one: differences of balances, changed bits of participation, and changed stretches of the rest. So getting any state back takes two files and no chain of differences, and then the blocks up to the slot that is wanted.
+
+Where the lists are in a state follows from the encoding of a state of zeros, in which only offsets aren't zero. A new fork needs nothing here. If this ever finds a wrong place, the difference gets longer and not wrong, and the check of the whole state is compared in any case.
+
+Making a file for a large state takes a second. So a `Reader` does that, in a task of its own, while the store goes on with blocks. `Store.put_state` then only gives the file its name.
+
+Of the final states, the two newest stay, and older ones if the node asks for them. Of those after the finalized block, the newest 64 and all whole ones stay.
+
+### Several tasks at once
+
+One program has the folder, and one task writes. Any number of tasks read meanwhile, each through a `Reader`. What a reader looks for may move into a pack just before it opens the file. Then the file has gone, and it looks once more where the record is now. An open file stays readable until it is closed, so nothing changes under a reader.
+
+### Times and sizes
+
+Measured with real blocks of mainnet, 450 in 452 slots, and with states of 2,425,613 validators (341 MB in SSZ). One thread on a shared cloud machine (AMD EPYC 7B12) with lowest priority and other work on it. The disk is a network disk with ext4. What was read had been written just before, so the system still had it in memory.
+
+| `conformance storage-times` and `storage-start` | In memory | On the disk |
+|---|---|---|
+| Store a block of 211 KB on average, with its `fsync` | 0.39 ms | 3.4 ms |
+| Read it | 0.09 ms | 0.08 ms |
+| Store 8 columns of a block, 103 KB in all, with one `fsync` | 0.09 ms | 3.0 ms |
+| Read a column | 0.006 ms | 0.013 ms |
+| Store the first state, whole | 1.0 s | 1.6 s |
+| Store a state as a difference | 0.86 to 1.4 s | 0.6 to 2.0 s |
+| Give its file the name, which is all that the store waits for | 0.05 to 0.2 ms | 1.5 to 5.0 ms |
+| Get a state back | 0.4 to 0.8 s | 0.4 to 0.9 s |
+| Make a block final, with 450 blocks before it | 13 ms | 19 ms |
+| Pack 450 blocks and 960 columns | 16 ms | 45 ms |
+| Open a folder with 1,056,768 blocks and the columns of 131,072 | 0.2 s | 0.2 to 0.3 s |
+
+| What | Size |
+|---|---|
+| Blocks of a day, from these 452 slots | 0.58 GB, 1.51 GB without compression |
+| 8 columns of a day, if each block has as many blobs as these 120 | 0.69 GB |
+| A whole state | 157 MB |
+| Difference to a state one epoch before | 0.5 MB |
+| 14 epochs before | 0.8 MB |
+| 32 epochs before | 1.2 MB |
+
+Differences grow with the distance to the whole state. Up to 256 epochs may lie between them, and more than 32 weren't measured. The blocks of the large folder have 148 bytes and were made up for this. Opening reads only the index of a pack, so their size matters little. The program for the states needed 3.2 GB of memory at most, since a difference needs both states in memory; opening the large folder needed 0.2 GB.
+
 ## Keys of the network
 
 Node records, discovery and libp2p use the curve secp256k1. `pkg/secp256k1` binds [libsecp256k1](https://github.com/bitcoin-core/secp256k1) for that, since secret keys are used on data that others choose, and that library is built and tested to take the same time for all of them. Its own test for this (`ctime_tests.c`, under MemorySanitizer) reports nothing for the build that `tools/get_secp256k1.sh` makes, except that this test has no assembly.
@@ -290,3 +394,47 @@ Times, the best of five runs while other programs kept the machine busy (`speed 
 | Sign, verify, agree on a point | 38 to 48, 46 to 65, 45 to 54 µs |
 
 Not written: the topics that the specification sketches, whose messages are ignored.
+
+## Connections between nodes
+
+| Package | What it does | What it may do |
+|---|---|---|
+| `pkg/libp2p` | Addresses, names of peers, multistream-select, Noise, yamux, identify and ping: `Connection` is one whole connection | Nothing |
+| `pkg/libp2p_gossip` | Gossipsub 1.0 to 1.2: `Gossip` is the router of all topics and peers | Nothing |
+| `pkg/libp2p_reqresp` | The consensus layer's requests and responses as bytes, with a limit for each kind and fork | Nothing |
+| `pkg/libp2p_node` | `Host` brings these together for all connections. `Node` has the sockets, and `Service` runs a `Node` in a task of its own. | Network, clock, random numbers, tasks |
+
+All but `Node` and `Service` are values that get bytes and the time and give bytes and events, so the tests connect whole networks in one thread, cut their bytes at any place and say what time it is. The caller says which streams it wants and how much of a response it has used.
+
+**Encryption.** The library's X25519 and ChaCha20-Poly1305 say of themselves that secrets don't change how long they take. We haven't checked that. The key of the node signs the key for Noise once, at the start.
+
+**One slow or hostile peer can't hold up the others.** Everything that waits has a limit in bytes:
+
+- A stream has a window of 256 KiB, or 1 MiB for a response, and all streams of a connection may hold 32 MiB. A window grows again only when the caller has used the bytes. A peer that sends more than its window loses the connection.
+- 128 KiB are encrypted ahead for each connection. The rest waits as it is, so a small message can pass a large response, because the streams take turns.
+- A peer may have two requests of a kind open, and as many of ours. After ten seconds without progress a request has failed.
+- At most 32 MiB of responses wait for a slow reader, however many it has asked for, and 512 MiB for all peers together. Then a caller hears that there is no room, and later that some of it was taken. A stream on which the peer takes nothing for ten seconds is given up.
+- `libp2p.reqresp.Limiter` says how long an answer has to wait when a peer asks for more than its quota. The caller has to ask it, since only the caller knows how much an answer will be.
+- Gossip that waits for a peer is limited to 32 MiB and to two seconds, or five for our own messages. After that the peer has it from somebody else. Messages without a verdict and those that are kept for others have 128 MiB each.
+- What was announced as longer than its kind can be is refused before anything of it is unpacked.
+
+**One connection for each peer.** If two nodes dial each other at the same time, both keep the one that was dialed by the node with the smaller name. So they agree without a word.
+
+**Gossip.** Peers get scores with the formulas that Lighthouse has published and Teku uses too. Unlike in Teku, it costs nothing here if a peer delivers too few messages, since wrong numbers for that would punish good peers. Once a minute a mesh for blocks, payloads or columns swaps its slowest peer if that is 40 ms slower than the quickest, as in libp2p-rattle.
+
+Times, the best of five, from three runs on an AMD EPYC 7B12 with 32 threads and a load of 14 from other programs (`speed libp2p`, lowest priority):
+
+| | |
+|---|---|
+| Open a connection until streams can be opened, both nodes together | 0.54 ms |
+| One stream in memory, encrypted and decrypted by one thread | 870 to 960 MB/s |
+| Write, and read, a response of 8 MB that can't be compressed | 2.2 to 2.5 GB/s each |
+| A response of 32 MB between two nodes over loopback, one thread for each, until the caller has it | 400 to 425 MB/s |
+| Check a gossip message of 240 bytes, unpack it and pass it on to 7 peers | 1.2 to 1.3 µs |
+| Each further copy of it | 0.4 µs |
+| The same for 100 KB | 104 µs |
+| Each further copy | 68 µs |
+
+The times for gossip leave out encryption and the checks of the consensus layer. A long copy costs so much because its name is the hash of what is packed in it. IDONTWANT keeps most such copies away.
+
+Not written: mplex, QUIC, and exchange of peers through gossipsub, which the consensus layer doesn't use. No other libp2p program was at hand for a test together with ours.

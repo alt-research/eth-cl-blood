@@ -1,0 +1,164 @@
+/// Files that only grow, and what is left of them after a crash.
+///
+/// A batch of records is written behind the last one, then `fsync` puts it on disk, and only then
+/// is it reported as stored. So a crash can only spoil the last batch, and nobody was told that
+/// it is there. Each record says how much of the file was on disk before its batch: `settled`.
+/// The largest of these numbers divides a file in two when it is opened again:
+///
+/// - What stands before it was on disk. If something there is wrong, it's damage. The other
+///   records stay, and the damage is counted.
+/// - Behind it is the last batch. What a crash left of it is kept up to the first thing that is
+///   wrong, and the rest is cut off.
+///
+/// If the last batch was reported and is damaged later, that looks like a crash. No file can tell
+/// the two apart without a second `fsync` for each batch.
+namespace storage
+
+/// A record that was found in a file.
+@derive(Copy)
+priv struct Found { at: u64, head: Head }
+
+/// What a file has in it.
+priv struct Scan {
+    found: Vec<Found>
+    /// How much of the file was certainly on disk.
+    settled: u64
+    /// Where the last good record ends.
+    end: u64
+    /// The places before `settled` where something is wrong.
+    damaged: u64
+}
+
+/// How much of a file is looked through at once.
+priv const SPAN: u64 = 1 << 20
+
+/// The head at a place of an open file, if there is one and the file is long enough for it.
+priv fn head_at(file: std.os.Fd, size: u64, seed: u64, at: u64, mut buffer: std.bytes.Bytes) -> Option<Head>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if at + HEAD_SIZE > size { return .None }
+    buffer.clear()
+    let _ = std.sys.Fs.read_at(file, at, HEAD_SIZE, mut buffer)?
+    let .Some(head) = read_head(buffer.view_of(), seed, at) else { return .None }
+    if head.settled <= at && at + record_size(head.stored) <= size { .Some(head) } else { .None }
+}
+
+/// The first place from `from` on where a record starts.
+priv fn next_record(file: std.os.Fd, size: u64, seed: u64, from: u64) -> Option<u64>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buffer = std.bytes.Bytes.new()
+    let start = from
+    while start + HEAD_SIZE <= size {
+        buffer.clear()
+        let _ = std.sys.Fs.read_at(file, start, SPAN + HEAD_SIZE, mut buffer)?
+        let i: u64 = 0
+        while i < SPAN && i + HEAD_SIZE <= buffer.len() {
+            let bytes = buffer.view_range(i, i + HEAD_SIZE)
+            if std.bytes.load_u32_le(bytes, 0) == MARK {
+                if read_head(bytes, seed, start + i) is .Some(head) {
+                    if start + i + record_size(head.stored) <= size { return .Some(start + i) }
+                }
+            }
+            i += 8
+        }
+        start += SPAN
+    }
+    .None
+}
+
+/// Whether the body of a record is what was stored.
+priv fn is_whole(file: std.os.Fd, found: Found, mut buffer: std.bytes.Bytes) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    buffer.clear()
+    let _ = std.sys.Fs.read_at(file, found.at + HEAD_SIZE, found.head.stored, mut buffer)?
+    buffer.len() == found.head.stored && std.hash.xxh64(buffer.view_of(), 0) == found.head.check
+}
+
+/// All records of a file by their heads, and the places between them where there is none.
+priv fn find_records(file: std.os.Fd, seed: u64) -> (Vec<Found>, Vec<u64>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(file)?
+    let buffer = std.bytes.Bytes.new()
+    let all: Vec<Found> = []
+    let gaps: Vec<u64> = []
+    let at = HEADER_SIZE
+    while at < size {
+        match head_at(file, size, seed, at, mut buffer)? {
+            .Some(head) => {
+                all.push(Found { at, head })
+                at += record_size(head.stored)
+            }
+            .None => {
+                gaps.push(at)
+                at = next_record(file, size, seed, at + 8)? ?? size
+            }
+        }
+    }
+    (all, gaps)
+}
+
+/// Reads the heads of a log, and also the bodies of its last batch.
+priv fn scan(file: std.os.Fd, seed: u64) -> Scan needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (all, gaps) = find_records(file, seed)?
+    let buffer = std.bytes.Bytes.new()
+    let settled = HEADER_SIZE
+    for found in all { settled = std.num.max<u64>(settled, found.head.settled) }
+    let scan = Scan { found: [], settled, end: settled, damaged: 0 }
+    for gap in gaps { if gap < settled { scan.damaged += 1 } }
+    for found in all {
+        if found.at >= settled {
+            if found.at != scan.end || !is_whole(file, found, mut buffer)? { break }
+            scan.end += record_size(found.head.stored)
+        }
+        scan.found.push(found)
+    }
+    scan
+}
+
+/// Writes at the end of a file, and waits until it is on disk. The answer is an error if
+/// the disk refused the write and the file is as it was. A failure means that nobody knows how it is.
+priv fn append(path: str, length: u64, bytes: [u8]) -> Option<std.sys.IoError>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = try { std.sys.Fs.open(path, .ReadWrite)? } catch { error => return .Some(error) }
+    defer std.sys.Fs.close_quiet(move file)
+    let refused: Option<std.sys.IoError> = try { let _ = std.sys.Fs.write_at(file, length, bytes)?; .None } catch {
+        error => .Some(error)
+    }
+    // A full disk, for example. Nothing was put on disk yet, so the file can be cut again.
+    if refused is .Some(_) { std.sys.Fs.truncate(file, length)? }
+    std.sys.Fs.sync(file, .Stable)?
+    refused
+}
+
+/// Opens a file that may have been written to when the program stopped, and makes sure of it:
+/// cuts off what isn't whole, and writes the last batch once more.
+///
+/// The last batch is written again because of disks that fail: when an `fsync` has failed, the
+/// system may forget that these bytes aren't on disk, and still show them to whoever reads.
+///
+/// The header of a log is on disk before the log has its name. So one that is wrong is damage,
+/// and it is mended if there are records that fit to it. If there are none, the file isn't
+/// touched, and the answer is nothing.
+priv fn recover(path: str, header: Header, tag: u64) -> Option<Scan> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move file)
+    let scan = scan(file, seed_of(header, tag))?
+    let first = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(file, 0, HEADER_SIZE, mut first)?
+    if first.view_of() != header_bytes(header, tag).view_of() {
+        if scan.found.is_empty() { return .None }
+        scan.damaged += 1
+        let _ = std.sys.Fs.write_at(file, 0, header_bytes(header, tag))?
+    }
+    if scan.end < std.sys.Fs.size(file)? { std.sys.Fs.truncate(file, scan.end)? }
+    let buffer = std.bytes.Bytes.new()
+    let at = scan.settled
+    while at < scan.end {
+        buffer.clear()
+        let count = std.num.min<u64>(4 * SPAN, scan.end - at)
+        let _ = std.sys.Fs.read_at(file, at, count, mut buffer)?
+        let _ = std.sys.Fs.write_at(file, at, buffer.view_of())?
+        at += count
+    }
+    std.sys.Fs.sync(file, .Stable)?
+    .Some(scan)
+}
