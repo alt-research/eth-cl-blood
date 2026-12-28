@@ -851,6 +851,19 @@ What keeps others from using or stopping a node:
 
 A node sends the same packet again after a second without an answer. If that was a handshake, the message follows it in the new session, since the handshake may have come and only its answer may be lost.
 
+**Two addresses.** A record can name an IPv4 and an IPv6 address. A node that calls gets into the table if its packet came from the address of that kind in its record. A node with both is asked over IPv4 first, since a socket for both says nothing about whether the network behind it has IPv6 too. If it is silent there, the same question goes to its other address, and the table keeps the one that answered. So a question to a node that is gone takes four seconds and not two if it has both. The second address counts as named by the node at the first one: a record with a public and a private address doesn't make anybody send into their own network. The limits for networks also hold when a node gets another address, by a new record or by being silent.
+
+**Checks.** The table pings a node ten seconds after it answered a ping, then after 20, and so on up to five minutes. Only a pong puts that off, because only a pong says which record the node has: in a small network the nodes answer each other's lookups all the time. The ping carries the number of the own record. So a node whose record has changed is due to ping all others at once, four with each tick and none twice within ten seconds, and they then ask for the record. In simulated networks, this is the time until all others have a changed record, for ten changes, and the number of checks in an hour without changes, of all nodes together:
+
+| Nodes | Time, mean | Time, longest | Checks in an hour |
+|--:|--:|--:|--:|
+| 2 | 1.1 s | 9.1 s | 24 |
+| 5 | 1.1 s | 9.1 s | 240 |
+| 12 | 1.3 s | 9.1 s | 1,584 |
+| 24 | 1.5 s | 9.1 s | 6,624 |
+
+The longest times are those of changes that came within ten seconds of a check.
+
 The mask over the header isn't a secret, because everybody knows the node ID that is its key. So that part of AES uses a table. The messages are encrypted with `std.crypto`'s AES-GCM.
 
 Times, the best of five runs while other programs kept the machine busy (`speed discovery`):
