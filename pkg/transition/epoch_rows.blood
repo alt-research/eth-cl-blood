@@ -1,0 +1,126 @@
+/// The registry in short rows, which the context keeps from the end of one epoch to that of the next.
+///
+/// A validator takes more than two hundred bytes, and what the end of an epoch asks about it fits
+/// into sixteen. Few validators change in an epoch, and the registry's hash tree says where: its root
+/// was just needed, and the same node over the same places stands for the same validators, on
+/// whatever branch. So only those below other nodes are read again. This learns from Lodestar,
+/// which keeps what the next epoch needs of each validator.
+namespace transition
+
+/// What the end of an epoch asks about a validator.
+@derive(Copy, Eq)
+priv struct Row {
+    activation_epoch: u32
+    exit_epoch: u32
+    withdrawable_epoch: u32
+    /// The effective balance in increments.
+    increments: u16
+    /// `IS_SLASHED` and so on.
+    traits: u8
+}
+
+priv const IS_SLASHED: u8 = 1
+priv const IS_COMPOUNDING: u8 = 2
+/// It was never eligible to become active.
+priv const IS_NEW: u8 = 4
+
+/// `FAR_FUTURE` in a row.
+priv const FAR: u32 = 0xffffffff
+
+pub struct Rows {
+    /// The nodes over the validators as they were read.
+    priv marks: Vec<ssz.Landmark>
+    priv each: Vec<Row>
+    /// Two bytes of each public key, to look for keys.
+    priv tags: Vec<u16>
+}
+
+priv fn no_rows() -> Rows { Rows { marks: [], each: [], tags: [] } }
+
+/// How high the nodes are above the validators: each has 32 below it.
+priv const ROWS_HEIGHT: u64 = 5
+/// How many nodes' validators a task reads.
+priv const NODES_AT_ONCE: u64 = 64
+
+/// The rows of the validators below a node.
+priv struct Stretch {
+    from: u64
+    rows: Vec<Row>
+    tags: Vec<u16>
+    /// All of them fit into rows.
+    is_whole: bool
+}
+
+priv fn short_epoch(epoch: u64) -> Option<u32> {
+    if epoch == spec.FAR_FUTURE { .Some(FAR) } else if epoch < FAR.to_u64() { .Some(epoch.to_u32()) } else { .None }
+}
+
+priv fn long_epoch(epoch: u32) -> u64 { if epoch == FAR { spec.FAR_FUTURE } else { epoch.to_u64() } }
+
+/// `None` if a number is too large, or a balance has no whole increments. No chain gets there.
+priv fn row_of(v: types.Validator, unit: Divider) -> Option<Row> {
+    let increments = divided(v.effective_balance, unit)
+    if increments * unit.by != v.effective_balance || increments > 0xffff { return .None }
+    let .Some(activation_epoch) = short_epoch(v.activation_epoch) else { return .None }
+    let .Some(exit_epoch) = short_epoch(v.exit_epoch) else { return .None }
+    let .Some(withdrawable_epoch) = short_epoch(v.withdrawable_epoch) else { return .None }
+    let traits: u8 = 0
+    if v.slashed { traits = traits | IS_SLASHED }
+    if v.withdrawal_credentials[0] == COMPOUNDING_WITHDRAWAL_PREFIX { traits = traits | IS_COMPOUNDING }
+    if v.activation_eligibility_epoch == spec.FAR_FUTURE { traits = traits | IS_NEW }
+    .Some(Row { activation_epoch, exit_epoch, withdrawable_epoch, increments: increments.to_u16(), traits })
+}
+
+/// Two bytes of a public key. Those before them are often alike in keys that someone chose.
+priv fn tag_of(key: [u8; 48]) -> u16 { std.bytes.load_u16_le(key, 20) }
+
+priv fn read_stretch(state: types.BeaconState, unit: Divider, from: u64, to: u64) -> Stretch {
+    let stretch = Stretch { from, rows: Vec.with_capacity(to - from), tags: Vec.with_capacity(to - from), is_whole: true }
+    state.validators.each_in(from, to) { _, v =>
+        match row_of(v, unit) {
+            .Some(row) => {
+                stretch.rows.push(row)
+                stretch.tags.push(tag_of(v.pubkey))
+            }
+            .None => { stretch.is_whole = false }
+        }
+    }
+    stretch
+}
+
+/// Brings the rows up to date with a state's registry. False if they can't stand for it, and then
+/// whoever asks has to look at the registry itself: from Izar on, if the state changed since its
+/// last root, or if a number doesn't fit.
+priv fn follow_registry(mut ctx: Context, state: types.BeaconState, s: spec.Spec) -> bool needs { std.tasks.Tasks } {
+    if s.has(.Izar) { return false }
+    let .Some(marks) = state.validators.landmarks(s, ROWS_HEIGHT) else { return false }
+    // This holds across forks, too: a row says nothing that a fork changes.
+    let changed: Vec<ssz.Landmark> = []
+    for i in 0..marks.len() { if i >= ctx.rows.marks.len() || ctx.rows.marks[i] != marks[i] { changed.push(marks[i]) } }
+
+    let unit = divider_of(s.effective_balance_increment)
+    let read = std.tasks.par_map_dynamic(changed, NODES_AT_ONCE) { mark => read_stretch(state, unit, mark.from, mark.to) }
+    let rows = std.mem.replace(mut ctx.rows, no_rows())
+    let count = state.validators.len()
+    if rows.each.len() > count {
+        rows.each.truncate(count)
+        rows.tags.truncate(count)
+    }
+    for stretch in read {
+        if !stretch.is_whole { return false }
+        for i in 0..stretch.rows.len() {
+            let place = stretch.from + i
+            if place < rows.each.len() {
+                rows.each[place] = stretch.rows[i]
+                rows.tags[place] = stretch.tags[i]
+            } else {
+                rows.each.push(stretch.rows[i])
+                rows.tags.push(stretch.tags[i])
+            }
+        }
+    }
+    if rows.each.len() != count { return false }
+    rows.marks = marks
+    ctx.rows = move rows
+    true
+}
