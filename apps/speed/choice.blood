@@ -1,0 +1,210 @@
+/// Times of fork choice, with a million validators and a chain of 320 blocks that isn't final, on one
+/// thread. Everything goes through the real functions, without the signatures.
+namespace speed
+
+priv const CHAIN: u64 = 320
+
+/// The slot of the first block.
+priv const FIRST: u64 = 32000
+
+/// The network, in which all forks until Fulu have started and nobody checks signatures.
+priv fn quiet_network() -> spec.Spec {
+    let s = spec.Spec.mainnet(.Fulu)
+    for fork in spec.FORKS { if s.has(fork) { s.epochs[fork.index()] = 0 } }
+    s.checks_signatures = false
+    s
+}
+
+priv fn first_state(s: spec.Spec, body: types.BeaconBlockBody) -> types.BeaconState {
+    let state = ssz.Live.zero<types.BeaconState>(s)
+    let v = ssz.Ssz.zero<types.Validator>(s)
+    v.exit_epoch = spec.FAR_FUTURE
+    v.withdrawable_epoch = spec.FAR_FUTURE
+    v.effective_balance = 32_000_000_000
+    let validators: Vec<types.Validator> = Vec.with_capacity(COUNT)
+    for i in 0..COUNT {
+        std.bytes.store_u64_le_slice(mut v.pubkey, 0, i)
+        validators.push(v)
+    }
+    let committee = ssz.Ssz.zero<types.SyncCommittee>(s)
+    for i in 0..committee.pubkeys.items.len() { committee.pubkeys.items[i] = validators[i].pubkey }
+    state.current_sync_committee.set(committee.clone())
+    state.next_sync_committee.set(committee)
+    state.validators.replace(validators)
+    state.balances.replace(Vec.filled(COUNT, 32_000_000_000u64))
+    state.inactivity_scores.replace(Vec.filled(COUNT, 0u64))
+    state.previous_epoch_participation.replace(Vec.filled(COUNT, 7u8))
+    state.current_epoch_participation.replace(Vec.filled(COUNT, 7u8))
+    state.latest_execution_payload_header.block_hash = [1; 32]
+    state.slot = FIRST
+    state.latest_block_header.slot = FIRST
+    state.latest_block_header.body_root = ssz.Ssz.root(body, s)
+    move state
+}
+
+/// A block for a slot on top of another one.
+priv fn next_block(store: fork_choice.Store, mut c: transition.Context, parent: u64, slot: u64, attestations: Vec<types.Attestation>)
+    -> types.SignedBeaconBlock needs { bls.Blst } fails { transition.Invalid } {
+    let s = store.rules_of(.Fulu).to_owned()
+    let signed = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+    let state = ssz.Live.share<types.BeaconState>(store.state(parent))
+    let why: str = ""
+    try {
+        transition.process_slots(mut state, mut s, mut c, slot)?
+        signed.message.slot = slot
+        signed.message.proposer_index = c.proposer(state, s)?
+        signed.message.parent_root = ssz.Ssz.root(state.latest_block_header, s)
+        signed.message.body.attestations.items = attestations.clone()
+        signed.message.body.execution_payload.parent_hash = state.latest_execution_payload_header.block_hash
+        signed.message.body.execution_payload.prev_randao = transition.get_randao_mix(state, s, transition.get_current_epoch(state, s))
+        signed.message.body.execution_payload.timestamp = transition.compute_time_at_slot(state.genesis_time, slot, s)?
+        signed.message.body.execution_payload.block_hash = signed.message.parent_root
+        transition.process_block(mut state, s, mut c, signed.message)?
+        signed.message.state_root = ssz.Live.root(mut state, s)
+    } catch {
+        transition.Invalid { why: reason } => { why = reason }
+    }
+    ssz.Live.release(move state)
+    transition.check(why == "", why)?
+    signed
+}
+
+priv fn set_bit(mut bytes: Vec<u8>, i: u64) { bytes[i / 8] = bytes[i / 8] | (1u8 << (i % 8).to_u8()) }
+
+/// Adds a bit that is set to so many others, and gives the new number.
+priv fn add_bit(mut bytes: Vec<u8>, len: u64) -> u64 {
+    if len % 8 == 0 { bytes.push(0) }
+    set_bit(mut bytes, len)
+    len + 1
+}
+
+/// The attestations of a slot for a block: one for each committee, or one for all of them as blocks
+/// have them. Everybody votes.
+priv fn attest(mut store: fork_choice.Store, place: u64, slot: u64, is_for_block: bool) -> Vec<types.Attestation>
+    needs { bls.Blst } fails { transition.Invalid } {
+    let epoch = store.epoch_of(slot)
+    let target = store.blocks[store.checkpoint_block(place, epoch) ?? 0].root
+    let root = store.blocks[place].root
+    store.at_epoch(place, epoch) { state, s, mut c =>
+        let source = state.current_justified_checkpoint
+        let empty = ssz.Ssz.zero<types.Attestation>(s)
+        empty.data = types.AttestationData { slot, index: 0, beacon_block_root: root, source, target: types.Checkpoint { epoch, root: target } }
+        let all: Vec<types.Attestation> = []
+        let committees = c.find_committees(state, s, epoch)?
+        let whole = empty.clone()
+        for index in 0..c.committees_per_slot(committees) {
+            let members: Vec<u64> = []
+            c.add_committee(committees, slot, index, s, mut members)
+            let one = empty.clone()
+            set_bit(mut one.committee_bits.bytes, index)
+            set_bit(mut whole.committee_bits.bytes, index)
+            for _ in members {
+                one.aggregation_bits.len = add_bit(mut one.aggregation_bits.bytes, one.aggregation_bits.len)
+                whole.aggregation_bits.len = add_bit(mut whole.aggregation_bits.bytes, whole.aggregation_bits.len)
+            }
+            all.push(one)
+        }
+        if is_for_block { [whole] } else { all }
+    }?
+}
+
+pub fn time_choice() needs { std.sys.Stdio, bls.Blst } fails { std.sys.IoError } {
+    let s = quiet_network()
+    let block = ssz.Ssz.zero<types.BeaconBlock>(s)
+    let state = first_state(s, block.body)
+    block.slot = FIRST
+    block.state_root = ssz.Live.root(mut state, s)
+    match (try fork_choice.Store.new(s, move state, block, [5; 32])) {
+        .Err(transition.Invalid { why }) => std.sys.Stdio.write_out("refused: $why\n")?,
+        .Ok(store) => {
+            let times: Vec<(str, u64)> = []
+            let why: str = try { run_choice(mut store, s, mut times)?; "" } catch { transition.Invalid { why } => why }
+            store.release()
+            for time in times { say(time.0, time.1)? }
+            if why != "" { std.sys.Stdio.write_out("refused: $why\n")? }
+        }
+    }
+}
+
+/// Keeps the best time under each name.
+priv fn note(mut times: Vec<(str, u64)>, name: str, start: u64) {
+    let time = std.perf.now_ns() - start
+    for i in 0..times.len() {
+        if times[i].0 == name {
+            times[i].1 = std.num.min(times[i].1, time)
+            return
+        }
+    }
+    times.push((name.clone(), time))
+}
+
+priv fn run_choice(mut store: fork_choice.Store, s: spec.Spec, mut times: Vec<(str, u64)>) needs { bls.Blst } fails { transition.Invalid } {
+    let c = transition.Context.new(std.crypto.SipKey.from_bytes([5; 16]))
+    let tip: u64 = 0
+    for i in 1..CHAIN + 1 {
+        let slot = FIRST + i
+        store.on_tick(slot * s.slot_duration_ms)
+        // One of eight blocks is beside the chain.
+        let parent = tip
+        let signed = next_block(store, mut c, parent, slot, [])?
+        add_block(mut store, signed)?
+        if i % 8 != 0 { tip = store.blocks.len() - 1 }
+    }
+    // All validators vote, each for the last block of the chain in their slot.
+    let end = FIRST + CHAIN
+    for slot in end - 31..end + 1 {
+        store.on_tick((slot + 1) * s.slot_duration_ms)
+        let place = tip
+        while store.blocks[place].slot > slot { place = store.blocks[place].parent ?? 0 }
+        for attestation in attest(mut store, place, slot, false)? { store.on_checked_attestation(attestation)? }
+    }
+    let start = std.perf.now_ns()
+    let _ = store.head()?.place.black_box()
+    note(mut times, "head after a million votes, which are counted at once", start)
+    for _ in 0..20 {
+        start = std.perf.now_ns()
+        let _ = store.head()?.place.black_box()
+        note(mut times, "head again, without anything new", start)
+    }
+    // The votes of one slot come one committee at a time.
+    for i in 1..11 {
+        let slot = end + i
+        store.on_tick((slot + 1) * s.slot_duration_ms)
+        let all = attest(mut store, tip, slot, false)?
+        start = std.perf.now_ns()
+        for attestation in all { store.on_checked_attestation(attestation)? }
+        note(mut times, "the attestations of a slot, one for each of ${all.len()} committees", start)
+        start = std.perf.now_ns()
+        let _ = store.head()?.place.black_box()
+        note(mut times, "head after them", start)
+    }
+    // A block brings those of the slot before it.
+    for i in 11..21 {
+        let slot = end + i
+        store.on_tick((slot + 1) * s.slot_duration_ms + 100)
+        let votes = attest(mut store, tip, slot, true)?
+        let signed = next_block(store, mut c, tip, slot + 1, votes)?
+        start = std.perf.now_ns()
+        let begun = store.begin_block(signed, true)?
+        note(mut times, "a block with the votes of a slot: state and checks", start)
+        start = std.perf.now_ns()
+        match move begun {
+            .Some(own) => store.finish_block(signed, move own, .Valid)?,
+            .None => (),
+        }
+        note(mut times, "  adding it, with its votes and a head before it", start)
+        start = std.perf.now_ns()
+        tip = store.head()?.place
+        note(mut times, "  head after it", start)
+    }
+    start = std.perf.now_ns()
+    let _ = store.leaves()?.len().black_box()
+    note(mut times, "all ${store.leaves()?.len()} blocks that could be the head", start)
+}
+
+priv fn add_block(mut store: fork_choice.Store, signed: types.SignedBeaconBlock) needs { bls.Blst } fails { transition.Invalid } {
+    match move store.begin_block(signed, true)? {
+        .Some(begun) => store.finish_block(signed, move begun, .Valid)?,
+        .None => (),
+    }
+}

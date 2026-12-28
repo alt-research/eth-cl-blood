@@ -1,0 +1,966 @@
+/// What the official tests don't ask: messages that are checked together or come twice at once, what
+/// a node keeps, and when it forgets that.
+namespace gossip_rules
+
+priv const GWEI_32: u64 = 32_000_000_000
+
+/// A network with all forks until this one from the start.
+priv fn network(fork: spec.Fork) -> spec.Spec {
+    let s = spec.Spec.minimal(fork)
+    for known in spec.FORKS { if s.has(known) { s.epochs[known.index()] = 0 } }
+    s
+}
+
+/// The key of a validator. Their secrets are the numbers from one on.
+priv fn secret_of(index: u64) -> [u8; 32] {
+    let bytes: [u8; 32] = [0; 32]
+    bytes[31] = (index + 1).to_u8()
+    bytes
+}
+
+priv fn sign_as(index: u64, message: [u8; 32]) -> [u8; 96] needs { bls.Blst } {
+    match move bls.SecretKey.read(secret_of(index)) {
+        .Some(secret) => {
+            let signature = secret.sign(message).write()
+            secret.wipe()
+            signature
+        }
+        .None => [0; 96],
+    }
+}
+
+priv fn public_key(index: u64) -> [u8; 48] needs { bls.Blst } {
+    match move bls.SecretKey.read(secret_of(index)) {
+        .Some(secret) => {
+            let key = secret.public_key().write()
+            secret.wipe()
+            key
+        }
+        .None => [0; 48],
+    }
+}
+
+/// One block, and 64 validators who can sign. The sync committee has the last 31 of them, and the
+/// last one again in all places that are left.
+priv fn start_of_chain(s: spec.Spec) -> fork_choice.Store needs { bls.Blst } fails { transition.Invalid } { start_with(s, 64)? }
+
+/// The same with more validators, who can't sign.
+priv fn start_with(s: spec.Spec, count: u64) -> fork_choice.Store needs { bls.Blst } fails { transition.Invalid } {
+    let state = ssz.Live.zero<types.BeaconState>(s)
+    state.fork.current_version = s.version_of(s.fork)
+    let v = ssz.Ssz.zero<types.Validator>(s)
+    v.effective_balance = GWEI_32
+    v.exit_epoch = spec.FAR_FUTURE
+    v.withdrawable_epoch = spec.FAR_FUTURE
+    let committee = ssz.Ssz.zero<types.SyncCommittee>(s)
+    committee.pubkeys.items = []
+    for i in 0..count {
+        v.pubkey = if i < 64 { public_key(i) } else { [0; 48] }
+        if i > 32 && i < 64 { committee.pubkeys.items.push(v.pubkey) }
+        state.validators.push(v)
+        state.balances.push(GWEI_32)
+        state.previous_epoch_participation.push(0)
+        state.current_epoch_participation.push(0)
+        state.inactivity_scores.push(0)
+        // Whoever has no new key by the start of Izar has to leave.
+        if s.fork == .Heze {
+            state.validator_pq_registrations.push(types.ValidatorPqRegistration { validator_index: i, pq_data: [i.to_u8() + 1; 80], target_index: i, sweep_threshold: 32, slot: 0 })
+        }
+    }
+    while committee.pubkeys.items.len() < s.sync_committee_size { committee.pubkeys.items.push(public_key(63)) }
+    state.current_sync_committee.set(committee)
+    let block = ssz.Ssz.zero<types.BeaconBlock>(s)
+    block.state_root = ssz.Live.root(mut state, s)
+    fork_choice.Store.new(s, move state, block, [9; 32])?
+}
+
+/// Why something isn't taken.
+priv fn refusal_of<T>(move answer: Result<T, Refusal>) -> Option<Refusal> {
+    match move answer {
+        .Ok(_) => .None,
+        .Err(refusal) => .Some(refusal),
+    }
+}
+
+priv fn wait_until(mut gate: Gate, mut store: fork_choice.Store, time_ms: u64) {
+    store.on_tick(time_ms)
+    gate.start(time_ms)
+}
+
+/// The members of a committee.
+priv fn members_of(mut store: fork_choice.Store, slot: u64, index: u64) -> Vec<u64> needs { bls.Blst } fails { Refusal } {
+    let (members, _, _) = look_at(mut store, 0, 0) { state, s, mut c => try committee_of(state, s, mut c, slot, index) }?
+    members
+}
+
+/// What a member of a committee sends, and the subnet for it.
+priv fn vote_of(gate: Gate, store: fork_choice.Store, slot: u64, index: u64, attester: u64) -> (types.SingleAttestation, u64) needs { bls.Blst } {
+    let vote = ssz.Ssz.zero<types.SingleAttestation>(rules_at(gate, 0))
+    let root = store.blocks[0].root
+    vote.committee_index = index
+    vote.attester_index = attester
+    vote.data = types.AttestationData {
+        slot, index: 0, beacon_block_root: root, source: types.Checkpoint { epoch: 0, root: ssz.ZERO_ROOT }, target: types.Checkpoint { epoch: 0, root }
+    }
+    vote.signature = sign_as(attester, message_for(gate, store, vote.data, transition.DOMAIN_BEACON_ATTESTER, 0))
+    (vote, 2 * slot + index)
+}
+
+/// What is wrong with how many votes are checked together. The tenth of them has another's
+/// signature.
+priv fn try_many(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> needs { bls.Blst } fails { Refusal } {
+    wait_until(mut gate, mut store, 3 * 6000)
+    let left: Vec<Unsettled> = []
+    let voters: Vec<u64> = []
+    for slot in 1..4 {
+        for index in 0..2 {
+            let members = members_of(mut store, slot, index)?
+            if members.len() != 4 { return .Some("a committee has ${members.len()} members") }
+            for attester in members {
+                let (vote, subnet) = vote_of(gate, store, slot, index, attester)
+                if left.len() == 10 { vote.signature = sign_as(attester, [1; 32]) }
+                left.push(gate.single_attestation(mut store, vote, subnet)?)
+                voters.push(attester)
+            }
+        }
+    }
+    let is_signed = which_are_signed(left, [7; 32])
+    for i in 0..voters.len() { if is_signed[i] != (i != 10) { return .Some("the signature of vote $i is taken wrong") } }
+    let (indexed, own_subnet) = vote_of(gate, store, 1, 0, voters[0])
+    indexed.data.index = 1
+    if refusal_of(try gate.single_attestation(mut store, indexed, own_subnet)) != .Some(Refusal.Reject("an attestation's index is too large")) { return .Some("a vote has an index") }
+    let (elsewhere, _) = vote_of(gate, store, 1, 2, voters[0])
+    if refusal_of(try gate.single_attestation(mut store, elsewhere, 4)) != .Some(Refusal.Reject("there is no such committee")) { return .Some("a third committee is there") }
+    let i: u64 = 0
+    for one in move left {
+        let answer = try gate.settle(move one, is_signed[i])
+        if i == 10 {
+            if refusal_of(move answer) != .Some(Refusal.Reject("a signature is wrong")) { return .Some("a forged vote is taken") }
+        } else {
+            let .Ok(found) = move answer else { return .Some("vote $i isn't taken") }
+            if found.validators != [voters[i]] || found.places != [i % 4] || found.committee != i / 4 % 2 || found.length != 4 {
+                return .Some("vote $i is from someone else")
+            }
+        }
+        i += 1
+    }
+    // The forged one is still welcome with the right signature.
+    let (vote, subnet) = vote_of(gate, store, 2, 0, voters[10])
+    vote.committee_index = 1
+    let (right, own_subnet) = vote_of(gate, store, 2, 0, voters[10])
+    if (try gate.single_attestation(mut store, vote, subnet)) is .Ok(_) { return .Some("a vote is on the wrong subnet") }
+    let first = gate.single_attestation(mut store, right, own_subnet)?
+    let second = gate.single_attestation(mut store, right, own_subnet)?
+    let found = gate.settle_alone(move first)?
+    let .Some(signature) = found.signature else { return .Some("the signature is lost") }
+    if signature.write() != right.signature { return .Some("the signature is another one") }
+    // Another one like it was already on its way.
+    if refusal_of(try gate.settle_alone(move second)) != .Some(Refusal.Known("a validator has attested already")) { return .Some("a vote is taken twice") }
+    if (try gate.single_attestation(mut store, right, own_subnet)) is .Ok(_) { return .Some("a vote is taken again") }
+    .None
+}
+
+/// Runs a test with a gate and a store, and gives what is wrong.
+priv fn with_node(fork: spec.Fork, run: |mut Gate, mut fork_choice.Store| -> Result<Option<str>, Refusal>) -> Option<str> needs { bls.Blst } fails { transition.Invalid } {
+    let s = network(fork)
+    let gate = Gate.new(s, [5; 32])
+    let store = start_of_chain(s)?
+    let answer = run(mut gate, mut store)
+    store.release()
+    match answer {
+        .Ok(wrong) => wrong,
+        .Err(refusal) => .Some("refused: ${refusal}"),
+    }
+}
+
+test "among many votes, only the forged one is refused" {
+    provide { bls.Blst } {
+        assert with_node(.Fulu) { mut gate, mut store => try try_many(mut gate, mut store) }? == .None
+    }
+}
+
+/// An aggregate of two members of a committee, sent by the first one.
+priv fn aggregate_of(gate: Gate, mut store: fork_choice.Store, slot: u64) -> types.SignedAggregateAndProof needs { bls.Blst } fails { Refusal } {
+    let members = members_of(mut store, slot, 0)?
+    let signed = ssz.Ssz.zero<types.SignedAggregateAndProof>(rules_at(gate, 0))
+    let (vote, _) = vote_of(gate, store, slot, 0, members[0])
+    let message = message_for(gate, store, vote.data, transition.DOMAIN_BEACON_ATTESTER, 0)
+    signed.message.aggregator_index = members[0]
+    signed.message.selection_proof = sign_as(members[0], message_for(gate, store, slot, transition.DOMAIN_SELECTION_PROOF, 0))
+    signed.message.aggregate.data = vote.data
+    signed.message.aggregate.aggregation_bits.len = members.len()
+    signed.message.aggregate.aggregation_bits.bytes = [0]
+    transition.set_bit(mut signed.message.aggregate.committee_bits, 0, true)
+    let signatures: Vec<bls.Signature> = []
+    for place in [1u64, 3] {
+        transition.set_bit(mut signed.message.aggregate.aggregation_bits, place, true)
+        if bls.Signature.read(sign_as(members[place], message)) is .Some(own) { signatures.push(own) }
+    }
+    signed.message.aggregate.signature = bls.Signature.sum(signatures).write()
+    signed.signature = sign_as(members[0], message_for(gate, store, signed.message, transition.DOMAIN_AGGREGATE_AND_PROOF, 0))
+    signed
+}
+
+priv fn try_aggregates(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> needs { bls.Blst } fails { Refusal } {
+    wait_until(mut gate, mut store, 6000)
+    let signed = aggregate_of(gate, mut store, 1)?
+    let members = members_of(mut store, 1, 0)?
+    let strange = signed.clone()
+    transition.set_bit(mut strange.message.aggregate.committee_bits, 1, true)
+    if refusal_of(try gate.aggregate(mut store, strange)) != .Some(Refusal.Reject("an aggregate isn't from one committee")) { return .Some("an aggregate has two committees") }
+    strange = signed.clone()
+    strange.message.aggregator_index = members_of(mut store, 1, 1)?[0]
+    if refusal_of(try gate.aggregate(mut store, strange)) != .Some(Refusal.Reject("an aggregator isn't in the committee")) { return .Some("an aggregator is from another committee") }
+    strange = signed.clone()
+    strange.message.aggregate.aggregation_bits.bytes = [0]
+    if refusal_of(try gate.aggregate(mut store, strange)) != .Some(Refusal.Reject("an aggregate has no votes")) { return .Some("an aggregate is empty") }
+    strange = signed.clone()
+    strange.message.aggregate.aggregation_bits.len = 5
+    if refusal_of(try gate.aggregate(mut store, strange)) != .Some(Refusal.Reject("an aggregate's bits don't fit its committee")) { return .Some("an aggregate has a fifth bit") }
+    // Every member of so small a committee is an aggregator, whatever its proof says.
+    let unproved = signed.clone()
+    unproved.message.selection_proof = sign_as(members[0], [1; 32])
+    unproved.signature = sign_as(members[0], message_for(gate, store, unproved.message, transition.DOMAIN_AGGREGATE_AND_PROOF, 0))
+    let left = gate.aggregate(mut store, unproved)?
+    if refusal_of(try gate.settle_alone(move left)) != .Some(Refusal.Reject("a signature is wrong")) { return .Some("a wrong proof of an aggregator is taken") }
+    let first = gate.aggregate(mut store, signed)?
+    let second = gate.aggregate(mut store, signed)?
+    let found = gate.settle_alone(move first)?
+    if found.places != [1, 3] || found.validators != [members[1], members[3]] { return .Some("the voters are wrong") }
+    let .Some(signature) = found.signature else { return .Some("the signature is lost") }
+    if signature.write() != signed.message.aggregate.signature { return .Some("the signature isn't that of the votes") }
+    if (try gate.settle_alone(move second)) is .Ok(_) { return .Some("an aggregate is taken twice") }
+    let other = signed.clone()
+    other.message.aggregator_index = members[1]
+    if refusal_of(try gate.aggregate(mut store, other)) != .Some(Refusal.Known("an aggregate's votes are known already")) { return .Some("the same votes are taken twice") }
+    .None
+}
+
+test "an aggregate says who voted, and counts once" {
+    provide { bls.Blst } {
+        assert with_node(.Fulu) { mut gate, mut store => try try_aggregates(mut gate, mut store) }? == .None
+    }
+}
+
+priv fn try_sync(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> needs { bls.Blst } fails { Refusal } {
+    wait_until(mut gate, mut store, 6000)
+    let message = ssz.Ssz.zero<types.SyncCommitteeMessage>(rules_at(gate, 0))
+    message.slot = 1
+    message.beacon_block_root = store.blocks[0].root
+    message.validator_index = 63
+    message.signature = sign_as(63, message_for(gate, store, message.beacon_block_root, transition.DOMAIN_SYNC_COMMITTEE, 0))
+    let left = gate.sync_message(mut store, message, 3)?
+    let found = gate.settle_alone(move left)?
+    if found.places != [30, 31] || found.validators != [63, 63] || found.committee != 3 || found.length != 32 { return .Some("the places are wrong") }
+    if refusal_of(try gate.sync_message(mut store, message, 2)) != .Some(Refusal.Reject("a validator isn't in the subcommittee")) { return .Some("someone from outside is taken") }
+    if refusal_of(try gate.sync_message(mut store, message, 4)) != .Some(Refusal.Reject("there is no such subcommittee")) { return .Some("a fifth subcommittee is there") }
+    .None
+}
+
+test "a sync message has all places of its validator" {
+    provide { bls.Blst } {
+        assert with_node(.Fulu) { mut gate, mut store => try try_sync(mut gate, mut store) }? == .None
+    }
+}
+
+/// The signatures of two places in the last subcommittee, which its first member put together.
+priv fn contribution_of(gate: Gate, store: fork_choice.Store, places: [u64; 2], aggregator: u64) -> types.SignedContributionAndProof needs { bls.Blst } {
+    let signed = ssz.Ssz.zero<types.SignedContributionAndProof>(rules_at(gate, 0))
+    let root = store.blocks[0].root
+    let selection = types.SyncAggregatorSelectionData { slot: 1, subcommittee_index: 3 }
+    signed.message.aggregator_index = aggregator
+    signed.message.selection_proof = sign_as(aggregator, message_for(gate, store, selection, transition.DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF, 0))
+    signed.message.contribution.slot = 1
+    signed.message.contribution.beacon_block_root = root
+    signed.message.contribution.subcommittee_index = 3
+    let signatures: Vec<bls.Signature> = []
+    for place in places {
+        transition.set_bit(mut signed.message.contribution.aggregation_bits, place, true)
+        if bls.Signature.read(sign_as(57 + place, message_for(gate, store, root, transition.DOMAIN_SYNC_COMMITTEE, 0))) is .Some(own) { signatures.push(own) }
+    }
+    signed.message.contribution.signature = bls.Signature.sum(signatures).write()
+    signed.signature = sign_as(aggregator, message_for(gate, store, signed.message, transition.DOMAIN_CONTRIBUTION_AND_PROOF, 0))
+    signed
+}
+
+priv fn try_contributions(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> needs { bls.Blst } fails { Refusal } {
+    wait_until(mut gate, mut store, 6000)
+    let empty = contribution_of(gate, store, [1, 3], 57)
+    transition.set_bit(mut empty.message.contribution.aggregation_bits, 1, false)
+    transition.set_bit(mut empty.message.contribution.aggregation_bits, 3, false)
+    if refusal_of(try gate.contribution(mut store, empty)) != .Some(Refusal.Reject("a contribution has no signers")) { return .Some("nobody signed") }
+    if refusal_of(try gate.contribution(mut store, contribution_of(gate, store, [1, 3], 10))) != .Some(Refusal.Reject("an aggregator isn't in the subcommittee")) { return .Some("an aggregator is from outside") }
+    let unproved = contribution_of(gate, store, [1, 3], 57)
+    unproved.message.selection_proof = sign_as(57, [1; 32])
+    unproved.signature = sign_as(57, message_for(gate, store, unproved.message, transition.DOMAIN_CONTRIBUTION_AND_PROOF, 0))
+    let left = gate.contribution(mut store, unproved)?
+    if refusal_of(try gate.settle_alone(move left)) != .Some(Refusal.Reject("a signature is wrong")) { return .Some("a wrong proof of an aggregator is taken") }
+    let left = gate.contribution(mut store, contribution_of(gate, store, [1, 3], 57))?
+    let found = gate.settle_alone(move left)?
+    if found.places != [25, 27] || found.committee != 3 || found.length != 32 { return .Some("the places are wrong") }
+    // The same signatures from someone else tell nothing new, and others do.
+    if refusal_of(try gate.contribution(mut store, contribution_of(gate, store, [3, 1], 58))) is .Some(Refusal.Known(_)) {
+        let left = gate.contribution(mut store, contribution_of(gate, store, [1, 4], 58))?
+        let _ = gate.settle_alone(move left)?
+        return .None
+    }
+    .Some("the same signatures are taken twice")
+}
+
+test "a contribution has the places of its signers, and counts once" {
+    provide { bls.Blst } {
+        assert with_node(.Fulu) { mut gate, mut store => try try_contributions(mut gate, mut store) }? == .None
+    }
+}
+
+priv fn try_blob_subnets(mut gate: Gate, mut store: fork_choice.Store, setup: kzg.Setup) -> Option<str> needs { bls.Blst, kzg.Ckzg } {
+    let blob = ssz.Ssz.zero<types.BlobSidecar>(rules_at(gate, 0))
+    blob.index = 9
+    if refusal_of(try gate.blob(mut store, blob, 0, setup)) != .Some(Refusal.Reject("a blob's index is too large")) { return .Some("there is a tenth blob") }
+    blob.index = 7
+    let elsewhere = Refusal.Reject("a blob is on the wrong subnet")
+    if refusal_of(try gate.blob(mut store, blob, 1, setup)) != .Some(elsewhere.clone()) { return .Some("blobs have six subnets") }
+    if refusal_of(try gate.blob(mut store, blob, 7, setup)) == .Some(elsewhere) { return .Some("blobs don't have nine subnets") }
+    .None
+}
+
+/// What a block's columns come with has to stay the same.
+priv fn try_partial_header(mut gate: Gate, mut store: fork_choice.Store, setup: kzg.Setup) -> Option<str> needs { bls.Blst, kzg.Ckzg } {
+    let s = network(.Fulu)
+    let part = ssz.Ssz.zero<types.PartialDataColumnSidecar>(s)
+    let header = ssz.Ssz.zero<types.PartialDataColumnHeader>(s)
+    let root = ssz.Ssz.root(header.signed_block_header.message, s)
+    let group = types.PartialDataColumnGroupId { beacon_block_root: root, slot: 0 }
+    part.cells_present_bitmap.len = 1
+    part.cells_present_bitmap.bytes = [1]
+    part.kzg_proofs.items.push([0; 48])
+    let wrong_count = Refusal.Reject("a part of a column has the wrong number of cells")
+    if refusal_of(try gate.partial_column(mut store, part, group, 0, setup)) != .Some(wrong_count.clone()) { return .Some("a cell is missing") }
+    part.partial_column.items.push(ssz.Seq { items: [] })
+    part.kzg_proofs.items = []
+    if refusal_of(try gate.partial_column(mut store, part, group, 0, setup)) != .Some(wrong_count) { return .Some("a proof is missing") }
+    part = ssz.Ssz.zero<types.PartialDataColumnSidecar>(s)
+    part.header.items.push(header.clone())
+    header.signed_block_header.signature[0] = 1
+    gate.on_partial_header(root, header)
+    if refusal_of(try gate.partial_column(mut store, part, group, 0, setup)) != .Some(Refusal.Reject("a block has two headers for its columns")) { return .Some("a header changes") }
+    part.header.items[0] = header
+    if refusal_of(try gate.partial_column(mut store, part, group, 0, setup)) != .Some(Refusal.Reject("a block has no columns, or too many blobs")) { return .Some("a header can't come twice") }
+
+    // A cell of a block with two blobs says for which of them it is.
+    wait_until(mut gate, mut store, 6000)
+    let known = ssz.Ssz.zero<types.PartialDataColumnHeader>(s)
+    known.signed_block_header.message.slot = 1
+    known.kzg_commitments.items = [[1; 48], [2; 48]]
+    gate.on_partial_header([4; 32], known)
+    let cell = ssz.Ssz.zero<types.PartialDataColumnSidecar>(s)
+    cell.partial_column.items.push(ssz.Ssz.zero<ssz.Seq<u8, types.shape.Cell>>(s))
+    cell.kzg_proofs.items.push([0; 48])
+    cell.cells_present_bitmap.bytes = [1]
+    for (len, why) in [(1u64, "a part of a column is of another size"), (3, "a part of a column is of another size"), (2, "a column isn't what its commitments say")] {
+        cell.cells_present_bitmap.len = len
+        let answer = try gate.partial_column(mut store, cell, types.PartialDataColumnGroupId { beacon_block_root: [4; 32], slot: 0 }, 0, setup)
+        if refusal_of(answer) != .Some(Refusal.Reject(why.clone())) { return .Some("a part of $len cells is refused for another reason") }
+    }
+    .None
+}
+
+test "blobs have nine subnets in Electra, and columns one header in Fulu" {
+    provide { bls.Blst, kzg.Ckzg } {
+        let setup = kzg.Setup.load(0)?
+        let answer = try with_node(.Electra) { mut gate, mut store => .Ok(try_blob_subnets(mut gate, mut store, setup)) }
+        let other = try with_node(.Fulu) { mut gate, mut store => .Ok(try_partial_header(mut gate, mut store, setup)) }
+        setup.free()
+        assert answer is .Ok(.None)
+        assert other is .Ok(.None)
+    }
+}
+
+/// All seats of the payload committee belong to the first validator here.
+priv fn try_payload_votes(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> needs { bls.Blst } fails { Refusal } {
+    let message = ssz.Ssz.zero<types.PayloadAttestationMessage>(rules_at(gate, 0))
+    message.data = types.PayloadAttestationData { beacon_block_root: store.blocks[0].root, slot: 0, payload_present: true, blob_data_available: true }
+    message.signature = sign_as(0, message_for(gate, store, message.data, transition.DOMAIN_PTC_ATTESTER, 0))
+    let left = gate.payload_attestation(mut store, message)?
+    let found = gate.settle_alone(move left)?
+    let seats = base(gate).at(.Gloas).ptc_seats()
+    if found.places.len() != seats || found.length != seats || found.places[seats - 1] != seats - 1 || found.validators[1] != 0 { return .Some("the seats are wrong") }
+    if refusal_of(try gate.payload_attestation(mut store, message)) != .Some(Refusal.Known("a validator has attested to the payload already")) { return .Some("a vote is taken twice") }
+    .None
+}
+
+test "a vote on a payload has all seats of its validator" {
+    provide { bls.Blst } {
+        assert with_node(.Gloas) { mut gate, mut store => try try_payload_votes(mut gate, mut store) }? == .None
+    }
+}
+
+/// Fills the caches in many epochs, and prunes them in the last one.
+priv fn try_prune(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> {
+    for epoch in 0..10 {
+        let key = Key { slot: 8 * epoch, a: 1, b: 2 }
+        let root_key = RootKey { slot: 8 * epoch, root: [3; 32], index: 4 }
+        note_in_epoch(mut gate.seen.attesters, epoch, 5)
+        note_in_epoch(mut gate.seen.aggregators, epoch, 5)
+        gate.seen.sync_messages.insert(key, true)
+        gate.seen.contributors.insert(key, true)
+        gate.seen.payload_voters.insert(key, true)
+        add_votes(mut gate.seen.aggregates, root_key, Votes { bits: [1], len: 4 })
+        add_votes(mut gate.seen.contributions, root_key, Votes { bits: [1], len: 4 })
+        gate.seen.best_bids.insert(root_key, 1)
+        gate.seen.bid_counts.insert(root_key, 1)
+        gate.seen.blocks.insert(key, true)
+        gate.seen.blobs.insert(key, true)
+        gate.seen.strangers.push((epoch, [1; 32]))
+    }
+    wait_until(mut gate, mut store, 9 * 8 * 6000)
+    gate.prune(store)
+    let s = gate.seen
+    // This epoch and the two before it.
+    let counts = [
+        s.attesters.len(), s.aggregators.len(), s.sync_messages.len(), s.contributors.len(), s.payload_voters.len()
+        s.aggregates.len(), s.contributions.len(), s.best_bids.len(), s.bid_counts.len(), s.strangers.len()
+    ]
+    for i in 0..counts.len() { if counts[i] != 3 { return .Some("cache $i has ${counts[i]} epochs") } }
+    if !is_in_epoch(gate.seen.attesters, 7, 5) || is_in_epoch(gate.seen.attesters, 6, 5) { return .Some("the wrong attesters are forgotten") }
+    // Nothing is final since the start, so blocks still count.
+    if gate.seen.blocks.len() != 10 || gate.seen.blobs.len() != 10 { return .Some("blocks are forgotten too early") }
+    store.finalized = types.Checkpoint { epoch: 4, root: store.finalized.root }
+    gate.prune(store)
+    if gate.seen.blocks.len() != 6 || gate.seen.blobs.len() != 6 { return .Some("blocks from before what is final stay") }
+    .None
+}
+
+test "votes are forgotten after two epochs, and blocks once newer ones are final" {
+    provide { bls.Blst } {
+        assert with_node(.Fulu) { mut gate, mut store => .Ok(try_prune(mut gate, mut store)) }? == .None
+    }
+}
+
+priv fn try_clock(mut gate: Gate, store: fork_choice.Store) -> Option<str> {
+    // Slot 2 starts at 12 seconds here, and clocks may differ by half a second.
+    let edges: Vec<(u64, bool, bool, bool)> = [(11_499, true, false, false), (11_500, false, true, false), (12_500, false, true, false), (12_501, false, true, true), (18_500, false, true, true), (18_501, false, false, true)]
+    for (time_ms, future, now, started) in edges {
+        gate.start(time_ms)
+        let answer = (is_future(gate, store, 2), is_now(gate, store, 2), has_started(gate, store, 2))
+        if answer != (future, now, started) { return .Some("wrong at $time_ms") }
+    }
+    if !is_future(gate, store, ~0u64) || is_now(gate, store, ~0u64) || has_started(gate, store, ~0u64) { return .Some("the last slot of all is wrong") }
+    .None
+}
+
+test "each slot has some slack on both sides" {
+    provide { bls.Blst } {
+        assert with_node(.Fulu) { mut gate, mut store => .Ok(try_clock(mut gate, store)) }? == .None
+    }
+}
+
+test "only four old blocks of other chains get a state in an epoch" {
+    let gate = Gate.new(network(.Fulu), [5; 32])
+    for i in 0..4 { assert (try admit_stranger(mut gate, [i.to_u8(); 32], 3)) is .Ok(_) }
+    assert (try admit_stranger(mut gate, [4; 32], 3)) is .Err(_)
+    assert (try admit_stranger(mut gate, [2; 32], 3)) is .Ok(_)
+    assert (try admit_stranger(mut gate, [4; 32], 4)) is .Ok(_)
+}
+
+test "members are known by their epoch" {
+    let all: Vec<EpochMembers> = []
+    for index in [0u64, 63, 64, 1000] { note_in_epoch(mut all, 7, index) }
+    note_in_epoch(mut all, 8, 65)
+    for index in [0u64, 63, 64, 1000] { assert is_in_epoch(all, 7, index) && !is_in_epoch(all, 8, index) }
+    for index in [1u64, 62, 65, 999, 1001, 1_000_000] { assert !is_in_epoch(all, 7, index) }
+    assert is_in_epoch(all, 8, 65)
+    assert !is_in_epoch(all, 9, 65)
+}
+
+test "an aggregate is known if another one has all of its votes" {
+    let gate = Gate.new(network(.Fulu), [5; 32])
+    let key = RootKey { slot: 1, root: [2; 32], index: 3 }
+    add_votes(mut gate.seen.aggregates, key, Votes { bits: [0b0110, 1], len: 9 })
+    add_votes(mut gate.seen.aggregates, key, Votes { bits: [0b1001, 0], len: 9 })
+    let cases = [(0b0110u8, 1u8, true), (0b0010, 1, true), (0b0110, 0, true), (0b1000, 0, true), (0b1000, 1, false), (0b0111, 0, false)]
+    for (low, high, is_known) in cases { assert has_votes(gate.seen.aggregates, key, Votes { bits: [low, high], len: 9 }) == is_known }
+    assert !has_votes(gate.seen.aggregates, key, Votes { bits: [0b0010, 1], len: 10 })
+    assert !has_votes(gate.seen.aggregates, RootKey { slot: 1, root: [2; 32], index: 4 }, Votes { bits: [0, 0], len: 9 })
+}
+
+test "the proposers of the last eight epochs or chains are kept" {
+    let gate = Gate.new(network(.Fulu), [5; 32])
+    for epoch in 0..20 { keep_proposers(mut gate.seen, Proposers { epoch, root: [1; 32], indices: [] }) }
+    assert gate.seen.proposers.len() == 8
+    assert gate.seen.proposers[0].epoch == 12
+}
+
+test "a gas limit moves to the target by less than a 1024th" {
+    assert is_towards_target(30_000_000, 30_029_295, 60_000_000)
+    assert !is_towards_target(30_000_000, 30_029_296, 60_000_000)
+    assert is_towards_target(30_000_000, 29_970_705, 10_000_000)
+    assert !is_towards_target(30_000_000, 29_970_704, 10_000_000)
+    assert is_towards_target(30_000_000, 30_010_000, 30_010_000)
+    assert !is_towards_target(30_000_000, 30_000_000, 30_010_000)
+    assert is_towards_target(0, 0, 5)
+}
+
+test "no seed comes twice" {
+    let gate = Gate.new(network(.Fulu), [5; 32])
+    assert next_seed(mut gate) != next_seed(mut gate)
+}
+
+/// What a gate gets wrong when the head or the fork changes.
+priv fn try_changes(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> needs { bls.Blst } fails { Refusal } {
+    // The head that it knew before.
+    gate.head = .Some(fork_choice.Node { place: 9, status: .Pending })
+    if head_of(mut gate, mut store)?.place != 9 { return .Some("the head is asked for each message") }
+    wait_until(mut gate, mut store, 6000)
+    if head_of(mut gate, mut store)?.place != 0 { return .Some("an old head stays") }
+
+    // Fulu starts in the next epoch, while the store is still in this one.
+    let data = ssz.Ssz.zero<types.AttestationData>(rules_at(gate, 0))
+    for (epoch, fork) in [(0u64, spec.Fork.Electra), (1, spec.Fork.Fulu)] {
+        let s = gate.rules[fork.index()]
+        let domain = transition.compute_domain(transition.DOMAIN_RANDAO, s.version_of(fork), store.genesis_validators_root, s)
+        if message_for(gate, store, data, transition.DOMAIN_RANDAO, epoch) != transition.compute_signing_root(data, domain, s) {
+            return .Some("the fork of epoch $epoch is wrong")
+        }
+    }
+
+    // Keys from before Izar say nothing about signatures from then on.
+    let claim = Claim { message: [1; 32], signature: sign_as(3, [1; 32]), pq_signature: [] }
+    for is_new in [false, true] {
+        let answer = try look_at(mut store, 0, 0) { state, s, mut c => try expect_claim(state, s, mut c, 3, is_new, claim) }
+        let expected: Option<Refusal> = if is_new { .Some(Refusal.Ignore("a message is from the other side of Izar's start")) } else { .None }
+        if refusal_of(move answer) != expected { return .Some("the wrong keys are asked") }
+    }
+    .None
+}
+
+test "a gate goes along with a new head and a new fork" {
+    provide { bls.Blst } {
+        let s = network(.Electra)
+        s.epochs[spec.Fork.Fulu.index()] = 1
+        let gate = Gate.new(s, [5; 32])
+        let store = start_of_chain(s)?
+        let answer = try try_changes(mut gate, mut store)
+        store.release()
+        assert answer == .Ok(.None)
+    }
+}
+
+/// The same for the change to Izar, which comes in the next epoch.
+priv fn try_izar(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> needs { bls.Blst } fails { Refusal } {
+    wait_until(mut gate, mut store, 6000)
+    let exit = ssz.Ssz.zero<types.SignedVoluntaryExit>(rules_at(gate, 0))
+    exit.message.epoch = 5
+    if refusal_of(try gate.voluntary_exit(mut store, exit)) != .Some(Refusal.Ignore("an exit isn't valid yet")) { return .Some("no exits before Izar") }
+    for epoch in 0..3 {
+        let has_new_keys = look_at_keys(mut gate, mut store, epoch) { _state, s, mut _c => .Ok(s.has(.Izar)) }?
+        // Epoch 2 is too far away to get a state of its own.
+        if has_new_keys != (epoch == 1) { return .Some("the keys for epoch $epoch are wrong") }
+    }
+    let wanted = ssz.Ssz.zero<types.SignedProposerPreferences>(rules_at(gate, 0))
+    wanted.message.proposal_slot = 9
+    if refusal_of(try gate.proposer_preferences(mut store, wanted)) != .Some(Refusal.Ignore("a proposer's slot is in the first epoch of Izar")) { return .Some("who proposes first in Izar is known") }
+    wait_until(mut gate, mut store, 8 * 6000)
+    // The last block from before still has the old signature, for which the head has no keys.
+    let last_header = ssz.Ssz.zero<types.SignedBeaconBlockHeader>(rules_at(gate, 0))
+    last_header.message.slot = 7
+    last_header.message.parent_root = store.blocks[0].root
+    last_header.signature = sign_as(0, message_for(gate, store, last_header.message, transition.DOMAIN_BEACON_PROPOSER, 0))
+    if check_header(mut gate, mut store, last_header)? != 0 { return .Some("a header has another parent") }
+    if refusal_of(try gate.voluntary_exit(mut store, exit)) != .Some(Refusal.Ignore("exits come from the execution layer from Izar on")) {
+        return .Some("exits in Izar")
+    }
+    let last_slot = ssz.Ssz.zero<types.SignedAggregateAndProof>(rules_at(gate, 0))
+    last_slot.message.aggregate.data.slot = 7
+    if refusal_of(try gate.aggregate(mut store, last_slot)) != .Some(Refusal.Ignore("votes aren't put together from Izar on")) { return .Some("aggregates in Izar") }
+    let seen_before = ssz.Ssz.zero<types.PayloadAttestationMessage>(rules_at(gate, 0))
+    seen_before.data.slot = 7
+    if refusal_of(try gate.payload_attestation(mut store, seen_before)) != .Some(Refusal.Ignore("a payload attestation is from the other side of Izar's start")) { return .Some("payload attestations from before Izar") }
+    let vote_before = ssz.Ssz.zero<types.SingleAttestation>(rules_at(gate, 0))
+    vote_before.data.slot = 7
+    if refusal_of(try gate.single_attestation(mut store, vote_before, 0)) != .Some(Refusal.Ignore("an attestation is from the other side of Izar's start")) { return .Some("attestations from before Izar") }
+    for slot in 7..9 {
+        let message = ssz.Ssz.zero<types.SyncCommitteeMessage>(rules_at(gate, 0))
+        message.slot = slot
+        if refusal_of(try gate.sync_message(mut store, message, 0)) != .Some(Refusal.Ignore("there are no sync committees from Izar on")) { return .Some("sync messages in Izar") }
+    }
+    // 64 signatures are the most in Izar.
+    let s = network(.Izar)
+    let slashing = types.AttesterSlashing { attestation_1: ssz.Ssz.zero<types.IndexedAttestation>(s), attestation_2: ssz.Ssz.zero<types.IndexedAttestation>(s) }
+    for i in 0..s.max_attester_slashing_signatures_per_block { slashing.attestation_1.attesting_indices.items.push(i) }
+    if refusal_of(try gate.attester_slashing(mut store, slashing)) != .Some(Refusal.Known("the attesters' slashings are known already")) { return .Some("the most signatures are too many") }
+    slashing.attestation_2.attesting_indices.items.push(5)
+    if refusal_of(try gate.attester_slashing(mut store, slashing)) != .Some(Refusal.Reject("a proof against attesters has too many signatures")) { return .Some("there is no limit to signatures") }
+    let signed = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+    signed.message.slot = 8
+    signed.message.body.attester_slashings.items.push(slashing)
+    if refusal_of(try gate.block(mut store, signed)) != .Some(Refusal.Reject("a block has too many signatures")) { return .Some("there is no limit to a block's signatures") }
+    signed.message.body.attester_slashings.items[0].attestation_1.attesting_indices.items.truncate(1)
+    let missing = Refusal.Reject("a block has votes with too few or too many signatures")
+    for (first, second) in [(0u64, 1u64), (1, 0), (1, 2), (1, 1)] {
+        signed.message.body.attester_slashings.items[0].attestation_1.pq_signatures.items = Vec.filled(first, ssz.Seq { items: [] })
+        signed.message.body.attester_slashings.items[0].attestation_2.pq_signatures.items = Vec.filled(second, ssz.Seq { items: [] })
+        if (refusal_of(try gate.block(mut store, signed)) == .Some(missing.clone())) == (first == 1 && second == 1) { return .Some("a slashing with $first and $second signatures is taken wrong") }
+    }
+    let change = ssz.Ssz.zero<types.SignedBlsToExecutionChange>(rules_at(gate, 0))
+    if refusal_of(try gate.credentials_change(mut store, change)) != .Some(Refusal.Ignore("withdrawal addresses can't be set from Izar on")) {
+        return .Some("withdrawal addresses in Izar")
+    }
+    .None
+}
+
+test "a gate goes along with the change to Izar" {
+    provide { bls.Blst } {
+        let s = network(.Heze)
+        s.epochs[spec.Fork.Izar.index()] = 1
+        let gate = Gate.new(s, [5; 32])
+        let store = start_of_chain(s)?
+        let answer = try try_izar(mut gate, mut store)
+        store.release()
+        let wrong: str = match move answer {
+            .Ok(.Some(why)) => why,
+            .Ok(.None) => "",
+            .Err(refusal) => "refused: ${refusal}",
+        }
+        assert wrong == ""
+    }
+}
+
+/// An attestation that these validators have signed, for a made-up block.
+priv fn signed_by(gate: Gate, store: fork_choice.Store, indices: Vec<u64>, block: u8) -> types.IndexedAttestation needs { bls.Blst } {
+    let one = ssz.Ssz.zero<types.IndexedAttestation>(rules_at(gate, 0))
+    one.data.beacon_block_root = [block; 32]
+    let message = message_for(gate, store, one.data, transition.DOMAIN_BEACON_ATTESTER, 0)
+    let signatures: Vec<bls.Signature> = []
+    for index in indices { if bls.Signature.read(sign_as(index, message)) is .Some(signature) { signatures.push(signature) } }
+    one.signature = bls.Signature.sum(signatures).write()
+    one.attesting_indices.items = indices.clone()
+    one
+}
+
+priv fn try_slashing(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> needs { bls.Blst } fails { Refusal } {
+    wait_until(mut gate, mut store, 6000)
+    let first = types.AttesterSlashing { attestation_1: signed_by(gate, store, [1, 2, 3], 1), attestation_2: signed_by(gate, store, [2, 3, 4], 2) }
+    gate.attester_slashing(mut store, first)?
+    for index in 0..6 {
+        if has_member(gate.seen.attester_slashings, index) != (index == 2 || index == 3) { return .Some("validator $index is noted wrong") }
+    }
+    if refusal_of(try gate.attester_slashing(mut store, first)) != .Some(Refusal.Known("the attesters' slashings are known already")) { return .Some("a proof is taken twice") }
+    // One who voted once in the first proof can still be shown to have voted twice.
+    let mixed = types.AttesterSlashing { attestation_1: signed_by(gate, store, [2, 1], 1), attestation_2: signed_by(gate, store, [1, 2], 2) }
+    if refusal_of(try gate.attester_slashing(mut store, mixed)) != .Some(Refusal.Reject("an attestation's indices aren't in order")) { return .Some("any order will do") }
+    let second = types.AttesterSlashing { attestation_1: signed_by(gate, store, [1, 2], 1), attestation_2: signed_by(gate, store, [1, 2], 2) }
+    gate.attester_slashing(mut store, second)?
+    .None
+}
+
+test "a proof against attesters is about those who voted twice" {
+    provide { bls.Blst } {
+        assert with_node(.Fulu) { mut gate, mut store => try try_slashing(mut gate, mut store) }? == .None
+    }
+}
+
+test "a header is only known with the same signature" {
+    let gate = Gate.new(network(.Fulu), [5; 32])
+    let signed = ssz.Ssz.zero<types.SignedBeaconBlockHeader>(network(.Fulu))
+    assert !is_known_header(gate, [1; 32], signed)
+    gate.seen.headers.insert(BlockRoot { bytes: [1; 32] }, SeenHeader { slot: 0, signature: signed.signature, pq_signature: [] })
+    assert is_known_header(gate, [1; 32], signed)
+    assert !is_known_header(gate, [2; 32], signed)
+    signed.signature[95] = 1
+    assert !is_known_header(gate, [1; 32], signed)
+    signed.signature[95] = 0
+    signed.pq_signature.items.push(0)
+    assert !is_known_header(gate, [1; 32], signed)
+}
+
+priv fn try_first_withdrawals(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> needs { bls.Blst } {
+    let change = ssz.Ssz.zero<types.SignedBlsToExecutionChange>(rules_at(gate, 0))
+    let early = Refusal.Ignore("there are no withdrawals yet")
+    wait_until(mut gate, mut store, 47_499)
+    if refusal_of(try gate.credentials_change(mut store, change)) != .Some(early.clone()) { return .Some("an address comes too early") }
+    wait_until(mut gate, mut store, 47_500)
+    if refusal_of(try gate.credentials_change(mut store, change)) == .Some(early) { return .Some("an address comes too late") }
+    .None
+}
+
+test "withdrawal addresses can come half a second before Capella" {
+    provide { bls.Blst } {
+        let s = network(.Capella)
+        s.epochs[spec.Fork.Capella.index()] = 1
+        let gate = Gate.new(s, [5; 32])
+        let store = start_of_chain(network(.Bellatrix))?
+        let wrong = try_first_withdrawals(mut gate, mut store)
+        store.release()
+        assert wrong == .None
+    }
+}
+
+priv fn try_proposers(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> needs { bls.Blst } fails { Refusal } {
+    let root = store.blocks[0].root
+    keep_proposers(mut gate.seen, Proposers { epoch: 1, root, indices: [51, 52, 53, 54, 55, 56, 57, 58] })
+    keep_proposers(mut gate.seen, Proposers { epoch: 0, root: [1; 32], indices: [51, 52, 53, 54, 55, 56, 57, 58] })
+    if proposer_of(mut gate, mut store, 0, 0, 3)? != 0 { return .Some("the proposers are those of another epoch or chain") }
+    if proposer_of(mut gate, mut store, 0, 0, 11)? != 54 { return .Some("the proposers aren't kept") }
+    .None
+}
+
+test "proposers are known by their epoch and chain" {
+    provide { bls.Blst } {
+        assert with_node(.Fulu) { mut gate, mut store => try try_proposers(mut gate, mut store) }? == .None
+    }
+}
+
+/// An update after a final header, for the block of slot 6, that so many of 32 have signed.
+priv fn update_of(s: spec.Spec, finalized: u64, signers: u64) -> types.LightClientFinalityUpdate {
+    let update = ssz.Ssz.zero<types.LightClientFinalityUpdate>(s)
+    update.attested_header.beacon.slot = 5
+    update.finalized_header.beacon.slot = finalized
+    update.signature_slot = 6
+    for i in 0..signers { transition.set_bit(mut update.sync_aggregate.sync_committee_bits, i, true) }
+    update
+}
+
+priv fn own_of<T>(move data: T, fork: spec.Fork) -> Option<light.Forked<T>> { .Some(light.Forked { fork, data }) }
+
+priv fn try_light(mut gate: Gate, store: fork_choice.Store) -> Option<str> {
+    let s = network(.Altair)
+    let first = update_of(s, 3, 21)
+    // A third of the slot has to be over, and clocks may differ by half a second.
+    gate.start(6 * 6000 + 1999 - 500)
+    let answer = try gate.finality_update(store, first, .Altair, own_of(first.clone(), .Altair))
+    if refusal_of(answer) != .Some(Refusal.Ignore("an update comes before its block could")) { return .Some("an update comes too early") }
+    gate.start(6 * 6000 + 2000 - 500)
+    let answer = try gate.finality_update(store, first, .Fulu, own_of(first.clone(), .Altair))
+    if refusal_of(answer) != .Some(Refusal.Reject("an update is of another fork than its topic")) { return .Some("a topic has another fork's update") }
+    if (try gate.finality_update(store, first, .Altair, .None)) is .Ok(_) { return .Some("an update can't be compared") }
+    if (try gate.finality_update(store, first, .Altair, own_of(update_of(s, 3, 20), .Altair))) is .Ok(_) { return .Some("an update is another one") }
+    // The same final header is new again once two thirds have signed, but only once.
+    let cases: Vec<(u64, u64, bool)> = [(3, 21, true), (3, 21, false), (3, 20, false), (2, 32, false), (3, 22, true), (3, 32, false), (4, 1, true), (3, 32, false)]
+    for (finalized, signers, is_new) in cases {
+        let update = update_of(s, finalized, signers)
+        let answer = try gate.finality_update(store, update, .Altair, own_of(update.clone(), .Altair))
+        let expected: Option<Refusal> = if is_new { .None } else { .Some(Refusal.Known("a finality update isn't newer than the last one")) }
+        if refusal_of(answer) != expected { return .Some("the update of $signers signers with slot $finalized final is wrong") }
+    }
+
+    let signed = ssz.Ssz.zero<types.LightClientOptimisticUpdate>(s)
+    signed.attested_header.beacon.slot = 5
+    signed.signature_slot = 7
+    if (try gate.optimistic_update(store, signed, .Altair, own_of(signed.clone(), .Altair))) is .Ok(_) { return .Some("a signed header comes too early") }
+    signed.signature_slot = 6
+    let other = signed.clone()
+    other.sync_aggregate.sync_committee_signature[0] = 1
+    if (try gate.optimistic_update(store, signed, .Altair, own_of(other, .Altair))) is .Ok(_) { return .Some("a signed header is another one") }
+    if (try gate.optimistic_update(store, signed, .Altair, own_of(signed.clone(), .Altair))) is .Err(_) { return .Some("a signed header isn't taken") }
+    let answer = try gate.optimistic_update(store, signed, .Altair, own_of(signed.clone(), .Altair))
+    if refusal_of(answer) != .Some(Refusal.Known("an optimistic update isn't newer than the last one")) { return .Some("a signed header is taken twice") }
+    .None
+}
+
+test "light clients get what is new, once, and not too early" {
+    provide { bls.Blst } {
+        assert with_node(.Altair) { mut gate, mut store => .Ok(try_light(mut gate, store)) }? == .None
+    }
+}
+
+/// Adds a block that only fork choice's tree knows, and gives its place.
+priv fn add_block(mut store: fork_choice.Store, parent: u64, slot: u64) -> u64 {
+    let place = store.blocks.len()
+    let block = store.blocks[parent].clone()
+    block.root = [place.to_u8() + 100; 32]
+    block.parent = .Some(parent)
+    block.slot = slot
+    block.state_slot = slot
+    store.blocks.push(move block)
+    place
+}
+
+/// Two chains after the first block, of which one has a second block two epochs later.
+priv fn try_duties(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> needs { bls.Blst } fails { Refusal } {
+    let before_head = add_block(mut store, 0, 9)
+    let beside = add_block(mut store, 0, 10)
+    let head = add_block(mut store, before_head, 25)
+    gate.head = .Some(fork_choice.Node { place: head, status: .Pending })
+    // The blocks before epoch 2 have a say in epoch 3, and those of both chains before epoch 1 in
+    // epoch 2 are the same.
+    let cases: Vec<(u64, u64, u64, u64)> = [(before_head, 3, head, 3), (beside, 3, beside, 3), (beside, 2, head, 3), (head, 4, head, 3), (head, 5, head, 5)]
+    for (place, epoch, at, when) in cases {
+        if find_duties(mut gate, mut store, place, epoch)? != (at, when) { return .Some("the duties of block $place in epoch $epoch are elsewhere") }
+    }
+    if gate.seen.strangers != [(3, store.blocks[beside].root)] { return .Some("the wrong blocks are strangers") }
+    // The state of a block knows the next epoch as well.
+    let own_chain = add_block(mut store, beside, 17)
+    if find_duties(mut gate, mut store, own_chain, 3)? != (own_chain, 2) { return .Some("a state isn't used for the next epoch") }
+    .None
+}
+
+test "duties are those of the vote's own chain" {
+    provide { bls.Blst } {
+        assert with_node(.Fulu) { mut gate, mut store => try try_duties(mut gate, mut store) }? == .None
+    }
+}
+
+priv fn try_early_preferences(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> needs { bls.Blst } {
+    let wanted = ssz.Ssz.zero<types.SignedProposerPreferences>(network(.Gloas))
+    wanted.message.proposal_slot = 3
+    if refusal_of(try gate.proposer_preferences(mut store, wanted)) != .Some(Refusal.Ignore("there are no builders yet")) { return .Some("there are builders") }
+    let seen = ssz.Ssz.zero<types.PayloadAttestationMessage>(network(.Gloas))
+    if refusal_of(try gate.payload_attestation(mut store, seen)) != .Some(Refusal.Reject("a payload attestation is from before Gloas")) { return .Some("payloads come apart") }
+    .None
+}
+
+priv fn try_preferences(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> needs { bls.Blst } {
+    let wanted = ssz.Ssz.zero<types.SignedProposerPreferences>(rules_at(gate, 0))
+    wanted.message.proposal_slot = 3
+    wanted.message.dependent_root = store.blocks[0].root
+    // The first validator proposes in all slots here.
+    wanted.message.validator_index = 5
+    if refusal_of(try gate.proposer_preferences(mut store, wanted)) != .Some(Refusal.Reject("a validator doesn't propose in the slot")) { return .Some("someone else is asked") }
+    wanted.message.validator_index = 0
+    wanted.signature = sign_as(0, message_for(gate, store, wanted.message, transition.DOMAIN_PROPOSER_PREFERENCES, 0))
+    if refusal_of(try gate.proposer_preferences(mut store, wanted)) is .Some(refusal) { return .Some("the proposer isn't asked: ${refusal}") }
+    if gate.preferences(3, store.blocks[0].root) is .None { return .Some("the preferences aren't kept") }
+
+    // The state of a block in epoch 0 knows who proposes until the end of epoch 1.
+    for (slot, why) in [(15u64, "a proposer's preferences aren't known"), (16, "a bid's proposer isn't known yet")] {
+        wait_until(mut gate, mut store, slot * 6000)
+        let bid = ssz.Ssz.zero<types.SignedExecutionPayloadBid>(rules_at(gate, 0))
+        bid.message.slot = slot
+        bid.message.parent_block_root = store.blocks[0].root
+        bid.message.block_hash = [1; 32]
+        if refusal_of(try gate.bid(mut store, bid)) != .Some(Refusal.Ignore(why.clone())) { return .Some("a bid for slot $slot is refused for another reason") }
+    }
+    .None
+}
+
+test "only the proposer says what it wants, and bids don't come before that" {
+    provide { bls.Blst } {
+        assert with_node(.Gloas) { mut gate, mut store => .Ok(try_preferences(mut gate, mut store)) }? == .None
+    }
+}
+
+test "nobody asks builders for anything before Gloas" {
+    provide { bls.Blst } {
+        assert with_node(.Fulu) { mut gate, mut store => .Ok(try_early_preferences(mut gate, mut store)) }? == .None
+    }
+}
+
+/// Votes as they were until Deneb, with the bits of their committee.
+priv fn try_bits(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> needs { bls.Blst } fails { Refusal } {
+    wait_until(mut gate, mut store, 6000)
+    let members = members_of(mut store, 1, 1)?
+    let (single, subnet) = vote_of(gate, store, 1, 1, members[2])
+    let vote = ssz.Ssz.zero<types.Attestation>(rules_at(gate, 0))
+    vote.data = single.data
+    vote.data.index = 1
+    vote.signature = sign_as(members[2], message_for(gate, store, vote.data, transition.DOMAIN_BEACON_ATTESTER, 0))
+    vote.aggregation_bits.len = 4
+    let unfit = Refusal.Reject("an attestation's bits don't fit its committee")
+    let not_one = Refusal.Reject("an attestation isn't from one validator")
+    let cases: Vec<(u64, u8, Option<Refusal>)> = [(5, 0b0100, .Some(unfit.clone())), (3, 0b0100, .Some(unfit)), (4, 0b0110, .Some(not_one.clone())), (4, 0, .Some(not_one)), (4, 0b0100, .None)]
+    for (len, bits, expected) in cases {
+        vote.aggregation_bits.len = len
+        vote.aggregation_bits.bytes = [bits]
+        match (try gate.attestation(mut store, vote, subnet)) {
+            .Ok(left) => {
+                let found = gate.settle_alone(move left)?
+                if expected != .None || found.places != [2] || found.validators != [members[2]] { return .Some("the voter is wrong") }
+            }
+            .Err(refusal) => if expected != .Some(refusal) { return .Some("the bits $bits of $len are taken wrong") },
+        }
+    }
+    .None
+}
+
+test "an attestation has one bit of its committee" {
+    provide { bls.Blst } {
+        assert with_node(.Deneb) { mut gate, mut store => try try_bits(mut gate, mut store) }? == .None
+    }
+}
+
+priv fn try_early_column(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> needs { bls.Blst } {
+    wait_until(mut gate, mut store, 6000)
+    let column = ssz.Ssz.zero<types.DataColumnSidecar>(rules_at(gate, 0))
+    column.beacon_block_root = [7; 32]
+    for (slot, why) in [(2u64, "a column is from the future"), (1, "a message's block isn't known")] {
+        column.slot = slot
+        if refusal_of(try gate.column(mut store, column, 0)) != .Some(Refusal.Ignore(why.clone())) { return .Some("a column of slot $slot is refused for another reason") }
+    }
+    column.slot = 0
+    column.beacon_block_root = store.blocks[0].root
+    if refusal_of(try gate.column(mut store, column, 0)) != .Some(Refusal.Reject("a column isn't whole")) { return .Some("a column is empty") }
+    .None
+}
+
+test "a column doesn't come before its slot" {
+    provide { bls.Blst } {
+        assert with_node(.Gloas) { mut gate, mut store => .Ok(try_early_column(mut gate, mut store)) }? == .None
+    }
+}
+
+test "about sixteen of a committee put its votes together" {
+    let count: u64 = 0
+    for i in 0..250 {
+        let proof: [u8; 96] = [i.to_u8(); 96]
+        assert is_picked(proof, 31, 16) && is_picked(proof, 0, 16)
+        if is_picked(proof, 160, 16) { count += 1 }
+    }
+    // One in ten.
+    assert count > 12 && count < 40
+}
+
+test "a column has cells" {
+    provide { bls.Blst } {
+        assert with_node(.Fulu) { mut gate, mut store =>
+            let column = ssz.Ssz.zero<types.DataColumnSidecar>(rules_at(gate, 0))
+            let is_refused = refusal_of(try gate.column(mut store, column, 0)) == .Some(Refusal.Reject("a column isn't whole"))
+            .Ok(if is_refused { .None } else { .Some("a column is empty") })
+        }? == .None
+    }
+}
+
+/// Votes and signatures that someone put together who wasn't picked for that.
+priv fn try_picked(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> needs { bls.Blst } fails { Refusal } {
+    wait_until(mut gate, mut store, 6000)
+    let members = members_of(mut store, 1, 0)?
+    if members.len() != 32 { return .Some("a committee has ${members.len()} members") }
+    let (vote, _) = vote_of(gate, store, 1, 0, members[0])
+    let aggregate = ssz.Ssz.zero<types.SignedAggregateAndProof>(rules_at(gate, 0))
+    aggregate.message.aggregator_index = members[0]
+    aggregate.message.aggregate.data = vote.data
+    aggregate.message.aggregate.aggregation_bits.len = 32
+    aggregate.message.aggregate.aggregation_bits.bytes = [1, 0, 0, 0]
+    transition.set_bit(mut aggregate.message.aggregate.committee_bits, 0, true)
+    let contribution = contribution_of(gate, store, [1, 3], 63)
+    let counts: [u64; 2] = [0, 0]
+    for i in 0..20 {
+        let proof: [u8; 96] = [i.to_u8(); 96]
+        let is_one = is_picked(proof, 32, 16)
+        counts[if is_one { 1 } else { 0 }] += 1
+        let no = Refusal.Reject("a validator isn't an aggregator")
+        aggregate.message.selection_proof = proof
+        contribution.message.selection_proof = proof
+        if (refusal_of(try gate.aggregate(mut store, aggregate)) == .Some(no.clone())) == is_one { return .Some("proof $i of an attester is taken wrong") }
+        if (refusal_of(try gate.contribution(mut store, contribution)) == .Some(no)) == is_one { return .Some("proof $i of a sync committee's member is taken wrong") }
+    }
+    if counts[0] < 3 || counts[1] < 3 { return .Some("nearly all or none are picked") }
+    .None
+}
+
+test "only who was picked puts votes together" {
+    provide { bls.Blst } {
+        let s = network(.Fulu)
+        s.sync_committee_size = 128
+        let gate = Gate.new(s, [5; 32])
+        let store = start_with(s, 1024)?
+        let answer = try try_picked(mut gate, mut store)
+        store.release()
+        let wrong: str = match move answer {
+            .Ok(.Some(why)) => why,
+            .Ok(.None) => "",
+            .Err(refusal) => "refused: ${refusal}",
+        }
+        assert wrong == ""
+    }
+}

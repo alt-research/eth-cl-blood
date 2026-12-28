@@ -234,10 +234,11 @@ A `PublicKey` is always a point of the right group and never infinity, and a `Si
 | Sum of 512 keys | 313 µs |
 | Check a signature | 1.19 ms |
 | Check 64 signatures of 64 messages at once | 36.0 ms |
+| Check 64 signatures of one message at once | 9.9 ms |
 | Check 1,024 at once | 566 ms |
 | The same on 8 threads | 72 ms |
 
-A batch multiplies each signature with a random factor of 64 bits. Without the factors, two wrong signatures whose sum is right would pass.
+A batch multiplies each signature with a random factor of 64 bits. Without the factors, two wrong signatures whose sum is right would pass. Signatures of the same message are added up after that, with their keys, so that all of them take one pairing.
 
 ## Blobs and cells
 
@@ -268,6 +269,52 @@ So a cell costs 0.18 ms to check among 128 and 0.87 ms among 6: columns that arr
 Recovery doesn't notice wrong cells. It gives back another blob, so cells have to be checked first.
 
 The official tests don't notice if only the first cell of a batch is checked, or if a batch has no random factors. The tests in `pkg/kzg` do.
+
+## Fork choice
+
+`pkg/fork_choice` keeps all blocks since the last final one in a list, each after the one that it builds on. So a few passes over the list take the place of walks from block to block, which the specifications describe.
+
+- **Votes.** Going through a million votes for each head takes longer than all the rest. So each node keeps the balance that votes for it, and a new vote only takes a balance from one node and gives it to another. If more than one in eight votes has moved since the last head, as while a node catches up, all are counted again in one pass instead.
+- **Nodes.** From Gloas on, a block has three nodes: itself, the chain with its payload, and the chain without it. Every block has room for all three, so that the older forks take the same way.
+- **What an epoch would justify.** This depends on all validators, and going through them took longer than the rest of a block. So each block keeps the balance of who attested to the right checkpoints, and the next one of the same epoch only adds those whose vote it brought. A block that slashes someone counts them anew. The official tests compare both ways after every block.
+- **States.** Every block has its state, and they share all pages that didn't change. The states at the start of an epoch are made once and kept for all blocks and votes that need them.
+- **Two halves of a block.** `begin_block` does all checks, and `finish_block` adds the block with the answer of the execution layer. In between, nothing waits.
+
+Times on one thread with a million validators and a chain of 320 blocks that isn't final. Signatures aren't checked here. Other programs used about a quarter of the machine's 32 threads at the time, and these are the best of ten.
+
+| Step | Time |
+| --- | --- |
+| Head after a million new votes, which are counted at once | 1.8 ms |
+| Head again without anything new | 8.9 µs |
+| The attestations of a slot, one for each of 64 committees | 3.5 ms |
+| Head after them | 12 µs |
+| A block with the votes of a slot: state and checks | 15 ms |
+| Adding it, with its votes and a head before it | 3.0 ms |
+| Head after it | 18 µs |
+
+`speed choice` repeats this.
+
+## Gossip
+
+`pkg/gossip_rules` has one function for each topic. It fails with `Ignore`, `Known` or `Reject`, and else has noted the message. `Known` counts like `Ignore`, but says that nothing is wrong. A `Gate` keeps what came, and asks the store of fork choice about all else. It has no socket and no clock, so tests can give it any time.
+
+- **Votes come in two halves.** Attestations, aggregates, sync messages and payload attestations are most of what a node gets, and one signature alone takes over a millisecond to check. So the first half checks everything but the signatures, and gives an `Unsettled`. `which_are_signed` checks many of these together, also on another thread. `settle` notes the right ones, if no other one like it came in between. If one of them is wrong, they are checked again in groups of eight, and then one by one in the group with the wrong one.
+- **Who voted.** `settle` gives the places and indices of the voters, and the signature as a point. Whoever counts or keeps the vote needn't look for the committee again.
+- **Only accepted messages are noted.** Otherwise, a wrong one could keep the right one out.
+- **Which state has the duties.** The head's state knows the committees of its epoch and the ones before and after, and is used if the vote's chain has the same ones. Votes for another chain are checked with its own state. If that state first has to be moved on to a later epoch, this takes long, and nobody has checked a signature yet. So it is done for only four such blocks in an epoch, and votes for others are ignored.
+- **Columns that come together.** The proofs of many columns of one block take much less time together. So they also have two halves.
+- **Updates for light clients** have no signature check. They go on only if the node has made the same one.
+- **Blocks are noted by their proposer and slot.** A second one is ignored, whatever is in it. Nothing here makes proofs against such proposers yet.
+
+16,384 validators, 512 votes for one block, on one thread at the same time as the ones above, best of four. `speed gossip` repeats this.
+
+| Step | 64 votes | 512 votes |
+| --- | --- | --- |
+| All but the signatures, most of which is reading them | 10 ms | 80 ms |
+| The signatures | 9.9 ms | 70 ms |
+| Noting them | 14 µs | 89 µs |
+
+Heze has no inclusion lists in v1.7.3 of the specs, so there is no topic for them.
 
 ## Payloads
 
@@ -429,6 +476,58 @@ Measured with real blocks of mainnet, 450 in 452 slots, and with states of 2,425
 | 32 epochs before | 1.2 MB |
 
 Differences grow with the distance to the whole state. Up to 256 epochs may lie between them, and more than 32 weren't measured. The blocks of the large folder have 148 bytes and were made up for this. Opening reads only the index of a pack, so their size matters little. The program for the states needed 3.2 GB of memory at most, since a difference needs both states in memory; opening the large folder needed 0.2 GB.
+
+## The HTTP server
+
+`web` is a server and a small client for HTTP/1.1, on Blood's `std` alone. Blood has a package `http`, which `engine_link` uses. It keeps a whole answer in memory before it sends the first byte, and brings TLS and its cryptography along. A state has 248 MB on Hoodi as SSZ and 749 MB as JSON, so this server sends an answer while it is made.
+
+One task looks after all connections, and none of them can hold it up, since it never waits for a single client. A request goes to one of 8 workers when all of it has come. The worker gives the connection back with whatever the client has not taken yet. Only an answer that is sent while it is made keeps its worker, and at most half of the workers do that at a time. Past that, a long answer is collected in memory first. So small questions are answered while others fetch states.
+
+What a stranger can send has limits, all of them in `Settings`:
+
+- **Room.** 256 connections, 64 of them listeners; 16 KiB for a head; 8 MiB for most bodies and 32 MiB for blocks with blobs; 256 MiB for all bodies that are on their way in, and 1 GiB for answers on their way out. If there are too many clients, those that have been silent for two seconds go first.
+- **Time.** 10 seconds for a head. Bodies and answers get 20 seconds and then have to move at 64 KiB per second, or at 512 KiB per second if they keep a worker.
+- **Form.** Two lengths, a length beside chunks, spaces in the names of fields, or a bare line feed end the connection, for these are how requests are smuggled past others. An answer that fails halfway is cut off, so nobody takes it for a whole one.
+- **Names.** The server listens on 127.0.0.1 unless told otherwise, and can be given the only names that it may be called by. That keeps out web pages whose own name leads to this machine. A page can also send plain forms anywhere without asking, so a body has to say that it is JSON or SSZ.
+
+Listeners get each event once it is there, and a comment every 15 seconds. One for whom 4 MiB wait is cut off, and the others notice nothing. `Remote.stop` lets the answers that are being made go out, for at most 5 seconds.
+
+The client keeps one connection and has limits of the same kind. It asks again on a new connection only if the old one ended before any of the answer came, and only what may be asked twice.
+
+## The Beacon API
+
+`beacon_api` answers 98 kinds of requests of the [Beacon API](https://github.com/ethereum/beacon-APIs). It doesn't know where a node has its blocks and states. What it asks is in three services: `Chain` for blocks, states and the node itself, `Work` for whatever validators ask for and hand in, and `Records` for what explorers and light clients want. A node can start with `Chain` alone: the others have layers without anything, which answer 501.
+
+The JSON of every container comes from the same derive as its SSZ. Fields, their order and the forks they belong to are written once. Two marks are for names or numbers that the API has in another way than the specs. Numbers are text in this JSON, and the reader takes nothing else.
+
+Long answers are never whole in memory. A `Walk` remembers how far a state has been written, in JSON or in SSZ, and the writer goes on from there once the last part is sent. The offsets in SSZ stand before the data that they lead to, so the length of each list is worked out first. With Hoodi's state, SSZ in one piece took 666 and 714 ms and in parts 294 ms. Even copying it once into new memory takes half a second on that machine.
+
+`conformance api-speed` asks over real connections for a state of Hoodi with 1,737,025 validators. The server and the client were in one program, on a shared cloud machine (AMD EPYC 7B12, 32 threads) with other work on it, with 6 threads and the lowest priority. The times are medians of five, from the question to the last byte.
+
+| | Size | Time |
+|---|---|---|
+| All validators, JSON | 833 MB | 841 ms |
+| All active validators, JSON | 519 MB | 579 ms |
+| One validator in 1,000, JSON | 0.8 MB | 4.5 ms |
+| All balances, JSON | 73 MB | 191 ms |
+| All balances, SSZ | 28 MB | 103 ms |
+| The state, SSZ | 248 MB | 294 ms |
+| The state, JSON | 749 MB | 735 ms |
+| Committees of an epoch, the first time | 10 MB | 140 ms |
+| The same again | 10 MB | 35 ms |
+| Attester duties of one validator in 1,000 | 0.3 MB | 1.6 ms |
+| Proposer duties | 5 KB | 0.3 ms |
+| Sync committee duties of one validator in 1,000 | | 1.1 ms |
+| Whether the node is synced | | 0.3 ms, 99 of 100 within 0.5 ms |
+| The same while all validators or the state are sent | | 0.3 ms, 99 of 100 within 0.5 ms |
+
+The machine's other work matters a lot: in two earlier runs, all validators took 1.2 and 2.8 seconds. Nothing here computes roots or blocks beside the API, as a real node does, so these times can't be compared with those of whole clients.
+
+The description leaves some things open, and clients differ in them. Here, a validator whose balance is gone is `withdrawal_done` if its effective balance is zero, as in Lighthouse and Nimbus. Duties leave out validators that the state doesn't know, so one new validator doesn't cost the others their duties. If some things in a list are refused, the rest is taken, and the answer names each that failed. A block that was published but can't be imported gets 202.
+
+`conformance api` asks for the states, blocks and duties of 751 chains from the official tests (`sanity` and others of the minimal preset, all forks), and compares the answers with the files: SSZ byte for byte, JSON by reading it back, and votes and proposers with what the blocks say.
+
+Not there yet: the selections for committees and sync committees, which are for validators with split keys, answer 501. Of old versions of a route, only those are there that programs still use.
 
 ## Keys of the network
 

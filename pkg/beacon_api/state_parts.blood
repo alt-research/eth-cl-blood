@@ -1,0 +1,162 @@
+/// Single parts of a state, for those who don't want all of it.
+namespace beacon_api
+
+/// The randomness of an epoch.
+priv fn tell_randao(call: Call, mut a: web.Answer) needs { Chain } fails { web.Refusal } {
+    let asked = maybe(call, "epoch")?
+    let known = move take_state(call, find_state(call)?)?
+    defer release_known(move known)
+    let now = transition.get_current_epoch(known.state, known.s)
+    let epoch = asked ?? now
+    // The entry for the next epoch is the oldest one, until that starts.
+    if epoch > now || now - epoch >= known.s.epochs_per_historical_vector { fail bad("Epoch is out of range for the `randao_mixes` of the state") }
+    open_of_state(mut a, known.place)
+    a.body.push_byte('{')
+    put_hex(mut a.body, "randao", transition.get_randao_mix(known.state, known.s, epoch))
+    a.body.push_str("}}")
+}
+
+/// The committees of an epoch, or those of one slot or with one number.
+priv fn tell_committees(call: Call, mut a: web.Answer, desk: Shared<Mutex<Memory>>) needs { Chain } fails { web.Refusal } {
+    let slot = maybe(call, "slot")?
+    let index = maybe(call, "index")?
+    let asked = maybe(call, "epoch")?
+    let place = find_state(call)?
+    let epoch = asked ?? epoch_at(call, place.slot)
+    if slot is .Some(slot) && epoch_at(call, slot) != epoch { fail bad("Slot does not belong in epoch") }
+    let known = move take_state(call, place)?
+    defer release_known(move known)
+    let decision: Option<[u8; 32]> = try { .Some(decision_for(known.state, known.s, epoch)?) } catch { web.Refusal { .. } => .None }
+    if epoch > epoch_at(call, place.slot) + 1 { fail bad("the committees of the epoch aren't known yet") }
+    open_of_state(mut a, place)
+    a.body.push_byte('[')
+    let count = push_committees(desk, known.state, known.s, epoch, decision, slot, index, mut a.body)?
+    if count == 0 { fail bad("There is no such committee") }
+    a.body.push_str("]}")
+}
+
+/// Which sync committee of a state an epoch has: the current one, or the next.
+priv fn is_next_period(known: Known, epoch: u64) -> bool fails { web.Refusal } {
+    let s = known.s
+    if !s.has(.Altair) { fail bad("there are no sync committees before Altair") }
+    if s.has(.Izar) { fail bad("there are no sync committees since Izar") }
+    let period = epoch / s.epochs_per_sync_committee_period
+    let now = transition.get_current_epoch(known.state, s) / s.epochs_per_sync_committee_period
+    if period != now && period != now + 1 { fail bad("the sync committee of the epoch isn't known") }
+    period != now
+}
+
+/// The keys in a sync committee.
+priv fn sync_keys(known: Known, is_next: bool) -> Vec<[u8; 48]> {
+    if is_next { known.state.next_sync_committee.with { c => c.pubkeys.items.clone() } } else { known.state.current_sync_committee.with { c => c.pubkeys.items.clone() } }
+}
+
+/// Who is in a sync committee, and in each of its parts, which have a subnet each.
+priv fn tell_sync_committees(call: Call, mut a: web.Answer) needs { Chain } fails { web.Refusal } {
+    let asked = maybe(call, "epoch")?
+    let known = move take_state(call, find_state(call)?)?
+    defer release_known(move known)
+    let is_next = is_next_period(known, asked ?? transition.get_current_epoch(known.state, known.s))?
+    let finder = new_finder(sync_keys(known, is_next))
+    let members: Vec<u64> = Vec.filled(finder.keys.len(), std.u64.MAX)
+    known.state.validators.each { i, validator => find_key(finder, validator.pubkey) { place => members[place] = i } }
+    if members.contains(std.u64.MAX) { fail broken("a key of the sync committee has no validator") }
+    open_of_state(mut a, known.place)
+    a.body.push_byte('{')
+    name(mut a.body, "validators")
+    push_numbers(mut a.body, members)
+    name(mut a.body, "validator_aggregates")
+    a.body.push_byte('[')
+    let size = members.len() / 4
+    for i in 0..4u64 {
+        if i > 0 { a.body.push_byte(',') }
+        push_numbers(mut a.body, members[i * size..(i + 1) * size])
+    }
+    a.body.push_str("]}}")
+}
+
+/// Who says whether the payload of a slot came in time.
+priv fn tell_payload_committee(call: Call, mut a: web.Answer) needs { Chain } fails { web.Refusal } {
+    let asked = maybe(call, "slot")?
+    let known = move take_state(call, find_state(call)?)?
+    defer release_known(move known)
+    let slot = asked ?? known.place.slot
+    if !known.s.has(.Gloas) { fail bad("the state is from before gloas") }
+    let members = try { transition.get_ptc(known.state, known.s, slot)? } catch { transition.Invalid { why } => fail bad(why) }
+    if call.form == .Ssz {
+        a.kind(SSZ)
+        a.body.push_u64_le(slot)
+        for member in members { a.body.push_u64_le(member) }
+        return
+    }
+    open_of_state(mut a, known.place)
+    a.body.push_byte('{')
+    put_number(mut a.body, "slot", slot)
+    name(mut a.body, "validators")
+    push_numbers(mut a.body, members)
+    a.body.push_str("}}")
+}
+
+/// Refuses a question about something that came with a later fork.
+priv fn expect_fork(s: spec.Spec, fork: spec.Fork) fails { web.Refusal } { if !s.has(fork) { fail bad("the state is from before ${fork.name()}") } }
+
+/// Answers with a list as the state has it.
+priv fn give_part<T: ssz.Live + ?Discard>(call: Call, mut a: web.Answer, known: Known, part: T) needs { web.Out } {
+    if call.form == .Ssz {
+        let bytes: Vec<u8> = []
+        ssz.Live.write(part, known.s, mut bytes)
+        give_ssz(mut a, .Some(known.s.fork), move bytes)
+        return
+    }
+    open_known(mut a, .Some(known.s.fork), known.place.is_optimistic, known.place.is_finalized)
+    let walk = ssz.Walk.new(PART)
+    while !walk.is_done {
+        walk.most = a.body.len() + PART
+        ssz.push_part(part, known.s, mut walk, mut a.body)
+        if !web.Out.flow(mut a) { return }
+    }
+    a.body.push_byte('}')
+}
+
+priv fn tell_pending_deposits(call: Call, mut a: web.Answer) needs { Chain, web.Out } fails { web.Refusal } {
+    let known = move take_state(call, find_state(call)?)?
+    defer release_known(move known)
+    expect_fork(known.s, .Electra)?
+    give_part(call, mut a, known, known.state.pending_deposits)
+}
+
+priv fn tell_pending_withdrawals(call: Call, mut a: web.Answer) needs { Chain, web.Out } fails { web.Refusal } {
+    let known = move take_state(call, find_state(call)?)?
+    defer release_known(move known)
+    expect_fork(known.s, .Electra)?
+    give_part(call, mut a, known, known.state.pending_partial_withdrawals)
+}
+
+priv fn tell_pending_consolidations(call: Call, mut a: web.Answer) needs { Chain, web.Out } fails { web.Refusal } {
+    let known = move take_state(call, find_state(call)?)?
+    defer release_known(move known)
+    expect_fork(known.s, .Electra)?
+    give_part(call, mut a, known, known.state.pending_consolidations)
+}
+
+priv fn tell_builder_payments(call: Call, mut a: web.Answer) needs { Chain, web.Out } fails { web.Refusal } {
+    let known = move take_state(call, find_state(call)?)?
+    defer release_known(move known)
+    expect_fork(known.s, .Gloas)?
+    give_part(call, mut a, known, known.state.builder_pending_payments)
+}
+
+priv fn tell_builder_withdrawals(call: Call, mut a: web.Answer) needs { Chain, web.Out } fails { web.Refusal } {
+    let known = move take_state(call, find_state(call)?)?
+    defer release_known(move known)
+    expect_fork(known.s, .Gloas)?
+    give_part(call, mut a, known, known.state.builder_pending_withdrawals)
+}
+
+/// The proposers of this epoch and the next.
+priv fn tell_lookahead(call: Call, mut a: web.Answer) needs { Chain } fails { web.Refusal } {
+    let known = move take_state(call, find_state(call)?)?
+    defer release_known(move known)
+    expect_fork(known.s, .Fulu)?
+    give(mut a, call.form, known.s, known.state.proposer_lookahead, known.place.is_optimistic, known.place.is_finalized)
+}

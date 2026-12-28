@@ -1,0 +1,331 @@
+/// What the clients do in the longer tests of the server.
+namespace web
+
+priv fn start_client(port: u16, text: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = move std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    if text.len() > 0 { std.sys.Net.send(fd, text)? }
+    move fd
+}
+
+priv fn try_client(port: u16, text: str) -> Option<std.os.Fd> needs { std.sys.Net } {
+    try { Option<std.os.Fd>.Some(move start_client(port, text)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// What a client sees that sends this, and how long it took.
+priv fn timed(port: u16, text: str) -> (str, u64) needs { std.sys.Net, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let said = visit(port, [text.clone()], 0)
+    (said, (std.sys.Clock.now() - start) / 1_000_000)
+}
+
+/// Clients that send nothing, half a head, half a body, and something now and then, and one that
+/// comes meanwhile.
+priv fn play_slow_ones(port: u16) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let texts: Vec<str> = ["", "GET /echo HT", "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\nxy"]
+    let all: Vec<str> = []
+    let took: Vec<u64> = []
+    scope {
+        let first = fork { timed(port, texts[0]) }
+        let second = fork { timed(port, texts[1]) }
+        let third = fork { timed(port, texts[2]) }
+        let drip = fork {
+            // A letter every 50 ms, which would never end.
+            let start = std.sys.Clock.now()
+            let head: Vec<str> = ["GET /echo HTTP/1.1\r\nX: "]
+            for _ in 0..30u64 { head.push("a") }
+            let said = visit(port, head, 50)
+            (said, (std.sys.Clock.now() - start) / 1_000_000)
+        }
+        wait_ms(50)
+        let (good, time) = timed(port, LAST_ECHO)
+        all.push(plain(good))
+        took.push(time)
+        for (said, ms) in [first.join_ok(), second.join_ok(), third.join_ok(), drip.join_ok()] {
+            all.push(plain(said))
+            took.push(ms)
+        }
+    }
+    all.push("${took[0] < 100} ${took[1] >= 400 && took[1] < 1000} ${took[2] >= 400 && took[2] < 1000} ${took[3] >= 400 && took[3] < 1500}")
+    all
+}
+
+test "slow clients are told so, and keep nobody waiting" {
+    let all = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Out.Socket, Handler.Trial } { seen_by(quick(), .SlowOnes)? }
+    let late = "HTTP/1.1 408 Request Timeout|Content-Type: application/json|Content-Length: 50|Connection: close||{\"code\":408,\"message\":\"the request took too long\"}"
+    assert all[0] == ECHO_Z
+    assert all[1] == ""
+    assert all[2] == late
+    assert all[3] == late
+    assert all[4].starts_with(late) || all[4] == "(broken)"
+    assert all[5] == "true true true true"
+}
+
+/// More requests at once than workers and places to wait.
+priv fn play_crowd(port: u16) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let text = "GET /slow?300 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+    let good: u64 = 0
+    let busy: u64 = 0
+    let other: u64 = 0
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+        for _ in 0..6u64 {
+            tasks.push_linear(fork { visit(port, [text.clone()], 0) })
+            wait_ms(20)
+        }
+        for task in move tasks {
+            let said = task.join_ok()
+            if said.starts_with("HTTP/1.1 200 ") && said.ends_with("late") { good += 1 } else if said.starts_with("HTTP/1.1 503 ") { busy += 1 } else { other += 1 }
+        }
+    }
+    ["$good $busy $other"]
+}
+
+test "requests past the limit are told to come again" {
+    let settings = Settings { workers: 1, most_waiting: 2, ..quick() }
+    let all = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Out.Socket, Handler.Trial } { seen_by(settings, .Crowd)? }
+    assert all == ["3 3 0"]
+}
+
+/// Asks before it sends the body.
+priv fn play_continue(port: u16) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    try {
+        let fd = move start_client(port, "POST /echo HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 2\r\nConnection: close\r\n\r\n")?
+        defer std.sys.Net.close_quiet(move fd)
+        let word = read_until(fd, "\r\n\r\n")
+        std.sys.Net.send(fd, "ok")?
+        let refused = visit(port, ["POST /small HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 20\r\n\r\n"], 0)
+        [word, plain(read_to_end(fd)), plain(refused)]
+    } catch { std.sys.IoError { .. } => ["broken"] }
+}
+
+test "a client that asks before it sends a body" {
+    let all = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Out.Socket, Handler.Trial } { seen_by(quick(), .Continue)? }
+    assert all[0] == "HTTP/1.1 100 Continue\r\n\r\n"
+    assert all[1] == "HTTP/1.1 200 OK|Content-Type: text/plain|Content-Length: 17|Connection: close||Method.Post  2 ok"
+    assert all[2].starts_with("HTTP/1.1 413 ")
+}
+
+/// Two listeners, for one topic and for both.
+priv fn play_news_for_all(port: u16, remote: Remote) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    try {
+        let nobody = remote.wants(3)
+        remote.tell(1, "early", "nobody hears this")
+        let first = move start_client(port, "GET /news?1 HTTP/1.1\r\nHost: a\r\n\r\n")?
+        defer std.sys.Net.close_quiet(move first)
+        let head = read_until(first, "\r\n\r\n")
+        let both = move start_client(port, "GET /news?3 HTTP/1.1\r\nHost: a\r\n\r\n")?
+        let _ = read_until(both, "\r\n\r\n")
+        remote.tell(1, "one", "{\"a\":1}")
+        remote.tell(2, "two", "b\nc")
+        remote.tell(4, "four", "nobody wants this")
+        remote.tell(1, "one", "last")
+        let heard = read_until(first, "last\n\n")
+        let more = read_until(both, "last\n\n")
+        let comment = read_until(first, ":\n\n")
+        std.sys.Net.close_quiet(move both)
+        // Its leaving is noticed, so that nobody writes news for it any more.
+        let rounds: u64 = 0
+        while remote.wants(2) && rounds < 100 {
+            wait_ms(10)
+            rounds += 1
+        }
+        [plain(head), heard, more, comment, "$nobody ${remote.wants(1)} ${remote.wants(2)}"]
+    } catch { std.sys.IoError { .. } => ["broken"] }
+}
+
+test "listeners hear what they asked for" {
+    let settings = Settings { comment: 300, ..quick() }
+    let all = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Out.Socket, Handler.Trial } { seen_by(settings, .NewsForAll)? }
+    assert all[0] == "HTTP/1.1 200 OK|Content-Type: text/event-stream|Cache-Control: no-cache|Connection: close||"
+    assert all[1] == "event: one\ndata: {\"a\":1}\n\nevent: one\ndata: last\n\n"
+    assert all[2] == "event: one\ndata: {\"a\":1}\n\nevent: two\ndata: b\ndata: c\n\nevent: one\ndata: last\n\n"
+    assert all[3] == ":\n\n"
+    assert all[4] == "false true false"
+}
+
+/// A listener that never reads, and one that does.
+priv fn play_news_unread(port: u16, remote: Remote) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    try {
+        let deaf = move start_client(port, "GET /news?2 HTTP/1.1\r\nHost: a\r\n\r\n")?
+        defer std.sys.Net.close_quiet(move deaf)
+        let good = move start_client(port, "GET /news?4 HTTP/1.1\r\nHost: a\r\n\r\n")?
+        defer std.sys.Net.close_quiet(move good)
+        let _ = read_until(good, "\r\n\r\n")
+        while !remote.wants(2) { wait_ms(5) }
+        let long = std.text.repeat("x", 100_000)
+        let rounds: u64 = 0
+        while remote.wants(2) && rounds < 1000 {
+            remote.tell(2, "long", long)
+            rounds += 1
+            wait_ms(1)
+        }
+        remote.tell(4, "short", "hello")
+        [read_until(good, "hello\n\n"), "${rounds > 10 && rounds < 1000}"]
+    } catch { std.sys.IoError { .. } => ["broken"] }
+}
+
+test "a listener that doesn't read is cut off" {
+    let settings = Settings { most_news: 1_000_000, part_time: 60_000, ..quick() }
+    let all = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Out.Socket, Handler.Trial } { seen_by(settings, .NewsUnread)? }
+    assert all == ["event: short\ndata: hello\n\n", "true"]
+}
+
+priv fn play_too_many_listeners(port: u16, remote: Remote) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    try {
+        let first = move start_client(port, "GET /news?1 HTTP/1.1\r\nHost: a\r\n\r\n")?
+        let _ = read_until(first, "\r\n\r\n")
+        let second = plain(visit(port, ["GET /news?1 HTTP/1.1\r\nHost: a\r\n\r\n"], 0))
+        // A listener takes no place of the others.
+        let other = plain(visit(port, [LAST_ECHO.clone()], 0))
+        std.sys.Net.close_quiet(move first)
+        while remote.wants(1) { wait_ms(5) }
+        let third = move start_client(port, "GET /news?1 HTTP/1.1\r\nHost: a\r\n\r\n")?
+        let last = read_until(third, "\r\n\r\n")
+        std.sys.Net.close_quiet(move third)
+        [second, other, plain(last)]
+    } catch { std.sys.IoError { .. } => ["broken"] }
+}
+
+test "only so many may listen" {
+    let settings = Settings { most_listeners: 1, most_clients: 1, ..quick() }
+    let all = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Out.Socket, Handler.Trial } { seen_by(settings, .TooManyListeners)? }
+    assert all[0].starts_with("HTTP/1.1 503 ") && all[0].ends_with("\"too many clients listen already\"}")
+    assert all[1] == ECHO_Z
+    assert all[2].starts_with("HTTP/1.1 200 OK|Content-Type: text/event-stream")
+}
+
+/// Four clients that ask for a long answer and don't read it, which is more than there are
+/// workers, and others that come meanwhile.
+priv fn play_long_unread(port: u16) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let lazy = Vec.new_linear<std.os.Fd>()
+    for _ in 0..4u64 {
+        if move try_client(port, "GET /long?300000 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n") is .Some(fd) {
+            lazy.push_linear(move fd)
+        }
+    }
+    wait_ms(100)
+    let (said, took) = timed(port, LAST_ECHO)
+    wait_ms(3500)
+    let lengths: Vec<u64> = []
+    for fd in move lazy {
+        lengths.push(read_to_end(fd).len())
+        std.sys.Net.close_quiet(move fd)
+    }
+    let is_cut = true
+    for length in lengths { if length > 19_000_000 { is_cut = false } }
+    [plain(said), "${took < 1500} $is_cut ${lengths.len()}"]
+}
+
+test "clients that don't read long answers" {
+    let all = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Out.Socket, Handler.Trial } { seen_by(Settings { part_time: 2000, ..quick() }, .LongUnread)? }
+    assert all == [ECHO_Z.clone(), "true true 4"]
+}
+
+/// Stops the server while one answer is made and one connection is silent.
+priv fn play_stop(port: u16, remote: Remote) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let busy = fork { visit(port, ["GET /slow?400 HTTP/1.1\r\nHost: a\r\n\r\n"], 0) }
+        let idle = fork { timed(port, "") }
+        wait_ms(100)
+        remote.stop()
+        wait_ms(100)
+        let late = visit(port, [LAST_ECHO.clone()], 0)
+        let (silent, took) = idle.join_ok()
+        [plain(busy.join_ok()), "$silent${took < 350}", late]
+    }
+}
+
+test "a stopped server finishes its answers" {
+    let settings = Settings { idle: 60_000, ..quick() }
+    let all = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Out.Socket, Handler.Trial } { seen_by(settings, .StopInTheMiddle)? }
+    assert all == ["HTTP/1.1 200 OK|Content-Length: 4||late", "true", "no connection"]
+}
+
+/// Clients that send anything, and one that comes after them.
+priv fn play_noise(port: u16) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let parts: Vec<str> = [
+        "GET ", "/echo?1 ", "HTTP/1.1", "\r\n", "\r\n\r\n", "\n", "Host: a\r\n", "Content-Length: 5\r\n",
+        "Transfer-Encoding: chunked\r\n", "5\r\n", "hello", "0\r\n\r\n", GET_ECHO.clone(), "POST /echo HTTP/1.1\r\n", "\u{0}\u{7f}",
+    ]
+    let rng = std.rand.seeded(11)
+    let answered: u64 = 0
+    for _ in 0..300u64 {
+        let text = ""
+        for _ in 0..1 + rng.below(12) { text.push(parts[rng.below(parts.len())]) }
+        let fd = move try_client(port, text)
+        if move fd is .Some(open) {
+            if rng.below(2) == 0 {
+                let _ = try std.sys.Net.shutdown_write(open)
+                if read_to_end(open).starts_with("HTTP/1.1 ") { answered += 1 }
+            }
+            std.sys.Net.close_quiet(move open)
+        }
+    }
+    [plain(visit(port, [LAST_ECHO.clone()], 0)), "${answered > 50}"]
+}
+
+test "noise doesn't stop the server" {
+    let all = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Out.Socket, Handler.Trial } { seen_by(quick(), .Noise)? }
+    assert all == [ECHO_Z.clone(), "true"]
+}
+
+test "only names that are allowed" {
+    let settings = Settings { hosts: ["localhost", "[::1]"], ..quick() }
+    let head = "Connection: close\r\n\r\n"
+    let all = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Out.Socket, Handler.Trial } {
+        seen_by(settings, .Each([
+            (["GET /empty HTTP/1.1\r\nHost: LocalHost:5052\r\n$head"], 0), (["GET /empty HTTP/1.1\r\nHost: [::1]:5052\r\n$head"], 0),
+            (["GET /empty HTTP/1.1\r\nHost: evil.example\r\n$head"], 0), (["GET /empty HTTP/1.1\r\nHost: localhost.evil.example\r\n$head"], 0),
+            (["GET http://evil.example/empty HTTP/1.1\r\nHost: localhost\r\n$head"], 0), (["GET /empty HTTP/1.0\r\n$head"], 0),
+        ]))?
+    }
+    let codes: Vec<str> = []
+    for said in all { codes.push(said[9..12].clone()) }
+    assert codes == ["204", "204", "403", "403", "403", "403"]
+}
+
+/// More clients than have a place.
+priv fn play_door(port: u16) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        let silent = move start_client(port, GET_ECHO)?
+        defer std.sys.Net.close_quiet(move silent)
+        let first = read_until(silent, "a 0 ")
+        // The next one gets the silent one's place, but not at once.
+        let (second, waited) = timed(port, LAST_ECHO)
+        let end = read_to_end(silent)
+        scope {
+            let busy = fork { visit(port, ["GET /slow?600 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"], 0) }
+            wait_ms(100)
+            let (third, took) = timed(port, LAST_ECHO)
+            [plain(first), plain(second), "$end${waited > 1500 && waited < 10_000}", plain(busy.join_ok()), plain(third), "${took > 350}"]
+        }
+    } catch { std.sys.IoError { .. } => ["broken"] }
+}
+
+test "who comes when all places are taken waits for one" {
+    let settings = Settings { most_clients: 1, idle: 60_000, ..quick() }
+    let all = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Out.Socket, Handler.Trial } { seen_by(settings, .Door)? }
+    let slow = "HTTP/1.1 200 OK|Content-Length: 4|Connection: close||late"
+    assert all == [ECHO_A.clone(), ECHO_Z.clone(), "true", slow, ECHO_Z.clone(), "true"]
+}
+
+/// A client that goes on sending after it was refused. If the server were gone at once, some
+/// systems would throw the answer away before the client reads it.
+priv fn play_refused(port: u16) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    try {
+        let fd = move start_client(port, "POST /small HTTP/1.1\r\nHost: a\r\nContent-Length: 1000000\r\n\r\n")?
+        defer std.sys.Net.close_quiet(move fd)
+        let sent: u64 = 0
+        for _ in 0..5u64 {
+            wait_ms(30)
+            if (try std.sys.Net.send(fd, "more")).is_ok() { sent += 1 }
+        }
+        [read_to_end(fd)[..12].clone(), "$sent"]
+    } catch { std.sys.IoError { .. } => ["broken"] }
+}
+
+test "a refused client can finish what it says" {
+    let all = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Out.Socket, Handler.Trial } { seen_by(quick(), .Refused)? }
+    assert all == ["HTTP/1.1 413", "5"]
+}
