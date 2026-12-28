@@ -1,0 +1,143 @@
+/// Builders that a proposer asks itself, from Gloas on.
+///
+/// A bid is part of the chain there, so the state says who the builder is and whether it can pay,
+/// and the payload comes from the builder after the block. What it pays outside the chain is only a
+/// promise, of which the proposer counts as much as it wants to.
+namespace builder_link
+
+/// How long a builder may take for a bid, in milliseconds (`BUILDER_PROPOSAL_DELAY_TOLERANCE`).
+pub const DIRECT_BID_MS: u64 = 500
+
+/// How long a builder may take for preferences, or to take a block.
+priv const HAND_OVER_MS: u64 = 2000
+
+/// The longest bid without its blobs. From Izar on, its signature has some kilobytes.
+priv const MOST_DIRECT_BID: u64 = 65_536
+
+/// What a proposer wants a payload for.
+pub struct Question {
+    pub slot: u64
+    pub proposer: [u8; 48]
+    /// The payload that the new one builds on: that of the parent block, or if it never came, the
+    /// one before.
+    pub parent_hash: [u8; 32]
+    pub parent_gas_limit: u64
+    pub parent_root: [u8; 32]
+    /// What the proposer has told everyone in its preferences.
+    pub fee_recipient: [u8; 20]
+    pub gas_limit: u64
+}
+
+/// Asks a builder for a bid. `now_ms` is the time in milliseconds since 1970.
+pub fn ask_direct(builder: Address, s: spec.Spec, question: Question, auth: types.SignedBuilderRequestAuth, now_ms: u64, timeout_ms: u64) -> Call {
+    let path = "/eth/v1/builder/execution_payload_bid/${question.slot}/${hex_of(question.parent_hash)}/${hex_of(question.parent_root)}/${hex_of(question.proposer)}"
+    let most = MOST_DIRECT_BID + 128 * s.max_blobs(question.slot / s.slots_per_epoch)
+    let call = post(builder, path, .Some(s.fork), .Json, body_of(auth, s, .Json), timeout_ms, most)
+    call.fields.push(("Accept", "application/octet-stream;q=1.0,application/json;q=0.9"))
+    tell_time(mut call, now_ms)
+    call
+}
+
+@derive(ssz.Ssz)
+priv struct Preferences { max_execution_payment: u64 }
+
+@derive(ssz.Ssz)
+priv struct PreferencesRequest {
+    preferences: Preferences
+    auth: types.SignedBuilderRequestAuth
+}
+
+/// Tells a builder ahead of a slot how much of a payment outside the chain counts. `s` is of the
+/// fork of that slot.
+pub fn tell_preferences(builder: Address, s: spec.Spec, entry: types.BuilderPreferencesEntry) -> Call {
+    let request = PreferencesRequest { preferences: Preferences { max_execution_payment: entry.max_execution_payment }, auth: entry.auth.clone() }
+    post(builder, "/eth/v1/builder/builder_preferences/${hex_of(entry.proposer_pubkey)}", .Some(s.fork), .Json, body_of(request, s, .Json), HAND_OVER_MS, MOST_WORD)
+}
+
+/// Hands a signed block to the builder whose bid is in it, so that its payload comes soon.
+pub fn tell_block(builder: Address, s: spec.Spec, signed: types.SignedBeaconBlock) -> Call {
+    post(builder, "/eth/v1/builder/beacon_blocks", .Some(s.fork), .Ssz, body_of(signed, s, .Ssz), HAND_OVER_MS, MOST_WORD)
+}
+
+/// A builder's bid. `None` if it has none.
+pub fn read_direct_bid(s: spec.Spec, answer: Answer) -> Option<types.SignedExecutionPayloadBid> fails { Trouble } {
+    match answer.status {
+        200 => .Some(read_data<types.SignedExecutionPayloadBid>(s, answer)?),
+        204 => .None,
+        _ => fail refusal(answer),
+    }
+}
+
+/// Checks a bid that was asked for, and gives what it pays in all, in gwei, as far as that counts.
+///
+/// `state` is the one that the bid has to fit: at the block's slot, and after
+/// `transition.apply_parent_execution_payload` if the block builds on its parent's payload, since a
+/// builder may leave with that. The context may have no open claims. The seed has to be new, and
+/// nobody may know it before.
+pub fn check_direct_bid(
+    state: types.BeaconState,
+    s: spec.Spec,
+    mut c: transition.Context,
+    seed: [u8; 32],
+    question: Question,
+    entry: types.BuilderEntry,
+    signed: types.SignedExecutionPayloadBid,
+) -> u64 needs { bls.Blst } fails { Unfit } {
+    let bid = signed.message
+    let epoch = transition.get_current_epoch(state, s)
+    expect(bid.slot == question.slot && state.slot == question.slot, "it is for another slot")?
+    expect(bid.parent_block_hash == question.parent_hash, "it builds on another payload")?
+    expect(bid.parent_block_root == question.parent_root, "it builds on another block")?
+    expect(bid.block_hash != ssz.ZERO_ROOT && bid.block_hash != bid.parent_block_hash, "its payload has no hash of its own")?
+    expect(bid.prev_randao == transition.get_randao_mix(state, s, epoch), "it has the wrong randomness")?
+    expect(bid.fee_recipient == question.fee_recipient, "it pays someone else than the proposer wants")?
+    expect(bid.gas_limit == gas_limit_towards(question.parent_gas_limit, question.gas_limit), "it has another gas limit than the proposer wants")?
+    expect(bid.blob_kzg_commitments.items.len() <= s.max_blobs(epoch), "it has too many blobs")?
+    let total = bid.value.saturating_add(std.num.min(bid.execution_payment, entry.max_execution_payment))
+    expect(total >= entry.min_bid, "it pays too little")?
+    let builder = try { transition.get_builder(state, bid.builder_index)? } catch { transition.Invalid { .. } => fail Unfit { why: "nobody knows its builder" } }
+    let key = if s.has(.Izar) { transition.name_of_pq(builder.pq_pubkey) } else { builder.pubkey }
+    expect(entry.builder_pubkeys.items.is_empty() || entry.builder_pubkeys.items.contains(key), "its builder isn't one of those that the proposer named")?
+    expect(builder.version == transition.PAYLOAD_BUILDER_VERSION, "its builder isn't for payloads")?
+    expect(transition.is_active_builder(state, builder), "its builder isn't active")?
+    let can_pay = try { transition.can_builder_cover_bid(state, s, bid.builder_index, bid.value)? } catch { transition.Invalid { .. } => false }
+    expect(can_pay, "its builder can't pay it")?
+    try {
+        transition.expect_bid_signature(state, s, mut c, signed)?
+        c.verify_claims(state, seed)?
+    } catch {
+        transition.Invalid { why } => fail Unfit { why },
+    }
+    total
+}
+
+/// What a bid pays, and how much that counts, from Gloas on.
+@derive(Copy, Eq, Show)
+pub struct Offer {
+    /// In gwei.
+    pub total: u64
+    /// In percent, where the node's own payload has 100.
+    pub boost: u64
+}
+
+/// The place of the offer that a block takes. `None` for the node's own payload, which also wins if
+/// both are worth the same. Of offers that are worth the same, the first wins.
+pub fn choose(own: Option<Own>, offers: [Offer]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let most = Wei.of_gwei(0)
+    for i in 0..offers.len() {
+        let offer = offers[i]
+        if offer.boost == 0 { continue }
+        let counted = times(Wei.of_gwei(offer.total), offer.boost) ?? { continue }
+        if own is .Some(mine) {
+            if mine.is_advised { return .None }
+            let .Some(counted_own) = times(mine.value, 100) else { continue }
+            if offer.boost != std.u64.MAX && !counted_own.is_less(counted) { continue }
+        }
+        if best is .None || most.is_less(counted) {
+            best = .Some(i)
+            most = counted
+        }
+    }
+    best
+}

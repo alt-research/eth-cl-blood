@@ -330,7 +330,7 @@ test "openings without end" {
         events.clear()
         s.node.receive(s.keys, s.wire, mut events)?
         assert s.node.talks.len() == 1
-        assert s.node.mux.held == 0
+        assert s.node.mux.held() == 0
         s.wire.clear()
         assert s.session.seal(frame(DATA, FIN, 1, 0), mut s.wire)
         s.node.receive(s.keys, s.wire, mut events)?
@@ -416,9 +416,9 @@ test "bytes that come with the name" {
         assert s.session.seal(join([frame(DATA, SYN, 1, text.len()), text.clone()]), mut s.wire)
         let events: Vec<Event> = []
         s.node.receive(s.keys, s.wire, mut events)?
-        assert data_of(events, 1) == b"hello" && s.node.mux.held == 5
+        assert data_of(events, 1) == b"hello" && s.node.mux.held() == 5
         s.node.consumed(1, 5)
-        assert s.node.mux.held == 0
+        assert s.node.mux.held() == 0
     }
 }
 
@@ -428,5 +428,99 @@ test "a clock that is set back" {
         let events: Vec<Event> = []
         node.tick(1000, mut events)?
         assert events.len() == 0 && !node.is_closed()
+    }
+}
+
+/// Nimbus and Lodestar have only mplex over TCP. Yamux is named first, and never used if one side
+/// doesn't know it.
+test "a node that has only mplex" {
+    provide { secp256k1.Native } {
+        for only in 0..2 {
+            for step in [1u64, 100_000] {
+                let p = pair(.None)
+                if only == 0 { p.first.muxes = [MPLEX] } else { p.second.muxes = [MPLEX] }
+                let (at_first, at_second) = carry(mut p, step)?
+                assert at_first.len() == 2 && at_second.len() == 2 && p.first.is_ready() && p.second.is_ready()
+                assert p.first.mux.is_mplex && p.second.mux.is_mplex
+                let .Some(id) = p.first.open([ECHO], 0) else { assert false }
+                let .Some(back) = p.second.open([OTHER], 0) else { assert false }
+                let long: Vec<u8> = Vec.filled(200_000, 9)
+                assert p.first.send(id, long) && p.second.send(back, b"back")
+                p.first.finish(id)
+                assert p.first.waiting_in_all() >= 200_000
+                let (at_first, at_second) = carry(mut p, step)?
+                assert p.first.waiting_in_all() == 0
+                assert data_of(at_first, back) == b"back" && data_of(at_second, id) == long
+                assert at_second.count({ event => event == .Finished(id) }) == 1
+                assert p.second.held() == 200_000
+                p.second.consumed(id, 200_000)
+                assert p.second.held() == 0
+                p.second.reset(id)
+                let (at_first, _) = carry(mut p, step)?
+                assert at_first == [.Reset(id)]
+                // Whoever waits for much says so beforehand.
+                if step > 1 {
+                    p.second.widen(back, 2_000_000)
+                    let much: Vec<u8> = Vec.filled(2_000_000, 1)
+                    assert p.first.send(back, much)
+                    let _ = carry(mut p, step)?
+                    assert p.second.held() == 2_000_000
+                }
+                // Nobody can be told that this side leaves, but it opens nothing more.
+                p.first.go_away(0)
+                assert p.first.open([ECHO], 0) == .None && sent(mut p.first).len() == 0
+            }
+        }
+        // Both know both.
+        let p = pair(.None)
+        let _ = carry(mut p, 100)?
+        assert !p.first.mux.is_mplex && !p.second.mux.is_mplex
+    }
+}
+
+/// The bytes of a node that names only mplex, and opens a stream at once.
+test "what a node without yamux says" {
+    provide { secp256k1.Native } {
+        let s = stage(Limits {})?
+        assert s.session.seal(b"\x13/multistream/1.0.0\n\x0d/mplex/6.7.0\n\x00\x00\x02\x14\x13/multistream/1.0.0\n", mut s.wire)
+        let events: Vec<Event> = []
+        s.node.receive(s.keys, s.wire, mut events)?
+        let said = read_all(mut s.session, sent(mut s.node))
+        // It takes mplex, and answers on the stream that came right after the name.
+        assert said == b"\x13/multistream/1.0.0\n\x0d/mplex/6.7.0\n\x01\x14\x13/multistream/1.0.0\n"
+        s.wire.clear()
+        assert s.session.seal(b"\x07\x00", mut s.wire)
+        assert (try s.node.receive(s.keys, s.wire, mut events)) is .Err(.Protocol)
+    }
+}
+
+/// What a node on Hoodi said to this one, which had only yamux then and gave up.
+test "a node that is dialed and answers na to yamux" {
+    provide { secp256k1.Native } {
+        let keys = node_keys(1)
+        let other = node_keys(2)
+        let node = Connection.dial(keys, [10; 32], .None, [ECHO], Limits {}, 0)
+        let events: Vec<Event> = []
+        let wire = std.bytes.Bytes.new()
+        let opening = Opening.listen(other, [20; 32])
+        let first = sent(mut node)
+        let at: u64 = 28
+        assert opening.receive(other, first, mut at, mut wire)?.is_none()
+        node.receive(keys, join([b"\x13/multistream/1.0.0\n\x07/noise\n", wire.view_of().to_vec()]), mut events)?
+        let answer = sent(mut node)
+        let at: u64 = 0
+        wire.clear()
+        let .Some(secured) = opening.receive(other, answer, mut at, mut wire)? else { assert false }
+        let Secured { session, .. } = secured
+        assert read_all(mut session, answer[at..]) == b"\x13/multistream/1.0.0\n\x0d/yamux/1.0.0\n"
+        assert session.seal(b"\x13/multistream/1.0.0\n\x03na\n", mut wire)
+        node.receive(keys, wire, mut events)?
+        assert !node.is_ready() && read_all(mut session, sent(mut node)) == b"\x0d/mplex/6.7.0\n"
+        wire.clear()
+        assert session.seal(b"\x0d/mplex/6.7.0\n", mut wire)
+        node.receive(keys, wire, mut events)?
+        assert node.is_ready() && node.mux_name() == MPLEX && events == [.Secured(other.peer), .Ready]
+        let .Some(_) = node.open([ECHO], 0) else { assert false }
+        assert read_all(mut session, sent(mut node)) == b"\x00\x00\x02\x1b\x13/multistream/1.0.0\n\x06/echo\n"
     }
 }

@@ -1,0 +1,112 @@
+/// How far a connection with a peer gets, step by step. It uses `libp2p.Connection` alone, without
+/// the node around it, and asks only who the peer is.
+namespace peer_probe
+
+/// How long all of it may take, in nanoseconds.
+priv const LONGEST_KNOCK: u64 = 15_000_000_000
+
+/// What a connection has done so far.
+struct Knock {
+    connection: libp2p.Connection
+    keys: libp2p.NoiseKeys
+    reader: libp2p.InfoReader
+    /// The last step that was reached.
+    step: str = "the socket was open"
+    agent: Option<str> = .None
+    came: u64 = 0
+}
+
+priv fn milliseconds_since(start: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - start) / 1_000_000 }
+
+/// Takes what came, and gives what there is to say of it. False once nothing more is wanted.
+fn Knock.take(mut k: Knock, bytes: [u8], mut lines: Vec<str>) -> bool needs { secp256k1.Native } {
+    // Until both sides agree on Noise, all is readable.
+    if k.came == 0 { lines.push("the first ${bytes.len()} bytes: ${words(bytes[..std.num.min<u64>(bytes.len(), 40)])}") }
+    k.came += bytes.len()
+    let events: Vec<libp2p.Event> = []
+    let result = try k.connection.receive(k.keys, bytes, mut events)
+    for event in events {
+        match event {
+            .Secured(_) => {
+                k.step = "the handshake was done"
+                lines.push(k.step.clone())
+            }
+            .Ready => {
+                k.step = "both sides had agreed on ${k.connection.mux_name()}"
+                lines.push(k.step.clone())
+                let _ = k.connection.open([libp2p.IDENTIFY_PROTOCOL], 0)
+            }
+            .Data { stream, bytes } => {
+                k.connection.consumed(stream, bytes.len())
+                if k.reader.receive(bytes) is .Whole(info) {
+                    k.agent = .Some(words(info.agent))
+                    lines.push("it is ${words(info.agent)}")
+                }
+            }
+            .Refused(_) => lines.push("it doesn't say who it is"),
+            .GoAway(code) => lines.push("it leaves with the code $code"),
+            _ => {}
+        }
+    }
+    if result is .Err(why) { lines.push("WRONG: $why after ${k.came} bytes, when ${k.step}") }
+    result.is_ok() && k.agent.is_none()
+}
+
+fn Knock.new(secret: secp256k1.SecretKey, id: Option<libp2p.PeerId>, random: [u8; 32], fixed: [u8; 32], now: u64) -> Knock
+    needs { secp256k1.Native } {
+    let keys = libp2p.NoiseKeys.new(secret, fixed)
+    let connection = libp2p.Connection.dial(keys, random, id, [libp2p.IDENTIFY_PROTOCOL, libp2p.PING_PROTOCOL], libp2p.Limits {}, now)
+    Knock { connection, keys, reader: libp2p.InfoReader.new() }
+}
+
+/// Dials a peer and shows each step. True if it has said who it is.
+fn knock(secret: secp256k1.SecretKey, name: str, at: std.sys.SocketAddr, id: Option<libp2p.PeerId>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, secp256k1.Native } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let fd = match move try std.sys.Net.connect(at, .Some(std.os.Timespec { sec: 10, nsec: 0 })) {
+        .Ok(fd) => move fd,
+        .Err(e) => {
+            say("$name: no connection after ${milliseconds_since(start)} ms: ${e.kind.message()}")?
+            return false
+        }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    say("$name: the socket is open after ${milliseconds_since(start)} ms")?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poller = move std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let k = Knock.new(secret, id, libp2p.node.entropy()?, libp2p.node.entropy()?, libp2p.node.clock())
+    defer k.keys.wipe()
+    let goes_on = true
+    while goes_on {
+        k.connection.fill()
+        // It's little, so the socket has room for all of it.
+        let bytes = k.connection.output.view_of().to_vec()
+        if bytes.len() > 0 { std.sys.Net.send(fd, bytes)? }
+        k.connection.output.drop(bytes.len())
+        let passed = std.sys.Clock.now() - start
+        if passed >= LONGEST_KNOCK {
+            say("$name: WRONG: silent since ${k.step}, after ${passed / 1_000_000} ms and ${k.came} bytes")?
+            return false
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(LONGEST_KNOCK - passed))?
+        let input = std.bytes.Bytes.new()
+        let count = try { std.sys.Net.recv_upto(fd, mut input, 65_536)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { continue }
+                say("$name: WRONG: ${kind.message()} after ${milliseconds_since(start)} ms, when ${k.step}")?
+                return false
+            }
+        }
+        if count == 0 {
+            say("$name: WRONG: it has closed the connection after ${milliseconds_since(start)} ms and ${k.came} bytes, when ${k.step}")?
+            return false
+        }
+        let lines: Vec<str> = []
+        goes_on = k.take(input.view_of(), mut lines)
+        for line in lines { say("$name: $line, after ${milliseconds_since(start)} ms")? }
+    }
+    k.agent.is_some()
+}

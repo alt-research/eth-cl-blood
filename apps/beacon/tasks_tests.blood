@@ -1,0 +1,383 @@
+/// The queues, the execution client's task and the disk's task, with tasks that take turns in a random
+/// order and a clock that doesn't cost time.
+namespace beacon
+
+/// How an execution client behaves that isn't there.
+priv enum Mood {
+    /// It answers after a while.
+    Well
+    /// It never answers.
+    Silent
+    /// It can't be reached before this time, in milliseconds.
+    AwayUntil(u64)
+    /// It never answers to calls about this payload.
+    Stuck([u8; 32])
+    /// It refuses all calls about this payload with an error of its own.
+    Refuses([u8; 32])
+}
+
+priv struct Client {
+    mood: Mood
+    /// How long it takes for an answer at most, in milliseconds.
+    slow_ms: u64
+    dice: u64
+    invalid: Vec<[u8; 32]>
+    /// What it was asked, with the times.
+    judged: Vec<([u8; 32], u64)>
+    chosen: Vec<([u8; 32], u64)>
+    running: u64
+    most_running: u64
+}
+
+priv fn a_client(move mood: Mood, seed: u64) -> Client { Client { mood, slow_ms: 300, dice: seed * 77 + 1, invalid: [], judged: [], chosen: [], running: 0, most_running: 0 } }
+
+priv fn clock_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000) }
+
+priv fn nap(time_ms: u64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.Duration { ns: time_ms.to_i64() * 1_000_000 }) }
+
+/// A number below `limit` that looks random.
+priv fn roll_with(mut dice: u64, limit: u64) -> u64 {
+    dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (dice >> 33) % limit
+}
+
+priv fn answer_like(client: Shared<Mutex<Client>>, hash: [u8; 32], is_choice: bool) -> engine.PayloadStatus needs { std.tasks.Tasks, std.sys.Clock } fails { engine.Error } {
+    let now = clock_ms()
+    let (mood, wait) = Shared.with_mutex(client) { mut one =>
+        if is_choice { one.chosen.push((hash, now)) } else { one.judged.push((hash, now)) }
+        one.running += 1
+        one.most_running = std.num.max<u64>(one.most_running, one.running)
+        let slow_ms = one.slow_ms
+        (one.mood.clone(), roll_with(mut one.dice, slow_ms))
+    }
+    // A link gives up after some seconds.
+    let is_silent = mood is .Silent || mood is .Stuck(bad) && bad == hash
+    nap(if is_silent { 8000 } else { wait })
+    Shared.with_mutex(client) { mut one => one.running -= 1 }
+    if is_silent { fail engine.Error.TooLate }
+    if mood is .AwayUntil(end) && clock_ms() < end { fail engine.Error.Away { why: "nobody is there" } }
+    if mood is .Refuses(bad) && bad == hash { fail engine.Error.Refused { code: -32000, message: "no" } }
+    let is_bad = Shared.with_mutex(client) { mut one => one.invalid.contains(hash) }
+    engine.PayloadStatus { status: if is_bad { .Invalid } else { .Valid }, latest_valid_hash: .None, error: .None, has_listed: .None }
+}
+
+priv layer Moody(client: Shared<Mutex<Client>>): Execution needs { std.tasks.Tasks, std.sys.Clock } {
+    fn judge(s: spec.Spec, request: types.NewPayloadRequest) -> engine.PayloadStatus fails { engine.Error } { answer_like(client, request.execution_payload.block_hash, false)? }
+    fn choose(s: spec.Spec, choice: engine.Forkchoice) -> engine.PayloadStatus fails { engine.Error } { answer_like(client, choice.head, true)? }
+}
+
+priv fn hash_of(i: u64) -> [u8; 32] { made_up(6, i) }
+
+priv fn a_question(s: spec.Spec, i: u64) -> Question {
+    let request = ssz.Ssz.zero<types.NewPayloadRequest>(s)
+    request.execution_payload.block_hash = hash_of(i)
+    Question { slot: 8 + i, hash: hash_of(i), request, size: 1000, tries: 0 }
+}
+
+priv fn a_choice(i: u64) -> Choice { Choice { slot: 8 + i, forkchoice: engine.Forkchoice { head: hash_of(i), safe: [0; 32], finalized: [0; 32] } } }
+
+/// What a chain would have heard.
+priv struct Heard {
+    verdicts: Vec<([u8; 32], fork_choice.Verdict)>
+    turns: Vec<bool>
+    warnings: u64
+}
+
+priv fn listen(inbox: Inbox, mut heard: Heard) {
+    for answer in move inbox.answers() {
+        match answer {
+            .Verdict { hash, verdict } => heard.verdicts.push((hash, verdict)),
+            .Execution { is_there, .. } => heard.turns.push(is_there),
+            .Warning { .. } => { heard.warnings += 1 }
+            _ => {}
+        }
+    }
+}
+
+/// Asks about payloads and chooses heads, with pauses of random length, and stops the office at the
+/// end. Gives what the chain heard, and how long the last call of the chain's side took.
+priv fn ask_office(client: Shared<Mutex<Client>>, seed: u64, count: u64, pause_ms: u64, wait_ms: u64) -> (Heard, u64, u64) needs { std.tasks.Tasks, std.sys.Clock } {
+    let network = test_network(.Electra)
+    let office = Office.new()
+    defer Office.release(move office)
+    let inbox = Inbox.new()
+    defer Inbox.release(move inbox)
+    let heard = Heard { verdicts: [], turns: [], warnings: 0 }
+    let dice = seed + 5
+    let (slowest, end) = scope {
+        let task = fork { provide { Moody(client) } { office.run(inbox, network) } }
+        let s = network.at(.Electra)
+        let slowest: u64 = 0
+        for i in 0..count {
+            let before = clock_ms()
+            office.ask(a_question(s, i))
+            if roll_with(mut dice, 3) == 0 || i + 1 == count { office.choose(a_choice(i)) }
+            slowest = std.num.max<u64>(slowest, clock_ms() - before)
+            if pause_ms > 0 { nap(roll_with(mut dice, pause_ms)) }
+            listen(inbox, mut heard)
+        }
+        nap(wait_ms)
+        listen(inbox, mut heard)
+        let before = clock_ms()
+        office.close()
+        std.tasks.Task.cancel(move task)
+        (slowest, before)
+    }
+    (heard, slowest, clock_ms() - end)
+}
+
+test "each payload gets its verdict, and the newest head is chosen" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let client = Shared.new_mutex(a_client(.Well, seed))
+        defer Shared.release_mutex(move client)
+        Shared.with_mutex(client) { mut one => one.invalid = [hash_of(3), hash_of(7)] }
+        let (heard, slowest, end) = ask_office(client, seed, 20, 400, 60_000)
+        for i in 0..20 {
+            let bad = i == 3 || i == 7
+            let verdict: fork_choice.Verdict = if bad { .Invalid(.None) } else { .Valid }
+            assert heard.verdicts.any { one => one.0 == hash_of(i) && one.1 == verdict }
+            assert !heard.verdicts.any { one => one.0 == hash_of(i) && one.1 != verdict }
+        }
+        assert heard.turns == [true] && heard.warnings == 0
+        assert slowest == 0 && end == 0
+        Shared.with_mutex(client) { mut one =>
+            assert one.most_running == 1 && one.judged.len() == 20
+            assert one.chosen[one.chosen.len() - 1].0 == hash_of(19)
+        }
+    }
+}
+
+test "a client that never answers holds nobody up" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let client = Shared.new_mutex(a_client(.Silent, seed))
+        defer Shared.release_mutex(move client)
+        let (heard, slowest, end) = ask_office(client, seed, 300, 50, 10_000)
+        assert heard.verdicts.is_empty() && heard.turns == [false]
+        // Neither a question nor the end waits for the client.
+        assert slowest == 0 && end == 0
+    }
+}
+
+test "a client that comes back is asked again, but not all the time before" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let client = Shared.new_mutex(a_client(.AwayUntil(60_000), seed))
+        defer Shared.release_mutex(move client)
+        let (heard, slowest, _) = ask_office(client, seed, 100, 1000, 60_000)
+        assert slowest == 0 && heard.turns == [false, true]
+        // The last payloads and the last head are known in the end.
+        assert heard.verdicts.any { one => one.0 == hash_of(99) && one.1 == .Valid }
+        Shared.with_mutex(client) { mut one =>
+            let early = one.judged.count({ call => call.1 < 60_000 }) + one.chosen.count({ call => call.1 < 60_000 })
+            std.r#test.assert_msg(early >= 5 && early <= 14, "it was asked $early times")
+            assert one.chosen[one.chosen.len() - 1].0 == hash_of(99)
+        }
+    }
+}
+
+test "a payload that a client can't take doesn't keep the others waiting" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        for is_stuck in [true, false] {
+            let mood: Mood = if is_stuck { .Stuck(hash_of(1)) } else { .Refuses(hash_of(1)) }
+            let client = Shared.new_mutex(a_client(mood, seed))
+            let (heard, slowest, _) = ask_office(client, seed, 10, 100, 60_000)
+            let calls = Shared.with_mutex(client) { mut one => one.judged.count { call => call.0 == hash_of(1) } }
+            Shared.release_mutex(move client)
+            assert slowest == 0
+            for i in 0..10 { assert heard.verdicts.any({ one => one.0 == hash_of(i) }) == (i != 1) }
+            assert calls == (if is_stuck { TRIES } else { 1 })
+            assert heard.warnings == (if is_stuck { 0 } else { 1 })
+        }
+    }
+}
+
+// ── The queues ──
+
+/// A message that says who sent it and which of its messages it is.
+priv fn numbered(s: spec.Spec, sender: u64, number: u64, size: u64) -> News {
+    let ticket = sender * 1_000_000 + number
+    let origin: Origin = if sender == 0 { .Own } else { .Gossip }
+    let message: Message = match sender % 4 {
+        0 => .Exit(ssz.Ssz.zero<types.SignedVoluntaryExit>(s)),
+        1 => .Block(ssz.Ssz.zero<types.SignedBeaconBlock>(s)),
+        2 => .PayloadVote(ssz.Ssz.zero<types.PayloadAttestationMessage>(s)),
+        _ => .Vote { attestation: ssz.Ssz.zero<types.SingleAttestation>(s), subnet: 0 },
+    }
+    News { ticket, origin, message, size }
+}
+
+/// Sends messages with pauses, and says how many were taken and how many weren't.
+priv fn send_numbered(inbox: Inbox, s: spec.Spec, sender: u64, count: u64, size: u64, seed: u64) -> (u64, u64) needs { std.tasks.Tasks, std.sys.Clock } {
+    let dice = seed * 31 + sender
+    let taken: u64 = 0
+    let full: u64 = 0
+    for number in 0..count {
+        match inbox.tell(numbered(s, sender, number, size)) {
+            .Taken => { taken += 1 }
+            .Full => { full += 1 }
+            .Closed => return (taken, full),
+        }
+        if roll_with(mut dice, 40) == 0 { nap(roll_with(mut dice, 30)) }
+    }
+    (taken, full)
+}
+
+test "several tasks fill the queues while one empties them" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let s = test_network(.Gloas).at(.Gloas)
+        let inbox = Inbox.new()
+        defer Inbox.release(move inbox)
+        let dice = seed
+        // Of these, votes for payloads and votes lose the oldest, and the others are refused.
+        let size: u64 = 1 << 20
+        let got: Vec<u64> = []
+        let sent = scope {
+            let own = fork { send_numbered(inbox, s, 0, 300, size, seed) }
+            let blocks = fork { send_numbered(inbox, s, 1, 300, size, seed) }
+            let payload_votes = fork { send_numbered(inbox, s, 2, 300, size, seed) }
+            let votes = fork { send_numbered(inbox, s, 3, 300, size, seed) }
+            for _ in 0..200 {
+                inbox.wait(5)
+                for lane in LANES {
+                    for letter in move inbox.take(lane, 1 + roll_with(mut dice, 4)) { got.push(letter.news.ticket) }
+                    let report = inbox.report(lane)
+                    let limit = lane.limit()
+                    assert report.waiting <= limit.messages && report.bytes <= limit.bytes && report.bytes == report.waiting * size
+                }
+            }
+            [std.tasks.Task.join_ok(move own), std.tasks.Task.join_ok(move blocks), std.tasks.Task.join_ok(move payload_votes), std.tasks.Task.join_ok(move votes)]
+        }
+        for lane in LANES { for letter in move inbox.take(lane, 10_000) { got.push(letter.news.ticket) } }
+        for (sender, lane) in [(0u64, Lane.Own), (1, .Blocks), (2, .PayloadVotes), (3, .Votes)] {
+            let mine = [ticket % 1_000_000 for ticket in got if ticket / 1_000_000 == sender]
+            let (taken, full) = sent[sender]
+            let report = inbox.report(lane)
+            assert taken + full == 300
+            // Each one came out once and in its order, or it was counted as lost.
+            for i in 1..mine.len() { assert mine[i] > mine[i - 1] }
+            if lane.limit().loses_oldest {
+                assert full == 0 && mine.len() + report.lost == 300
+                assert mine[mine.len() - 1] == 299
+            } else { assert mine.len() == taken && report.lost == full }
+        }
+        // After a stop, nothing more comes in.
+        inbox.stop()
+        assert inbox.tell(numbered(s, 1, 0, 10)) == .Closed
+        assert inbox.take_in(Part { id: 1, units: [], size: 0 }) == .Closed
+    }
+}
+
+test "events come out in their order, and nobody waits after the end" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let outbox = Outbox.new()
+        defer Outbox.release(move outbox)
+        let got: Vec<u64> = []
+        scope {
+            let teller = fork {
+                let dice = seed
+                let next: u64 = 0
+                while next < 20_000 {
+                    let events: Vec<Event> = []
+                    for _ in 0..roll_with(mut dice, 3000) {
+                        events.push(.Judged { ticket: next, judgement: .Accept })
+                        next += 1
+                    }
+                    outbox.put(events)
+                    if roll_with(mut dice, 3) == 0 { nap(roll_with(mut dice, 20)) }
+                }
+                outbox.close()
+            }
+            while outbox.next(10) is .Some(events) {
+                assert events.len() <= MOST_EVENTS
+                for event in events { if event is .Judged { ticket, .. } { got.push(ticket) } }
+                nap(got.len() % 7)
+            }
+            std.tasks.Task.join_ok(move teller)
+        }
+        for i in 1..got.len() { assert got[i] > got[i - 1] }
+        assert got.len() + outbox.lost() >= 20_000 && !got.is_empty()
+        assert outbox.next(1000) is .None
+    }
+}
+
+// ── The disk's task ──
+
+priv fn root_at(slot: u64) -> [u8; 32] { if slot == 0 { [0; 32] } else { made_up(5, slot) } }
+
+/// Writes for a chain that gets final now and then, with a journal in each step.
+priv fn some_writes(count: u64) -> Vec<Write> {
+    let writes: Vec<Write> = []
+    for slot in 0..count {
+        let bytes: Vec<u8> = []
+        bytes.push_u32_le(100)
+        for _ in 0..96 { bytes.push(1) }
+        bytes.push_u64_le(slot)
+        bytes.push_u64_le(3)
+        bytes.push_bytes(root_at(slot.saturating_sub(1)))
+        for i in 0..200 { bytes.push((i & 0xff).to_u8()) }
+        if (try storage.Item.block(root_at(slot), bytes)) is .Ok(item) { writes.push(.Items([item])) }
+        let j = Journal.new()
+        j.add(slot, .Block { root: root_at(slot), slot })
+        writes.push(.Values([(JOURNAL, j.encode(Head { root: root_at(slot), status: 0 }))]))
+        if slot % 8 == 7 {
+            writes.push(.Final { slot: slot - 6, root: root_at(slot - 6), values: [("final", [slot.to_u8()])] })
+            writes.push(.Tidy(storage.Keep { blocks: 0, blobs: 0, columns: 0, states: 0 }))
+        }
+    }
+    writes
+}
+
+test "the disk's task writes in order, and says once if the disk fails" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        // Without a failure, and with one at some step.
+        for fails_at in [0u64, 20 + seed * 13] {
+            let _ = std.sim.Disk.run(.Reset)?
+            let store = storage.Store.open("/disk", [7; 32], storage.Windows { blocks: 16, columns: 4, states: 64 })?
+            let reader = store.reader.share()
+            defer storage.Reader.release(move reader)
+            let inbox = Inbox.new()
+            defer Inbox.release(move inbox)
+            let disk: std.sync.Channel<storage.Store> = std.sync.Channel.new(1)
+            let saves: std.sync.Channel<Save> = std.sync.Channel.new(4)
+            give<storage.Store>(disk, move store) { move back => storage.Store.close(move back) }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: fails_at, space: 0 })
+            let writes = some_writes(40)
+            let count = writes.len()
+            let dice = seed
+            let stored: u64 = 0
+            let broken: u64 = 0
+            scope {
+                let task = fork { run_saver(disk, saves, inbox) }
+                for write in writes {
+                    put_save(saves, .Write(write.clone()))
+                    if roll_with(mut dice, 3) == 0 { nap(roll_with(mut dice, 5)) }
+                }
+                saves.close()
+                std.tasks.Task.join_ok(move task)
+            }
+            for answer in move inbox.answers() {
+                match answer {
+                    .Stored { writes: more } => {
+                        // Nothing is said to be stored after a failure.
+                        assert broken == 0
+                        stored += more
+                    }
+                    .Broken { .. } => { broken += 1 }
+                    _ => {}
+                }
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if fails_at == 0 { assert stored == count && broken == 0 } else { assert stored < count && broken == 1 }
+            // What the journal on disk names is there.
+            std.sync.Channel.close_drain<storage.Store>(move disk) { move one => storage.Store.close(move one) }
+            std.sync.Channel.close_drain<Save>(move saves) { move one => drop_save(move one) }
+            match reader.value(JOURNAL) {
+                .Some(bytes) => {
+                    let (journal, head) = read_journal(bytes)?
+                    assert journal.list.len() == 1 && reader.slot_of(head.root) is .Some(_)
+                }
+                .None => assert fails_at > 0,
+            }
+            if fails_at == 0 { assert reader.report().finalized is .Some((slot, _)) && slot == 33 }
+        }
+    }
+}

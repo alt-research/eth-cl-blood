@@ -1,0 +1,317 @@
+/// Many streams over one connection, `mplex` 6.7.0. A frame is a number that says which stream it
+/// is about and what it means, the size of its data, and the data. Nobody can tell the other side
+/// to wait: a stream that brings more than fits here is cut off.
+///
+/// Nodes that offer both prefer yamux. But every node with TCP has to have mplex, and some have
+/// nothing else.
+namespace libp2p
+
+/// What frames mean. All but the first exist twice: with the next higher number, they are about a
+/// stream that their sender has opened.
+const NEW_STREAM: u64 = 0
+const MESSAGE: u64 = 1
+const CLOSE: u64 = 3
+const CUT: u64 = 5
+
+/// The most data of a frame.
+const LONGEST_MESSAGE: u64 = 1_048_576
+
+/// Each side counts its streams. Here those of the side that dialed have the odd names, and those
+/// of the other the even ones, as with yamux.
+const LAST_NUMBER: u64 = 2_147_483_646
+
+/// Streams that this side may have open.
+const MOST_OURS: u64 = 256
+
+/// The longest that a frame can be without its data.
+const LONGEST_HEAD: u64 = 18
+
+priv struct Lane {
+    id: u32
+    is_ours: bool
+    /// How many bytes may wait here, and how many do.
+    window: u64
+    held: u64
+    /// The other side sends nothing more.
+    is_ended: bool
+    waiting: Queue
+    /// This side sends nothing more than what waits, and has said so.
+    is_ending: bool
+    has_ended: bool
+}
+
+pub struct Mplex {
+    priv limits: Limits
+    priv is_dialer: bool
+    /// How many streams this side has opened so far.
+    priv opened: u64
+    /// The same places as in `lanes`, close together for the search.
+    priv ids: Vec<u32>
+    priv lanes: Vec<Lane>
+    /// Frames without data, which go first.
+    priv answers: Queue
+    /// The stream whose turn it is.
+    priv turn: u64
+    priv held: u64
+    /// Streams of this side and of the peer.
+    priv ours: u64
+    priv theirs: u64
+    priv is_leaving: bool
+    /// The start of a frame, and how many of its two numbers are there.
+    priv head: [u8; 18]
+    priv head_size: u64
+    priv numbers: u64
+    /// How much data of the frame is still to come, and whose it is. No stream is called 0.
+    priv left: u64
+    priv reading: u32
+}
+
+pub fn Mplex.new(is_dialer: bool, limits: Limits) -> Mplex {
+    Mplex {
+        limits, is_dialer, opened: 0, ids: [], lanes: [], answers: Queue.new(), turn: 0, held: 0, ours: 0, theirs: 0,
+        is_leaving: false, head: [0; 18], head_size: 0, numbers: 0, left: 0, reading: 0,
+    }
+}
+
+priv fn push_number(mut head: [u8; 18], mut size: u64, x: u64) {
+    let left = x
+    while left >= 128 {
+        head[size] = (left & 127).to_u8() | 128
+        size += 1
+        left >>= 7
+    }
+    head[size] = left.to_u8()
+    size += 1
+}
+
+/// Adds all of a frame but its data.
+priv fn push_head(mut out: std.bytes.Bytes, meaning: u64, id: u32, is_ours: bool, length: u64) {
+    let head: [u8; 18] = [0; 18]
+    let size: u64 = 0
+    let flag = if is_ours && meaning != NEW_STREAM { meaning + 1 } else { meaning }
+    push_number(mut head, mut size, ((id.to_u64() - 1) / 2) << 3 | flag)
+    push_number(mut head, mut size, length)
+    out.push_bytes(head[..size])
+}
+
+/// What the stream with some number is called here.
+priv fn Mplex.id_of(m: Mplex, number: u64, is_ours: bool) -> u32 {
+    let first: u64 = if is_ours == m.is_dialer { 1 } else { 2 }
+    (2 * number + first).to_u32()
+}
+
+priv fn Mplex.find(m: Mplex, id: u32) -> Option<u64> {
+    for i in 0..m.ids.len() {
+        if m.ids[i] == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Mplex.add(mut m: Mplex, id: u32, is_ours: bool, window: u64) {
+    m.ids.push(id)
+    m.lanes.push(Lane {
+        id, is_ours, window, held: 0, is_ended: false, waiting: Queue.new(), is_ending: false, has_ended: false,
+    })
+    if is_ours { m.ours += 1 } else { m.theirs += 1 }
+}
+
+priv fn Mplex.remove(mut m: Mplex, place: u64) {
+    if m.lanes[place].is_ours { m.ours -= 1 } else { m.theirs -= 1 }
+    m.held -= m.lanes[place].held
+    let _ = m.ids.try_remove(place)
+    let _ = m.lanes.try_remove(place)
+    if m.turn > place { m.turn -= 1 }
+}
+
+/// Opens a stream. Nothing if this side has too many, or wants no more. The window says how much of
+/// what the other side sends may wait here, at least 256 KiB, and the last frame may go beyond it.
+pub fn Mplex.open(mut m: Mplex, window: u64) -> Option<u32> {
+    if m.is_leaving || m.ours >= MOST_OURS || m.opened > LAST_NUMBER { return .None }
+    let id = m.id_of(m.opened, true)
+    m.opened += 1
+    m.add(id, true, std.num.max<u64>(window, FIRST_WINDOW))
+    push_head(mut m.answers.bytes, NEW_STREAM, id, true, 0)
+    .Some(id)
+}
+
+/// Lets more wait here of what the other side sends on a stream than so far.
+pub fn Mplex.widen(mut m: Mplex, id: u32, window: u64) {
+    if m.find(id) is .Some(place) { m.lanes[place].window = std.num.max<u64>(window, m.lanes[place].window) }
+}
+
+/// Says that some bytes of a stream were used, so that others may come.
+pub fn Mplex.consumed(mut m: Mplex, id: u32, count: u64) {
+    if m.find(id) is .Some(place) {
+        let used = std.num.min<u64>(count, m.lanes[place].held)
+        m.lanes[place].held -= used
+        m.held -= used
+    }
+}
+
+/// Leaves bytes to be sent. False if there is no such stream, or this side has ended it.
+pub fn Mplex.send(mut m: Mplex, id: u32, bytes: [u8]) -> bool {
+    match m.find(id) {
+        .Some(place) if !m.lanes[place].is_ending => {
+            m.lanes[place].waiting.push(bytes)
+            true
+        }
+        _ => false,
+    }
+}
+
+/// How many bytes of a stream wait to be sent.
+pub fn Mplex.waiting(m: Mplex, id: u32) -> u64 {
+    match m.find(id) {
+        .Some(place) => m.lanes[place].waiting.len(),
+        .None => 0,
+    }
+}
+
+/// How many bytes of all streams wait to be sent.
+pub fn Mplex.waiting_in_all(m: Mplex) -> u64 {
+    let all: u64 = 0
+    for lane in m.lanes { all += lane.waiting.len() }
+    all
+}
+
+/// Sends what waits on a stream, and nothing after it. The other side may still send.
+pub fn Mplex.finish(mut m: Mplex, id: u32) {
+    if m.find(id) is .Some(place) { m.lanes[place].is_ending = true }
+}
+
+/// Gives up a stream in both directions.
+pub fn Mplex.reset(mut m: Mplex, id: u32) {
+    if m.find(id) is .Some(place) {
+        let is_ours = m.lanes[place].is_ours
+        m.remove(place)
+        push_head(mut m.answers.bytes, CUT, id, is_ours, 0)
+    }
+}
+
+/// Takes no new streams any more. The other side can't be told.
+pub fn Mplex.leave(mut m: Mplex) { m.is_leaving = true }
+
+/// How many streams are open.
+pub fn Mplex.len(m: Mplex) -> u64 { m.ids.len() }
+
+/// Adds frames to `out` until it has `room` bytes or a bit more, or nothing is left to send.
+/// The streams take turns.
+pub fn Mplex.write(mut m: Mplex, room: u64, mut out: std.bytes.Bytes) {
+    out.push_bytes(m.answers.view_of())
+    let size = m.answers.len()
+    m.answers.drop(size)
+    let idle: u64 = 0
+    while idle < m.lanes.len() && out.len() < room {
+        if m.turn >= m.lanes.len() { m.turn = 0 }
+        let count = m.lanes.len()
+        if m.write_one(m.turn, mut out) { idle = 0 } else { idle += 1 }
+        // The next one has taken the place of a stream that has ended.
+        if m.lanes.len() == count { m.turn += 1 }
+    }
+}
+
+/// Sends a frame of one stream, and its end if nothing comes after it. False if it has nothing to
+/// send.
+priv fn Mplex.write_one(mut m: Mplex, place: u64, mut out: std.bytes.Bytes) -> bool {
+    let id = m.lanes[place].id
+    let is_ours = m.lanes[place].is_ours
+    let waiting = m.lanes[place].waiting.len()
+    let size = std.num.min<u64>(waiting, LARGEST_FRAME)
+    let is_last = m.lanes[place].is_ending && !m.lanes[place].has_ended && size == waiting
+    if size > 0 {
+        push_head(mut out, MESSAGE, id, is_ours, size)
+        out.push_bytes(m.lanes[place].waiting.view_of()[..size])
+        m.lanes[place].waiting.drop(size)
+    }
+    if is_last {
+        push_head(mut out, CLOSE, id, is_ours, 0)
+        m.lanes[place].has_ended = true
+        if m.lanes[place].is_ended { m.remove(place) }
+    }
+    size > 0 || is_last
+}
+
+/// Reads bytes of any number of frames. False if they make no sense or the peer goes beyond a
+/// limit: then the connection has to end.
+pub fn Mplex.receive(mut m: Mplex, bytes: [u8], mut events: Vec<StreamEvent>) -> bool {
+    let at: u64 = 0
+    while at < bytes.len() {
+        if m.left > 0 {
+            let size = std.num.min<u64>(m.left, bytes.len() - at)
+            m.left -= size
+            if m.find(m.reading) is .Some(place) {
+                if !m.take(place, bytes[at..at + size], mut events) { return false }
+            }
+            at += size
+            continue
+        }
+        if m.head_size == LONGEST_HEAD { return false }
+        m.head[m.head_size] = bytes[at]
+        m.head_size += 1
+        if bytes[at] < 128 { m.numbers += 1 }
+        at += 1
+        if m.numbers == 2 {
+            let is_right = m.begin(mut events)
+            m.head_size = 0
+            m.numbers = 0
+            if !is_right || m.answers.len() > MOST_ANSWERS { return false }
+        }
+    }
+    true
+}
+
+/// Takes data of a stream. False if too much of all streams waits.
+priv fn Mplex.take(mut m: Mplex, place: u64, bytes: [u8], mut events: Vec<StreamEvent>) -> bool {
+    m.lanes[place].held += bytes.len()
+    m.held += bytes.len()
+    if m.held > m.limits.most_held { return false }
+    let id = m.lanes[place].id
+    // The other side can't know that it should wait, so this costs it only the stream.
+    if m.lanes[place].held > m.lanes[place].window + LONGEST_MESSAGE {
+        m.reset(id)
+        events.push(.Reset(id))
+        return true
+    }
+    let data: Vec<u8> = Vec.with_capacity_u8(bytes.len())
+    data.push_bytes(bytes)
+    events.push(.Data { stream: id, bytes: data })
+    true
+}
+
+/// Acts on the numbers of a frame.
+priv fn Mplex.begin(mut m: Mplex, mut events: Vec<StreamEvent>) -> bool {
+    let .Number { value: first, size } = read_varint(m.head[..m.head_size]) else { return false }
+    let .Number { value: length, .. } = read_varint(m.head[size..m.head_size]) else { return false }
+    let flag = first & 7
+    let number = first >> 3
+    if flag == 7 || number > LAST_NUMBER || length > LONGEST_MESSAGE { return false }
+    m.left = length
+    m.reading = 0
+    let id = m.id_of(number, flag % 2 == 1)
+    if flag == NEW_STREAM {
+        if m.find(id).is_some() { return false }
+        if m.is_leaving || m.theirs >= m.limits.most_streams {
+            push_head(mut m.answers.bytes, CUT, id, false, 0)
+        } else {
+            m.add(id, false, FIRST_WINDOW)
+            events.push(.Opened(id))
+        }
+        // Its data is a name that nobody needs.
+        return true
+    }
+    // Late frames of a stream that is gone are passed over.
+    let .Some(place) = m.find(id) else { return true }
+    if flag >= CUT {
+        m.remove(place)
+        events.push(.Reset(id))
+    } else if !m.lanes[place].is_ended {
+        if flag >= CLOSE {
+            m.lanes[place].is_ended = true
+            events.push(.Finished(id))
+            if m.lanes[place].has_ended { m.remove(place) }
+        } else {
+            m.reading = id
+        }
+    }
+    true
+}
