@@ -1,0 +1,277 @@
+/// QUIC in a node: one socket for all its connections, and when a peer is dialed over TCP instead.
+namespace libp2p.node
+
+const PACKETS: u64 = LISTENER + 1
+
+/// How long a peer that can also be dialed over TCP may take to get ready over QUIC, in milliseconds.
+const QUIC_PATIENCE: u64 = 2000
+
+/// How long the node remembers a peer that took longer, and how many of them.
+const QUIC_REST: u64 = 3_600_000
+const MOST_QUIET: u64 = 1024
+
+/// How many batches of packets are read before it's the turn of the others.
+const MOST_BATCHES: u64 = 4
+
+/// How long to wait at least for a full socket, in nanoseconds. It says when it takes more.
+const FULL_REST: u64 = 10_000_000
+
+linear struct Quic {
+    endpoint: libp2p.quic.Endpoint
+    port: libp2p.quic.Port
+    /// Which connection each place of the endpoint had last.
+    conns: Vec<Option<Conn>>
+    /// The poller says when it takes more packets.
+    is_full: bool
+    /// Not while the system can't give any.
+    is_polled: bool
+}
+
+/// A peer that is dialed over QUIC, and how to go on if that takes longer than until some time.
+@derive(Copy)
+struct Attempt {
+    conn: Conn
+    tcp: std.sys.SocketAddr
+    id: Option<libp2p.PeerId>
+    until: u64
+}
+
+/// A peer that didn't answer over QUIC.
+@derive(Copy)
+struct Quiet {
+    id: libp2p.PeerId
+    until: u64
+}
+
+priv fn date() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() / 1_000_000_000 }
+
+/// Has the node speak QUIC too, for peers that dial and for those that it dials. The port of the
+/// address may be 0 for any. `secret` is the key of the node's host. If this fails, the node goes on
+/// without. The program has to provide an engine such as `libp2p.ngtcp2.Live`.
+pub fn Node.open_quic(mut n: Node, secret: secp256k1.SecretKey, at: std.sys.SocketAddr)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, libp2p.quic.Engine, secp256k1.Native }
+    fails { std.sys.IoError } {
+    if n.quic.len() > 0 || libp2p.PublicKey.from_secret(secret).peer_id() != n.host.id {
+        fail std.sys.io(std.sys.IoKind.Invalid, "QUIC")
+    }
+    let usual = libp2p.quic.Limits {}
+    let own = n.host.settings.limits
+    let limits = libp2p.quic.Limits { streams: own.most_streams, most_held: std.num.min<u64>(own.most_held, usual.most_held), ..usual }
+    let made = libp2p.quic.Endpoint.new(secret, entropy()?, limits, date())
+    let .Some(endpoint) = move made else { fail std.sys.io(std.sys.IoKind.Invalid, "QUIC") }
+    match move try libp2p.quic.Port.open(at, mut endpoint) {
+        .Err(why) => {
+            endpoint.close()
+            fail why
+        }
+        .Ok(port) => {
+            let token = std.sys.Token { raw: PACKETS }
+            let added = try std.sys.Poll.register(mut n.poller, port.fd, token, std.sys.Interest.of(.Readable))
+            if added is .Err(why) {
+                endpoint.close()
+                port.close()
+                fail why
+            }
+            n.quic.push_linear(Quic { endpoint: move endpoint, port: move port, conns: [], is_full: false, is_polled: true })
+        }
+    }
+}
+
+/// The port that it has for QUIC.
+pub fn Node.quic_port(n: Node) -> Option<u16> needs { std.sys.Net } {
+    if n.quic.len() > 0 { n.quic[0].port.number() } else { .None }
+}
+
+fn Quic.close(move q: Quic) needs { std.sys.Net, libp2p.quic.Engine } {
+    let Quic { endpoint, port, .. } = move q
+    endpoint.close()
+    port.close()
+}
+
+/// How long the poller may wait at most, in nanoseconds.
+fn Quic.rest(q: Quic, now: u64) -> u64 {
+    let rest = q.endpoint.due().saturating_sub(now)
+    if q.is_full { return std.num.max<u64>(rest, FULL_REST) }
+    if q.endpoint.has_touched() { 0 } else { rest }
+}
+
+/// Which connection has a number of the endpoint, if it's one that is still here.
+priv fn Node.conn_of(n: Node, number: libp2p.quic.Number) -> Option<Conn> {
+    let place = number.place.to_u64()
+    if place >= n.quic[0].conns.len() { return .None }
+    let .Some(conn) = n.quic[0].conns[place] else { return .None }
+    if n.number_of(conn) == .Some(number) { .Some(conn) } else { .None }
+}
+
+/// The number that a connection has in the endpoint, if it is over QUIC.
+fn Node.number_of(n: Node, conn: Conn) -> Option<libp2p.quic.Number> {
+    let .Some(place) = n.host.place_of(conn) else { return .None }
+    if n.host.links[place].connection.is_quic() { .Some(n.host.links[place].connection.quic[0].number) } else { .None }
+}
+
+/// Gives a connection of the endpoint to the host.
+priv fn Node.join(
+    mut n: Node, is_dialed: bool, at: std.sys.SocketAddr, move connection: libp2p.quic.Connection, now: u64,
+) -> Conn {
+    let place = connection.number.place.to_u64()
+    let conn = n.host.join(is_dialed, libp2p.quic.quic_address(at), move connection, now)
+    while n.quic[0].conns.len() <= place { n.quic[0].conns.push(.None) }
+    n.quic[0].conns[place] = .Some(conn)
+    conn
+}
+
+/// Dials a peer over QUIC, unless that can't be done at all.
+fn Node.dial_quic(mut n: Node, at: std.sys.SocketAddr, id: Option<libp2p.PeerId>, now: u64) -> Option<Conn>
+    needs { std.sys.Clock, libp2p.quic.Engine } {
+    if n.quic.len() == 0 { return .None }
+    let made = n.quic[0].endpoint.dial(at, id, n.host.names(), std.sys.Clock.now())
+    match move made {
+        .Some(connection) => .Some(n.join(true, at, move connection, now)),
+        .None => .None,
+    }
+}
+
+/// Whether a peer didn't answer over QUIC some time ago.
+fn Node.is_quiet(n: Node, id: Option<libp2p.PeerId>, now: u64) -> bool {
+    let .Some(id) = id else { return false }
+    n.quiet.any({ peer => peer.id == id && peer.until > now })
+}
+
+fn Node.remember_quiet(mut n: Node, id: Option<libp2p.PeerId>, now: u64) {
+    let .Some(id) = id else { return }
+    n.quiet.retain({ peer => peer.id != id && peer.until > now })
+    if n.quiet.len() >= MOST_QUIET { let _ = n.quiet.try_remove(0) }
+    n.quiet.push(Quiet { id, until: now + QUIC_REST })
+}
+
+/// Goes on over TCP with a peer that isn't ready over QUIC. False if it has no address for that.
+priv fn Node.turn_to_tcp(mut n: Node, conn: Conn, now: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, libp2p.quic.Engine } {
+    let .Some(i) = n.attempts.find_index({ attempt => attempt.conn == conn }) else { return false }
+    let attempt = n.attempts[i]
+    let _ = n.attempts.try_remove(i)
+    let .Some(place) = n.host.find(conn) else { return false }
+    let .Ok(random) = try entropy() else { return false }
+    n.quic[0].endpoint.drop(mut n.host.links[place].connection.quic[0], std.sys.Clock.now())
+    n.host.dial_again(place, libp2p.Multiaddr.from_tcp(attempt.tcp), attempt.id, random, now)
+    n.connect(conn, attempt.tcp)
+    true
+}
+
+/// Takes the packets that came, and does what is due.
+fn Node.serve_packets(mut n: Node, is_readable: bool, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, libp2p.quic.Engine, secp256k1.Native } {
+    if n.quic.len() == 0 { return }
+    let time = std.sys.Clock.now()
+    if is_readable {
+        let (most, most_unready) = n.host.room_for_quic()
+        n.quic[0].endpoint.limits.most = most
+        n.quic[0].endpoint.limits.most_unready = most_unready
+        n.quic[0].endpoint.limits.most_from_one = n.host.settings.most_from_one
+        let new: Vec<libp2p.quic.Number> = []
+        let result = try n.quic[0].read(time, mut new)
+        for number in new { n.take_call(number, now, time) }
+        if result is .Err(_) {
+            // It would say so again and again. The next tick tries once more.
+            let _ = try std.sys.Poll.deregister(mut n.poller, n.quic[0].port.fd)
+            n.quic[0].is_polled = false
+        }
+    }
+    if n.quic[0].endpoint.due() <= time { n.quic[0].endpoint.wake(time) }
+    for number in n.quic[0].endpoint.take_touched() {
+        if n.conn_of(number) is .Some(conn) { n.advance_quic(conn, now) }
+    }
+}
+
+priv fn Quic.read(mut q: Quic, time: u64, mut new: Vec<libp2p.quic.Number>)
+    needs { libp2p.quic.Engine, secp256k1.Native } fails { std.sys.IoError } {
+    for _ in 0..MOST_BATCHES { if !q.port.receive(mut q.endpoint, time, mut new)? { break } }
+}
+
+/// Takes a connection that a peer has dialed, if there is room.
+priv fn Node.take_call(mut n: Node, number: libp2p.quic.Number, now: u64, time: u64) needs { libp2p.quic.Engine } {
+    let .Some(from) = n.quic[0].endpoint.address(number) else { return }
+    if n.host.may_accept(from) {
+        let connection = n.quic[0].endpoint.accept(number, n.host.names(), time)
+        let _ = n.join(false, from, move connection, now)
+    } else {
+        n.quic[0].endpoint.refuse(number, time)
+    }
+}
+
+/// Gives the host what has come for a connection.
+priv fn Node.advance_quic(mut n: Node, conn: Conn, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, libp2p.quic.Engine } {
+    let .Some(place) = n.host.find(conn) else { return }
+    let events: Vec<libp2p.Event> = []
+    let result = try n.quic[0].endpoint.advance(mut n.host.links[place].connection.quic[0], mut events)
+    let ending: Option<libp2p.quic.Ending> = match result {
+        .Ok(_) => .None,
+        .Err(why) => .Some(why),
+    }
+    // If somebody else lives at the address, that is no different over TCP.
+    if ending.is_some() && ending != .Some(.Stranger) && events.len() == 0 && n.host.links[place].id.is_none() {
+        if n.turn_to_tcp(conn, now) { return }
+    }
+    n.host.go_on(conn, move events, ending, now)
+}
+
+/// Makes packets of what a connection has to say, or ends it.
+fn Node.fill_quic(mut n: Node, conn: Conn, now: u64) needs { std.sys.Clock, libp2p.quic.Engine } {
+    let .Some(place) = n.host.place_of(conn) else { return }
+    let time = std.sys.Clock.now()
+    n.host.fill(conn, now)
+    n.quic[0].endpoint.fill(mut n.host.links[place].connection.quic[0], time)
+    if n.host.is_over(conn) {
+        n.quic[0].endpoint.drop(mut n.host.links[place].connection.quic[0], time)
+        n.host.remove(conn, .Ended, now)
+    }
+}
+
+/// Sends the packets that wait, as far as the socket takes them.
+fn Node.send_packets(mut n: Node) needs { std.sys.Poll, libp2p.quic.Engine } {
+    if n.quic.len() == 0 { return }
+    let is_full = !n.quic[0].send()
+    if is_full == n.quic[0].is_full || !n.quic[0].is_polled { return }
+    let interest = std.sys.Interest.of(.Readable)
+    if is_full { interest = interest.with(.Writable) }
+    let token = std.sys.Token { raw: PACKETS }
+    if (try std.sys.Poll.modify(mut n.poller, n.quic[0].port.fd, token, interest)).is_ok() { n.quic[0].is_full = is_full }
+}
+
+priv fn Quic.send(mut q: Quic) -> bool needs { libp2p.quic.Engine } { q.port.send(mut q.endpoint) }
+
+/// Does what has to be done now and then.
+fn Node.tick_quic(mut n: Node, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, libp2p.quic.Engine } {
+    if n.quic.len() == 0 { return }
+    n.quic[0].endpoint.date = date()
+    if !n.quic[0].is_polled {
+        let interest = std.sys.Interest.of(.Readable)
+        let token = std.sys.Token { raw: PACKETS }
+        n.quic[0].is_polled = (try std.sys.Poll.register(mut n.poller, n.quic[0].port.fd, token, interest)).is_ok()
+        n.quic[0].is_full = false
+    }
+    for attempt in n.attempts.clone() {
+        let is_done = match n.host.find(attempt.conn) {
+            .Some(place) => n.host.links[place].id.is_some(),
+            .None => true,
+        }
+        if is_done {
+            n.attempts.retain({ other => other.conn != attempt.conn })
+        } else if attempt.until <= now {
+            n.remember_quiet(attempt.id, now)
+            let _ = n.turn_to_tcp(attempt.conn, now)
+        }
+    }
+}
+
+/// Tells all peers over QUIC that the node is gone, as the system does for those over TCP.
+fn Node.leave_quic(mut n: Node) needs { std.sys.Clock, libp2p.quic.Engine } {
+    if n.quic.len() == 0 { return }
+    for place in 0..n.host.links.len() {
+        if !n.host.links[place].is_here || !n.host.links[place].connection.is_quic() { continue }
+        n.quic[0].endpoint.drop(mut n.host.links[place].connection.quic[0], std.sys.Clock.now())
+    }
+    let _ = n.quic[0].send()
+}

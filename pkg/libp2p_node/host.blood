@@ -66,10 +66,10 @@ pub enum Failure {
 
 @derive(Eq, Show)
 pub enum Event {
-    /// A command to dial has made this connection.
-    Dialing { conn: Conn, address: std.sys.SocketAddr }
-    /// Requests can be made, and gossip follows by itself.
-    Connected { conn: Conn, id: libp2p.PeerId, is_dialed: bool }
+    /// The command to dial with these has made this connection.
+    Dialing { conn: Conn, id: Option<libp2p.PeerId>, tcp: Option<std.sys.SocketAddr>, quic: Option<std.sys.SocketAddr> }
+    /// Requests can be made, and gossip follows by itself. The address says which transport it is.
+    Connected { conn: Conn, id: libp2p.PeerId, address: libp2p.Multiaddr, is_dialed: bool }
     /// The last event of each connection, also of those that never got to `Connected`.
     Disconnected { conn: Conn, why: Why }
     Identified { conn: Conn, info: libp2p.Info }
@@ -135,7 +135,7 @@ priv struct Link {
     is_ending: bool
     is_dialed: bool
     address: libp2p.Multiaddr
-    connection: libp2p.Connection
+    connection: libp2p.quic.Wire
     id: Option<libp2p.PeerId>
     /// The protocols that this side answers on this connection, but for those that all have.
     served: Vec<libp2p.reqresp.Protocol>
@@ -153,7 +153,7 @@ priv struct Link {
 /// What a node says of itself, and what it lets others do.
 pub struct Settings {
     pub agent: str
-    /// Where others can reach it.
+    /// Where others can reach it: `Multiaddr.from_tcp` and `libp2p.quic.quic_address` make these.
     pub addresses: Vec<libp2p.Multiaddr> = []
     /// The requests that it answers. New connections go by it, and `PROTOCOLS` has all.
     pub served: Vec<libp2p.reqresp.Protocol> = []
@@ -221,14 +221,14 @@ pub fn Host.take_events(mut h: Host) -> Vec<Event> { std.mem.take(mut h.events) 
 priv fn Host.conn(h: Host, place: u64) -> Conn { Conn { place: place.to_u32(), turn: h.links[place].turn } }
 
 /// Where a connection is, which may be over.
-priv fn Host.place_of(h: Host, conn: Conn) -> Option<u64> {
+fn Host.place_of(h: Host, conn: Conn) -> Option<u64> {
     let place = conn.place.to_u64()
     let is_there = place < h.links.len() && h.links[place].turn == conn.turn && h.links[place].is_here
     if is_there { .Some(place) } else { .None }
 }
 
 /// Where a connection is that isn't over.
-priv fn Host.find(h: Host, conn: Conn) -> Option<u64> {
+fn Host.find(h: Host, conn: Conn) -> Option<u64> {
     let .Some(place) = h.place_of(conn) else { return .None }
     if h.links[place].is_ending { .None } else { .Some(place) }
 }
@@ -266,14 +266,24 @@ priv fn names_of(served: [libp2p.reqresp.Protocol]) -> Vec<str> {
     names
 }
 
-/// A connection that this side has dialed, to a peer with some id if that is known. `random` has
-/// to be random, secret and new.
-pub fn Host.dial(mut h: Host, address: libp2p.Multiaddr, id: Option<libp2p.PeerId>, random: [u8; 32], now: u64) -> Conn {
-    let names = names_of(h.settings.served)
-    h.add(true, address, libp2p.Connection.dial(h.keys, random, id, names, h.settings.limits, now), now)
+/// The names of the protocols that new connections take now.
+pub fn Host.names(h: Host) -> Vec<str> { names_of(h.settings.served) }
+
+/// Where the other end of a connection is, over either transport.
+priv fn socket_of(address: libp2p.Multiaddr) -> Option<std.sys.SocketAddr> {
+    if address.tcp_socket() is .Some(socket) { return .Some(socket) }
+    libp2p.quic.quic_socket(address)
 }
 
-/// Whether there is room for a connection that comes from some address.
+/// A connection over TCP that this side has dialed, to a peer with some id if that is known.
+/// `random` has to be random, secret and new.
+pub fn Host.dial(mut h: Host, address: libp2p.Multiaddr, id: Option<libp2p.PeerId>, random: [u8; 32], now: u64) -> Conn {
+    let connection = libp2p.Connection.dial(h.keys, random, id, h.names(), h.settings.limits, now)
+    h.add(true, address, libp2p.quic.Wire.over_tcp(move connection), now)
+}
+
+/// Whether there is room for a connection that comes from some address. Those over TCP and over QUIC
+/// count together.
 pub fn Host.may_accept(h: Host, from: std.sys.SocketAddr) -> bool {
     let group = libp2p.gossip.group_of(from)
     let unready: u64 = 0
@@ -281,18 +291,48 @@ pub fn Host.may_accept(h: Host, from: std.sys.SocketAddr) -> bool {
     for link in h.links {
         if !link.is_here || link.is_dialed { continue }
         if link.id.is_none() { unready += 1 }
-        if link.address.tcp_socket() is .Some(other) { if libp2p.gossip.group_of(other) == group { same += 1 } }
+        if socket_of(link.address) is .Some(other) { if libp2p.gossip.group_of(other) == group { same += 1 } }
     }
     h.len() < h.settings.most && unready < h.settings.most_unready && same < h.settings.most_from_one
 }
 
-/// A connection that another node has dialed.
-pub fn Host.accept(mut h: Host, address: libp2p.Multiaddr, random: [u8; 32], now: u64) -> Conn {
-    let names = names_of(h.settings.served)
-    h.add(false, address, libp2p.Connection.listen(h.keys, random, names, h.settings.limits, now), now)
+/// How many connections over QUIC there may be beside those over TCP, and how many of them may still be
+/// getting ready.
+fn Host.room_for_quic(h: Host) -> (u64, u64) {
+    let all: u64 = 0
+    let unready: u64 = 0
+    for link in h.links {
+        if !link.is_here || link.connection.is_quic() { continue }
+        all += 1
+        if !link.is_dialed && link.id.is_none() { unready += 1 }
+    }
+    (h.settings.most.saturating_sub(all), h.settings.most_unready.saturating_sub(unready))
 }
 
-priv fn Host.add(mut h: Host, is_dialed: bool, address: libp2p.Multiaddr, move connection: libp2p.Connection, now: u64) -> Conn {
+/// A connection that another node has dialed.
+pub fn Host.accept(mut h: Host, address: libp2p.Multiaddr, random: [u8; 32], now: u64) -> Conn {
+    let connection = libp2p.Connection.listen(h.keys, random, h.names(), h.settings.limits, now)
+    h.add(false, address, libp2p.quic.Wire.over_tcp(move connection), now)
+}
+
+/// Dials a peer over TCP that didn't get ready over QUIC. It stays the same connection.
+fn Host.dial_again(
+    mut h: Host, place: u64, address: libp2p.Multiaddr, id: Option<libp2p.PeerId>, random: [u8; 32], now: u64,
+) {
+    let connection = libp2p.Connection.dial(h.keys, random, id, names_of(h.links[place].served), h.settings.limits, now)
+    h.links[place].address = address.clone()
+    h.links[place].connection = libp2p.quic.Wire.over_tcp(move connection)
+    h.list(place)
+}
+
+/// A connection over QUIC, which an endpoint has made with the `names` of now. The bytes stay with the
+/// endpoint. After each of its `advance`, `go_on` has to be called, and whenever the connection is one of
+/// `take_busy`, first `fill` and then that of the endpoint. Once it `is_over`, the endpoint has to drop it.
+pub fn Host.join(
+    mut h: Host, is_dialed: bool, address: libp2p.Multiaddr, move connection: libp2p.quic.Connection, now: u64,
+) -> Conn { h.add(is_dialed, address, libp2p.quic.Wire.over_quic(move connection), now) }
+
+priv fn Host.add(mut h: Host, is_dialed: bool, address: libp2p.Multiaddr, move connection: libp2p.quic.Wire, now: u64) -> Conn {
     let place = h.free.try_pop() ?? h.links.len()
     let turn: u32 = if place < h.links.len() { h.links[place].turn.wrapping_add(1) } else { 0 }
     let link = Link {
@@ -316,7 +356,8 @@ priv fn Host.fail(mut h: Host, place: u64, why: Why, now: u64) {
     h.links[place].is_ending = true
     if h.links[place].peer is .Some(peer) { h.gossip.disconnect(peer, now) }
     h.links[place].peer = .None
-    h.links[place].connection.close()
+    // Over QUIC, what this side has just said still has to go out before it leaves.
+    if why != .Ended || !h.links[place].connection.is_quic() { h.links[place].connection.close() }
     let conn = h.conn(place)
     for stream in move std.mem.take(mut h.links[place].streams) {
         match stream.role {
@@ -338,13 +379,15 @@ pub fn Host.remove(mut h: Host, conn: Conn, why: Why, now: u64) {
     let .Some(place) = h.place_of(conn) else { return }
     h.fail(place, why, now)
     h.links[place].is_here = false
-    h.links[place].connection.output = libp2p.Queue.new()
+    if !h.links[place].connection.is_quic() { h.links[place].connection.tcp[0].output = libp2p.Queue.new() }
     h.free.push(place)
 }
 
 /// Says goodbye to a peer.
 pub fn Host.disconnect(mut h: Host, conn: Conn, now: u64) {
     let .Some(place) = h.find(conn) else { return }
+    // What was said just before has to come before the goodbye, after which the other side reads no more.
+    h.links[place].connection.fill()
     h.links[place].connection.go_away(0)
     h.links[place].connection.fill()
     h.fail(place, .Ended, now)
@@ -357,7 +400,8 @@ pub fn Host.disconnect_all(mut h: Host, now: u64) {
 /// Takes bytes from the network.
 pub fn Host.receive(mut h: Host, conn: Conn, bytes: [u8], now: u64) needs { secp256k1.Native } {
     let .Some(place) = h.find(conn) else { return }
-    h.links[place].connection.input.push(bytes)
+    if h.links[place].connection.is_quic() { return }
+    h.links[place].connection.tcp[0].input.push(bytes)
     h.advance(conn, now)
 }
 
@@ -374,6 +418,29 @@ pub fn Host.advance(mut h: Host, conn: Conn, now: u64) needs { secp256k1.Native 
 /// The other side has closed the connection.
 pub fn Host.closed(mut h: Host, conn: Conn, now: u64) {
     if h.find(conn) is .Some(place) { h.fail(place, .Left, now) }
+}
+
+/// Goes on with a connection over QUIC after `Endpoint.advance`, which has given the events and perhaps
+/// an ending.
+pub fn Host.go_on(mut h: Host, conn: Conn, move events: Vec<libp2p.Event>, ending: Option<libp2p.quic.Ending>, now: u64) {
+    let .Some(place) = h.find(conn) else { return }
+    h.list(place)
+    h.handle_all(place, move events, now)
+    if ending is .Some(why) { h.fail(place, why_of(why), now) }
+}
+
+/// Codes of QUIC for an end without a fault, during the handshake and after it.
+priv const CLOSED_EARLY: u64 = 12
+priv const NO_ERROR: u64 = 0
+
+/// What the ending of a connection over QUIC means for one of either kind.
+fn why_of(ending: libp2p.quic.Ending) -> Why {
+    match ending {
+        .Dropped => .Ended,
+        .Left(_) | .Refused(NO_ERROR) | .Refused(CLOSED_EARLY) => .Left,
+        .Silent => .Silent,
+        _ => .Broken(ending.error()),
+    }
 }
 
 priv fn Host.handle_all(mut h: Host, place: u64, move events: Vec<libp2p.Event>, now: u64) {
@@ -410,7 +477,11 @@ priv fn Host.meet(mut h: Host, place: u64, id: libp2p.PeerId, now: u64) {
     let mine = id.view_of().cmp(h.id.view_of()) is .Greater
     for other in 0..h.links.len() {
         if !h.links[other].is_here || h.links[other].is_ending || h.links[other].id != .Some(id) { continue }
-        let is_better = h.links[place].is_dialed == mine && h.links[other].is_dialed != mine
+        let is_better = if h.links[place].is_dialed == h.links[other].is_dialed {
+            // Some clients dial both transports at once and keep the first that is done. If the one over QUIC
+            // gets here, it was done there before the one over TCP, which takes one more round trip.
+            h.links[place].connection.is_quic() && !h.links[other].connection.is_quic()
+        } else { h.links[place].is_dialed == mine }
         h.fail(if is_better { other } else { place }, .Twice, now)
     }
     h.links[place].id = .Some(id)
@@ -418,7 +489,8 @@ priv fn Host.meet(mut h: Host, place: u64, id: libp2p.PeerId, now: u64) {
 
 priv fn Host.greet(mut h: Host, place: u64, now: u64) {
     let .Some(id) = h.links[place].id else { return }
-    h.events.push(.Connected { conn: h.conn(place), id, is_dialed: h.links[place].is_dialed })
+    let Link { address, is_dialed, .. } = h.links[place]
+    h.events.push(.Connected { conn: h.conn(place), id, address: address.clone(), is_dialed })
     if h.links[place].connection.open([libp2p.IDENTIFY_PROTOCOL], NARROW) is .Some(stream) {
         h.put(place, stream, .Identify(libp2p.InfoReader.new()), now)
     }
@@ -445,7 +517,7 @@ priv fn Host.agree(mut h: Host, place: u64, stream: u32, name: u64, now: u64) {
         .GossipOut => {
             h.put(place, stream, .GossipOut, now)
             let .Some(id) = h.links[place].id else { return }
-            let group = match h.links[place].address.tcp_socket() {
+            let group = match socket_of(h.links[place].address) {
                 .Some(socket) => libp2p.gossip.group_of(socket),
                 .None => [],
             }
@@ -788,7 +860,7 @@ pub fn Host.waiting(h: Host, conn: Conn, stream: u32) -> u64 {
 priv fn Host.has_room(h: Host, place: u64) -> bool {
     if h.links[place].connection.waiting_in_all() > MOST_WAITING { return false }
     let all: u64 = 0
-    for link in h.links { all += link.connection.waiting_in_all() }
+    for link in h.links { if link.is_here { all += link.connection.waiting_in_all() } }
     all <= h.settings.most_waiting
 }
 
@@ -873,15 +945,16 @@ pub fn Host.fill(mut h: Host, conn: Conn, now: u64) {
     }
 }
 
-/// Bytes for the network.
+/// Bytes for the network. A connection over QUIC has none here.
 pub fn Host.output(h: Host, conn: Conn) -> [u8] {
     let .Some(place) = h.place_of(conn) else { return [] }
-    h.links[place].connection.output.view_of()
+    h.links[place].connection.output()
 }
 
 /// Says that so many bytes of the output were sent.
 pub fn Host.sent(mut h: Host, conn: Conn, count: u64) {
-    if h.place_of(conn) is .Some(place) { h.links[place].connection.output.drop(count) }
+    let .Some(place) = h.place_of(conn) else { return }
+    if !h.links[place].connection.is_quic() { h.links[place].connection.tcp[0].output.drop(count) }
 }
 
 /// Has to be called every 700 ms, for all that depends on time.
