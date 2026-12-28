@@ -141,7 +141,9 @@ def count_away(watch, gone, back):
     here = watch.net.nodes[0]
     blocks = watch.chain(here, gone * watch.per_epoch, (back + 1) * watch.per_epoch - 1)
     due = sum(watch.owner(validator) == 0 for epoch in range(gone, back + 1) for validator in watch.duties.get(epoch, {}).values())
-    print(f"epochs {gone} to {back}: node 1 alone made {len(blocks)} blocks for its {due} turns")
+    end = (back + 1) * watch.per_epoch - 1
+    final = watch.final[end].get(0, (0, ""))[0]
+    print(f"epochs {gone} to {back}: node 1 alone made {len(blocks)} blocks for its {due} turns, and epoch {final} was final at the end")
 
 
 def status(net):

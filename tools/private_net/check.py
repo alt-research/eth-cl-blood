@@ -77,7 +77,8 @@ class Watch:
                     self.duties[epoch] = {int(duty["slot"]): int(duty["validator_index"]) for duty in lists}
                     seats = node.beacon(f"/eth/v1/beacon/states/head/sync_committees?epoch={epoch}")["data"]["validators"]
                     self.sync[epoch] = [int(v) for v in seats]
-                if epoch >= self.gloas and slot not in self.ptc:
+                # The state of a block from before Gloas has no such committees.
+                if self.heads[slot][i][0] >= self.gloas * self.per_epoch and slot not in self.ptc:
                     seats = node.beacon(f"/eth/v1/beacon/states/head/ptc?slot={slot}")["data"]["validators"]
                     self.ptc[slot] = [int(v) for v in seats]
             except (Trouble, TypeError) as error:
