@@ -24,6 +24,7 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | Signatures and key agreement on secp256k1, on top of [libsecp256k1](https://github.com/bitcoin-core/secp256k1) | 959 of 1,215 cases of [Project Wycheproof](https://github.com/C2SP/wycheproof), 256 not run |
 | Fork choice of all forks, with late payloads and optimistic sync | 980 of 980 cases of `fork_choice`, 10 of 10 of `sync`, and 10,304 of 10,304 of the specs' compliance tests (minimal, Altair to Gloas) |
 | What a validator must not sign (EIP-3076), with a record on disk | 38 of 38 cases |
+| Blocks, payloads, blobs, columns and states on disk, which survive a stop at any write | The blocks, states and sidecars of 1,888 of these tests come back as they were |
 | Keystores and keys from seeds (EIP-2333, 2334, 2335 and BIP-39) | the examples in these EIPs |
 | Everything else | Not there yet |
 
@@ -46,6 +47,7 @@ blood build conformance.main -o conformance
 ./conformance secp256k1 .native/secp256k1/src/wycheproof
 ./conformance ssz PATH/TO/SSZ-SPECS/FIXTURES
 ./conformance slashing PATH/TO/SLASHING-PROTECTION-TESTS
+./conformance storage PATH/TO/TESTS NEW-FOLDER
 ```
 
 The program names each case that fails, and counts those that it can't run yet.
@@ -68,6 +70,7 @@ The program names each case that fails, and counts those that it can't run yet.
 | `pkg/fork_choice` | Blocks, votes and payloads as a node learns of them, and the head that follows |
 | `pkg/sidecars` | Which columns a node keeps, and whether blobs and columns are those of their block |
 | `pkg/slashing_protection` | What a validator has signed, on disk before it signs again |
+| `pkg/storage` | What a node keeps on disk |
 | `pkg/keystore` | Files with secret keys, and keys from seeds and mnemonics |
 | `apps/conformance` | Runs the official tests |
 | `apps/speed` | Times the parts that take most of the time |

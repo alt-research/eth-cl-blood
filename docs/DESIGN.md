@@ -198,6 +198,89 @@ The link makes a new connection for each call. Blood's client with connections t
 
 Both payloads have a block access list of 64 KiB. The machine was busy with other work.
 
+## What a node keeps on disk
+
+`storage` keeps signed blocks, payload envelopes, blobs, data columns, states and small named values in files of its own. Blood has two databases, `kv` and `bsqlite`. Both write a large value at least twice, free the space of old ones only by writing the rest anew, and have one user at a time. What a node stores is mostly large, never changes, and gets old all at once. So files that only grow, and that go as a whole, are simpler and write less.
+
+### Files
+
+    format                              version, network, a random number, how many slots a file has
+    lock                                held by the program that has the folder open
+    values/000000000000-000003.log      named values, and which block is final
+    blocks/000015924224-000001.log      the newest blocks, in the order in which they came
+    blocks/000015923200-000002.pack     final blocks, in the order of their slots, with an index
+    envelopes/ blobs/ columns/          the same
+    states/000015924256-52ad84…60.state one state
+
+A name has the first slot of the file, and then how often its slots were written anew. Blocks have 1,024 slots in a file and columns 64.
+
+Each record has a head with a check of its own, a check of its body, its root, and its place. The checks (XXH64) start from the folder's random number, the file and the place. So a record that lands in the wrong place, or a file from another folder, is never taken for a good one. These checks find damage. They don't stop somebody who writes to the disk on purpose.
+
+### What is final
+
+Only one thing on disk says so: the finalized checkpoint, which is a named value. A node may set other values with it, such as the justified checkpoint, and they change together. Everything else follows from the parents that the blocks name, so no list of the chain can contradict the blocks. Blocks beside the chain are gone for readers at once. Their bytes go when their slots are packed.
+
+A node that starts from a checkpoint fills in the blocks before it from above. As long as there is a gap, nobody knows which blocks below it are final, and they stay in logs.
+
+### The order of writes
+
+Each step is on disk before the next one begins:
+
+1. A new file gets its content under a name that ends with `.part`, then `fsync`, then `rename`, then `fsync` of its folder. Only then is it used.
+2. A batch goes to the end of its log, then `fsync`, then it is reported as stored.
+3. The finalized checkpoint is on disk before anything goes because of it.
+4. A pack is on disk before the log goes that it was made from. If a crash brings the log back, the pack's higher number says that it isn't needed.
+5. States that are stored as a difference go first, then `fsync` of the folder, then the whole states that they needed.
+
+After a crash only the last batch of a log can be torn. Each record says how much of the file was on disk before its batch. So if something is wrong before that place, it is damage, and it is counted. Behind it, it is a torn tail, and it is cut off. Two things can't be told apart: a last batch that was damaged later looks torn, and a log that was cut exactly between two batches looks like one that was never longer.
+
+After an `fsync` that failed, nobody knows what the disk has, and trying again may answer that all is well. So the store then takes nothing more until it is opened again, and opening writes the last batch of each log once more. A write that the disk refuses, because it is full for example, is cut off, and the store goes on.
+
+Damaged records are never packed, since that would give them a new check. `Reader.damaged` names them, and storing them again mends the file.
+
+### States
+
+A state is stored whole if there is no whole one of its fork in the 8,192 slots before it. Else its file has only what differs from that one: differences of balances, changed bits of participation, and changed stretches of the rest. So getting any state back takes two files and no chain of differences, and then the blocks up to the slot that is wanted.
+
+Where the lists are in a state follows from the encoding of a state of zeros, in which only offsets aren't zero. A new fork needs nothing here. If this ever finds a wrong place, the difference gets longer and not wrong, and the check of the whole state is compared in any case.
+
+Making a file for a large state takes a second. So a `Reader` does that, in a task of its own, while the store goes on with blocks. `Store.put_state` then only gives the file its name.
+
+Of the final states, the two newest stay, and older ones if the node asks for them. Of those after the finalized block, the newest 64 and all whole ones stay.
+
+### Several tasks at once
+
+One program has the folder, and one task writes. Any number of tasks read meanwhile, each through a `Reader`. What a reader looks for may move into a pack just before it opens the file. Then the file has gone, and it looks once more where the record is now. An open file stays readable until it is closed, so nothing changes under a reader.
+
+### Times and sizes
+
+Measured with real blocks of mainnet, 450 in 452 slots, and with states of 2,425,613 validators (341 MB in SSZ). One thread on a shared cloud machine (AMD EPYC 7B12) with lowest priority and other work on it. The disk is a network disk with ext4. What was read had been written just before, so the system still had it in memory.
+
+| `conformance storage-times` and `storage-start` | In memory | On the disk |
+|---|---|---|
+| Store a block of 211 KB on average, with its `fsync` | 0.39 ms | 3.4 ms |
+| Read it | 0.09 ms | 0.08 ms |
+| Store 8 columns of a block, 103 KB in all, with one `fsync` | 0.09 ms | 3.0 ms |
+| Read a column | 0.006 ms | 0.013 ms |
+| Store the first state, whole | 1.0 s | 1.6 s |
+| Store a state as a difference | 0.86 to 1.4 s | 0.6 to 2.0 s |
+| Give its file the name, which is all that the store waits for | 0.05 to 0.2 ms | 1.5 to 5.0 ms |
+| Get a state back | 0.4 to 0.8 s | 0.4 to 0.9 s |
+| Make a block final, with 450 blocks before it | 13 ms | 19 ms |
+| Pack 450 blocks and 960 columns | 16 ms | 45 ms |
+| Open a folder with 1,056,768 blocks and the columns of 131,072 | 0.2 s | 0.2 to 0.3 s |
+
+| What | Size |
+|---|---|
+| Blocks of a day, from these 452 slots | 0.58 GB, 1.51 GB without compression |
+| 8 columns of a day, if each block has as many blobs as these 120 | 0.69 GB |
+| A whole state | 157 MB |
+| Difference to a state one epoch before | 0.5 MB |
+| 14 epochs before | 0.8 MB |
+| 32 epochs before | 1.2 MB |
+
+Differences grow with the distance to the whole state. Up to 256 epochs may lie between them, and more than 32 weren't measured. The blocks of the large folder have 148 bytes and were made up for this. Opening reads only the index of a pack, so their size matters little. The program for the states needed 3.2 GB of memory at most, since a difference needs both states in memory; opening the large folder needed 0.2 GB.
+
 ## Keys of the network
 
 Node records, discovery and libp2p use the curve secp256k1. `pkg/secp256k1` binds [libsecp256k1](https://github.com/bitcoin-core/secp256k1) for that, since secret keys are used on data that others choose, and that library is built and tested to take the same time for all of them. Its own test for this (`ctime_tests.c`, under MemorySanitizer) reports nothing for the build that `tools/get_secp256k1.sh` makes, except that this test has no assembly.
