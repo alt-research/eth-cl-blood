@@ -528,6 +528,40 @@ The link makes a new connection for each call. Blood's client with connections t
 
 Both payloads have a block access list of 64 KiB. The machine was busy with other work.
 
+## Payloads from builders
+
+A builder is a stranger. It may be slow, silent, wrong or hostile, and all of that must cost no more than its bid. So `builder_link` works on one rule: if anything is in doubt, the block gets the node's own payload.
+
+Like `engine`, most of it has no connection: requests and answers are bytes, and the checks need only the state. `link.blood` sends them, and holds the time.
+
+### Up to Fulu
+
+A builder offers the header of a payload. The proposer signs a block with that header, and then the builder gives the payload, or publishes the block itself from Fulu on.
+
+`check_bid` compares all of the header that the state decides: the parent, the randomness, the time, the number, the withdrawals and the gas limit. Then come the number of blobs, the value and the signature. An empty payload is refused, since it would only take the slot away. `blind` runs the transition with a payload that has all that this looks at, puts the header in its place, and so gets the state's root without the payload.
+
+After the signature there is no way back. The builder can publish the block at any time, so a second one for the slot could be slashed. `Promises` remembers what was signed, and `reveal` sends the same block again until the builder takes it or the time is over. If the payload doesn't come, the slot is lost, and `Grudges` keeps the builder away from the next slots.
+
+### From Gloas on
+
+A bid is part of the chain. `find_direct_bids` asks all builders that the proposer named, at once, and checks each answer against the state: whether the builder is active, can pay, and has signed. What it promises to pay outside the chain counts only as far as the proposer says.
+
+### The choice
+
+`is_worth_more` has the rule of the Beacon API for the boost factor, in 256 bits. `choose` does the same for several offers. If both are worth the same, the own payload wins, and it also wins if the execution client advises against builders.
+
+`breaks` says when nobody should be asked: after more than 3 slots in a row without a payload, or more than a quarter of the last slots, or if the chain hasn't been final for more than 3 epochs. The number of slots that it looks at is random for each node, between one and two epochs, so a builder can't know when it may miss the next one.
+
+### Time
+
+A request's time covers the connection, the head and the whole body, so a builder that sends one byte at a time gains nothing. All requests are under way together. The last 100 ms are kept for the checks, or a silent builder could use up the time of the others. Once the time is over, no further check begins.
+
+Blood's HTTP client looks up names before a request's time starts. A slow name server would hold up the block, so names are looked up by a task of their own, and a request only uses what that has found.
+
+### Tests
+
+The builder specs have 19 examples, each in SSZ and JSON. Answers read from both are the same value, and requests come out as in the examples. A whole block goes from the bid to the state after it, in all forks from Bellatrix to Fulu, and direct bids that are taken also pass the transition in Gloas and Heze. Small builders on this machine are silent, send one byte at a time, flood, break off, redirect, or answer with something else. With eight of them at once, five of which misbehave, both good bids were found after half a second, which is the limit. Of 101 mistakes made on purpose, one at a time, each is noticed by a test.
+
 ## The validator client
 
 `pkg/validator_core` has everything that needs neither a network nor a clock: duties, times, signing roots, the checks of what a node gives, and the way to a signature. `apps/validator` adds the nodes, the clock, the files and the tasks.
@@ -680,6 +714,65 @@ Measured with real blocks of mainnet, 450 in 452 slots, and with states of 2,425
 | 32 epochs before | 1.2 MB |
 
 Differences grow with the distance to the whole state. Up to 256 epochs may lie between them, and more than 32 weren't measured. The blocks of the large folder have 148 bytes and were made up for this. Opening reads only the index of a pack, so their size matters little. The program for the states needed 3.2 GB of memory at most, since a difference needs both states in memory; opening the large folder needed 0.2 GB.
+
+## Validators that break the rules
+
+`slasher` compares every vote and block that a node sees with those of the last 4,096 epochs. It finds two blocks of a validator for one slot, two votes for one target, and votes that surround others, and makes the slashings that prove it.
+
+### One file for each epoch
+
+Other slashers keep two tables: for each validator and each source, the lowest target above it and the highest one below. A new vote then needs one look into each. But a vote that comes in order changes a number for each validator, and one that comes late changes long rows. The tables are cut into thousands of pieces, and all of those with votes in them are written anew in each epoch.
+
+Here, a file has the votes for one target. As long as a validator did nothing wrong, its votes have rising sources if they are in the order of their targets. So if a new vote excludes any of them, it also excludes the one right before it or right after it, and no other one has to be looked at:
+
+- For a vote that comes in order, that's the validator's newest vote. One number for each validator in memory says what it was.
+- A vote that comes late, or that surrounds something, starts a search in the epochs around it. It ends at the first vote of this validator.
+
+All searches go through the epochs together, like a lift, and a step reads 64 epochs at most. So a stranger with many old votes makes the searches longer and not the steps, and holds up nobody else's. A search that isn't done is on disk with the rest.
+
+An epoch keeps only votes that name somebody whom no other one there names, the longest first. The rest of a slot's votes name nearly the same validators as the longest one, so the file only says where they differ. The signatures stay as they came, for the slashing needs them.
+
+### Files
+
+    format                           version, network, a random number
+    lock                             held by the program that has the folder open
+    000000000812-000000041.page      votes and headers of epoch 812, from the 41st writing
+    000000041.state                  the newest vote of each validator, open searches, and what was found
+    000000041.log                    what came since then
+
+`storage` keeps many records in one file, each with a life of its own. Here everything is written anew at the start of an epoch, and counts together or not at all. So these files have a folder of their own, with the same rules: `.part`, `fsync`, `rename`, `fsync` of the folder, and a check for everything that is read.
+
+A step ends when the log has what it kept, after an `fsync`. When an epoch begins, the changed epochs get new files, then a new log and the state, and then the old files go. The state is what counts: files with a higher number are from a writing that never ended. So a stop at any moment loses only the batch of the step that it interrupts. After an error of the disk, the slasher takes nothing more until it is opened again.
+
+Damage is counted and never accuses anybody. A damaged page loses its votes. If the state is damaged, the newest votes are found again in the pages.
+
+### Limits
+
+All are in `Config`. Memory is shared out between the newest votes, epochs that are in memory, votes that wait, searches and findings. If the files take too much, the oldest epochs go. Short votes get half of an epoch's room at most, so the long ones of blocks always fit. `Counts` says what there was no room for.
+
+A slashing leaves only after `transition` has agreed with both signatures and the state. Findings stay on disk until a state refuses them, which it does when everyone in them has been slashed, or until they are older than the history.
+
+### Tests and times
+
+Random histories are compared with a slow search that looks at every pair of votes. The tests do this with 6,600 histories, of four types: with everything in memory, with little memory and few reads, with a short history, and with validators that vote seldom. Another 268,800 histories of the same types gave the same findings too. A simulated disk is stopped before and after every one of its steps, and each byte of the files is changed once. Of 51 mistakes made on purpose, one at a time, each is noticed by a test.
+
+Measured with 1,000,000 validators, each of which votes once in an epoch, over 12 epochs, on a shared cloud machine (AMD EPYC 7B12) with the lowest priority and other work on it, on a network disk with ext4. The slasher uses one thread. Its limits are the defaults.
+
+| `speed slasher`, for one epoch | Votes in blocks | Also what gossip brings | Every vote on its own |
+|---|---|---|---|
+| Votes | 256 | 61,370 | 908,589 |
+| Votes that named somebody new | 101 | 4,256 | 908,397 |
+| Taking them | 37 ms | 129 ms | 133 ms |
+| 32 steps, one in a slot | 0.32 s | 0.62 s | 1.87 s |
+| of these, the first, which writes the last epoch | 68 ms | 89 ms | 121 ms |
+| the longest other one | 23 ms | 150 ms | 147 ms |
+| Written | 6.0 MB | 9.8 MB | 225 MB |
+| Files | 1.1 MB | 1.4 MB | 1.7 MB |
+| Memory | 113 MiB | 114 MiB | 103 MiB |
+
+Files are smaller than what was written, since longer votes take the place of short ones when the epoch gets its file. The second column has the votes in blocks, 16 aggregates for each of 64 committees in a slot, and each vote of two committees. The third has the votes in blocks and each vote alone, as a node gets them that listens to all subnets.
+
+With the votes in blocks, 300 epochs came to 1.07 MB each, so 4,096 epochs would take about 4.4 GB. That many weren't measured. Each epoch took as long as with 12, but one step took 244 ms. Epochs stay in memory up to the limit, 512 MiB by default, and at the end there were 354 MiB. Opening the folder took 0.09 s. When 100,000 validators voted for an epoch 300 epochs back, the comparison took 32 ms, with all epochs in memory. How long it takes with most of them on disk wasn't measured.
 
 ## The HTTP server
 
@@ -879,6 +972,26 @@ Times, the best of five, from three runs on an AMD EPYC 7B12 with 32 threads and
 So QUIC costs more in all of this: one thread does about 640 handshakes in a second, both sides counted, and moves a little more than half as many bytes. Between whole nodes less of that is left, since they also unpack the response and hand it on. What it saves is time on the way. OpenSSL and ngtcp2 take about 70% of a handshake, a fifth of that for a key exchange that quantum computers can't undo (X25519MLKEM768), and reading both certificates takes about 17%. Each packet of at most 1,452 bytes is encrypted by itself, while Noise has records of 64 KB. With a load of 19, QUIC took 2.1 to 2.4 ms for a handshake, and these shares are from then.
 
 Not written: moving a connection to another address of this side, QUIC version 2, and data in the first packet. A socket for all addresses of a machine that has several doesn't know at which of them a packet came in, so the answer may leave from another one. IPv6 was tested without a network.
+
+## Port mapping
+
+In a home network, others can only connect to a node if the router passes their connections on. `portmap` asks it to, with UPnP or with NAT-PMP, and most of it is functions from bytes to bytes: the search, the description, the requests over SOAP, the datagrams of NAT-PMP and Linux's table of routes. `Mapper` adds the sockets. A program calls `step` from a task of its own, and it says when it wants to be called again. The time comes from the caller, so a test runs through an hour at once.
+
+The router is trusted no more than another node:
+
+- Only the default gateway counts. A datagram from another address is thrown away, and so is one from another port with NAT-PMP.
+- What it says about where to go next has to be on its own IPv4 address. Names, other hosts, TLS and redirects are refused.
+- Answers have limits: 2 KiB for the search, 64 KiB and 2,048 elements for the description, 16 KiB for the rest. The small XML reader knows no types of documents, so nobody can define entities.
+- Each exchange has 3 seconds at most, and a step no more than its caller gives it.
+- It can't keep the node busy. A restart is believed once in a minute at most, a mapping is renewed after a minute at the soonest, and a router that left ports unmapped is searched for with pauses that grow from half a minute to half an hour.
+
+A mapping is asked for an hour and renewed after half of it. If the router only maps for good, it is asked again every half hour, for it may have lost the mapping. If a port is taken, a router with version 2 of the service looks for another one, and for others three high ports are tried. A gateway with NAT-PMP says how old it is. If that goes back, it was restarted, and all mappings are asked for again. After three exchanges without an answer, the router is searched for anew.
+
+The address of this machine that goes into a mapping is the one in the closest network that has the gateway in it. In many clouds a machine is alone in its network, so then it is the only one that belongs to no other interface. If there are several, nothing is asked for, and the program needs the setting.
+
+`outside` gives the ports for the node's record, and the address that the router names. The address is only a hint: the router may lie, or stand behind another one. In the second case it isn't public, and `outside` leaves it out.
+
+The tests use a made-up router on 127.0.0.1, which speaks UPnP or NAT-PMP, has ports that are taken, maps only for good, starts anew, falls silent, floods, redirects, or shows a page to log in. No real router was asked yet. Of 87 mistakes made on purpose, one at a time, each is noticed by a test.
 
 ## Fast confirmation
 

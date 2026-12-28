@@ -1,0 +1,257 @@
+/// One epoch: the votes that have it as their target, and the headers of its slots.
+///
+/// Of the votes that came, a page keeps those that had a validator without a vote for this target.
+/// So each validator has one vote here that names it, and `cells` says which one it is. When a page
+/// is written, as few and as long votes stay as are needed for that. A block's votes have what many
+/// small ones said before, so a page gets shorter then.
+namespace slasher
+
+/// The data of a vote as a key.
+@derive(Eq)
+priv struct DataName { bytes: [u8; 128] }
+
+impl std.SipHash for DataName {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { std.crypto.SipKey.hash13(key, x.bytes) }
+}
+
+@derive(Copy)
+priv struct Kept {
+    vote: Vote
+    /// Votes with the same data have the same number.
+    number: u32
+}
+
+priv struct Page {
+    epoch: u64
+    numbers: std.SecureMap<DataName, u32>
+    votes: Vec<Kept>
+    /// The lists of all votes, one after the other.
+    lists: Vec<u8>
+    /// For each validator the place of its vote in `votes`, plus one. Zero if it has none.
+    cells: Vec<u32>
+    headers: Vec<Header>
+    /// Whether it has something that no file of this epoch has.
+    is_changed: bool
+    /// What its votes took when it was shortened last.
+    short_size: u64
+    /// When it was used last.
+    used: u64
+}
+
+priv fn new_page(epoch: u64, key: std.crypto.SipKey, validators: u64) -> Page {
+    Page {
+        epoch, numbers: std.SecureMap.with_key(key), votes: [], lists: []
+        cells: Vec.filled(validators, 0u32), headers: [], is_changed: false, short_size: 0, used: 0
+    }
+}
+
+/// The memory that a page takes.
+priv fn page_size(page: Page) -> u64 {
+    page.cells.cap() * 4 + page.lists.cap() + page.votes.cap() * VOTE_SIZE + page.headers.cap() * 208 + page.numbers.len() * 200 + 512
+}
+
+priv fn number_of(mut page: Page, data: types.AttestationData) -> u32 {
+    let name = DataName { bytes: data_bytes(data) }
+    if page.numbers.get_cloned(name) is .Some(number) { return number }
+    let number = page.numbers.len().to_u32()
+    page.numbers.insert(name, number)
+    number
+}
+
+/// Makes room for the cells of validators up to an index.
+priv fn widen(mut page: Page, last: u64) {
+    if last < page.cells.len() { return }
+    page.cells.reserve(last + last / 16 + 1 - page.cells.len())
+    while page.cells.len() <= last { page.cells.push(0) }
+}
+
+/// What a vote says that a page doesn't have.
+priv struct News {
+    /// Validators without a vote for this target.
+    fresh: Vec<u32>
+    /// Those that voted for something else.
+    doubles: Vec<u32>
+    /// How many are in votes that are much shorter than this one, and say the same.
+    better: u64
+    /// The room that all these shorter votes take.
+    saved: u64
+}
+
+priv fn news_of(mut page: Page, number: u32, list: Vec<u32>) -> News {
+    widen(mut page, list[list.len() - 1].to_u64())
+    let news = News { fresh: [], doubles: [], better: 0, saved: 0 }
+    let shorter: Vec<u64> = []
+    for index in list {
+        let cell = page.cells[index.to_u64()]
+        if cell == 0 {
+            news.fresh.push(index)
+        } else {
+            let kept = page.votes[cell.to_u64() - 1]
+            if kept.number != number {
+                news.doubles.push(index)
+            } else if kept.vote.count * 4 < list.len() {
+                shorter.push(cell.to_u64() - 1)
+            }
+        }
+    }
+    news.better = shorter.len()
+    shorter.sort_u64()
+    let last = std.u64.MAX
+    for place in shorter {
+        if place != last { news.saved += VOTE_SIZE + page.votes[place].vote.to - page.votes[place].vote.from }
+        last = place
+    }
+    news
+}
+
+/// Adds a vote, whose list is in `lists`.
+priv fn add_kept(mut page: Page, vote: Vote, number: u32, list: [u8]) {
+    let from = page.lists.len()
+    page.lists.push_bytes(list)
+    page.votes.push(Kept { vote: Vote { from, to: page.lists.len(), ..vote }, number })
+    page.is_changed = true
+}
+
+/// Adds a vote, which from now on names the validators that had none, and those whose vote is much
+/// shorter. So small votes that came before a long one go when the page gets shortened. Each
+/// validator moves a few times at most.
+priv fn keep_vote(mut page: Page, vote: Vote, number: u32, bytes: [u8], list: Vec<u32>) {
+    let place = page.votes.len().to_u32() + 1
+    for index in list {
+        let cell = page.cells[index.to_u64()]
+        let is_next = cell == 0 || {
+            let kept = page.votes[cell.to_u64() - 1]
+            kept.number == number && kept.vote.count * 4 < list.len()
+        }
+        if is_next { page.cells[index.to_u64()] = place }
+    }
+    add_kept(mut page, vote, number, bytes)
+}
+
+/// What the votes take, which has a limit.
+priv fn votes_size(page: Page) -> u64 { page.lists.len() + page.votes.len() * VOTE_SIZE }
+
+/// The vote that names a validator.
+priv fn vote_by(page: Page, index: u32) -> Option<Vote> {
+    if index.to_u64() >= page.cells.len() { return .None }
+    let cell = page.cells[index.to_u64()]
+    if cell == 0 { return .None }
+    .Some(page.votes[cell.to_u64() - 1].vote)
+}
+
+priv fn push_kept(mut out: Vec<u8>, page: Page, vote: Vote) { push_vote(mut out, vote, page.lists.view_range(vote.from, vote.to)) }
+
+/// Keeps only votes that are needed to name everyone: the longest first, and then each one that
+/// names somebody whom none before it does.
+priv fn shorten(mut page: Page) {
+    if page.votes.len() < 2 { return }
+    let votes = std.mem.take(mut page.votes)
+    let lists = std.mem.take(mut page.lists)
+    votes.sort_by { a, b => b.vote.count.cmp(a.vote.count) }
+    for cell in mut page.cells { cell = 0 }
+    let list: Vec<u32> = []
+    for kept in votes {
+        let bytes = lists.view_range(kept.vote.from, kept.vote.to)
+        if !read_list(bytes, kept.vote.count, mut list) { continue }
+        let place = page.votes.len().to_u32() + 1
+        let is_needed = false
+        for index in list {
+            if page.cells[index.to_u64()] == 0 {
+                page.cells[index.to_u64()] = place
+                is_needed = true
+            }
+        }
+        if is_needed { add_kept(mut page, kept.vote, kept.number, bytes) }
+    }
+    page.short_size = votes_size(page)
+}
+
+/// Adds what a file of this epoch holds. Most votes for a slot name nearly the same validators as the
+/// longest one, so for them the file only says who is in one of the two:
+///
+///     like      4 | data 128 | signature 96 | validators 4 | bytes of the list 4 | number of the longest 4 | list
+priv fn push_page(mut out: Vec<u8>, page: Page) {
+    for header in page.headers { push_header(mut out, header) }
+    // The first vote for each slot, which is the longest.
+    let firsts: Vec<(u64, u64)> = []
+    let mine: Vec<u32> = []
+    let first: Vec<u32> = []
+    for i in 0..page.votes.len() {
+        let vote = page.votes[i].vote
+        let list = page.lists.view_range(vote.from, vote.to)
+        let place = firsts.find_index({ entry => entry.0 == vote.data.slot })
+        if place is .None && firsts.len() < 64 { firsts.push((vote.data.slot, i)) }
+        if place is .Some(at) && vote.count >= 64 {
+            let number = firsts[at].1
+            let other = page.votes[number].vote
+            if vote.count * 2 > other.count && read_list(list, vote.count, mut mine)
+                && read_list(page.lists.view_range(other.from, other.to), other.count, mut first) {
+                let short: Vec<u8> = []
+                push_small_list(mut short, difference(mine, first))
+                if short.len() * 2 < list.len {
+                    out.push(LIKE)
+                    out.push_bytes(data_bytes(vote.data))
+                    out.push_bytes(vote.signature)
+                    out.push_u32_le(vote.count.to_u32())
+                    out.push_u32_le(short.len().to_u32())
+                    out.push_u32_le(number.to_u32())
+                    out.push_bytes(short)
+                    continue
+                }
+            }
+        }
+        push_vote(mut out, vote, list)
+    }
+}
+
+/// Reads the next vote of a page. Its list goes to `list`, and as bytes to `packed`.
+priv fn read_kept(page: Page, bytes: [u8], mut at: u64, mut list: Vec<u32>, mut packed: Vec<u8>) -> Option<Vote> {
+    packed.clear()
+    if bytes[at] != LIKE {
+        let .Some(vote) = read_vote(bytes, mut at) else { return .None }
+        packed.push_bytes(bytes[vote.from..vote.to])
+        return if read_list(packed, vote.count, mut list) { .Some(vote) } else { .None }
+    }
+    if bytes.len - at < 237 { return .None }
+    let count = std.bytes.load_u32_le(bytes, at + 225).to_u64()
+    let from = at + 237
+    let to = from + std.bytes.load_u32_le(bytes, at + 229).to_u64()
+    let number = std.bytes.load_u32_le(bytes, at + 233).to_u64()
+    if to > bytes.len || number >= page.votes.len() || count == 0 { return .None }
+    let other = page.votes[number].vote
+    let first: Vec<u32> = []
+    if !read_list(page.lists.view_range(other.from, other.to), other.count, mut first) { return .None }
+    // How many there are in the difference follows from its bytes.
+    let short: Vec<u32> = []
+    let ends: u64 = 0
+    for byte in bytes[from..to] { if byte < 128 { ends += 1 } }
+    if !read_list(bytes[from..to], ends, mut short) { return .None }
+    list = difference(first, short)
+    if list.len() != count { return .None }
+    push_small_list(mut packed, list)
+    let vote = Vote { data: read_data(bytes, at + 1), signature: copy_signature(bytes, at + 129), count, is_logged: false, from: 0, to: packed.len() }
+    at = to
+    .Some(vote)
+}
+
+/// A page from the bytes of its file from `at` on. Nothing if they aren't one.
+priv fn read_page(epoch: u64, key: std.crypto.SipKey, validators: u64, bytes: [u8], at: u64) -> Option<Page> {
+    let page = new_page(epoch, key, validators)
+    let at = at
+    while read_header(bytes, mut at) is .Some(header) { page.headers.push(header) }
+    page.lists.reserve(bytes.len - at)
+    let list: Vec<u32> = []
+    let packed: Vec<u8> = []
+    while at < bytes.len {
+        let .Some(vote) = read_kept(page, bytes, mut at, mut list, mut packed) else { return .None }
+        if vote.data.target.epoch != epoch { return .None }
+        let number = number_of(mut page, vote.data)
+        widen(mut page, list[list.len() - 1].to_u64())
+        let place = page.votes.len().to_u32() + 1
+        for index in list { if page.cells[index.to_u64()] == 0 { page.cells[index.to_u64()] = place } }
+        add_kept(mut page, vote, number, packed)
+    }
+    page.is_changed = false
+    page.short_size = votes_size(page)
+    .Some(page)
+}
