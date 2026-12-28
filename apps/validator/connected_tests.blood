@@ -1,0 +1,123 @@
+/// The whole program from its options on, over real connections, with real keystores and signatures.
+/// Only the network behind the node is made up. Its slots have one second.
+namespace validator
+
+/// One node of the made-up network, as a server.
+layer web.Handler.Beacon(world: std.sync.Shared<std.sync.Mutex<World>>): web.Handler needs { std.sys.Clock } {
+    fn allow(head: web.Head) -> u64 fails { web.Refusal } { 10_000_000 }
+
+    fn answer(move request: web.Request, mut answer: web.Answer) {
+        let web.Request { head, body } = move request
+        if head.path == "/eth/v1/events" {
+            answer.listen(1)
+            return
+        }
+        let asked = validator_core.Request {
+            method: if head.method is .Post { "POST" } else { "GET" }
+            path: if head.query == "" { head.path } else { "${head.path}?${head.query}" }
+            body: std.bytes.Bytes.into_vec(move body)
+        }
+        let now = now_ms()
+        let said = std.sync.Shared.with_mutex(world) { mut w =>
+            if asked.method == "POST" { for one in signed_in(w, 0, now, asked) { w.sent.push(one) } }
+            let node = w.nodes[0].clone()
+            answer_of(mut w, node, now, asked)
+        }
+        answer.status = said.status
+        answer.kind(if said.fork is .Some(_) { "application/octet-stream" } else { "application/json" })
+        if said.fork is .Some(fork) { answer.field("Eth-Consensus-Version", fork.name()) }
+        answer.body.push_bytes(said.body)
+    }
+}
+
+/// Tells the news of each slot until `end`.
+priv fn tell_news(world: std.sync.Shared<std.sync.Mutex<World>>, remote: web.Remote, end: u64) needs { std.sys.Clock, std.tasks.Tasks } {
+    let w = std.sync.Shared.with_mutex(world) { w => w.clone() }
+    let slot: u64 = 0
+    while w.start_of(slot) < end {
+        let time = w.start_of(slot) + w.nodes[0].head_at
+        let now = now_ms()
+        if time > now && !pause(time - now) { return }
+        for (name, text) in news_of(w, w.nodes[0], slot) { remote.tell(1, name, text) }
+        slot += 1
+    }
+}
+
+/// What the program says at its end. It is stopped at `end`.
+priv fn run_until(options: Options, end: u64) -> str
+    needs { Nodes, validator_core.Signer, Diary, bls.Blst, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let ended = std.tasks.race_n_ok(2, 2) { i =>
+        if i == 0 {
+            let _ = pause(end.saturating_sub(now_ms()))
+            return Result<str, str>.Ok("the plug was pulled")
+        }
+        .Ok(try { start(options)?; "it did nothing" } catch { Ending { why } => why.clone() })
+    }
+    match ended { .Ok(why) => why, .Err(why) => why }
+}
+
+/// Whether a signature is good. Everything here is made up, so a key that can't be read is a fault.
+priv fn is_signed(pubkey: [u8; 48], root: [u8; 32], signature: [u8; 96]) -> bool needs { bls.Blst } {
+    let .Some(key) = bls.PublicKey.read(pubkey) else { return false }
+    let .Some(point) = bls.Signature.read(signature) else { return false }
+    bls.verify(key, root, point)
+}
+
+test "over real connections and with real signatures" {
+    provide {
+        std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.tasks.PoolTasks, bls.Blst
+    } {
+        let s = small_spec([(.Fulu, 0), (.Gloas, 2)])
+        s.slot_duration_ms = 1_000
+        let start = new_world(s, 4, [Manner { head_at: 150 }])
+        start.genesis = now_ms() / 1000 + 2
+        for i in 0..4u8 {
+            add_keystore("/keys", "key$i.json", "key$i", i + 1, "password $i")?
+            let .Some(secret) = bls.SecretKey.read(secret_bytes(i + 1)) else { continue }
+            defer secret.wipe()
+            start.pubkeys.push(secret.public_key().write())
+        }
+        assert start.pubkeys.len() == 4
+        let world = made(start)
+        defer std.sync.Shared.release_mutex(move world)
+        let end = start.start_of(11) + 900
+        let server = move web.Server.open(0, web.Settings { farewell: 500 })?
+        let remote = server.remote()
+        defer remote.release()
+        let options = world_options()
+        options.is_new = true
+        let ending = provide { Nodes.Web(["http://127.0.0.1:${server.port()}"]), Diary.Kept(world), validator_core.Signer.Local, web.Out.Socket, web.Handler.Beacon(world) } {
+            scope {
+                let program = fork {
+                    let ending = run_until(options, end)
+                    remote.stop()
+                    ending
+                }
+                let news = fork { tell_news(world, remote, end) }
+                server.run()
+                news.join_ok()
+                program.join_ok()
+            }
+        }
+        let w = after(world)
+        hold(ending == PULLED, "it ends with $ending", w)
+        let chain = chain_of(s)
+        for slot in 1..11u64 {
+            hold(who_in(w, .Vote, slot) == [slot % 4] && who_in(w, .Block, slot) == [slot % 4], "the vote and the block of slot $slot", w)
+            hold(who_in(w, .SyncMessage, slot) == [0] && who_in(w, .Sum, slot) == [slot % 4], "the sync committee and the sum of slot $slot", w)
+            hold(who_in(w, .PayloadVote, slot).len() == (if slot < 8 { 0 } else { 1 }), "the vote about the payload of slot $slot", w)
+        }
+        for one in w.sent {
+            if one.kind == .SyncMessage { hold(is_signed(w.key(one.who), chain.sync_message(one.slot, one.about).root(), one.signature), "a good signature of the sync committee", w) }
+            if one.kind != .Vote { continue }
+            let is_good = false
+            for data in w.votes {
+                if data.slot != one.slot { continue }
+                if chain.vote(data).message() is .Vote { root, .. } && is_signed(w.key(one.who), root, one.signature) { is_good = true }
+            }
+            hold(is_good, "a good signature of validator ${one.who} in slot ${one.slot}", w)
+        }
+        // No line shows a password.
+        hold(!has_line(w, "password"), "nothing secret in the lines", w)
+    }
+}
