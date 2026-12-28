@@ -105,6 +105,10 @@ struct World {
     /// Which node took whose exit, and when.
     pub exits: Vec<Exit> = []
     pub changes: Vec<Change> = []
+    /// In which epochs the chain knows each validator, if not always.
+    pub known: Vec<Slots> = []
+    /// By how much every run begins earlier than it was told, so that one can begin before the genesis.
+    pub early: u64 = 0
     /// Who gets a validator's fees, as the nodes were told.
     pub recipients: Vec<(u64, [u8; 20])> = []
     /// Of each block that was made: its slot, and who gets its fees.
@@ -146,6 +150,8 @@ fn root_in(slot: u64, branch: u8, split: Split, now_slot: u64) -> [u8; 32] {
 
 /// A node's answer in JSON.
 fn say(text: str) -> Answer { Answer { status: 200, body: std.bytes.of_str(text) } }
+
+fn refuse(why: str) -> Answer { Answer { status: 400, body: std.bytes.of_str("{\"code\":400,\"message\":\"$why\"}") } }
 
 fn hexed(bytes: [u8]) -> str { "\"0x${std.enc.hex_str(bytes)}\"" }
 
@@ -298,8 +304,9 @@ fn answer_of(mut w: World, node: Manner, now: u64, request: validator_core.Reque
         return say(text)
     }
     if path == "/eth/v1/node/syncing" {
-        let head = if node.lie == "an old head" { now_slot.saturating_sub(9) } else { now_slot }
-        return say("{\"data\":{\"head_slot\":\"$head\",\"sync_distance\":\"${node.distance}\",\"is_syncing\":${node.distance > 0},\"is_optimistic\":${node.is_optimistic},\"el_offline\":false}}")
+        let head = if node.lie == "an old head" { now_slot.saturating_sub(9) } else { std.num.min(head_at(w, node, now_slot, now), now_slot.saturating_sub(node.distance)) }
+        let distance = if node.lie == "an old head" { 0 } else { now_slot - head }
+        return say("{\"data\":{\"head_slot\":\"$head\",\"sync_distance\":\"$distance\",\"is_syncing\":${node.distance > 0},\"is_optimistic\":${node.is_optimistic},\"el_offline\":false}}")
     }
     if path == "/eth/v1/beacon/blocks/head/root" {
         let root = root_in(head_at(w, node, now_slot, now), node.branch, w.split, now_slot)
@@ -310,12 +317,13 @@ fn answer_of(mut w: World, node: Manner, now: u64, request: validator_core.Reque
         return say("{\"data\":[${std.text.join(["{\"validator_index\":\"$i\",\"amount\":\"1\",\"withdrawable_epoch\":\"9\"}" for i in w.withdrawing], ",")}]}")
     }
     if path == "/eth/v1/beacon/pool/voluntary_exits" {
-        if node.lie == "no exits" { return Answer { status: 400, body: std.bytes.of_str("{\"code\":400,\"message\":\"not now\"}") } }
+        if node.lie == "no exits" { return refuse("not now") }
         return Answer { status: 200 }
     }
     let items: Vec<str> = []
     if path == "/eth/v1/beacon/states/head/validators" {
         for i in 0..w.validators {
+            if i < w.known.len() && !is_in(w.known[i], now_slot / EPOCH) { continue }
             let one = w.standing(i, now)
             let epochs = "\"activation_epoch\":\"${one.activation_epoch}\",\"exit_epoch\":\"${one.exit_epoch}\",\"withdrawable_epoch\":\"${one.withdrawable_epoch}\""
             items.push("{\"index\":\"$i\",\"status\":\"active_ongoing\",\"validator\":{\"pubkey\":${hexed(w.key(i))},\"slashed\":${one.is_slashed},$epochs}}")
@@ -332,6 +340,11 @@ fn answer_of(mut w: World, node: Manner, now: u64, request: validator_core.Reque
     }
     for start in ["/eth/v1/validator/duties/proposer/", "/eth/v2/validator/duties/proposer/", "/eth/v1/validator/duties/ptc/"] {
         let .Some(epoch) = number_after(path, start) else { continue }
+        // The next epoch's proposers are fixed from Fulu on, and the first payload committees are drawn
+        // when Gloas begins. Before, a node can't tell.
+        let (first, known_from) = if start.ends_with("ptc/") { (spec.Fork.Gloas, spec.Fork.Gloas) } else { (spec.Fork.Phase0, spec.Fork.Fulu) }
+        let today = now_slot / EPOCH
+        if s.fork_at(epoch) < first || (epoch > today && s.fork_at(today) < known_from) { return refuse("nobody knows that yet") }
         for slot in epoch * EPOCH..(epoch + 1) * EPOCH {
             let i = slot % w.validators
             items.push("{\"pubkey\":${hexed(w.key(i))},\"validator_index\":\"$i\",\"slot\":\"$slot\"}")
@@ -346,6 +359,8 @@ fn answer_of(mut w: World, node: Manner, now: u64, request: validator_core.Reque
         for i in numbers_of(request.body) { items.push("{\"index\":\"$i\",\"is_live\":${i == 0 && is_in(w.others, epoch)}}") }
         return say("{\"data\":[${std.text.join(items, ",")}]}")
     }
+    // While it still has to catch up, it gives nothing to sign.
+    if node.distance > 8 && request.method == "GET" { return Answer { status: 503, body: std.bytes.of_str("{\"code\":503,\"message\":\"it is syncing\"}") } }
     let slot = std.num.parse_u64(asked_for(path, "slot")) ?? 0
     if path.starts_with("/eth/v1/validator/attestation_data") {
         let data = vote_of(w, node, slot, now)
@@ -370,6 +385,7 @@ fn answer_of(mut w: World, node: Manner, now: u64, request: validator_core.Reque
         let .Some(slot) = number_after(path, start) else { continue }
         let reveal: [u8; 96] = [0; 96]
         let _ = std.enc.hex_decode(asked_for(path, "randao_reveal")[2..], mut reveal) ?? 0
+        if slot == 0 { return Answer { status: 500, body: std.bytes.of_str("{\"code\":500,\"message\":\"the head isn't older than the block\"}") } }
         w.made.push((slot, w.recipient(slot % w.validators)))
         return block_of(w, node, slot, reveal, now_slot)
     }
@@ -469,7 +485,7 @@ fn signed_in(w: World, node: u64, time: u64, request: validator_core.Request) ->
 
 /// What a node tells of a slot when its block comes.
 fn news_of(w: World, node: Manner, slot: u64) -> Vec<(str, str)> {
-    if is_in(node.empty, slot) { return [] }
+    if is_in(node.empty, slot) || node.distance > 0 { return [] }
     let first = slot / EPOCH * EPOCH
     let root = hexed(root_in(slot, node.branch, w.split, slot))
     let previous = hexed(root_in(first.saturating_sub(EPOCH + 1), 0, w.split, slot))
@@ -594,7 +610,7 @@ priv fn make_change(desk: Desk, options: Options, w: World, change: Change) need
 fn run_between(world: std.sync.Shared<std.sync.Mutex<World>>, options: Options, how: How, from: u64, to: u64) -> str
     needs { Nodes, validator_core.Signer, Diary, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let w = std.sync.Shared.with_mutex(world) { w => w.clone() }
-    let begin = w.start_of(0) + from
+    let begin = w.start_of(0) + from - w.early
     if begin > now_ms() { let _ = pause(begin - now_ms()) }
     let s: view spec.Spec = w.spec
     let chain = chain_of(s)
