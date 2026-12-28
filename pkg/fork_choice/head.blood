@@ -1,0 +1,207 @@
+/// The choice of the head.
+///
+/// The specs go from block to block, and ask at each one who votes for what builds on it. Here, a few
+/// passes over the list of blocks answer that for all of them.
+namespace fork_choice
+
+/// What the choice needs to know about a block. The lists are in the order of the statuses.
+@derive(Copy)
+priv struct Row {
+    /// The balance that votes for each node or something that builds on it.
+    scores: [u64; 3]
+    /// The same with what a block that came in time counts for more.
+    weights: [u64; 3]
+    /// Whether the head can be there or further on.
+    viable: [bool; 3]
+    has_children: [bool; 3]
+    /// The best block that builds on each node.
+    best: [u64; 3]
+}
+
+priv const NOTHING: u64 = 0xffff_ffff_ffff_ffff
+
+priv const EMPTY_ROW: Row = Row {
+    scores: [0; 3], weights: [0; 3], viable: [false; 3], has_children: [false; 3],
+    best: [0xffff_ffff_ffff_ffff; 3],
+}
+
+/// A node that nothing builds on and that could become the head.
+@derive(Copy, Eq, Show)
+pub struct Leaf {
+    pub node: Node
+    pub weight: u64
+}
+
+/// What counts as justified for those who build on a block.
+priv fn voting_source(store: Store, place: u64, current: u64) -> u64 {
+    let block = store.blocks[place]
+    if current > store.epoch_of(block.slot) { block.unrealized_justified.epoch } else { block.justified.epoch }
+}
+
+/// The balance that votes for each node, or for something that builds on it.
+priv fn score(mut store: Store) -> Vec<Row> needs { bls.Blst } fails { transition.Invalid } {
+    weigh_validators(mut store)?
+    count_all(mut store)
+    let rows: Vec<Row> = Vec.with_capacity(store.blocks.len())
+    for own in store.tally { rows.push(Row { scores: own, ..EMPTY_ROW }) }
+    let place = rows.len()
+    while place > 0 {
+        place -= 1
+        let own = rows[place].scores
+        let sum = own[2].saturating_add(own[0]).saturating_add(own[1])
+        rows[place].scores[2] = sum
+        let .Some(parent) = store.parent_node(place) else { continue }
+        rows[parent.place].scores[parent.status.index()] = rows[parent.place].scores[parent.status.index()].saturating_add(sum)
+    }
+    rows
+}
+
+/// Finds out for each node whether the head can be there or further on.
+priv fn mark_viable(store: Store, mut rows: Vec<Row>) {
+    let current = store.current_epoch()
+    let count = rows.len()
+    let final_slot = store.finalized.epoch.saturating_mul(store.rules[0].slots_per_epoch)
+    // Whether the final checkpoint is in a block's chain.
+    let has_final: Vec<bool> = Vec.with_capacity(count)
+    for block in store.blocks {
+        let has_it = if store.finalized.epoch == 0 {
+            true
+        } else if block.slot <= final_slot {
+            block.root == store.finalized.root
+        } else {
+            block.parent is .Some(parent) && has_final[parent]
+        }
+        has_final.push(has_it)
+    }
+    let place = count
+    while place > 0 {
+        place -= 1
+        let block = store.blocks[place]
+        let row = rows[place]
+        if block.is_invalid {
+            rows[place].viable = [false; 3]
+            continue
+        }
+        let source = voting_source(store, place, current)
+        let is_justified = store.justified.epoch == 0 || source == store.justified.epoch || source.saturating_add(2) >= current
+        let is_leaf_viable = has_final[place] && is_justified
+        if block.has_late_payload() {
+            row.viable[0] = row.viable[0] || !row.has_children[0] && is_leaf_viable
+            row.viable[1] = store.has_payload(place) && (row.viable[1] || !row.has_children[1] && is_leaf_viable)
+            row.viable[2] = row.viable[0] || row.viable[1]
+        } else {
+            row.viable[2] = row.viable[2] || !row.has_children[2] && is_leaf_viable
+        }
+        rows[place].viable = row.viable
+        let .Some(parent) = store.parent_node(place) else { continue }
+        let status = parent.status.index()
+        rows[parent.place].has_children[status] = true
+        if row.viable[2] { rows[parent.place].viable[status] = true }
+    }
+}
+
+/// Adds what a block that came in time counts for more to its chain.
+priv fn weigh(mut store: Store, mut rows: Vec<Row>) needs { bls.Blst } fails { transition.Invalid } {
+    let boosts = if store.boosted is .Some(boosted) { should_boost(mut store, boosted, rows)? } else { false }
+    let boost = percent_of(store.per_slot, store.rules[0].proposer_score_boost)
+    for place in 0..rows.len() { rows[place].weights = rows[place].scores }
+    if !boosts { return }
+    let .Some(boosted) = store.boosted else { return }
+    let node = pending(boosted)
+    loop {
+        let row = rows[node.place]
+        row.weights[2] = row.weights[2].saturating_add(boost)
+        if node.status != .Pending { row.weights[node.status.index()] = row.weights[node.status.index()].saturating_add(boost) }
+        rows[node.place].weights = row.weights
+        let .Some(parent) = store.parent_node(node.place) else { break }
+        node = parent
+    }
+}
+
+priv fn make_rows(mut store: Store) -> Vec<Row> needs { bls.Blst } fails { transition.Invalid } {
+    let rows = score(mut store)?
+    mark_viable(store, mut rows)
+    weigh(mut store, mut rows)?
+    rows
+}
+
+/// Whether a node is about the payload of the last slot, for which there are no votes yet.
+priv fn is_last_payload_decision(store: Store, node: Node) -> bool {
+    node.status != .Pending && store.blocks[node.place].slot.saturating_add(1) == store.current_slot()
+}
+
+priv fn weight_of(store: Store, rows: Vec<Row>, node: Node) -> u64 {
+    if is_last_payload_decision(store, node) { 0 } else { rows[node.place].weights[node.status.index()] }
+}
+
+/// Which of a block's two payload nodes wins if they weigh the same.
+priv fn payload_rank(store: Store, node: Node) -> u64 {
+    if !is_last_payload_decision(store, node) { return node.status.index() }
+    // Without votes, an empty node wins unless the payload should stay.
+    if node.status == .Empty { return 1 }
+    if should_extend_payload(store, node.place) { 2 } else { 0 }
+}
+
+/// The head of the chain: the last block, and from Gloas on whether its payload is there too.
+pub fn Store.head(mut store: Store) -> Node needs { bls.Blst } fails { transition.Invalid } {
+    let rows = make_rows(mut store)?
+    let .Some(justified) = store.find(store.justified.root) else { fail transition.Invalid { why: "the justified block isn't known" } }
+    for place in justified + 1..rows.len() {
+        if !rows[place].viable[2] { continue }
+        let .Some(parent) = store.parent_node(place) else { continue }
+        let status = parent.status.index()
+        let best = rows[parent.place].best[status]
+        if best == NOTHING || is_better(store, rows, place, best) { rows[parent.place].best[status] = place }
+    }
+    let node = pending(justified)
+    loop {
+        if node.status == .Pending && store.blocks[node.place].has_late_payload() {
+            node = better_status(store, rows, node.place)
+            continue
+        }
+        let best = rows[node.place].best[node.status.index()]
+        // Each block is after the one before it, so this ends.
+        if best == NOTHING { return node }
+        node = pending(best)
+    }
+}
+
+/// Whether a block wins against another one that builds on the same node. The weight decides, then
+/// the root.
+priv fn is_better(store: Store, rows: Vec<Row>, place: u64, best: u64) -> bool {
+    let new = rows[place].weights[2]
+    let old = rows[best].weights[2]
+    new > old || new == old && std.bytes.cmp(store.blocks[place].root, store.blocks[best].root) is .Greater
+}
+
+/// Whether a block's chain goes on with its payload or without it.
+priv fn better_status(store: Store, rows: Vec<Row>, place: u64) -> Node {
+    let empty = Node { place, status: .Empty }
+    let full = Node { place, status: .Full }
+    // Also if nothing is viable.
+    if !rows[place].viable[1] { return empty }
+    let with_it = weight_of(store, rows, full)
+    let without = weight_of(store, rows, empty)
+    let is_full = !rows[place].viable[0]
+        || with_it > without
+        || with_it == without && payload_rank(store, full) > payload_rank(store, empty)
+    if is_full { full } else { empty }
+}
+
+/// All nodes that could become the head, with their weights.
+pub fn Store.leaves(mut store: Store) -> Vec<Leaf> needs { bls.Blst } fails { transition.Invalid } {
+    let rows = make_rows(mut store)?
+    let .Some(justified) = store.find(store.justified.root) else { fail transition.Invalid { why: "the justified block isn't known" } }
+    let leaves: Vec<Leaf> = []
+    for place in 0..rows.len() {
+        let is_late = store.blocks[place].has_late_payload()
+        for status in [Status.Empty, Status.Full, Status.Pending] {
+            if is_late == (status == .Pending) { continue }
+            let i = status.index()
+            let node = Node { place, status }
+            if !rows[place].viable[i] || rows[place].has_children[i] || !is_ancestor(store, node, pending(justified)) { continue }
+            leaves.push(Leaf { node, weight: weight_of(store, rows, node) })
+        }
+    }
+    leaves
+}

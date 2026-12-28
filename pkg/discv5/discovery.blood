@@ -1,0 +1,722 @@
+/// A node of discovery v5.1, without its socket and its clock.
+namespace discv5
+
+/// How long an answer may take, and how often a packet is sent before a node counts as silent.
+priv const ANSWER_TIME: u64 = 1000
+priv const TRIES: u64 = 2
+/// How long a call waits for the handshake that another call to the same node has started.
+priv const SESSION_TIME: u64 = 5000
+/// The most calls that are open at the same time: in all, to one node, and to one address. The
+/// last one keeps others from using this node against an address that they name in records.
+priv const MAX_CALLS: u64 = 256
+priv const CALLS_TO_NODE: u64 = 8
+priv const CALLS_TO_ADDRESS: u64 = 16
+priv const MAX_LOOKUPS: u64 = 8
+/// How many records an answer has at most, and in how many messages.
+priv const MAX_NODES: u64 = 16
+/// The room for records in one packet: 87 bytes are for the header and the tag, and 17 for the
+/// rest of the message.
+priv const NODES_ROOM: u64 = 1176
+/// How often a node looks for others, and how often if it knows fewer than `FEW` that answer.
+priv const REFRESH: u64 = 300000
+priv const REFRESH_SOON: u64 = 10000
+priv const FEW: u64 = 16
+
+pub struct Config {
+    /// Which kinds of addresses this node can send to.
+    pub uses_v4: bool = true
+    pub uses_v6: bool = false
+    /// The nodes to start from. They are asked again whenever few others answer.
+    pub boot: Vec<Record> = []
+    /// Whether the own record gets the address at which most other nodes see this one.
+    pub follows_votes: bool = true
+    /// Whether the caller answers what other protocols ask. If not, it is answered with nothing,
+    /// which says that this node doesn't know the protocol.
+    pub answers_talk: bool = false
+    pub max_sessions: u64 = 1000
+    /// How many packets one address may send, at once and for a long time.
+    pub burst: u64 = 100
+    pub per_second: u64 = 50
+}
+
+pub struct Outgoing {
+    pub to: std.sys.SocketAddr
+    pub bytes: Vec<u8>
+}
+
+pub enum Event {
+    /// Another node has named this one. The record is rightly signed, but nobody has asked yet
+    /// whether the node is there.
+    Found { record: Record }
+    /// A lookup is over, with the closest nodes that have answered.
+    LookupDone { number: u64, nodes: Vec<Record> }
+    /// The answer to `ping`, with the address at which the other node sees this one.
+    Pong { number: u64, at: std.sys.SocketAddr }
+    /// Wants an answer from `answer_talk`.
+    TalkRequest { from: Peer, id: RequestId, protocol: Vec<u8>, request: Vec<u8> }
+    /// The answer to `talk`.
+    TalkResponse { number: u64, response: Vec<u8> }
+    /// `ping` or `talk` had no answer.
+    Failed { number: u64 }
+    /// The own record has another address now. Keep its sequence number for the next start.
+    RecordChanged
+}
+
+/// What a call is for.
+@derive(Copy, Eq)
+priv enum Goal {
+    /// Whether a node in the table still answers.
+    Check
+    /// The record of a node that said that it has a newer one.
+    Renew
+    Step { lookup: u64 }
+    Ping
+    Talk
+}
+
+/// A question to another node that has no answer yet.
+priv struct Call {
+    number: u64
+    peer: Peer
+    record: Record
+    goal: Goal
+    message: Vec<u8>
+    /// The distances that were asked for.
+    distances: Vec<u64>
+    /// The last packet that was sent for it, and that one's nonce. Nothing was sent yet if it is
+    /// empty, since another call has started a handshake.
+    packet: Vec<u8>
+    nonce: [u8; 12]
+    tries: u64
+    until: u64
+    /// Whether the packet was a handshake.
+    is_handshake: bool
+    /// The messages with nodes that have come, and the nodes in them.
+    parts: u64
+    nodes: Vec<NodeId>
+}
+
+pub linear struct Discovery {
+    priv key: secp256k1.SecretKey
+    priv id: NodeId
+    priv mask: Mask
+    priv config: Config
+    priv entries: Entries
+    priv record: Record
+    priv draws: Draws
+    priv limits: Limits
+    priv sessions: Sessions
+    priv challenges: Challenges
+    priv table: Table
+    priv votes: Votes
+    priv calls: Vec<Call>
+    priv lookups: Vec<Lookup>
+    priv last_number: u64
+    priv next_refresh: u64
+    priv looks_for_itself: bool
+    priv packets: Vec<Outgoing>
+    priv events: Vec<Event>
+}
+
+/// A node with this key and these entries in its record. `sequence` has to be higher than that of
+/// any other record of this key that was given out before. `seed` has to be random.
+///
+/// Nothing if the entries don't fit into a record.
+pub fn Discovery.new(
+    move key: secp256k1.SecretKey,
+    config: Config,
+    entries: Entries,
+    sequence: u64,
+    seed: [u8; 32],
+) -> Option<Discovery> needs { secp256k1.Native }
+    requires config.max_sessions > 0 && config.burst > 0 && config.per_second > 0 && config.per_second <= 1000 {
+    let .Some(record) = entries.sign(key, sequence) else {
+        key.wipe()
+        return .None
+    }
+    let draws = Draws.new(seed)
+    let hash_bytes: [u8; 16] = [0; 16]
+    let random = draws.bytes()
+    let _ = std.slice.copy_bytes(mut hash_bytes, random[..16])
+    let hashes = std.crypto.SipKey.from_bytes(hash_bytes)
+    let last_number = draws.number() >> 1
+    .Some(Discovery {
+        key: move key,
+        id: record.id(),
+        mask: mask_for(record.id()),
+        config: config.clone(),
+        entries: entries.clone(),
+        record,
+        draws,
+        limits: Limits.new(config.per_second, config.burst, hashes),
+        sessions: Sessions.new(config.max_sessions, hashes),
+        challenges: Challenges.new(1024, hashes),
+        table: Table.new(record.id()),
+        votes: Votes.new(),
+        calls: [],
+        lookups: [],
+        last_number,
+        next_refresh: 0,
+        looks_for_itself: true,
+        packets: [],
+        events: [],
+    })
+}
+
+/// Forgets all secrets.
+pub fn Discovery.close(move d: Discovery) needs { secp256k1.Native } {
+    d.draws.wipe()
+    d.sessions.wipe()
+    let Discovery { key, .. } = move d
+    key.wipe()
+}
+
+pub fn Discovery.id(d: Discovery) -> NodeId { d.id }
+pub fn Discovery.record(d: Discovery) -> Record { d.record.clone() }
+pub fn Discovery.entries(d: Discovery) -> Entries { d.entries.clone() }
+
+/// The nodes that have answered and still do as far as is known.
+pub fn Discovery.nodes(d: Discovery) -> Vec<Record> {
+    let all: Vec<Record> = []
+    for node in d.table.nodes() { all.push(node.record.clone()) }
+    all
+}
+
+/// Gives the own record other entries and the next sequence number. Changes nothing and says no if
+/// they don't fit.
+pub fn Discovery.set_entries(mut d: Discovery, entries: Entries) -> bool needs { secp256k1.Native } {
+    let .Some(record) = entries.sign(d.key, d.record.sequence() + 1) else { return false }
+    d.entries = entries.clone()
+    d.record = record
+    true
+}
+
+/// The packets to send now, in this order. Take them after each call that has a time.
+pub fn Discovery.take_packets(mut d: Discovery) -> Vec<Outgoing> { std.mem.replace(mut d.packets, []) }
+
+/// What has happened. Take it after each call that has a time.
+pub fn Discovery.take_events(mut d: Discovery) -> Vec<Event> { std.mem.replace(mut d.events, []) }
+
+/// Where this node can reach another one.
+priv fn endpoint(config: Config, record: Record) -> Option<std.sys.SocketAddr> {
+    if config.uses_v4 && record.address_v4("udp") is .Some(at) {
+        if at.port() != 0 && reach(at.ip()) != .Nowhere { return .Some(at) }
+    }
+    if config.uses_v6 && record.address_v6("udp") is .Some(at) {
+        // An IPv4 address inside IPv6 is nowhere.
+        if at.port() != 0 && reach(at.ip()) != .Nowhere { return .Some(at) }
+    }
+    .None
+}
+
+/// The same for a node that another one at `from` has named. Ports up to 1024 belong to other
+/// protocols, so such a record would only send packets to those.
+priv fn named_endpoint(config: Config, record: Record, from: std.sys.SocketAddr) -> Option<std.sys.SocketAddr> {
+    let .Some(at) = endpoint(config, record) else { return .None }
+    if at.port() > 1024 && may_name(from.ip(), at.ip()) { .Some(at) } else { .None }
+}
+
+/// Adds a node to the table, to be asked soon whether it is there.
+pub fn Discovery.add(mut d: Discovery, now: u64, record: Record) {
+    if endpoint(d.config, record) is .Some(at) { let _ = d.table.add(now, record, at) }
+}
+
+/// Starts to look for the nodes closest to `target`. `LookupDone` has the number that this gives.
+/// Nothing if too many lookups are open.
+pub fn Discovery.lookup(mut d: Discovery, now: u64, target: NodeId) -> Option<u64> {
+    if d.lookups.len() >= MAX_LOOKUPS { return .None }
+    let number = next_number(mut d)
+    let lookup = Lookup.new(number, target, d.id)
+    for node in d.table.closest(target, FOUND) { let _ = lookup.add(node.record, node.at) }
+    d.lookups.push(lookup)
+    step_lookups(mut d, now)
+    .Some(number)
+}
+
+/// Asks a node whether it is there. Nothing if it has no address or too many calls are open.
+pub fn Discovery.ping(mut d: Discovery, now: u64, record: Record) -> Option<u64> {
+    let .Some(at) = endpoint(d.config, record) else { return .None }
+    ping(mut d, now, record, at, .Ping)
+}
+
+/// Asks a node something in another protocol. Nothing if the node has no address, if too many calls
+/// are open, or if it doesn't fit into a packet.
+pub fn Discovery.talk(mut d: Discovery, now: u64, record: Record, protocol: [u8], request: [u8]) -> Option<u64> {
+    let .Some(at) = endpoint(d.config, record) else { return .None }
+    if protocol.len() + request.len() > MAX_PACKET { return .None }
+    let number = next_number(mut d)
+    let id = RequestId.of(number)
+    let message = Message.TalkRequest { id, protocol: protocol.to_vec(), request: request.to_vec() }
+    if message.write().len() > MAX_PACKET - 87 { return .None }
+    if start_call(mut d, now, number, Peer { id: record.id(), at }, record, .Talk, message, []) {
+        .Some(number)
+    } else {
+        .None
+    }
+}
+
+/// Answers a `TalkRequest`. Says no if the session is over or if it doesn't fit into a packet.
+pub fn Discovery.answer_talk(mut d: Discovery, now: u64, to: Peer, id: RequestId, response: [u8]) -> bool {
+    if response.len() > MAX_PACKET { return false }
+    answer(mut d, now, to, .TalkResponse { id, response: response.to_vec() })
+}
+
+priv fn next_number(mut d: Discovery) -> u64 {
+    d.last_number += 1
+    d.last_number
+}
+
+priv fn send(mut d: Discovery, to: std.sys.SocketAddr, bytes: Vec<u8>) {
+    d.packets.push(Outgoing { to, bytes: bytes.clone() })
+}
+
+/// Sends a message in the session with this peer.
+priv fn answer(mut d: Discovery, now: u64, to: Peer, message: Message) -> bool {
+    let bytes = message.write()
+    if bytes.len() > MAX_PACKET - 87 { return false }
+    let .Some(written) = d.sessions.write(now, d.id, to, bytes, mut d.draws) else { return false }
+    send(mut d, to.at, written.packet)
+    true
+}
+
+priv fn ping(mut d: Discovery, now: u64, record: Record, at: std.sys.SocketAddr, goal: Goal) -> Option<u64> {
+    let number = next_number(mut d)
+    let message = Message.Ping { id: RequestId.of(number), sequence: d.record.sequence() }
+    if start_call(mut d, now, number, Peer { id: record.id(), at }, record, goal, message, []) {
+        .Some(number)
+    } else {
+        .None
+    }
+}
+
+priv fn find_node(mut d: Discovery, now: u64, record: Record, at: std.sys.SocketAddr, goal: Goal, distances: Vec<u64>) -> bool {
+    let number = next_number(mut d)
+    let message = Message.FindNode { id: RequestId.of(number), distances: distances.clone() }
+    start_call(mut d, now, number, Peer { id: record.id(), at }, record, goal, message, distances)
+}
+
+/// Says no if too many calls are open.
+priv fn start_call(
+    mut d: Discovery,
+    now: u64,
+    number: u64,
+    peer: Peer,
+    record: Record,
+    goal: Goal,
+    message: Message,
+    distances: Vec<u64>,
+) -> bool {
+    if peer.id == d.id || d.calls.len() >= MAX_CALLS { return false }
+    let to_node: u64 = 0
+    let to_address: u64 = 0
+    let has_sent = false
+    for call in d.calls {
+        if call.peer == peer {
+            to_node += 1
+            if call.packet.len() > 0 { has_sent = true }
+        }
+        if source_of(call.peer.at.ip()) == source_of(peer.at.ip()) { to_address += 1 }
+    }
+    if to_node >= CALLS_TO_NODE || to_address >= CALLS_TO_ADDRESS && reach(peer.at.ip()) == .World { return false }
+    let call = Call {
+        number,
+        peer,
+        record: record.clone(),
+        goal,
+        message: message.write(),
+        distances: distances.clone(),
+        packet: [],
+        nonce: [0; 12],
+        tries: 0,
+        until: now + SESSION_TIME,
+        is_handshake: false,
+        parts: 0,
+        nodes: [],
+    }
+    d.calls.push(call)
+    if d.sessions.has(peer) || !has_sent { send_call(mut d, now, d.calls.len() - 1) }
+    true
+}
+
+/// Sends a call in the session with the node, or random bytes if there is none, so that the node
+/// asks who this is.
+priv fn send_call(mut d: Discovery, now: u64, i: u64) {
+    let peer = d.calls[i].peer
+    if d.sessions.write(now, d.id, peer, d.calls[i].message, mut d.draws) is .Some(written) {
+        d.calls[i].packet = written.packet
+        d.calls[i].nonce = written.nonce
+    } else {
+        let start = random_start(mut d.draws)
+        d.calls[i].packet = write_random(mask_for(peer.id), start, d.id, d.draws.bytes())
+        d.calls[i].nonce = start.nonce
+    }
+    d.calls[i].tries = 1
+    d.calls[i].until = now + ANSWER_TIME
+    d.calls[i].is_handshake = false
+    send(mut d, peer.at, d.calls[i].packet)
+}
+
+priv fn end_call(mut d: Discovery, now: u64, i: u64, has_answered: bool) {
+    let .Some(call) = (try d.calls.swap_remove(i)).ok() else { return }
+    if has_answered { d.table.answered(now, call.peer) } else { d.table.failed(now, call.peer) }
+    match call.goal {
+        .Step { lookup } => {
+            for j in 0..d.lookups.len() {
+                if d.lookups[j].number == lookup { d.lookups[j].note(call.peer.id, has_answered) }
+            }
+        }
+        .Ping | .Talk => if !has_answered { d.events.push(Event.Failed { number: call.number }) },
+        .Check | .Renew => {}
+    }
+}
+
+/// Which call this is the answer to. Only the node that was asked can give it, from where it was
+/// asked.
+priv fn call_for(d: Discovery, peer: Peer, id: RequestId) -> Option<u64> {
+    for i in 0..d.calls.len() {
+        if RequestId.of(d.calls[i].number) == id && d.calls[i].peer == peer { return .Some(i) }
+    }
+    .None
+}
+
+/// Takes a packet that has come from this address.
+pub fn Discovery.receive(mut d: Discovery, now: u64, from: std.sys.SocketAddr, bytes: [u8])
+    needs { secp256k1.Native } {
+    let at = plain_address(from)
+    // Whoever is asked something may answer, but it counts.
+    let has_room = d.limits.takes(now, at.ip())
+    if !has_room && !is_asked(d, at) { return }
+    let packet = try {
+        Packet.read(d.mask, bytes)?
+    } catch {
+        _ => return,
+    }
+    match packet.kind {
+        .WhoAreYou { sequence, .. } => on_challenge(mut d, now, at, packet, sequence),
+        .Message { source } => on_message(mut d, now, Peer { id: source, at }, packet),
+        .Handshake { source, signature, key } => {
+            on_handshake(mut d, now, Peer { id: source, at }, packet, signature, key)
+        }
+    }
+    step_lookups(mut d, now)
+}
+
+priv fn is_asked(d: Discovery, at: std.sys.SocketAddr) -> bool {
+    for call in d.calls { if call.peer.at == at && call.packet.len() > 0 { return true } }
+    false
+}
+
+/// A node couldn't decrypt a packet and asks who has sent it.
+priv fn on_challenge(mut d: Discovery, now: u64, at: std.sys.SocketAddr, packet: Packet, sequence: u64)
+    needs { secp256k1.Native } {
+    let place: Option<u64> = .None
+    for i in 0..d.calls.len() {
+        let call = d.calls[i]
+        if call.packet.len() > 0 && call.peer.at == at && call.nonce == packet.nonce { place = .Some(i) }
+    }
+    let .Some(i) = place else { return }
+    if d.calls[i].is_handshake {
+        // The node doesn't take the handshake, and another one would be no better.
+        end_call(mut d, now, i, false)
+        return
+    }
+    let peer = d.calls[i].peer
+    let challenge = packet.header()
+    let ephemeral = move new_key(mut d.draws)
+    defer ephemeral.wipe()
+    let public = ephemeral.public_key()
+    let keys = session_keys(ephemeral, d.calls[i].record.key(), challenge, d.id, peer.id)
+    defer keys.wipe()
+    let signature = d.key.sign(proof_hash(challenge, public.write(), peer.id))
+    let record: Vec<u8> = if sequence < d.record.sequence() { d.record.bytes().to_vec() } else { [] }
+    // A long message doesn't fit beside a record. Then a ping goes first, and its answer is ignored.
+    let is_long = 87 + 99 + record.len() + d.calls[i].message.len() > MAX_PACKET
+    let first = if is_long {
+        Message.Ping { id: RequestId.of(next_number(mut d)), sequence: d.record.sequence() }.write()
+    } else {
+        d.calls[i].message.clone()
+    }
+    let start = random_start(mut d.draws)
+    let handshake = try {
+        let key = std.crypto.AesGcmKey.new(keys.initiator)?
+        defer key.wipe()
+        d.sessions.start(now, peer, d.calls[i].record, keys.initiator, keys.recipient)?
+        write_handshake(mask_for(peer.id), start, d.id, signature, public, record, key, first)
+    } catch {
+        _ => return,
+    }
+    send(mut d, peer.at, handshake)
+    if !is_long {
+        d.calls[i].packet = handshake
+        d.calls[i].nonce = start.nonce
+        d.calls[i].tries = 1
+        d.calls[i].until = now + ANSWER_TIME
+        d.calls[i].is_handshake = true
+    }
+    // The other calls to this node either wait for this session, or belong to one that it has lost.
+    for j in 0..d.calls.len() {
+        if d.calls[j].peer == peer && (j != i || is_long) { send_call(mut d, now, j) }
+    }
+}
+
+/// A secret key for one handshake.
+priv fn new_key(mut draws: Draws) -> secp256k1.SecretKey needs { secp256k1.Native } {
+    loop {
+        // Nearly all numbers of 32 bytes are keys.
+        if move secp256k1.SecretKey.read(draws.bytes()) is .Some(key) { return move key }
+    }
+}
+
+/// The newest record of this node that is known.
+priv fn known_record(d: Discovery, peer: Peer) -> Option<Record> {
+    let newest = d.sessions.record(peer)
+    if d.table.get(peer.id) is .Some(node) { newest = newer(newest, node.record) }
+    for call in d.calls { if call.peer.id == peer.id { newest = newer(newest, call.record) } }
+    newest
+}
+
+priv fn newer(known: Option<Record>, other: Record) -> Option<Record> {
+    if known is .Some(record) && record.sequence() >= other.sequence() { return known.clone() }
+    .Some(other.clone())
+}
+
+/// A message, or random bytes from a node that has no session.
+priv fn on_message(mut d: Discovery, now: u64, peer: Peer, packet: Packet) needs { secp256k1.Native } {
+    if peer.id == d.id { return }
+    if d.sessions.open(now, peer, packet) is .Some(plain) {
+        on_plain(mut d, now, peer, plain.view_of())
+        return
+    }
+    // An old session stays: this packet may come from somebody else, and only a handshake shows
+    // that the node has lost it.
+    let known = known_record(d, peer)
+    let challenge = d.challenges.ask(now, peer, packet.nonce, known, mut d.draws)
+    send(mut d, peer.at, challenge)
+}
+
+/// The answer to a challenge. If something about it is wrong, the challenge stays open, since
+/// anybody can send such a packet in the name of another node.
+priv fn on_handshake(mut d: Discovery, now: u64, peer: Peer, packet: Packet, signature: [u8; 64], key: [u8; 33])
+    needs { secp256k1.Native } {
+    let .Some(waiting) = open_challenge(d.challenges, now, peer) else { return }
+    let known = waiting.record.clone()
+    if packet.record().len() > 0 {
+        let sent = try {
+            Record.read(packet.record())?
+        } catch {
+            _ => return,
+        }
+        if sent.id() != peer.id { return }
+        known = newer(known, sent)
+    }
+    let .Some(record) = known else { return }
+    let .Some(ephemeral) = secp256k1.PublicKey.read(key) else { return }
+    if !record.key().verify(proof_hash(waiting.data, key, d.id), signature) { return }
+    let keys = session_keys(d.key, ephemeral, waiting.data, peer.id, d.id)
+    defer keys.wipe()
+    let plain = try {
+        let read_key = std.crypto.AesGcmKey.new(keys.initiator)?
+        defer read_key.wipe()
+        let plain = packet.open(read_key)?
+        d.sessions.start(now, peer, record, keys.recipient, keys.initiator)?
+        plain
+    } catch {
+        _ => return,
+    }
+    d.challenges.end(peer)
+    // Others are told about the node only when it has answered a ping, which a node behind a router
+    // may not get.
+    if endpoint(d.config, record) == .Some(peer.at) { let _ = d.table.add(now, record, peer.at) }
+    on_plain(mut d, now, peer, plain.view_of())
+    for i in 0..d.calls.len() {
+        if d.calls[i].peer == peer && !d.calls[i].is_handshake { send_call(mut d, now, i) }
+    }
+}
+
+/// A message that was decrypted.
+priv fn on_plain(mut d: Discovery, now: u64, peer: Peer, bytes: [u8]) needs { secp256k1.Native } {
+    let message = try {
+        Message.read(bytes)?
+    } catch {
+        _ => return,
+    }
+    match message {
+        .Ping { id, sequence } => {
+            let _ = answer(mut d, now, peer, .Pong { id, sequence: d.record.sequence(), at: peer.at })
+            on_sequence(mut d, now, peer, sequence)
+        }
+        .FindNode { id, distances } => on_find_node(mut d, now, peer, id, distances),
+        .TalkRequest { id, protocol, request } => {
+            if d.config.answers_talk {
+                d.events.push(Event.TalkRequest { from: peer, id, protocol, request })
+            } else {
+                let _ = answer(mut d, now, peer, .TalkResponse { id, response: [] })
+            }
+        }
+        .Pong { id, sequence, at } => {
+            let .Some(i) = call_for(d, peer, id) else { return }
+            let goal = d.calls[i].goal
+            if goal != .Check && goal != .Ping { return }
+            let seen = plain_address(at)
+            if goal == .Ping { d.events.push(Event.Pong { number: d.calls[i].number, at: seen }) }
+            end_call(mut d, now, i, true)
+            on_vote(mut d, now, peer, seen)
+            on_sequence(mut d, now, peer, sequence)
+        }
+        .Nodes { id, total, records } => on_nodes(mut d, now, peer, id, total, records),
+        .TalkResponse { id, response } => {
+            let .Some(i) = call_for(d, peer, id) else { return }
+            if d.calls[i].goal != .Talk { return }
+            d.events.push(Event.TalkResponse { number: d.calls[i].number, response })
+            end_call(mut d, now, i, true)
+        }
+    }
+}
+
+/// Asks for the node's record if it says that it has a newer one than the one that is known.
+priv fn on_sequence(mut d: Discovery, now: u64, peer: Peer, sequence: u64) {
+    let .Some(known) = d.sessions.record(peer) else { return }
+    if sequence <= known.sequence() { return }
+    for call in d.calls { if call.peer == peer && call.goal == .Renew { return } }
+    let _ = find_node(mut d, now, known, peer.at, .Renew, [0])
+}
+
+priv fn on_vote(mut d: Discovery, now: u64, peer: Peer, seen: std.sys.SocketAddr) needs { secp256k1.Native } {
+    if !d.config.follows_votes { return }
+    let .Some(at) = d.votes.add(now, peer.at.ip(), seen) else { return }
+    let current = if at is .V4 { .. } { d.record.address_v4("udp") } else { d.record.address_v6("udp") }
+    if current == .Some(at) { return }
+    let entries = d.entries.clone()
+    entries.set_address("udp", at)
+    if d.set_entries(entries) { d.events.push(Event.RecordChanged) }
+}
+
+/// Names the nodes at these distances, as far as they may be told to this peer.
+priv fn on_find_node(mut d: Discovery, now: u64, peer: Peer, id: RequestId, distances: Vec<u64>) {
+    let records: Vec<Vec<u8>> = []
+    let is_done: [bool; 257] = [false; 257]
+    for distance in distances {
+        if is_done[distance] { continue }
+        is_done[distance] = true
+        if distance == 0 { records.push(d.record.bytes().to_vec()) }
+        for node in d.table.live_at(distance) {
+            if node.record.id() == peer.id || !may_name(peer.at.ip(), node.at.ip()) { continue }
+            records.push(node.record.bytes().to_vec())
+        }
+        if records.len() >= MAX_NODES { break }
+    }
+    records.truncate(MAX_NODES)
+    let parts: Vec<Vec<Vec<u8>>> = [[]]
+    let room = NODES_ROOM
+    for record in records {
+        if record.len() > room {
+            parts.push([])
+            room = NODES_ROOM
+        }
+        room -= record.len()
+        let last = parts.len() - 1
+        parts[last].push(record.clone())
+    }
+    for part in parts {
+        let _ = answer(mut d, now, peer, .Nodes { id, total: parts.len(), records: part.clone() })
+    }
+}
+
+/// Takes the nodes that another one has named, but only those that were asked for.
+priv fn on_nodes(mut d: Discovery, now: u64, peer: Peer, id: RequestId, total: u64, records: Vec<Vec<u8>>)
+    needs { secp256k1.Native } {
+    let .Some(i) = call_for(d, peer, id) else { return }
+    let goal = d.calls[i].goal
+    if goal is .Check || goal is .Ping || goal is .Talk { return }
+    for bytes in records {
+        if d.calls[i].nodes.len() >= MAX_NODES { break }
+        let record = try {
+            Record.read(bytes)?
+        } catch {
+            _ => continue,
+        }
+        let node = record.id()
+        if !contains(d.calls[i].distances, peer.id.distance(node)) || contains(d.calls[i].nodes, node) { continue }
+        d.calls[i].nodes.push(node)
+        if goal == .Renew { d.sessions.set_record(peer, record) }
+        let .Some(at) = named_endpoint(d.config, record, peer.at) else { continue }
+        let _ = d.table.add(now, record, at)
+        if goal is .Step { lookup } {
+            for j in 0..d.lookups.len() {
+                if d.lookups[j].number == lookup && d.lookups[j].add(record, at) {
+                    d.events.push(Event.Found { record: record.clone() })
+                }
+            }
+        }
+    }
+    d.calls[i].parts += 1
+    d.calls[i].until = now + ANSWER_TIME
+    if d.calls[i].parts >= std.num.min(total, MAX_NODES) { end_call(mut d, now, i, true) }
+}
+
+priv fn contains<T: Eq>(items: Vec<T>, item: T) -> bool {
+    for other in items { if other == item { return true } }
+    false
+}
+
+/// Asks the next nodes in all lookups, and ends those that have nobody left to ask.
+priv fn step_lookups(mut d: Discovery, now: u64) {
+    let i: u64 = 0
+    while i < d.lookups.len() {
+        if d.lookups[i].next() is .Some(node) {
+            let id = node.record.id()
+            let distances = distances_for(d.lookups[i].target, id)
+            let number = d.lookups[i].number
+            if !find_node(mut d, now, node.record, node.at, .Step { lookup: number }, distances) {
+                d.lookups[i].note(id, false)
+            }
+            continue
+        }
+        if d.lookups[i].is_over() {
+            d.events.push(Event.LookupDone { number: d.lookups[i].number, nodes: d.lookups[i].found() })
+            let _ = try d.lookups.remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Does what is due. Call it about ten times each second.
+pub fn Discovery.tick(mut d: Discovery, now: u64) {
+    d.challenges.tick(now)
+    let i: u64 = 0
+    while i < d.calls.len() {
+        if now < d.calls[i].until {
+            i += 1
+        } else if d.calls[i].parts > 0 {
+            // Some of the messages with nodes are lost, but the node is there.
+            end_call(mut d, now, i, true)
+        } else if d.calls[i].tries == 0 || d.calls[i].tries >= TRIES {
+            end_call(mut d, now, i, false)
+        } else {
+            // The same packet, so an answer to the first one still fits.
+            d.calls[i].tries += 1
+            d.calls[i].until = now + ANSWER_TIME
+            send(mut d, d.calls[i].peer.at, d.calls[i].packet)
+            // If a handshake has come and only its answer is lost, it means nothing the second time.
+            // The message in the new session does then.
+            if d.calls[i].is_handshake {
+                let written = d.sessions.write(now, d.id, d.calls[i].peer, d.calls[i].message, mut d.draws)
+                if written is .Some(again) { send(mut d, d.calls[i].peer.at, again.packet) }
+            }
+        }
+    }
+    for node in d.table.due(now, 4) { let _ = ping(mut d, now, node.record, node.at, .Check) }
+    if now >= d.next_refresh { refresh(mut d, now) }
+    step_lookups(mut d, now)
+}
+
+/// Looks for nodes close to this one, or for any others in turn.
+priv fn refresh(mut d: Discovery, now: u64) {
+    let has_few = d.table.live() < FEW
+    d.next_refresh = now + if has_few { REFRESH_SOON } else { REFRESH }
+    if has_few { for record in d.config.boot { d.add(now, record) } }
+    let target = if d.looks_for_itself { d.id } else { NodeId { bytes: d.draws.bytes() } }
+    d.looks_for_itself = !d.looks_for_itself
+    let _ = d.lookup(now, target)
+}
