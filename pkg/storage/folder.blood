@@ -1,0 +1,197 @@
+/// The folder itself: its lock, what it was made for, and the names in it.
+///
+///     lock       held while a program has the folder open
+///     format     the version, the network, the folder's random number, the windows
+///     values/    named values
+///     blocks/ envelopes/ blobs/ columns/ states/
+///
+/// `format` is the last thing that is made in a new folder. A folder that has something else in
+/// it and no `format` isn't ours, and nothing in it is touched.
+namespace storage
+
+/// Why something can't be stored or read.
+@derive(Show)
+pub enum Trouble {
+    /// Another program has this folder open.
+    Locked
+    /// The folder has files in it that this program didn't make.
+    Foreign { path: str }
+    /// A newer version of this program made the folder.
+    Newer { version: u64 }
+    /// The folder is about another network.
+    OtherNetwork
+    /// What is at this place in this file isn't what was stored.
+    Damaged { path: str, at: u64 }
+    /// The disk refused something. What was asked for may be on disk or not.
+    Disk { error: std.sys.IoError }
+    /// The disk refused something before, and nobody knows what it kept. Open the folder again.
+    Stopped
+    /// What was given can't be stored.
+    Refused { why: str }
+}
+
+/// How a new folder is made. A folder that exists keeps what it was made with.
+@derive(Copy)
+pub struct Windows {
+    /// The slots of which the blocks are in one file, and the envelopes in another.
+    pub blocks: u64 = 1024
+    /// The slots of which the blobs or columns are in one file.
+    pub columns: u64 = 64
+    /// For how many slots states are stored as what differs from one whole state.
+    pub states: u64 = 8192
+}
+
+/// What the file `format` says.
+@derive(Copy)
+priv struct Format {
+    network: [u8; 32]
+    /// The folder's random number, which all checks start from.
+    tag: u64
+    windows: Windows
+}
+
+priv const TITLE: str = "beacon storage, version "
+
+priv fn format_text(format: Format) -> str {
+    let network = std.enc.hex_32(format.network)
+    let text = "$TITLE$VERSION\nnetwork $network\ntag ${format.tag}\nwindows ${format.windows.blocks} ${format.windows.columns} ${format.windows.states}\n"
+    "${text}check ${std.hash.xxh64(text, 0)}\n"
+}
+
+/// The number that a text is, if it is one as this program writes it.
+priv fn number(text: str) -> Option<u64> {
+    let bytes = text.clone()
+    if bytes.len() == 0 || bytes.len() > 20 { return .None }
+    let sum: u64 = 0
+    for i in 0..bytes.len() {
+        let byte = bytes.byte(i)
+        if byte < '0' || byte > '9' { return .None }
+        sum = try { sum.checked_mul(10)?.checked_add((byte - '0').to_u64())? } catch { std.Overflow { .. } => return .None }
+    }
+    .Some(sum)
+}
+
+/// Reads the file `format`. The version comes first, since a newer one may look otherwise.
+priv fn read_format(bytes: [u8], path: str) -> Format fails { Trouble } {
+    let text = std.bytes.to_str_ascii(bytes) ?? ""
+    if !text.starts_with(TITLE) { fail .Foreign { path: path.clone() } }
+    let lines = text.split("\n")
+    let title = lines[0]
+    let .Some(version) = number(title[TITLE.len()..]) else { fail .Foreign { path: path.clone() } }
+    if version > VERSION { fail .Newer { version } }
+    let damaged = Trouble.Damaged { path: path.clone(), at: 0 }
+    if lines.len() != 6 { fail damaged }
+    let network: [u8; 32] = [0; 32]
+    let tag = lines[2]
+    let windows = lines[3].split(" ")
+    if !lines[1].starts_with("network ") || !tag.starts_with("tag ") || windows.len() != 4 { fail damaged }
+    let size = std.enc.hex_decode(lines[1]["network ".len()..], mut network) ?? 0
+    let format = Format {
+        network
+        tag: number(tag["tag ".len()..]) ?? 0
+        windows: Windows {
+            blocks: number(windows[1]) ?? 0, columns: number(windows[2]) ?? 0, states: number(windows[3]) ?? 0
+        }
+    }
+    // The text has to be the one that this program writes, with the right check.
+    if size != 32 || format.windows.blocks == 0 || format.windows.columns == 0 || format.windows.states == 0 || format_text(format) != text { fail damaged }
+    format
+}
+
+/// Makes a file under another name, puts it on disk and only then gives it its name. A crash
+/// leaves the whole file or none. An error before the name is given leaves nothing behind.
+priv fn write_part(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open("$path.part", .Truncate)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, bytes)?
+    std.sys.Fs.sync(file, .Stable)?
+}
+
+/// Gives a file that is on disk its name, and puts the name on disk too.
+priv fn publish(folder: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.rename("$folder/$name.part", "$folder/$name")?
+    sync_folder(folder)?
+}
+
+/// Puts the names in a folder on disk.
+priv fn sync_folder(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
+}
+
+/// Takes the folder for this program, until the file is closed or the program ends.
+priv fn take_lock(folder: str) -> std.os.Fd needs { std.sys.Fs } fails { Trouble } {
+    let lock = try { std.sys.Fs.open("$folder/lock", .ReadWriteCreate)? } catch { error => fail .Disk { error } }
+    errdefer std.sys.Fs.close_quiet(move lock)
+    try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? } catch {
+        error => {
+            if error.kind is .WouldBlock { fail .Locked }
+            fail .Disk { error }
+        }
+    }
+    lock
+}
+
+/// Random bytes for a new folder.
+priv fn new_tag() -> u64 needs { std.sys.Random } fails { std.sys.IoError } {
+    let bytes = try { std.sys.Random.bytes(8)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "random numbers")
+    }
+    std.bytes.load_u64_le(bytes, 0)
+}
+
+priv const FOLDERS: [str; 6] = ["values", "blocks", "envelopes", "blobs", "columns", "states"]
+
+/// Fails if a folder without `format` has something in it that a stop while making it didn't leave.
+priv fn refuse_foreign(folder: str) needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    if std.sys.Fs.exists("$folder/format")? { return }
+    for entry in std.sys.Fs.list(folder)? {
+        if entry.name != "lock" && entry.name != "format.part" {
+            fail .Foreign { path: "$folder/${entry.name}" }
+        }
+    }
+}
+
+/// Reads what the folder was made for, or makes it.
+priv fn open_format(folder: str, network: [u8; 32], windows: Windows) -> Format
+    needs { std.sys.Fs, std.sys.Random } fails { Trouble, std.sys.IoError } {
+    let path = "$folder/format"
+    let format = if std.sys.Fs.exists(path)? {
+        read_format(std.sys.Fs.read(path)?, path)?
+    } else {
+        refuse_foreign(folder)?
+        if windows.blocks == 0 || windows.columns == 0 || windows.states == 0 { fail .Refused { why: "a window without slots" } }
+        let made = Format { network, tag: new_tag()?, windows }
+        write_part(path, format_text(made))?
+        publish(folder, "format")?
+        made
+    }
+    if format.network != network { fail .OtherNetwork }
+    for name in FOLDERS { std.sys.Fs.make_dir_all("$folder/$name")? }
+    sync_folder(folder)?
+    format
+}
+
+/// A number with zeros in front, so that names are in the order of their numbers.
+priv fn digits(number: u64, width: u64) -> str {
+    let text = "$number"
+    while text.len() < width { text = "0$text" }
+    text
+}
+
+/// `000015924224-000001.log`: the first slot of the file, and how often its slots were written anew.
+priv fn file_name(start: u64, generation: u64, form: Form) -> str {
+    "${digits(start, 12)}-${digits(generation, 6)}.${ending_of(form)}"
+}
+
+/// The first slot, the generation and the form of a file with such a name.
+priv fn read_name(name: str) -> Option<(u64, u64, Form)> {
+    let parts = name.split(".")
+    if parts.len() != 2 { return .None }
+    let form: Form = match parts[1] { "log" => .Log, "pack" => .Pack, _ => return .None }
+    let numbers = parts[0].split("-")
+    if numbers.len() != 2 { return .None }
+    let .Some(start) = number(numbers[0]) else { return .None }
+    let .Some(generation) = number(numbers[1]) else { return .None }
+    // Two names must never mean the same file.
+    if file_name(start, generation, form) == name { .Some((start, generation, form)) } else { .None }
+}
