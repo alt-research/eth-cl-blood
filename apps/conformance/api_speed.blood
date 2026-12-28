@@ -1,0 +1,217 @@
+/// How long the Beacon API takes for a real state, over real connections.
+///
+/// `conformance api-speed NETWORK_FOLDER STATE.ssz` asks a server in this program for the answers
+/// that take the most work, and for small ones at the same time.
+namespace conformance
+
+/// A node whose only state is a real one.
+priv layer RealNode(desk: Shared<Mutex<types.BeaconState>>, place: beacon_api.StatePlace, s: spec.Spec): beacon_api.Chain {
+    fn settings() -> spec.Spec { s.clone() }
+
+    fn version() -> beacon_api.ClientVersion { beacon_api.ClientVersion { code: "", name: "conformance", version: "1", commit: "0x00000000" } }
+
+    fn identity() -> beacon_api.Identity {
+        beacon_api.Identity {
+            peer_id: "", enr: "", p2p_addresses: [], discovery_addresses: [], sequence_number: 0,
+            attestation_subnets: [0; 8], sync_subnets: 0, custody_group_count: 0,
+        }
+    }
+
+    fn peers() -> Vec<beacon_api.Peer> { [] }
+
+    fn genesis() -> Option<beacon_api.Genesis> { .None }
+
+    fn find_blocks(_slot: Option<u64>, _parent: Option<[u8; 32]>) -> Vec<beacon_api.BlockPlace> { [] }
+
+    fn block(_root: [u8; 32]) -> Option<Vec<u8>> { .None }
+
+    fn syncing() -> beacon_api.Syncing {
+        beacon_api.Syncing { head_slot: place.slot, distance: 0, is_syncing: false, is_optimistic: false, is_execution_offline: false }
+    }
+
+    fn find_state(id: beacon_api.Id) -> Option<beacon_api.StatePlace> { if id == .Head { .Some(place) } else { .None } }
+
+    fn state(_place: beacon_api.StatePlace) -> Option<types.BeaconState> { .Some(move desk.with_mutex { held => ssz.Live.share(held) }) }
+
+    fn state_in(_epoch: u64, _is_exact: bool) -> beacon_api.StatePlace fails { web.Refusal } { place }
+
+    fn find_block(id: beacon_api.Id) -> Option<beacon_api.BlockPlace> {
+        if id != .Genesis { return .None }
+        .Some(beacon_api.BlockPlace { root: [0; 32], slot: 0, is_canonical: true, is_finalized: true, is_optimistic: false })
+    }
+}
+
+/// What is asked for. The bodies name every thousandth validator.
+priv struct Question {
+    title: str
+    method: str
+    target: str
+    accept: str
+    body: str
+}
+
+priv fn questions(epoch: u64, some: str) -> Vec<Question> {
+    let json = "application/json"
+    let ssz = "application/octet-stream"
+    let states = "/eth/v1/beacon/states/head"
+    [
+        get_of("all validators, JSON", "$states/validators", json),
+        get_of("active validators, JSON", "$states/validators?status=active", json),
+        Question { title: "1 in 1000 validators, JSON", method: "POST", target: "$states/validators", accept: json.clone(), body: "{\"ids\":$some}" },
+        get_of("all balances, JSON", "$states/validator_balances", json),
+        get_of("all balances, SSZ", "$states/validator_balances", ssz),
+        get_of("the state, SSZ", "/eth/v2/debug/beacon/states/head", ssz),
+        get_of("the state, JSON", "/eth/v2/debug/beacon/states/head", json),
+        get_of("committees, new", "$states/committees", json),
+        get_of("committees, again", "$states/committees", json),
+        Question { title: "attester duties of 1 in 1000", method: "POST", target: "/eth/v1/validator/duties/attester/$epoch", accept: json.clone(), body: some.clone() },
+        get_of("proposer duties", "/eth/v2/validator/duties/proposer/$epoch", json),
+        Question { title: "sync duties of 1 in 1000", method: "POST", target: "/eth/v1/validator/duties/sync/$epoch", accept: json.clone(), body: some.clone() },
+    ]
+}
+
+pub fn time_api(args: Vec<str>) -> Tally needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tally = Tally {}
+    let wrong: Option<str> = try {
+        time_answers(args[1], args[2], mut tally)?
+        .None
+    } catch {
+        std.sys.IoError { .. } => .Some("a file doesn't read"),
+        ssz.Fault { at } => .Some("a file doesn't decode at $at"),
+        BadInput { what } => .Some("there is no $what"),
+        yaml.Error { .. } => .Some("the configuration isn't YAML"),
+    }
+    if wrong is .Some(_) { tally.note(args[2], wrong)? }
+    tally
+}
+
+priv fn time_answers(folder: str, file: str, mut tally: Tally)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, ssz.Fault, yaml.Error, BadInput } {
+    let network = read_network(spec.Spec.mainnet(.Phase0), folder)?
+    let bytes = std.sys.Fs.read(file)?
+    if bytes.len() < 48 { fail BadInput { what: "state" } }
+    let slot = std.bytes.load_u64_le(bytes, 40)
+    let epoch = slot / network.slots_per_epoch
+    let state = move ssz.Live.read<types.BeaconState>(network.at(network.fork_at(epoch)), bytes)?
+    let some = "["
+    let count = state.validators.len()
+    for i in 0..count / 1000 {
+        if i > 0 { some.push(",") }
+        some.push("\"${i * 1000}\"")
+    }
+    some.push("]")
+    let desk = Shared.new(Mutex.new(move state))
+    defer Shared.release_mutex_with(move desk) { move held => ssz.Live.release(move held) }
+    std.sys.Stdio.write_out("$count validators\n")?
+    let memory = move beacon_api.Memory.new()
+    defer memory.release_mutex()
+    let place = beacon_api.StatePlace { root: [0; 32], slot, is_finalized: false, is_optimistic: false }
+    provide {
+        beacon_api.Chain = RealNode(desk, place, network), web.Out = web.Out.Socket
+        beacon_api.Work = beacon_api.Work.None, beacon_api.Records = beacon_api.Records.None, web.Handler = beacon_api.Api(memory)
+    } { ask_real(questions(epoch, some), mut tally)? }
+}
+
+priv fn get_of(title: str, target: str, accept: str) -> Question { Question { title: title.clone(), method: "GET", target: target.clone(), accept: accept.clone(), body: "" } }
+
+priv fn ask_real(all: Vec<Question>, mut tally: Tally)
+    needs { web.Handler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let server = move web.Server.open(0, web.Settings {})?
+    let address = "http://127.0.0.1:${server.port()}"
+    let remote = server.remote()
+    defer remote.release()
+    let lines: Vec<str> = scope {
+        let calls = fork {
+            let lines: Vec<str> = try { ask_each(address, all)? } catch { why => ["FAILED $why"] }
+            remote.stop()
+            lines
+        }
+        server.run()
+        calls.join_ok()
+    }
+    for line in lines {
+        std.sys.Stdio.write_out("$line\n")?
+        if line.starts_with("FAILED") { tally.failed += 1 } else { tally.passed += 1 }
+    }
+}
+
+/// How long the answers may be here, and how long they may take.
+priv const LONGEST: u64 = 4_000_000_000
+priv const PATIENCE: u64 = 120_000
+
+priv fn fields_of(question: Question) -> Vec<web.Field> {
+    let fields: Vec<web.Field> = [web.Field { name: "Accept", value: question.accept.clone() }]
+    if question.body.len() > 0 { fields.push(web.Field { name: "Content-Type", value: "application/json" }) }
+    fields
+}
+
+priv fn ask_each(address: str, all: Vec<Question>) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { web.Failure } {
+    let client = move web.Client.open(address, web.Limits { most_body: LONGEST })?
+    defer client.close()
+    let lines: Vec<str> = []
+    for question in all {
+        let times: Vec<u64> = []
+        let size: u64 = 0
+        // What is remembered afterwards can only be asked for once.
+        for _ in 0..if question.title.ends_with(", new") { 1u64 } else { 5 } {
+            let begin = std.perf.now_ns()
+            let reply = client.call(question.method, question.target, fields_of(question), question.body, PATIENCE)?
+            times.push(std.perf.now_ns() - begin)
+            size = reply.body.len()
+            if reply.status != 200 { return ["FAILED ${question.title}: ${reply.status} ${std.text.from_utf8_lossy(reply.body.view_of())}"] }
+        }
+        times.sort_u64()
+        lines.push("${question.title}: ${millis(times[times.len() / 2])} ms, $size bytes")
+    }
+    lines.push("small answers alone: ${small_answers(address, .None)?}")
+    lines.push("small answers while all validators are asked for: ${small_answers(address, .Some(all[0].clone()))?}")
+    lines.push("small answers while the state is asked for: ${small_answers(address, .Some(all[5].clone()))?}")
+    lines
+}
+
+/// The median and the slowest but one in a hundred of the small answers, while another connection
+/// asks for something large again and again.
+priv fn small_answers(address: str, large: Option<Question>) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { web.Failure } {
+    let is_over = Shared.new(Atomic.new(false))
+    defer is_over.release()
+    let (times, count) = scope {
+        let other = fork { ask_again(address, large, is_over) }
+        let times: Result<Vec<u64>, web.Failure> = try time_small(address)
+        is_over.with { flag => flag.store(true, .Release) }
+        (times, other.join_ok())
+    }
+    let times = times?
+    times.sort_u64()
+    "${millis(times[times.len() / 2])} / ${millis(times[times.len() * 99 / 100])} ms, during $count large ones"
+}
+
+priv fn time_small(address: str) -> Vec<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { web.Failure } {
+    let client = move web.Client.open(address, web.Limits {})?
+    defer client.close()
+    let times: Vec<u64> = []
+    for _ in 0..1000 {
+        let begin = std.perf.now_ns()
+        let _ = client.call("GET", "/eth/v1/node/syncing", [], "", PATIENCE)?
+        times.push(std.perf.now_ns() - begin)
+        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+    }
+    times
+}
+
+/// Gives how often it got an answer.
+priv fn ask_again(address: str, large: Option<Question>, is_over: Shared<Atomic<bool>>) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let .Some(question) = large else { return 0 }
+    let count: u64 = 0
+    let _: Option<()> = try {
+        let client = move web.Client.open(address, web.Limits { most_body: LONGEST })?
+        defer client.close()
+        while !is_over.with({ flag => flag.load(.Acquire) }) {
+            let _ = client.call(question.method, question.target, fields_of(question), question.body, PATIENCE)?
+            count += 1
+        }
+        .Some(())
+    } catch { web.Failure.TooLate => .None, _ => .None }
+    count
+}

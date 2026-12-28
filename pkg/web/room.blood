@@ -1,0 +1,546 @@
+/// All connections of a server, and what is done when something happens on one.
+namespace web
+
+/// Everything that only the task looks at that cares for the connections.
+priv linear struct Room {
+    /// Where new clients come in, until the server stops.
+    door: Option<std.os.Fd>
+    /// Whether the poller looks at the door.
+    is_watched: bool
+    poller: std.sys.Poller
+    /// The connections, except those that a worker has.
+    slots: Vec<Option<Line>>
+    free: Vec<u64>
+    /// How many slots are in use, without the listeners.
+    clients: u64
+    listeners: u64
+    /// How many connections the workers have, or will get.
+    working: u64
+    /// How many bytes of bodies came of requests that aren't whole yet.
+    coming: u64
+    now: u64
+    is_stopping: bool
+}
+
+/// Closes what is left.
+priv fn close_room(move r: Room) needs { std.sys.Net, std.sys.Poll } {
+    let Room { door, poller, slots, .. } = move r
+    if move door is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    for slot in move slots {
+        if move slot is .Some(line) { close_line(move line) }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+/// Looks after the connections until the server stops.
+priv fn attend(mut r: Room, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Back>, remote: Remote)
+    needs { Handler, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let events: Vec<std.sys.PollEvent> = []
+    let next_tick = r.now
+    let end: u64 = 0
+    while true {
+        r.watch_door(remote)
+        let pause = next_tick.saturating_sub(r.now)
+        // A failure here can only be one of the poller itself. Without it, nobody can be served.
+        let waited = try { std.sys.Poll.wait(mut r.poller, mut events, .Some(pause))?; true } catch { std.sys.IoError { .. } => false }
+        r.now = std.sys.Clock.now()
+        if !waited { break }
+
+        for i in 0..events.len() {
+            let event = events[i]
+            if event.token.raw == AT_DOOR {
+                r.let_in(remote)
+            } else if event.token.raw != AT_BELL {
+                r.look_after(event, jobs, remote)
+            }
+        }
+        while move done.try_recv() is .Ok(back) { r.take_back(move back, jobs, remote) }
+        r.tell_news(remote)
+        if r.now >= next_tick {
+            r.look_at_times(jobs, remote)
+            next_tick = r.now + TICK * 1_000_000
+        }
+
+        let stop = remote.common.with { c => c.stop.load(.Acquire) }
+        if stop > 0 && !r.is_stopping {
+            r.say_goodbye(remote)
+            end = r.now + remote.common.with { c => c.settings.farewell } * 1_000_000
+        }
+        if r.is_stopping && (r.clients == 0 || r.now >= end) { break }
+    }
+    remote.common.with { c => c.stop.store(2, .Release) }
+}
+
+/// Looks at the door only while there is space for somebody.
+priv fn Room.watch_door(mut r: Room, remote: Remote) needs { std.sys.Poll } {
+    let most = remote.common.with { c => c.settings.most_clients }
+    let wanted = r.clients < most || r.idle_slot().is_some()
+    if wanted == r.is_watched { return }
+    if r.door is .Some(door) {
+        let changed = try {
+            if wanted {
+                std.sys.Poll.register_fd(mut r.poller, door.borrow(), std.sys.Token { raw: AT_DOOR }, std.sys.Interest.of(.Readable))?
+            } else {
+                std.sys.Poll.deregister_fd(mut r.poller, door.borrow())?
+            }
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if changed { r.is_watched = wanted }
+    }
+}
+
+/// The client that is silent for longest between two requests, if that is long enough to give
+/// its place to another.
+priv fn Room.idle_slot(r: Room) -> Option<u64> {
+    let found: Option<u64> = .None
+    let oldest = r.now.saturating_sub(SHORT * 1_000_000)
+    for i in 0..r.slots.len() {
+        let .Some(line) = r.slots[i] else { continue }
+        if line.doing is .Reading && line.intake.stage() is .Idle && line.since < oldest {
+            oldest = line.since
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+priv fn Room.let_in(mut r: Room, remote: Remote) needs { std.sys.Net, std.sys.Poll } {
+    let (most, most_head) = remote.common.with { c => (c.settings.most_clients, c.settings.most_head) }
+    // Some at a time, so that those who are here get their turn.
+    for _ in 0..64u64 {
+        if r.clients >= most {
+            let .Some(slot) = r.idle_slot() else { return }
+            if move r.lift(slot) is .Some(line) { r.drop_line(move line, remote) }
+        }
+        let came: Option<std.os.Fd> = if r.door is .Some(door) {
+            move try { .Some(move std.sys.Net.accept_nonblocking(door)?) } catch { std.sys.IoError { .. } => .None }
+        } else { .None }
+        let .Some(fd) = move came else { return }
+        let line = Line {
+            fd: move fd, slot: 0, intake: Intake.new(most_head), doing: .Reading, since: r.now, moved: r.now,
+            front: std.bytes.Bytes.new(), rest: std.bytes.Bytes.new(), sent: 0, before: 0,
+            goes: false, topics: 0, going: 0, coming: 0, looks: (false, false),
+        }
+        let is_quiet = try { std.sys.Net.set_nonblocking(line.fd, true)?; true } catch { std.sys.IoError { .. } => false }
+        if !is_quiet {
+            close_line(move line)
+            continue
+        }
+        line.slot = match r.free.try_pop() {
+            .Some(slot) => slot,
+            .None => {
+                r.slots.push_linear(.None)
+                r.slots.len_linear() - 1
+            }
+        }
+        r.clients += 1
+        r.keep(move line, remote)
+    }
+}
+
+/// Takes a connection out of its slot, which stays its own.
+priv fn Room.lift(mut r: Room, slot: u64) -> Option<Line> { std.mem.replace(mut r.slots[slot], .None) }
+
+/// Puts a connection into its slot, and lets the poller look at what it waits for.
+priv fn Room.keep(mut r: Room, move line: Line, remote: Remote) needs { std.sys.Net, std.sys.Poll } {
+    let is_sending = line.sent < line.front.len() + line.rest.len()
+    let wanted: (bool, bool) = match line.doing {
+        .Reading | .Leaving => (true, false),
+        .Writing => (false, true),
+        // To see when the client goes.
+        .Listening => (true, is_sending),
+    }
+    if wanted != line.looks && !r.look(line, wanted) {
+        r.drop_line(move line, remote)
+        return
+    }
+    line.looks = wanted
+    let slot = line.slot
+    let none = std.mem.replace(mut r.slots[slot], .Some(move line))
+    if move none is .Some(other) { close_line(move other) }
+}
+
+/// Tells the poller what to look for on a connection. Gives false if it can't.
+priv fn Room.look(mut r: Room, line: Line, wanted: (bool, bool)) -> bool needs { std.sys.Poll } {
+    let interest = match wanted {
+        (true, true) => std.sys.Interest.of(.Readable).with(.Writable),
+        (true, false) => std.sys.Interest.of(.Readable),
+        (false, true) => std.sys.Interest.of(.Writable),
+        (false, false) => std.sys.Interest.empty(),
+    }
+    let token = std.sys.Token { raw: line.slot }
+    try {
+        if interest.is_empty() {
+            std.sys.Poll.deregister_fd(mut r.poller, line.fd.borrow())?
+        } else if line.looks == (false, false) {
+            std.sys.Poll.register_fd(mut r.poller, line.fd.borrow(), token, interest)?
+        } else {
+            std.sys.Poll.modify_fd(mut r.poller, line.fd.borrow(), token, interest)?
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Closes a connection and frees its slot.
+priv fn Room.drop_line(mut r: Room, move line: Line, remote: Remote) needs { std.sys.Net, std.sys.Poll } {
+    if line.looks != (false, false) { let _ = r.look(line, (false, false)) }
+    remote.common.with { c => let _ = c.going.fetch_sub(line.going, .AcqRel) }
+    r.coming -= line.coming
+    let was_listening = line.doing is .Listening
+    r.leave_slot(line.slot, was_listening)
+    close_line(move line)
+    if was_listening { r.count_topics(remote) }
+}
+
+priv fn Room.leave_slot(mut r: Room, slot: u64, was_listening: bool) {
+    if was_listening { r.listeners -= 1 } else { r.clients -= 1 }
+    r.free.push(slot)
+}
+
+/// Notes what anybody listens to, so that other news needn't be written.
+priv fn Room.count_topics(r: Room, remote: Remote) {
+    let topics: u64 = 0
+    for i in 0..r.slots.len() {
+        if r.slots[i] is .Some(line) && line.doing is .Listening { topics |= line.topics }
+    }
+    remote.common.with { c => c.wanted.store(topics, .Release) }
+}
+
+/// Goes on with a connection on which bytes came or space is.
+priv fn Room.look_after(mut r: Room, event: std.sys.PollEvent, jobs: std.sync.Channel<Job>, remote: Remote)
+    needs { Handler, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // An event may still be for a connection that has left this slot. No harm comes of it: what is
+    // done depends on what the calls below find.
+    let slot = event.token.raw
+    if slot >= r.slots.len_linear() { return }
+    let .Some(line) = move r.lift(slot) else { return }
+    match line.doing {
+        .Reading => {
+            match receive(mut line) {
+                .Bytes => {
+                    line.moved = r.now
+                    r.go_on(move line, jobs, remote)
+                }
+                .Nothing => r.keep(move line, remote),
+                .End => r.drop_line(move line, remote),
+            }
+        }
+        .Writing => {
+            let before = line.sent
+            let result = send_some(mut line)
+            if line.sent > before { line.moved = r.now }
+            match result {
+                .All => r.after_answer(move line, jobs, remote),
+                .Some => r.keep(move line, remote),
+                .Gone => r.drop_line(move line, remote),
+            }
+        }
+        .Leaving => {
+            line.intake = Intake.new(0)
+            if receive(mut line) is .End { r.drop_line(move line, remote) } else { r.keep(move line, remote) }
+        }
+        .Listening => {
+            // What listeners say has no meaning any more, but nobody should talk for ever.
+            if event.readable || event.hangup || event.error {
+                if receive(mut line) is .End || line.intake.input.len() > 65_536 {
+                    r.drop_line(move line, remote)
+                    return
+                }
+            }
+            r.go_on_telling(move line, remote)
+        }
+    }
+}
+
+/// Goes through what came, up to the next whole request.
+priv fn Room.go_on(mut r: Room, move line: Line, jobs: std.sync.Channel<Job>, remote: Remote)
+    needs { Handler, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let refused: Option<Refusal> = try {
+        while true {
+            let before = line.intake.stage()
+            let stage = line.intake.step()?
+            if before is .Idle && !(stage is .Idle) { line.since = r.now }
+            match stage {
+                .Idle | .InHead => break,
+                .Asks => {
+                    if line.intake.head() is .Some(head) {
+                        let (is_welcome, most) = remote.common.with { c => (goes_by(head, c.settings.hosts), c.settings.most_coming) }
+                        if !is_welcome { fail Refusal { status: 403, why: "this server doesn't go by that name" } }
+                        line.intake.allow(std.num.min(Handler.allow(head)?, most))?
+                    }
+                    line.since = r.now
+                    if line.intake.is_awaited() && !say_continue(mut line) {
+                        r.drop_line(move line, remote)
+                        return
+                    }
+                }
+                .InBody => {
+                    r.coming += line.intake.came() - line.coming
+                    line.coming = line.intake.came()
+                    if r.coming > remote.common.with({ c => c.settings.most_coming }) {
+                        fail Refusal { status: 503, why: BUSY }
+                    }
+                    break
+                }
+                .Whole => {
+                    if r.working >= remote.common.with({ c => c.settings.workers + c.settings.most_waiting }) {
+                        fail Refusal { status: 503, why: BUSY }
+                    }
+                    if line.intake.take() is .Some(request) {
+                        r.hand_over(move line, move request, jobs, remote)
+                        return
+                    }
+                    break
+                }
+            }
+        }
+        Option<Refusal>.None
+    } catch { Refusal { status, why } => .Some(Refusal { status, why }) }
+    match refused {
+        .None => r.keep(move line, remote),
+        .Some(why) => r.refuse(move line, why, jobs, remote),
+    }
+}
+
+/// Web pages can't choose the name by which a browser asks for them, so a page from elsewhere
+/// whose name was made to lead here is noticed by it.
+priv fn goes_by(head: Head, hosts: Vec<str>) -> bool {
+    if hosts.len() == 0 { return true }
+    let said: view str = head.field("host") ?? ""
+    // An IPv6 address has colons too, but stands in brackets.
+    let from: u64 = if said.starts_with("[") { std.text.find_sub_in(said, 0, said.len(), "]") ?? 0 } else { 0 }
+    let to = std.text.find_sub_in(said, from, said.len(), ":") ?? said.len()
+    for host in hosts {
+        if host.eq_ignore_ascii_case(said[..to]) { return true }
+    }
+    false
+}
+
+priv fn say_continue(mut line: Line) -> bool needs { std.sys.Net } {
+    line.front.clear()
+    line.rest.clear()
+    line.sent = 0
+    line.front.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+    let is_sent = send_some(mut line) is .All
+    line.front.clear()
+    line.sent = 0
+    is_sent
+}
+
+/// Gives a whole request to the workers.
+priv fn Room.hand_over(mut r: Room, move line: Line, move request: Request, jobs: std.sync.Channel<Job>, remote: Remote)
+    needs { std.sys.Net, std.sys.Poll } {
+    r.coming -= line.coming
+    line.coming = 0
+    if line.looks != (false, false) {
+        let _ = r.look(line, (false, false))
+        line.looks = (false, false)
+    }
+    r.working += 1
+    // There is always space for as many as `working` can be.
+    match move jobs.send(Job { line: move line, request: move request }) {
+        .Ok(_) => {}
+        .Err(left) => {
+            let job = match move left { .Full(item) => item, .Closed(item) => item }
+            let Job { line: back, .. } = move job
+            r.working -= 1
+            r.drop_line(move back, remote)
+        }
+    }
+}
+
+/// Takes a connection back from a worker.
+priv fn Room.take_back(mut r: Room, move back: Back, jobs: std.sync.Channel<Job>, remote: Remote)
+    needs { Handler, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Back { slot, line } = move back
+    r.working -= 1
+    let .Some(some) = move line else {
+        r.leave_slot(slot, false)
+        return
+    }
+    if r.is_stopping { some.goes = true }
+    if some.topics != 0 {
+        r.begin_listening(move some, remote)
+        return
+    }
+    some.doing = .Writing
+    some.moved = r.now
+    if some.sent == some.front.len() + some.rest.len() {
+        r.after_answer(move some, jobs, remote)
+    } else {
+        r.keep(move some, remote)
+    }
+}
+
+priv fn Room.begin_listening(mut r: Room, move line: Line, remote: Remote) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    line.since = r.now
+    if r.is_stopping || r.listeners >= remote.common.with({ c => c.settings.most_listeners }) {
+        fill_refusal(mut line, 503, "too many clients listen already", std.sys.Clock.wall())
+        line.doing = .Writing
+        r.keep(move line, remote)
+        return
+    }
+    r.clients -= 1
+    r.listeners += 1
+    line.doing = .Listening
+    // First on the list, then the head: whoever has seen the head misses nothing.
+    let topics = line.topics
+    remote.common.with { c => let _ = c.wanted.fetch_or(topics, .AcqRel) }
+    r.go_on_telling(move line, remote)
+}
+
+/// Goes on when an answer is sent.
+priv fn Room.after_answer(mut r: Room, move line: Line, jobs: std.sync.Channel<Job>, remote: Remote)
+    needs { Handler, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    remote.common.with { c => let _ = c.going.fetch_sub(line.going, .AcqRel) }
+    line.going = 0
+    line.front.clear()
+    line.rest = std.bytes.Bytes.new()
+    line.sent = 0
+    line.before = 0
+    line.since = r.now
+    line.moved = r.now
+    if line.goes || r.is_stopping {
+        line.doing = .Leaving
+        let is_there = try { std.sys.Net.shutdown_write(line.fd)?; true } catch { std.sys.IoError { .. } => false }
+        if is_there { r.keep(move line, remote) } else { r.drop_line(move line, remote) }
+        return
+    }
+    line.doing = .Reading
+    // The next request may be there already.
+    r.go_on(move line, jobs, remote)
+}
+
+/// Says what is wrong, and that nothing more is taken from this client.
+priv fn Room.refuse(mut r: Room, move line: Line, why: Refusal, jobs: std.sync.Channel<Job>, remote: Remote)
+    needs { Handler, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    r.coming -= line.coming
+    line.coming = 0
+    fill_refusal(mut line, why.status, why.why, std.sys.Clock.wall())
+    line.doing = .Writing
+    line.since = r.now
+    line.moved = r.now
+    match send_some(mut line) {
+        .All => r.after_answer(move line, jobs, remote),
+        .Some => r.keep(move line, remote),
+        .Gone => r.drop_line(move line, remote),
+    }
+}
+
+/// Fetches the news and gives them to those who want them.
+priv fn Room.tell_news(mut r: Room, remote: Remote) needs { std.sys.Net, std.sys.Poll } {
+    let (news, is_lost) = remote.desk.with_mutex { mut desk =>
+        let lost = desk.is_lost
+        desk.is_lost = false
+        desk.size = 0
+        (std.mem.replace(mut desk.news, []), lost)
+    }
+    if news.len() == 0 && !is_lost { return }
+    let most = remote.common.with { c => c.settings.most_news }
+    for i in 0..r.slots.len_linear() {
+        let .Some(line) = move r.lift(i) else { continue }
+        if !(line.doing is .Listening) {
+            r.put_down(move line)
+            continue
+        }
+        for (topic, text) in news {
+            if line.topics & topic != 0 { queue_news(mut line, text) }
+        }
+        // Who doesn't read would miss some, and a gap that nobody sees is worse than none at all.
+        if is_lost || line.front.len() + line.rest.len() - line.sent > most {
+            r.drop_line(move line, remote)
+        } else {
+            r.go_on_telling(move line, remote)
+        }
+    }
+}
+
+/// Puts a connection back that was only looked at.
+priv fn Room.put_down(mut r: Room, move line: Line) needs { std.sys.Net } {
+    let slot = line.slot
+    let none = std.mem.replace(mut r.slots[slot], .Some(move line))
+    if move none is .Some(other) { close_line(move other) }
+}
+
+priv fn queue_news(mut line: Line, text: [u8]) {
+    let front = line.front.len()
+    if line.sent > front && line.sent - front >= 65_536 {
+        line.rest.consume(line.sent - front)
+        line.front.clear()
+        line.sent = 0
+    }
+    line.rest.push_bytes(text)
+}
+
+/// Sends a listener what waits for it.
+priv fn Room.go_on_telling(mut r: Room, move line: Line, remote: Remote) needs { std.sys.Net, std.sys.Poll } {
+    let before = line.sent
+    let result = send_some(mut line)
+    if line.sent > before { line.moved = r.now }
+    match result {
+        .Gone => r.drop_line(move line, remote),
+        .Some => r.keep(move line, remote),
+        .All => {
+            line.front.clear()
+            line.rest.clear()
+            line.sent = 0
+            r.keep(move line, remote)
+        }
+    }
+}
+
+/// Ends what takes too long.
+priv fn Room.look_at_times(mut r: Room, jobs: std.sync.Channel<Job>, remote: Remote) needs { Handler, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for i in 0..r.slots.len_linear() {
+        let .Some(line) = move r.lift(i) else { continue }
+        let passed = r.now.saturating_sub(line.since) / 1_000_000
+        let quiet = r.now.saturating_sub(line.moved) / 1_000_000
+        let now = r.now
+        let (is_late, is_quiet) = remote.common.with { c =>
+            let s = c.settings
+            let late = match line.doing {
+                .Reading => match line.intake.stage() {
+                    .Idle => passed > s.idle,
+                    .InBody => quiet > s.part_time || is_slow(now, line.since, line.intake.came(), s.part_time, s.least_rate),
+                    _ => passed > s.head_time,
+                },
+                .Writing => quiet > s.part_time || is_slow(now, line.since, line.before + line.sent, s.part_time, s.least_rate),
+                .Listening => line.front.len() + line.rest.len() > 0 && quiet > s.part_time,
+                .Leaving => passed > SHORT,
+            }
+            (late, line.doing is .Listening && quiet > s.comment)
+        }
+        if is_late {
+            if line.doing is .Reading && !(line.intake.stage() is .Idle) {
+                r.refuse(move line, Refusal { status: 408, why: LATE }, jobs, remote)
+            } else {
+                r.drop_line(move line, remote)
+            }
+        } else if is_quiet {
+            line.rest.push_str(":\n\n")
+            r.go_on_telling(move line, remote)
+        } else {
+            r.put_down(move line)
+        }
+    }
+}
+
+/// Ends everything that isn't an answer.
+priv fn Room.say_goodbye(mut r: Room, remote: Remote) needs { std.sys.Net, std.sys.Poll } {
+    r.is_stopping = true
+    let door = std.mem.replace(mut r.door, .None)
+    if move door is .Some(fd) {
+        if r.is_watched { let _ = try std.sys.Poll.deregister_fd(mut r.poller, fd.borrow()) }
+        std.sys.Net.close_quiet(move fd)
+    }
+    for i in 0..r.slots.len_linear() {
+        let .Some(line) = move r.lift(i) else { continue }
+        match line.doing {
+            .Reading | .Listening => r.drop_line(move line, remote),
+            .Writing | .Leaving => {
+                line.goes = true
+                r.put_down(move line)
+            }
+        }
+    }
+}
