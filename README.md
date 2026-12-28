@@ -112,6 +112,7 @@ The program names each case that fails, and counts those that it can't run yet. 
 | `pkg/network_config` | Reads the files that describe a network, and knows mainnet, Sepolia and Hoodi without |
 | `pkg/gossip_rules` | Which messages from other nodes are right and new, so that a node passes them on |
 | `pkg/sidecars` | Which columns a node keeps, and whether blobs and columns are those of their block |
+| `pkg/sync` | What to ask which peer for, from a checkpoint to the head and back to the oldest blocks |
 | `pkg/slashing_protection` | What a validator has signed, on disk before it signs again |
 | `pkg/storage` | What a node keeps on disk |
 | `pkg/keystore` | Files with secret keys, and keys from seeds and mnemonics |

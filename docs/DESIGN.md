@@ -546,6 +546,58 @@ Both payloads have a block access list of 64 KiB. The machine was busy with othe
 
 **Tests.** The program's effects are services, so a test gives it a made-up network, a disk in memory and a clock that jumps. Six seconds take no time then, and each test runs through many slots: nodes that are slow, hang, lie, contradict each other or are on another branch, a disk that refuses a write, a program that is stopped between writing and sending, and a fork in between. One test runs the whole program over real connections with real signatures. Another puts every question to our own `beacon_api`, for each fork from Electra to Heze, and compares both sides. `conformance validators` compares the signing roots and duties with the messages in the official tests of blocks and gossip.
 
+## Getting the chain from peers
+
+`pkg/sync` decides which blocks, payloads and columns to ask which peer for: from a checkpoint to the head, back to the oldest that a node has to keep, and single blocks that it hears of. It has no socket, no thread and no clock. A program tells it what happened and when, and does what `next` says. So a test can play a whole network in memory, and every run can be repeated from its seed.
+
+It never looks at a block. The program gives it a few facts of each (slot, root, parent, number of blobs, hashes of the payload) and the data as something that is only moved.
+
+### Peers
+
+Each peer has points for its faults: slow 1, nothing useful 5, wrong 10. They halve every ten minutes, and four good answers take one away. At 20 a peer has to go. The one to ask next is the one that should answer first, by its last times and by how much it has to do already. After twice its usual time, someone else is asked too.
+
+Somebody is only blamed for what is certain. A peer that says that slots are empty may be on another branch, so this is noted. It is blamed when a block in these slots turns out to be one that its own head or its own final block builds on.
+
+### Forward
+
+Up to 10 batches of 32 slots are under way at once. Their blocks can come in any order, but the program gets them in the order of the chain, and up to three parts at a time, so that it can check one while it applies another. If the first block of a batch builds on something unknown, its peer has to show where that branch leaves ours. If it can't, all that it gave is dropped.
+
+### Backward
+
+Every block names the one before it, so an older block is right for sure once the next one is, but for its signature. Four batches are under way, from new to old. All that a program has to store to go on later is a record of 121 bytes. The specs let a peer cut an answer short without saying so. So where a parent is missing, the slots between are asked for once more before anybody is blamed.
+
+### Single blocks
+
+A name costs nothing, and anyone can make up many. So a peer can begin 8 searches, all together 64, whoever named a block is asked first, and nobody is asked for a name again for 30 seconds after four peers didn't have it. A search goes back 32 blocks. A longer branch is looked for from the last final block on.
+
+### Limits
+
+Every request says how many bytes its answer may have, and these count as taken from the moment when it is sent. The chain may take 256 MiB and single blocks 128 MiB. Only what the program needs next may take more, and at most 80 MiB, so that a full memory can't stop everything. If it still does, what is needed last makes room. There are never more than 96 requests.
+
+### Checkpoints
+
+`check_start` compares a state and a block from someone else with each other, with the network's settings and with a block that the user trusts, and refuses a state that is older than the weak subjectivity period. The periods are those in the specs' tables from Phase0 to Gloas.
+
+### Tests and times
+
+The tests play networks with honest, slow, silent, lying and withholding peers, invalid blocks, branches, empty slots, blocks of megabytes and restarts at any point. Each run has to end with the whole chain and without a good peer lost, and may never go over a limit.
+
+| Benchmark, on one thread of an AMD EPYC 7B12 | Time | For each block |
+|---|---|---|
+| 4,095 blocks | 1.0 ms | 0.24 µs |
+| The same with 8 columns each | 3.2 ms | 0.79 µs |
+| The same with all 128 columns | 18.4 ms | 4.5 µs |
+| 4,095 older blocks with 8 columns each | 2.5 ms | 0.62 µs |
+| A vote for a known block | | 0.04 µs |
+
+This includes making the answers, which takes 0.6 ms with 8 columns. All 128 columns are 528,000 messages, so one takes 35 ns. To check a signature takes 1.19 ms, more than a thousand times what this part needs for a block.
+
+### What could be better
+
+- It was only tried in made up networks. How long a batch should be, and how many should be under way, has to be measured on real ones.
+- Memory is counted by the bytes that messages have, not by what the program needs for them after reading.
+- If half of the columns are there, no more are asked for, and the program makes the others. That takes 250 ms for each blob. Where bandwidth is cheap, it may be quicker to ask for all.
+
 ## What a node keeps on disk
 
 `storage` keeps signed blocks, payload envelopes, blobs, data columns, states and small named values in files of its own. Blood has two databases, `kv` and `bsqlite`. Both write a large value at least twice, free the space of old ones only by writing the rest anew, and have one user at a time. What a node stores is mostly large, never changes, and gets old all at once. So files that only grow, and that go as a whole, are simpler and write less.
