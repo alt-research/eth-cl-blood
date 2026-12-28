@@ -11,6 +11,7 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | Part | Official tests (v1.7.3, minimal and mainnet) |
 |---|---|
 | Encoding, decoding and hash tree roots of all containers, Phase 0 to Izar | 66,312 of 66,312 cases of `ssz_static` |
+| The state, with long lists that its copies share and with remembered hash trees | Its cases are among those of `ssz_static` |
 | BLS signatures, on top of [blst](https://github.com/supranational/blst) | 139 of 139 cases |
 | Everything else | Not there yet |
 
@@ -35,7 +36,7 @@ The program names each case that fails, and counts those that it can't run yet.
 | Folder | |
 |---|---|
 | `pkg/spec` | Forks, presets and a network's settings |
-| `pkg/ssz` | Simple Serialize: encoding, hash trees, and the derive for containers |
+| `pkg/ssz` | Simple Serialize: encoding, hash trees, the derives for containers, and the long lists of the state |
 | `pkg/types` | All containers |
 | `pkg/bls` | Keys, signatures and their checks |
 | `apps/conformance` | Runs the official tests |
