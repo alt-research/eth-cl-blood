@@ -1,0 +1,161 @@
+/// Tests of the record's bytes: files that a crash cut off, and files that are damaged.
+namespace slashing_protection
+
+/// A file with some frames, and where each of them ends.
+priv struct Sample { start: Vec<u8>, bytes: Vec<u8>, ends: Vec<u64>, protections: Vec<Protection> }
+
+/// Block `n` of slot 10 + `n`, and a vote for the epoch after it.
+priv fn sample_promises(n: u64, count: u64) -> Vec<Promise> {
+    let promises: Vec<Promise> = []
+    for i in 0..count {
+        let pubkey: [u8; 48] = [(i + 1).to_u8(); 48]
+        promises.push(Promise { pubkey, message: .Block { slot: 10 + n, root: root_of((n + 1).to_u8()) } })
+        promises.push(Promise { pubkey, message: .Vote { source: n, target: n + 1, root: root_of((n + 101).to_u8()) } })
+    }
+    promises
+}
+
+priv fn sample(frames: u64, count: u64) -> Sample {
+    let protection = Protection.new(NETWORK)
+    let start = file_start(NETWORK, 3)
+    let bytes = start.clone()
+    push_frame(mut bytes, start, 0, write_all_signed(protection))
+    let ends: Vec<u64> = [bytes.len()]
+    let protections: Vec<Protection> = [protection.clone()]
+    for n in 1..frames {
+        let content: Vec<u8> = []
+        for promise in sample_promises(n, count) {
+            assert (try protection.sign(promise)).is_ok()
+            push_promise(mut content, promise)
+        }
+        push_frame(mut bytes, start, n, content)
+        ends.push(bytes.len())
+        protections.push(protection.clone())
+    }
+    Sample { start, bytes, ends, protections }
+}
+
+/// What became of a file: how many frames count, whether its end was cut off, or the damage.
+@derive(Copy, Eq, Show)
+priv enum Outcome {
+    Read { frames: u64, was_cut: bool }
+    Refused
+    Wrong
+}
+
+priv fn outcome(given: Sample, bytes: [u8]) -> Outcome {
+    try {
+        let journal = read_journal(bytes, NETWORK)?
+        for i in 0..given.protections.len() {
+            if journal.protection.export() == given.protections[i].export() {
+                return .Read { frames: i + 1, was_cut: journal.was_cut }
+            }
+        }
+        .Wrong
+    } catch { _ => .Refused }
+}
+
+test "a whole file is read to its end" {
+    let given = sample(5, 3)
+    assert outcome(given, given.bytes) == .Read { frames: 5, was_cut: false }
+    let journal = read_journal(given.bytes, NETWORK)?
+    assert journal.generation == 3
+    assert (try read_journal(given.bytes, [2; 32])) is .Err(.OtherNetwork)
+    // A network with a changed byte is no other network.
+    let bytes = given.bytes.clone()
+    bytes[20] = 9
+    assert (try read_journal(bytes, NETWORK)) is .Err(.Start)
+}
+
+test "a file that ends too early has all frames that were whole" {
+    let given = sample(4, 7)
+    for size in 0..given.bytes.len() {
+        let whole: u64 = 0
+        for end in given.ends { if end <= size { whole += 1 } }
+        let expected: Outcome = if whole == 0 { .Refused } else {
+            .Read { frames: whole, was_cut: given.ends[whole - 1] != size }
+        }
+        assert outcome(given, given.bytes[..size]) == expected
+    }
+}
+
+test "a last frame with sectors that never got to the disk doesn't count" {
+    let given = sample(4, 7)
+    let from = given.ends[2]
+    let to = given.ends[3]
+    assert to - from > 1024
+    // Every choice of the sectors, and of the place where the disk stopped within one.
+    let first = from / 512
+    let count = to / 512 - first + 1
+    for choice in 0..(1 << count) - 1 {
+        let bytes = given.bytes.clone()
+        for i in 0..count {
+            if (choice >> i & 1) == 0 {
+                for at in std.num.max<u64>(from, (first + i) * 512)..std.num.min<u64>(to, (first + i + 1) * 512) { bytes[at] = 0 }
+            }
+        }
+        assert outcome(given, bytes) == .Read { frames: 3, was_cut: true }
+    }
+    for stop in from..to - 8 {
+        let bytes = given.bytes.clone()
+        for at in stop..to { bytes[at] = 0 }
+        assert outcome(given, bytes) == .Read { frames: 3, was_cut: true }
+    }
+}
+
+test "a changed byte is damage, wherever it is" {
+    let given = sample(4, 2)
+    for at in 0..given.bytes.len() {
+        for change in [1u8, 0x80, 0xff] {
+            let bytes = given.bytes.clone()
+            bytes[at] = bytes[at] ^ change
+            assert outcome(given, bytes) == .Refused
+        }
+    }
+}
+
+test "a frame that is gone, or there twice, is damage" {
+    let given = sample(4, 2)
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(given.bytes[..given.ends[1]])
+    bytes.push_bytes(given.bytes[given.ends[2]..])
+    assert outcome(given, bytes) == .Refused
+    let bytes = given.bytes.clone()
+    bytes.push_bytes(given.bytes[given.ends[2]..])
+    assert outcome(given, bytes) == .Refused
+    // Zeros in the middle are damage too, since a whole frame comes after them.
+    let given = sample(4, 7)
+    for n in 1..3u64 {
+        let bytes = given.bytes.clone()
+        for at in given.ends[n - 1]..given.ends[n] { bytes[at] = 0 }
+        assert has_gap(bytes, given.ends[n - 1], given.ends[n])
+        assert outcome(given, bytes) == .Refused
+    }
+}
+
+test "a frame of an older file doesn't fit in" {
+    let given = sample(4, 2)
+    let older = file_start(NETWORK, 2)
+    let bytes = given.bytes[..given.ends[2]].to_vec()
+    let content: Vec<u8> = []
+    for promise in sample_promises(9, 2) { push_promise(mut content, promise) }
+    push_frame(mut bytes, older, 3, content)
+    assert outcome(given, bytes) == .Refused
+    // Behind a frame that was cut off, it says nothing about that one.
+    let bytes = given.bytes.clone()
+    for at in given.ends[2] + 100..given.ends[3] { bytes[at] = 0 }
+    push_frame(mut bytes, older, 4, content)
+    assert outcome(given, bytes) == .Read { frames: 3, was_cut: true }
+}
+
+test "whole frames with content that makes no sense are damage" {
+    let given = sample(2, 1)
+    for content in [b"x"[..], b"b"[..], b"v\x00"[..]] {
+        let bytes = given.bytes.clone()
+        push_frame(mut bytes, given.start, 2, content)
+        assert outcome(given, bytes) == .Refused
+    }
+    let bytes = given.bytes.clone()
+    push_frame(mut bytes, given.start, 2, [])
+    assert outcome(given, bytes) == .Read { frames: 2, was_cut: false }
+}
