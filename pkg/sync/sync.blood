@@ -48,15 +48,17 @@ pub struct Report {
     pub target_slot: u64
     /// Whether no peer has anything that is missing here.
     pub is_synced: bool
-    /// Since when all blocks are here, and whether that is enough.
+    /// The oldest block, and whether that is old enough.
     pub oldest_slot: u64
     pub is_backfilled: bool
     pub peers: u64
     pub requests: u64
     pub batches: u64
     pub lookups: u64
-    /// The bytes of the blocks that wait here.
+    /// The bytes of the blocks that wait here or that the program has, and those that may still come for the
+    /// open requests.
     pub bytes: u64
+    pub awaited_bytes: u64
 }
 
 /// Where a node starts.
@@ -81,10 +83,11 @@ pub fn Sync.new<T: std.Storable>(config: Config, start: Start, columns: std.BitS
         peers: Peers.new(), chain: Chain.new(start.block, key), open: [], claims: [], lacks: [], denials: [], columns, window
         slots_per_epoch: config.slots_per_epoch, now
         slot: now.saturating_sub(config.genesis_ms) / config.slot_ms, wake: 0, next_id: 0, has_news: true, asks: [], stops: [], leaves: [], given_up: []
+        held: [0; 2], asked: [0; 2]
     }
     let empty = Report {
         head_slot: 0, target_slot: 0, is_synced: false, oldest_slot: 0, is_backfilled: false, peers: 0, requests: 0, batches: 0
-        lookups: 0, bytes: 0
+        lookups: 0, bytes: 0, awaited_bytes: 0
     }
     Sync {
         config, d: move d, forward: new_forward(), backward: new_backward(start.record, config.genesis_root), lookups: new_lookups(key), parts: []
@@ -254,6 +257,10 @@ pub fn Sync.on_final<T: std.Storable>(mut s: Sync<T>, epoch: u64, slot: u64, roo
 /// Sets from when on things have to be kept. It moves on with every epoch.
 pub fn Sync.set_window<T: std.Storable>(mut s: Sync<T>, window: Window) { s.d.window = window }
 
+/// Sets the columns that the node keeps, for all that it asks for from now on. For blocks that it has
+/// already, ask for the new ones with `want`.
+pub fn Sync.set_columns<T: std.Storable>(mut s: Sync<T>, columns: std.BitSet128) { s.d.columns = columns }
+
 /// Asks for no older blocks until some time, so that a new block and its votes have the network for
 /// themselves.
 pub fn Sync.hold_back<T: std.Storable>(mut s: Sync<T>, until: u64) { s.held_until = until }
@@ -288,7 +295,7 @@ pub fn Sync.look_up<T: std.Storable>(mut s: Sync<T>, root: [u8; 32], peer: u64, 
     tick(mut s, now)
     if s.d.chain.has(root) || s.d.chain.is_bad(root, s.d.now) || is_far_behind(s) { return false }
     if noted_at(s.lookups.lost, root) is .Some(time) && s.d.now < time + LOST_MS { return false }
-    if is_looked_for(mut s.lookups, root, peer) || !may_begin(s.lookups, peer) { return false }
+    if is_looked_for(mut s.lookups, root, peer) || !may_begin(s.lookups, s.d, peer, SMALL_ANSWER) { return false }
     begin_lookup(mut s.lookups, mut s.d, .Some(root), std.u64.MAX, .Some(peer), now, [])
     true
 }
@@ -305,15 +312,19 @@ pub fn Sync.hold<T: std.Storable>(mut s: Sync<T>, move block: BlockItem<T>, peer
     // A search for this block has what it looked for now.
     for i in 0..s.lookups.list.len() {
         if !(s.lookups.list[i].awaits is .Some(root) && root == facts.root) || facts.slot >= s.lookups.list[i].below { continue }
+        if s.lookups.list[i].batch.units.len() >= MOST_DEPTH || !fits(s.d, .Lookup, block.size) { return false }
         stop_all(mut s.d, .Lookup, s.lookups.list[i].batch.id)
+        s.d.held[1] += block.size
         s.lookups.list[i].batch.bodies = 0
         s.lookups.list[i].batch.units.insert(0, unit_of(move block, peer)) ?? {}
         s.lookups.list[i].awaits = .Some(facts.parent)
         s.lookups.list[i].below = facts.slot
         s.lookups.list[i].tries = 0
+        s.lookups.list[i].is_large = false
         return true
     }
-    if is_looked_for(mut s.lookups, facts.root, peer) || !may_begin(s.lookups, peer) { return false }
+    if is_looked_for(mut s.lookups, facts.root, peer) || !may_begin(s.lookups, s.d, peer, block.size) { return false }
+    s.d.held[1] += block.size
     begin_lookup(mut s.lookups, mut s.d, .Some(facts.parent), facts.slot, .Some(peer), now, [unit_of(move block, peer)])
     true
 }
@@ -346,6 +357,7 @@ pub fn Sync.wake_at<T: std.Storable>(s: Sync<T>) -> u64 { if s.has_work { s.d.no
 priv fn plan<T: std.Storable>(mut s: Sync<T>) {
     s.has_work = false
     s.d.wake = s.d.now + LONGEST_SLEEP_MS
+    count_bytes(mut s)
     end_late_ones(mut s)
     while take_leaving(mut s.d.peers, s.d.now) is .Some(leave) {
         s.d.leaves.push(leave)
@@ -367,7 +379,8 @@ priv fn plan<T: std.Storable>(mut s: Sync<T>) {
     let report = s.report()
     s.most = Report {
         requests: std.num.max<u64>(s.most.requests, report.requests), batches: std.num.max<u64>(s.most.batches, report.batches)
-        lookups: std.num.max<u64>(s.most.lookups, report.lookups), bytes: std.num.max<u64>(s.most.bytes, report.bytes), ..report
+        lookups: std.num.max<u64>(s.most.lookups, report.lookups), bytes: std.num.max<u64>(s.most.bytes, report.bytes)
+        awaited_bytes: std.num.max<u64>(s.most.awaited_bytes, report.awaited_bytes), ..report
     }
     s.has_work = false
     // The first one has to be last. Parts come after requests, so that peers don't wait for the program.
@@ -376,6 +389,15 @@ priv fn plan<T: std.Storable>(mut s: Sync<T>) {
     for (peer, request) in move take_reversed(mut s.d.stops) { s.out.push(.Stop { peer, request }) }
     for root in move take_reversed(mut s.d.given_up) { s.out.push(.Lost { root }) }
     for leave in move take_reversed(mut s.d.leaves) { s.out.push(.Leave(leave)) }
+}
+
+/// Counts the bytes that are here or at the program.
+priv fn count_bytes<T: std.Storable>(mut s: Sync<T>) {
+    let held = [0u64; 2]
+    for batch in s.forward.batches { held[0] += bytes_of(batch) }
+    for batch in s.backward.batches { held[0] += bytes_of(batch) }
+    for one in s.lookups.list { held[1] += bytes_of(one.batch) }
+    s.d.held = held
 }
 
 /// How often to look at the heads of the peers.
@@ -442,15 +464,11 @@ priv fn mark_late<T: std.Storable>(mut s: Sync<T>, i: u64) {
 
 /// How everything stands.
 pub fn Sync.report<T: std.Storable>(s: Sync<T>) -> Report {
-    let bytes: u64 = 0
-    for batch in s.forward.batches { bytes += bytes_of(batch) }
-    for batch in s.backward.batches { bytes += bytes_of(batch) }
-    for one in s.lookups.list { bytes += bytes_of(one.batch) }
     Report {
         head_slot: s.d.chain.head_slot, target_slot: std.num.max<u64>(s.forward.target, s.d.chain.head_slot)
-        is_synced: !s.forward.is_on, oldest_slot: s.backward.record.from, is_backfilled: s.backward.record.is_done
+        is_synced: !s.forward.is_on, oldest_slot: s.backward.record.slot, is_backfilled: s.backward.record.is_done
         peers: s.d.peers.len(), requests: s.d.open.len(), batches: s.forward.batches.len() + s.backward.batches.len()
-        lookups: s.lookups.list.len(), bytes
+        lookups: s.lookups.list.len(), bytes: s.d.held[0] + s.d.held[1], awaited_bytes: s.d.asked[0] + s.d.asked[1]
     }
 }
 

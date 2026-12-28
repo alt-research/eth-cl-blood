@@ -35,6 +35,8 @@ priv struct Batch<T> {
     /// From old to new. Each block is the parent of the next.
     units: Vec<Unit<T>>
     kept: Vec<Kept>
+    /// The bytes that the program has of it.
+    out_bytes: u64
     /// Who gave the blocks.
     source: u64
     /// Whom not to ask, since they failed.
@@ -55,6 +57,8 @@ priv struct Batch<T> {
     doubts: u64
     /// Whether the program has applied it before an earlier one.
     is_applied: bool
+    /// For older blocks: whether it was asked for what may be missing after its last block.
+    is_gap_asked: bool
     /// Whether it is a part of a branch before another batch, and has no slots of its own.
     is_extra: bool
     /// From where to go on asking for what is before it, after an answer that was cut short, and the
@@ -65,8 +69,8 @@ priv struct Batch<T> {
 
 priv fn new_batch<T: std.Storable>(id: u64, from: u64, to: u64) -> Batch<T> {
     Batch {
-        id, from, to, state: .Wanted, units: [], kept: [], source: 0, avoid: [], fails: 0, bodies: 0, is_linked: false
-        before: 0, is_before_open: false, depth: 0, short_since: 0, doubts: 0, is_applied: false, is_extra: false
+        id, from, to, state: .Wanted, units: [], kept: [], out_bytes: 0, source: 0, avoid: [], fails: 0, bodies: 0, is_linked: false
+        before: 0, is_before_open: false, depth: 0, short_since: 0, doubts: 0, is_applied: false, is_gap_asked: false, is_extra: false
         goes_on: 0, goes_on_root: [0; 32]
     }
 }
@@ -97,7 +101,7 @@ priv fn wait_for_peers<T: std.Storable>(b: Batch<T>, mut d: Desk) {
 }
 
 priv fn bytes_of<T: std.Storable>(b: Batch<T>) -> u64 {
-    let sum: u64 = 0
+    let sum = b.out_bytes
     for unit in b.units { sum += unit.size }
     sum
 }
@@ -121,12 +125,14 @@ priv fn start_over<T: std.Storable>(mut b: Batch<T>, mut d: Desk, goal: Goal) {
     b.state = .Wanted
     b.units = []
     b.kept = []
+    b.out_bytes = 0
     b.bodies = 0
     b.is_linked = false
     b.before = 0
     b.is_before_open = false
     b.depth = 0
     b.goes_on = 0
+    b.is_gap_asked = false
     b.short_since = 0
     b.doubts = 0
 }
@@ -162,9 +168,19 @@ priv fn units_of<T: std.Storable>(move blocks: Vec<BlockItem<T>>, from: u64) -> 
     units
 }
 
+/// Takes the first few units out of a list.
+priv fn take_first<T: std.Storable>(mut units: Vec<Unit<T>>, count: u64) -> Vec<Unit<T>> {
+    let first: Vec<Unit<T>> = Vec.with_capacity(count)
+    let rest: Vec<Unit<T>> = Vec.with_capacity(units.len().saturating_sub(count))
+    for unit in move std.mem.replace(mut units, []) { if first.len() < count { first.push(move unit) } else { rest.push(move unit) } }
+    units = move rest
+    first
+}
+
 /// Gives the units to the program, and remembers what they were.
 priv fn hand_out<T: std.Storable>(mut b: Batch<T>, mut d: Desk, goal: Goal, mut parts: Vec<Part<T>>) {
     stop_all(mut d, goal, b.id)
+    b.out_bytes = bytes_of(b)
     b.kept = Vec.with_capacity(b.units.len())
     for unit in b.units {
         b.kept.push(Kept {
@@ -221,40 +237,55 @@ priv fn reach_of(peer: Peer, first: u64, last: u64) -> u64 {
     if peer.status.head_slot >= last { 2 } else { 1 }
 }
 
-/// Asks for all that the blocks still need and nobody is asked for. `most` is how many requests of a
+/// Asks for all that the blocks still need and nobody is asked for, as far as there is room for the
+/// answers. The first batch always goes on, since all others wait for it. `most` is how many requests of a
 /// kind a peer may have then.
-priv fn fill<T: std.Storable>(mut b: Batch<T>, mut d: Desk, goal: Goal, most: u64) {
-    while has_room(d) && ask_for_block(mut b, mut d, goal, most) {}
-    while has_room(d) && ask_for_envelopes(mut b, mut d, goal, most) {}
-    while has_room(d) && ask_for_columns(mut b, mut d, goal, most) {}
+priv fn fill<T: std.Storable>(mut b: Batch<T>, mut d: Desk, goal: Goal, most: u64, is_first: bool) {
+    while has_room(d) && ask_for_block(mut b, mut d, goal, most, is_first) {}
+    while has_room(d) && ask_for_envelopes(mut b, mut d, goal, most, is_first) {}
+    while has_room(d) && ask_for_columns(mut b, mut d, goal, most, is_first) {}
 }
 
 /// Asks for a block whose signature was wrong. False if there is none, or nobody to ask.
-priv fn ask_for_block<T: std.Storable>(mut b: Batch<T>, mut d: Desk, goal: Goal, most: u64) -> bool {
+priv fn ask_for_block<T: std.Storable>(mut b: Batch<T>, mut d: Desk, goal: Goal, most: u64, is_first: bool) -> bool {
     let .Some(i) = b.units.find_index() { unit => unit.needs_block && !unit.is_block_asked } else { return false }
+    if !is_first && !fits(d, goal, LARGEST_MESSAGE) { return false }
     let facts = b.units[i].facts
     let place = choose(d.peers, .BlockRoots, most, d.now) { peer =>
         if is_avoided(b, peer.id, d.now) { 0 } else { reach_of(peer, facts.slot, facts.slot) }
     }
-    if place is .Some(at) {
-        b.units[i].is_block_asked = true
-        ask(mut d, at, .BlockRoots, goal, b.id, .Sides, facts.slot, facts.slot + 1, std.BitSet128.empty(), [Wanted { root: facts.root, columns: std.BitSet128.empty() }])
-        return true
+    let .Some(at) = place else {
+        wait_for_peers(b, mut d)
+        return false
     }
-    wait_for_peers(b, mut d)
-    false
+    b.units[i].is_block_asked = true
+    let wanted: Vec<Wanted> = [Wanted { root: facts.root, columns: std.BitSet128.empty() }]
+    ask(mut d, at, .BlockRoots, goal, b.id, .Sides, facts.slot, facts.slot + 1, std.BitSet128.empty(), move wanted, LARGEST_MESSAGE)
+    true
 }
 
-priv fn ask_for_envelopes<T: std.Storable>(mut b: Batch<T>, mut d: Desk, goal: Goal, most: u64) -> bool {
+priv fn ask_for_envelopes<T: std.Storable>(mut b: Batch<T>, mut d: Desk, goal: Goal, most: u64, is_first: bool) -> bool {
+    // The program gets the oldest first, and on the way back the newest.
+    let is_back = goal == .Backward
+    let count = b.units.len()
     let places: Vec<u64> = []
-    let from: u64 = 0
-    for i in 0..b.units.len() {
-        if b.units[i].envelope_need == .No || b.units[i].envelope.is_some() || b.units[i].is_envelope_asked { continue }
-        if places.len() == 0 { from = b.units[i].facts.slot }
-        if places.len() == MOST_ENVELOPES || b.units[i].facts.slot >= from + MOST_RANGE { break }
+    let start: u64 = 0
+    let is_next = is_first
+    for k in 0..count {
+        let i = if is_back { count - 1 - k } else { k }
+        let slot = b.units[i].facts.slot
+        if b.units[i].envelope_need == .No || b.units[i].envelope.is_some() || b.units[i].is_envelope_asked {
+            if places.len() == 0 && !is_whole(b.units[i]) { is_next = false }
+            continue
+        }
+        if places.len() == 0 { start = slot }
+        if places.len() == MOST_ENVELOPES || (if is_back { start - slot } else { slot - start }) >= MOST_RANGE { break }
         places.push(i)
     }
-    if places.len() == 0 { return false }
+    // Envelopes can be large. So of the first batch, only those that the program needs next always come.
+    if places.len() == 0 || (!is_next && !fits(d, goal, MOST_ANSWER)) { return false }
+    if is_back { places.reverse() }
+    let from = b.units[places[0]].facts.slot
     let last = b.units[places[places.len() - 1]].facts.slot
     let is_range = places.len() > MOST_ROOTS
     let kind: Kind = if is_range { .Envelopes } else { .EnvelopeRoots }
@@ -273,7 +304,7 @@ priv fn ask_for_envelopes<T: std.Storable>(mut b: Batch<T>, mut d: Desk, goal: G
         wanted.push(Wanted { root: b.units[i].facts.root, columns: std.BitSet128.empty() })
     }
     // The roots are kept in either case, to know what was asked for.
-    ask(mut d, at, kind, goal, b.id, .Sides, from, last + 1, std.BitSet128.empty(), move wanted)
+    ask(mut d, at, kind, goal, b.id, .Sides, from, last + 1, std.BitSet128.empty(), move wanted, MOST_ANSWER)
     true
 }
 
@@ -294,7 +325,7 @@ priv fn first_columns(columns: std.BitSet128, most: u64) -> std.BitSet128 {
 
 /// Asks the peer that has the most of the missing columns for the time that it will take. So a
 /// few peers are asked for the columns of a batch, and at another batch perhaps others.
-priv fn ask_for_columns<T: std.Storable>(mut b: Batch<T>, mut d: Desk, goal: Goal, most: u64) -> bool {
+priv fn ask_for_columns<T: std.Storable>(mut b: Batch<T>, mut d: Desk, goal: Goal, most: u64, is_first: bool) -> bool {
     let all = std.BitSet128.empty()
     let from: u64 = 0
     let last: u64 = 0
@@ -303,7 +334,10 @@ priv fn ask_for_columns<T: std.Storable>(mut b: Batch<T>, mut d: Desk, goal: Goa
     for unit in b.units {
         let more = missing(unit)
         if more.is_empty() { continue }
-        if count == 0 { from = unit.facts.slot }
+        if count == 0 {
+            from = unit.facts.slot
+            source = unit.block_from
+        }
         if unit.facts.slot >= from + MOST_RANGE { break }
         count += 1
         last = unit.facts.slot
@@ -312,7 +346,11 @@ priv fn ask_for_columns<T: std.Storable>(mut b: Batch<T>, mut d: Desk, goal: Goa
     if count == 0 { return false }
     let kind: Kind = if count > MOST_ROOTS { .Columns } else { .ColumnRoots }
     let place = choose(d.peers, kind, most, d.now) { peer =>
-        if is_avoided(b, peer.id, d.now) { 0 } else { reach_of(peer, from, last) * peer.columns.intersection(all).count_ones() * (if peer.id == source { 4 } else { 1 }) }
+        if is_avoided(b, peer.id, d.now) {
+            0
+        } else {
+            reach_of(peer, from, last) * peer.columns.intersection(all).count_ones() * (if peer.id == source { 4 } else { 1 })
+        }
     }
     let .Some(at) = place else {
         wait_for_peers(b, mut d)
@@ -320,19 +358,29 @@ priv fn ask_for_columns<T: std.Storable>(mut b: Batch<T>, mut d: Desk, goal: Goa
     }
     let columns = first_columns(d.peers.list[at].columns.intersection(all), MOST_COLUMNS)
     let wanted: Vec<Wanted> = []
-    let start = from
-    let end = last
+    let places: Vec<u64> = []
+    let bytes: u64 = 0
     for i in 0..b.units.len() {
-        if b.units[i].facts.slot > last { break }
+        let facts = b.units[i].facts
+        if facts.slot > last { break }
         let more = missing(b.units[i]).intersection(columns)
-        if more.is_empty() { continue }
-        b.units[i].asked = b.units[i].asked.union(more)
-        if wanted.len() == 0 { start = b.units[i].facts.slot }
-        end = b.units[i].facts.slot
-        wanted.push(Wanted { root: b.units[i].facts.root, columns: more })
+        // A range also brings those of blocks between that are here already.
+        let size = column_bytes(facts, if kind == .Columns { columns.count_ones() } else { more.count_ones() })
+        if wanted.len() > 0 && bytes + size > MOST_ANSWER { break }
+        if !more.is_empty() {
+            places.push(i)
+            wanted.push(Wanted { root: facts.root, columns: more })
+        }
+        if wanted.len() > 0 { bytes += size }
     }
+    // On another branch, the first block may be one that isn't known here, and larger.
+    if kind == .Columns { bytes += SMALL_ANSWER }
+    if !is_first && !fits(d, goal, bytes) { return false }
+    for k in 0..places.len() { b.units[places[k]].asked = b.units[places[k]].asked.union(wanted[k].columns) }
     // An answer that is cut short begins with a block that is needed.
-    ask(mut d, at, kind, goal, b.id, .Sides, start, end + 1, columns, move wanted)
+    let start = b.units[places[0]].facts.slot
+    let end = b.units[places[places.len() - 1]].facts.slot
+    ask(mut d, at, kind, goal, b.id, .Sides, start, end + 1, columns, move wanted, bytes)
     true
 }
 
@@ -434,13 +482,15 @@ priv fn put_sides<T: std.Storable>(mut b: Batch<T>, mut d: Desk, open: Open, mov
         }
         b.units[unit].size += size
     }
-    settle(mut d, open, if is_wrong { .Broken } else { end }, count)
-    let is_whole = !is_wrong && (end == .Done || end == .Missing)
+    let end = real_end(end, !is_wrong, count)
+    settle(mut d, open, end, count)
+    let is_whole = end == .Done || end == .Missing
     let lacks = end_sides(mut b, mut d, open, is_whole, given)
     if lacks && is_whole { b.doubts += 1 }
     // What somebody has is real, or will turn out to be wrong.
-    if (given.any() { one => !one.is_empty() }) { b.doubts = 0 }
-    if lacks || !is_whole { avoid_for(mut b, open.peer, d.now) }
+    let has_some = given.any() { one => !one.is_empty() }
+    if has_some { b.doubts = 0 }
+    if lacks || (!is_whole && !(end == .Full && has_some)) { avoid_for(mut b, open.peer, d.now) }
 }
 
 /// Notes that a request for what belongs to blocks is over. True if the peer left out something that
@@ -500,7 +550,7 @@ priv fn put_block<T: std.Storable>(mut b: Batch<T>, mut d: Desk, open: Open, mov
         b.units[i].size += size
         is_right = true
     }
-    settle(mut d, open, if count > 1 { .Broken } else { end }, count)
+    settle(mut d, open, real_end(end, count <= 1, count), count)
     for one in open.wanted {
         let .Some(i) = find_unit(b, one.root) else { continue }
         if !open.is_late { b.units[i].is_block_asked = false }
@@ -514,6 +564,7 @@ priv fn put_block<T: std.Storable>(mut b: Batch<T>, mut d: Desk, open: Open, mov
 /// about the next one. True if the blocks have to be asked for again.
 priv fn take_back<T: std.Storable>(mut b: Batch<T>, mut d: Desk, done: u64, flaw: Flaw, move rest: Vec<Unit<T>>) -> bool {
     let kept = std.mem.replace(mut b.kept, [])
+    b.out_bytes = 0
     b.state = .Here
     b.is_linked = false
     b.units = move rest

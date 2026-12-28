@@ -10,7 +10,8 @@ namespace sync
 const MOST_LOOKUPS: u64 = 64
 /// How many of them one peer can begin.
 const MOST_NAMED: u64 = 8
-/// How many blocks a search goes back. A longer branch is found from the last final block on.
+/// How many blocks a search goes back, if they aren't large. A longer branch is found from the last final
+/// block on.
 const MOST_DEPTH: u64 = 32
 /// How many peers are asked for a block before it counts as made up.
 const MOST_TRIES: u64 = 4
@@ -21,8 +22,6 @@ const LOST_MS: u64 = 30_000
 const MOST_LOST: u64 = 512
 /// How long columns and envelopes may still come by themselves before a peer is asked.
 const GRACE_MS: u64 = 1_500
-/// The bytes that may wait here: with the largest blocks there are, six of them.
-const MOST_LOOKUP_BYTES: u64 = 67_108_864
 
 priv struct Lookup<T> {
     batch: Batch<T>
@@ -36,6 +35,8 @@ priv struct Lookup<T> {
     /// When to ask.
     after: u64
     tries: u64
+    /// Whether the block is larger than most.
+    is_large: bool
 }
 
 priv struct Lookups<T> {
@@ -58,16 +59,11 @@ priv fn is_looked_for<T: std.Storable>(mut l: Lookups<T>, root: [u8; 32], peer: 
     false
 }
 
-/// Whether there may be one more search for a peer.
-priv fn may_begin<T: std.Storable>(l: Lookups<T>, peer: u64) -> bool {
-    if l.list.len() >= MOST_LOOKUPS { return false }
+/// Whether there may be one more search for a peer, with a block of so many bytes.
+priv fn may_begin<T: std.Storable>(l: Lookups<T>, d: Desk, peer: u64, bytes: u64) -> bool {
     let count: u64 = 0
-    let bytes: u64 = 0
-    for one in l.list {
-        if one.namers.len() > 0 && one.namers[0] == peer { count += 1 }
-        bytes += bytes_of(one.batch)
-    }
-    count < MOST_NAMED && bytes < MOST_LOOKUP_BYTES
+    for one in l.list { if one.namers.len() > 0 && one.namers[0] == peer { count += 1 } }
+    l.list.len() < MOST_LOOKUPS && count < MOST_NAMED && fits(d, .Lookup, bytes)
 }
 
 priv fn begin_lookup<T: std.Storable>(mut l: Lookups<T>, mut d: Desk, awaits: Option<[u8; 32]>, below: u64, peer: Option<u64>, after: u64, move units: Vec<Unit<T>>) {
@@ -75,7 +71,7 @@ priv fn begin_lookup<T: std.Storable>(mut l: Lookups<T>, mut d: Desk, awaits: Op
     batch.units = move units
     batch.state = .Here
     let namers: Vec<u64> = if peer is .Some(one) { [one] } else { [] }
-    l.list.push(Lookup { batch: move batch, awaits, below, namers, born: d.now, after, tries: 0 })
+    l.list.push(Lookup { batch: move batch, awaits, below, namers, born: d.now, after, tries: 0, is_large: false })
     wake_at(mut d, after)
 }
 
@@ -128,7 +124,7 @@ priv fn plan_lookups<T: std.Storable>(mut l: Lookups<T>, mut d: Desk, mut parts:
             continue
         }
         set_needs(mut l.list[i].batch, d, .None)
-        fill(mut l.list[i].batch, mut d, .Lookup, MOST_OPEN)
+        fill(mut l.list[i].batch, mut d, .Lookup, MOST_OPEN, i == 0)
         if are_whole(l.list[i].batch) { hand_out(mut l.list[i].batch, mut d, .Lookup, mut parts) }
         i += 1
     }
@@ -161,7 +157,8 @@ priv fn look_for<T: std.Storable>(mut l: Lookups<T>, mut d: Desk, i: u64, root: 
         wake_at(mut d, l.list[i].after)
         return
     }
-    if l.list[i].batch.bodies > 0 || !has_room(d) { return }
+    let most_bytes = if l.list[i].is_large { LARGEST_MESSAGE } else { SMALL_ANSWER }
+    if l.list[i].batch.bodies > 0 || !has_room(d) || !fits(d, .Lookup, most_bytes) { return }
     let id = l.list[i].batch.id
     // It may be on its way for another search.
     for k in 0..l.list.len() {
@@ -176,21 +173,28 @@ priv fn look_for<T: std.Storable>(mut l: Lookups<T>, mut d: Desk, i: u64, root: 
         return
     }
     l.list[i].batch.bodies += 1
-    ask(mut d, at, .BlockRoots, .Lookup, id, .Body, 0, 0, std.BitSet128.empty(), [Wanted { root, columns: std.BitSet128.empty() }])
+    let wanted: Vec<Wanted> = [Wanted { root, columns: std.BitSet128.empty() }]
+    ask(mut d, at, .BlockRoots, .Lookup, id, .Body, 0, 0, std.BitSet128.empty(), move wanted, most_bytes)
 }
 
 /// Takes the answer to a request for a single block.
 priv fn put_single<T: std.Storable>(mut l: Lookups<T>, mut d: Desk, open: Open, move blocks: Vec<BlockItem<T>>, end: End) {
     let count = blocks.len()
     let is_right = count <= 1 && (count == 0 || blocks[0].facts.root == open.wanted[0].root)
-    settle(mut d, open, if is_right { end } else { .Broken }, count)
+    let is_too_large = end == .Full && count == 0 && open.most_bytes < LARGEST_MESSAGE
+    let end = if is_too_large { End.Done } else { real_end(end, is_right, count) }
+    settle(mut d, open, end, count)
     let .Some(i) = place_of_lookup(l, open.batch) else { return }
     if !open.is_late { l.list[i].batch.bodies = l.list[i].batch.bodies.saturating_sub(1) }
     let .Some(root) = l.list[i].awaits else { return }
     if root != open.wanted[0].root { return }
+    if is_too_large && !l.list[i].is_large {
+        l.list[i].is_large = true
+        return
+    }
     if !is_right || count == 0 {
         // Nobody passes on a block or a vote whose block it hasn't seen.
-        if is_right && (end == .Done || end == .Missing) && l.list[i].namers.contains(open.peer) { d.peers.blame(open.peer, .Useless, d.now) }
+        if (end == .Done || end == .Missing) && l.list[i].namers.contains(open.peer) { d.peers.blame(open.peer, .Useless, d.now) }
         l.list[i].tries += 1
         avoid_for(mut l.list[i].batch, open.peer, d.now)
         return
@@ -204,6 +208,7 @@ priv fn put_single<T: std.Storable>(mut l: Lookups<T>, mut d: Desk, open: Open, 
         return
     }
     stop_all(mut d, .Lookup, open.batch)
+    d.held[1] += blocks[0].size
     l.list[i].batch.bodies = 0
     let units = units_of(move blocks, open.peer)
     units.append_move(std.mem.replace(mut l.list[i].batch.units, []))
@@ -211,8 +216,10 @@ priv fn put_single<T: std.Storable>(mut l: Lookups<T>, mut d: Desk, open: Open, 
     l.list[i].awaits = .Some(facts.parent)
     l.list[i].below = facts.slot
     l.list[i].tries = 0
+    l.list[i].is_large = false
     l.list[i].batch.avoid.clear()
-    if !d.chain.has(facts.parent) && (l.list[i].batch.units.len() >= MOST_DEPTH || bytes_of(l.list[i].batch) > MOST_LOOKUP_BYTES / 2) {
+    let count = l.list[i].batch.units.len()
+    if !d.chain.has(facts.parent) && (count >= MOST_DEPTH || enough(l.list[i].batch.units, d, false) < count) {
         l.has_long_branch = true
         give_up(mut l, mut d, i)
     }

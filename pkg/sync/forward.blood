@@ -19,8 +19,6 @@ const BATCH_SLOTS: u64 = 32
 const MOST_BATCHES: u64 = 10
 /// How many parts the program has at once: one that it applies and two that it checks.
 const MOST_OUT: u64 = 3
-/// With so many bytes in blocks that wait, no more batches begin. The first one always goes on.
-const MOST_BYTES: u64 = 268_435_456
 /// The longest branch that is fetched backwards. Longer ones are found by starting again from the
 /// last final block.
 const MOST_BRANCH: u64 = 256
@@ -89,7 +87,7 @@ priv fn plan_forward<T: std.Storable>(mut f: Forward<T>, mut d: Desk, mut parts:
             restart(mut f, mut d, i)
             continue
         }
-        fill(mut f.batches[i], mut d, .Forward, MOST_OPEN)
+        fill(mut f.batches[i], mut d, .Forward, MOST_OPEN, i == 0)
     }
     hand_on(mut f, mut d, mut parts)
     if f.batches.len() == 0 && f.next > f.target {
@@ -151,9 +149,7 @@ priv fn add_batches<T: std.Storable>(mut f: Forward<T>, mut d: Desk) {
         f.next = f.batches[last].from
         f.batches.truncate(last)
     }
-    let held: u64 = 0
-    for batch in f.batches { held += bytes_of(batch) }
-    while f.next <= f.target && f.batches.len() < MOST_BATCHES && (held < MOST_BYTES || f.batches.len() == 0) {
+    while f.next <= f.target && f.batches.len() < MOST_BATCHES {
         let to = std.num.min<u64>(f.next + BATCH_SLOTS, f.target + 1)
         f.batches.push(new_batch(new_id(mut d), f.next, to))
         f.next = to
@@ -163,7 +159,7 @@ priv fn add_batches<T: std.Storable>(mut f: Forward<T>, mut d: Desk) {
 /// Asks for the blocks of all batches that have none, and of late ones once more.
 priv fn ask_for_bodies<T: std.Storable>(mut f: Forward<T>, mut d: Desk) {
     for i in 0..f.batches.len() {
-        if f.batches[i].state != .Wanted || f.batches[i].bodies > 0 || !has_room(d) { continue }
+        if f.batches[i].state != .Wanted || f.batches[i].bodies > 0 || !has_room(d) || (i > 0 && !fits(d, .Forward, MOST_ANSWER)) { continue }
         let (id, from, to) = (f.batches[i].id, f.batches[i].from, f.batches[i].to)
         let place = choose(d.peers, .Blocks, MOST_OPEN, d.now) { peer =>
             if peer.status.earliest_slot > from || peer.status.head_slot < from || is_apart(peer, d.now) || is_avoided(f.batches[i], peer.id, d.now)
@@ -175,7 +171,7 @@ priv fn ask_for_bodies<T: std.Storable>(mut f: Forward<T>, mut d: Desk) {
         }
         if place is .Some(at) {
             f.batches[i].bodies += 1
-            ask(mut d, at, .Blocks, .Forward, id, .Body, from, to, std.BitSet128.empty(), [])
+            ask(mut d, at, .Blocks, .Forward, id, .Body, from, to, std.BitSet128.empty(), [], MOST_ANSWER)
         } else {
             wait_for_peers(f.batches[i], mut d)
         }
@@ -200,17 +196,17 @@ priv fn cut<T: std.Storable>(mut f: Forward<T>, mut d: Desk, i: u64, slot: u64) 
 
 /// Takes the answer to a request for the blocks of a batch.
 priv fn put_bodies<T: std.Storable>(mut f: Forward<T>, mut d: Desk, open: Open, move blocks: Vec<BlockItem<T>>, end: End) {
-    let is_right = is_run(blocks, open.from, open.to)
-    settle(mut d, open, if is_right { end } else { .Broken }, blocks.len())
+    let count = blocks.len()
+    let end = real_end(end, is_run(blocks, open.from, open.to), count)
+    settle(mut d, open, end, count)
     let .Some(i) = place_of_batch(f.batches, open.batch) else { return }
     if !open.is_late { f.batches[i].bodies = f.batches[i].bodies.saturating_sub(1) }
     // Someone else may have been quicker.
     if f.batches[i].state != .Wanted { return }
-    if !is_right || (blocks.len() == 0 && end != .Done) || has_bad(blocks, mut d, open.peer) {
+    if end == .Broken || (count == 0 && end != .Done) || has_bad(blocks, mut d, open.peer) {
         avoid_for(mut f.batches[i], open.peer, d.now)
         return
     }
-    let count = blocks.len()
     let after = if count > 0 { blocks[count - 1].facts.slot + 1 } else { open.from }
     let start = if count > 0 { blocks[0].facts.slot } else { open.from }
     let has_head = false
@@ -230,11 +226,13 @@ priv fn put_bodies<T: std.Storable>(mut f: Forward<T>, mut d: Desk, open: Open, 
     if end != .Done || (count > 0 && head >= after && head < open.to && !has_head) {
         // More has to be there: the rest is asked for again, perhaps from someone else.
         cut(mut f, mut d, i, after)
+        share_out(mut f, mut d, i)
         return
     }
     // It can't say anything about slots that it hasn't reached.
     let known = std.num.min<u64>(open.to, std.num.max<u64>(head + 1, after))
     cut(mut f, mut d, i, known)
+    share_out(mut f, mut d, i)
     note_claim(mut d, Claim { peer: open.peer, from: open.from, to: start, is_bare: true })
     note_claim(mut d, Claim { peer: open.peer, from: after, to: known, is_bare: count == 0 })
     if count == 0 && head < open.to && !has_head {
@@ -242,6 +240,17 @@ priv fn put_bodies<T: std.Storable>(mut f: Forward<T>, mut d: Desk, open: Open, 
         d.peers.blame(open.peer, .Useless, d.now)
         if place_of(d.peers, open.peer) is .Some(place) { d.peers.list[place].status.head_slot = open.from.saturating_sub(1) }
         d.has_news = true
+    }
+}
+
+/// Makes several batches of one with large blocks or many columns.
+priv fn share_out<T: std.Storable>(mut f: Forward<T>, mut d: Desk, i: u64) {
+    let k = i
+    loop {
+        let count = enough(f.batches[k].units, d, false)
+        if count == f.batches[k].units.len() { return }
+        split(mut f, mut d, k, count)
+        k += 1
     }
 }
 
@@ -348,7 +357,17 @@ priv fn look_before<T: std.Storable>(mut f: Forward<T>, mut d: Desk, i: u64, slo
         drop_answers(mut f, mut d, source)
         return
     }
-    if to <= floor || f.batches[i].units.len() >= MOST_BRANCH || f.batches.len() >= 2 * MOST_BATCHES {
+    let is_long = to <= floor || f.batches[i].units.len() >= MOST_BRANCH || f.batches.count() { batch => batch.is_extra } >= MOST_BATCHES
+    // What comes later has to wait for this, and so it makes room.
+    let k = f.batches.len()
+    while !is_long && !fits(d, .Forward, MOST_ANSWER) && d.asked[0] == 0 && k > i + 1 {
+        k -= 1
+        if f.batches[k].state != .Here || f.batches[k].units.len() == 0 { continue }
+        d.held[0] -= std.num.min<u64>(bytes_of(f.batches[k]), d.held[0])
+        restart(mut f, mut d, k)
+    }
+    let is_alone = d.asked[0] == 0 && f.batches.all() { batch => batch.state != .Out }
+    if is_long || (is_alone && !fits(d, .Forward, MOST_ANSWER)) {
         // Its blocks don't lead to the final one, or not soon.
         if to <= floor { d.peers.blame(source, .Wrong, d.now) }
         set_apart(mut d.peers, source, d.now)
@@ -357,7 +376,7 @@ priv fn look_before<T: std.Storable>(mut f: Forward<T>, mut d: Desk, i: u64, slo
         return
     }
     let line = d.peers.list[place].lines[index_of(.Blocks)]
-    if line.open >= MOST_OPEN || d.now < line.rests_until || !has_room(d) {
+    if line.open >= MOST_OPEN || d.now < line.rests_until || !has_room(d) || !fits(d, .Forward, MOST_ANSWER) {
         wake_at(mut d, d.now + LONGEST_SLEEP_MS / 2)
         return
     }
@@ -368,7 +387,7 @@ priv fn look_before<T: std.Storable>(mut f: Forward<T>, mut d: Desk, i: u64, slo
     from = std.num.max<u64>(std.num.max<u64>(from, std.num.max<u64>(floor, earliest)), to.saturating_sub(MOST_RANGE))
     f.batches[i].depth += 1
     f.batches[i].is_before_open = true
-    ask(mut d, place, .Blocks, .Forward, f.batches[i].id, .Before, from, to, std.BitSet128.empty(), [])
+    ask(mut d, place, .Blocks, .Forward, f.batches[i].id, .Before, from, to, std.BitSet128.empty(), [], MOST_ANSWER)
 }
 
 /// Lets go of the blocks of a batch, to ask for them again. Those after it have to find their place
@@ -406,35 +425,31 @@ priv fn drop_answers<T: std.Storable>(mut f: Forward<T>, mut d: Desk, source: u6
 
 /// Takes the blocks before a batch.
 priv fn put_before<T: std.Storable>(mut f: Forward<T>, mut d: Desk, open: Open, move blocks: Vec<BlockItem<T>>, end: End) {
-    let is_right = is_run(blocks, open.from, open.to)
     let count = blocks.len()
+    let end = real_end(end, is_run(blocks, open.from, open.to), count)
     let place = place_of_batch(f.batches, open.batch)
     let i = place ?? 0
     let is_mine = place.is_some() && f.batches[i].state == .Here && !f.batches[i].is_linked && f.batches[i].units.len() > 0
     if is_mine { f.batches[i].is_before_open = false }
-    if !is_mine || !is_right {
-        settle(mut d, open, if is_right { end } else { .Broken }, count)
+    if !is_mine || end == .Broken || has_bad(blocks, mut d, open.peer) {
+        settle(mut d, open, end, count)
         if is_mine { drop_answers(mut f, mut d, open.peer) }
         return
     }
-    if has_bad(blocks, mut d, open.peer) {
-        settle(mut d, open, end, count)
-        drop_answers(mut f, mut d, open.peer)
-        return
-    }
     let .Some(first) = first_of(f.batches[i]) else { return }
+    let is_sure = end == .Done || end == .Full
     // If the last answer was cut short, this one goes on from there.
     let is_next = f.batches[i].goes_on == open.from && open.from > 0
-    let is_gone = is_next && end == .Done && (count == 0 || blocks[0].facts.parent != f.batches[i].goes_on_root)
+    let is_gone = is_next && is_sure && (count == 0 || blocks[0].facts.parent != f.batches[i].goes_on_root)
     // The block right before has to be the parent, if there is one.
     let is_other = count > 0 && blocks[count - 1].facts.slot + 1 >= open.to && blocks[count - 1].facts.root != first.parent
-    let is_lie = is_gone || is_other
-    settle(mut d, open, if is_lie { .Broken } else { end }, count)
-    if is_lie {
+    if is_gone || is_other {
         // It gave a block, but it has none that it builds on.
+        settle(mut d, open, .Broken, count)
         drop_answers(mut f, mut d, open.peer)
         return
     }
+    settle(mut d, open, end, count)
     if count == 0 {
         // If it has nothing there, its branch left ours before.
         if end == .Done { f.batches[i].before = open.from } else { f.batches[i].fails += 1 }
@@ -442,17 +457,24 @@ priv fn put_before<T: std.Storable>(mut f: Forward<T>, mut d: Desk, open: Open, 
         return
     }
     let last = blocks[count - 1].facts
-    if last.root == first.parent {
-        let units = units_of(move blocks, open.peer)
+    let units = units_of(move blocks, open.peer)
+    if last.root == first.parent && enough(units, d, false) == count {
         units.append_move(std.mem.replace(mut f.batches[i].units, []))
-        f.batches[i].units = move units
-        f.batches[i].before = open.from
-        f.batches[i].goes_on = 0
-        return
+        if enough(units, d, false) == units.len() {
+            f.batches[i].units = move units
+            f.batches[i].before = open.from
+            f.batches[i].goes_on = 0
+            return
+        }
+        // Together they would be too large.
+        let own = std.mem.replace(mut units, [])
+        units = take_first(mut own, count)
+        f.batches[i].units = move own
     }
-    // The answer was cut short. It gives the rest when it is asked again.
+    // Either the answer was cut short, and it gives the rest when it is asked again. Or these blocks
+    // make a batch of their own.
     let more: Batch<T> = new_batch(new_id(mut d), open.from, last.slot + 1)
-    more.units = units_of(move blocks, open.peer)
+    more.units = move units
     more.state = .Here
     more.source = open.peer
     more.is_extra = true
@@ -463,6 +485,7 @@ priv fn put_before<T: std.Storable>(mut f: Forward<T>, mut d: Desk, open: Open, 
     f.batches[i].goes_on = last.slot + 1
     f.batches[i].goes_on_root = last.root
     f.batches.insert(i, move more) ?? {}
+    share_out(mut f, mut d, i)
 }
 
 // ── To the program and back ──
@@ -503,22 +526,18 @@ priv fn hand_on<T: std.Storable>(mut f: Forward<T>, mut d: Desk, mut parts: Vec<
 
 /// Makes a batch of its own of the first few units. The requests go on for the others.
 priv fn split<T: std.Storable>(mut f: Forward<T>, mut d: Desk, i: u64, count: u64) {
-    let rest: Vec<Unit<T>> = []
-    let first: Vec<Unit<T>> = []
-    let k: u64 = 0
-    for unit in move std.mem.replace(mut f.batches[i].units, []) {
-        if k < count { first.push(move unit) } else { rest.push(move unit) }
-        k += 1
-    }
+    let first = take_first(mut f.batches[i].units, count)
     let slot = first[count - 1].facts.slot + 1
-    let done: Batch<T> = new_batch(new_id(mut d), f.batches[i].from, slot)
-    done.units = move first
-    done.state = .Here
-    done.source = f.batches[i].source
-    done.is_linked = true
-    f.batches[i].units = move rest
+    let part: Batch<T> = new_batch(new_id(mut d), f.batches[i].from, slot)
+    part.units = move first
+    part.state = .Here
+    part.source = f.batches[i].source
+    part.is_linked = f.batches[i].is_linked
+    part.is_extra = f.batches[i].is_extra
+    part.before = std.mem.replace(mut f.batches[i].before, 0)
+    part.depth = std.mem.replace(mut f.batches[i].depth, 0)
     f.batches[i].from = slot
-    f.batches.insert(i, move done) ?? {}
+    f.batches.insert(i, move part) ?? {}
 }
 
 /// Takes the result of a part. False if there is no such part.
