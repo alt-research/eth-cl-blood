@@ -264,8 +264,6 @@ All but `Node` and `Service` are values that get bytes and the time and give byt
 
 **Gossip.** Peers get scores with the formulas that Lighthouse has published and Teku uses too. Unlike in Teku, it costs nothing here if a peer delivers too few messages, since wrong numbers for that would punish good peers. Once a minute a mesh for blocks, payloads or columns swaps its slowest peer if that is 40 ms slower than the quickest, as in libp2p-rattle.
 
-**Time of the sockets.** Accepted sockets send small pieces at once too (`TCP_NODELAY`). `std.sys` does this only for those that dial. Without it a second small message could wait up to 40 ms for the confirmation of the first.
-
 Times, the best of five, from three runs on an AMD EPYC 7B12 with 32 threads and a load of 14 from other programs (`speed libp2p`, lowest priority):
 
 | | |
