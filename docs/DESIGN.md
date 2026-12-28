@@ -234,7 +234,7 @@ A `PublicKey` is always a point of the right group and never infinity, and a `Si
 | Sum of 512 keys | 313 µs |
 | Check a signature | 1.19 ms |
 | Check 64 signatures of 64 messages at once | 36.0 ms |
-| Check 64 signatures of one message at once | 9.9 ms (busy machine) |
+| Check 64 signatures of one message at once | 9.9 ms |
 | Check 1,024 at once | 566 ms |
 | The same on 8 threads | 72 ms |
 
@@ -280,16 +280,16 @@ The official tests don't notice if only the first cell of a batch is checked, or
 - **States.** Every block has its state, and they share all pages that didn't change. The states at the start of an epoch are made once and kept for all blocks and votes that need them.
 - **Two halves of a block.** `begin_block` does all checks, and `finish_block` adds the block with the answer of the execution layer. In between, nothing waits.
 
-Times on one thread with a million validators and a chain of 320 blocks that isn't final. Signatures aren't checked here. The machine had other work at the same time, and these are the best of ten.
+Times on one thread with a million validators and a chain of 320 blocks that isn't final. Signatures aren't checked here. Other programs used about a quarter of the machine's 32 threads at the time, and these are the best of ten.
 
 | Step | Time |
 | --- | --- |
-| Head after a million new votes, which are counted at once | 1.9 ms |
-| Head again without anything new | 9.5 µs |
-| The attestations of a slot, one for each of 64 committees | 4.1 ms |
-| Head after them | 23 µs |
-| A block with the votes of a slot: state and checks | 28 ms |
-| Adding it, with its votes and a head before it | 3.1 ms |
+| Head after a million new votes, which are counted at once | 1.8 ms |
+| Head again without anything new | 8.9 µs |
+| The attestations of a slot, one for each of 64 committees | 3.5 ms |
+| Head after them | 12 µs |
+| A block with the votes of a slot: state and checks | 15 ms |
+| Adding it, with its votes and a head before it | 3.0 ms |
 | Head after it | 18 µs |
 
 `speed choice` repeats this.
@@ -298,7 +298,7 @@ Times on one thread with a million validators and a chain of 320 blocks that isn
 
 `pkg/gossip_rules` has one function for each topic. It fails with `Ignore`, `Known` or `Reject`, and else has noted the message. `Known` counts like `Ignore`, but says that nothing is wrong. A `Gate` keeps what came, and asks the store of fork choice about all else. It has no socket and no clock, so tests can give it any time.
 
-- **Votes come in two halves.** Attestations, aggregates, sync messages and payload attestations are most of what a node gets, and their signatures take longer than all else about them. So the first half checks everything but the signatures, and gives an `Unsettled`. `which_are_signed` checks many of these together, also on another thread. `settle` notes the right ones, if no other one like it came in between. If one of them is wrong, they are checked again in groups of eight, and then one by one in the group with the wrong one.
+- **Votes come in two halves.** Attestations, aggregates, sync messages and payload attestations are most of what a node gets, and one signature alone takes over a millisecond to check. So the first half checks everything but the signatures, and gives an `Unsettled`. `which_are_signed` checks many of these together, also on another thread. `settle` notes the right ones, if no other one like it came in between. If one of them is wrong, they are checked again in groups of eight, and then one by one in the group with the wrong one.
 - **Who voted.** `settle` gives the places and indices of the voters, and the signature as a point. Whoever counts or keeps the vote needn't look for the committee again.
 - **Only accepted messages are noted.** Otherwise, a wrong one could keep the right one out.
 - **Which state has the duties.** The head's state knows the committees of its epoch and the ones before and after, and is used if the vote's chain has the same ones. Votes for another chain are checked with its own state. If that state first has to be moved on to a later epoch, this takes long, and nobody has checked a signature yet. So it is done for only four such blocks in an epoch, and votes for others are ignored.
@@ -306,13 +306,13 @@ Times on one thread with a million validators and a chain of 320 blocks that isn
 - **Updates for light clients** have no signature check. They go on only if the node has made the same one.
 - **Blocks are noted by their proposer and slot.** A second one is ignored, whatever is in it. Nothing here makes proofs against such proposers yet.
 
-16,384 validators, 512 votes for one block, on one thread of a busy machine, best of four. `speed gossip` repeats this.
+16,384 validators, 512 votes for one block, on one thread at the same time as the ones above, best of four. `speed gossip` repeats this.
 
 | Step | 64 votes | 512 votes |
 | --- | --- | --- |
 | All but the signatures, most of which is reading them | 10 ms | 80 ms |
 | The signatures | 9.9 ms | 70 ms |
-| Noting them | 14 µs | 104 µs |
+| Noting them | 14 µs | 89 µs |
 
 Heze has no inclusion lists in v1.7.3 of the specs, so there is no topic for them.
 
