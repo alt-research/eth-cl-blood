@@ -65,3 +65,33 @@ A `PublicKey` is always a point of the right group and never infinity, and a `Si
 | The same on 8 threads | 72 ms |
 
 A batch multiplies each signature with a random factor of 64 bits. Without the factors, two wrong signatures whose sum is right would pass.
+
+## Blobs and cells
+
+KZG commitments come from [c-kzg-4844](https://github.com/ethereum/c-kzg-4844), again through a narrow binding of our own. It is the reference code, its blobs were audited in 2023 and its cells in 2025, Prysm, Teku and Nimbus use it, and it is built on the same blst. We build it with our blst v0.3.17, which is one release newer than the one it names. Code of our own would have to do as much and would have had no audit. Blood's `kzg` has no cells.
+
+The library trusts its caller with every length, so `pkg/kzg` checks all lengths and counts before it calls. It fails with `BadInput` if the input breaks the rules, and with `Broken` if the library had no memory. A wrong proof is neither: the answer is `false`.
+
+A `Setup` owns the library's struct, whose pointers lead to the library's own memory. It is linear: the compiler refuses a program that doesn't free it or that frees it twice. After loading, the library only reads it, so all threads share one. Its points are in the program itself, as the text of the library's `trusted_setup.txt`. Loading checks the SHA-256 of that text, and its points are the same as those in the consensus specs.
+
+| `apps/speed`, on one thread | Time |
+|---|---|
+| Load the setup | 2.2 s |
+| Load it with tables for proofs of cells (96 MiB) | 3.0 s |
+| Commitment of a blob | 61 ms |
+| Proof of a blob | 62 ms |
+| Check a blob | 2.5 ms |
+| Check 6 blobs at once | 10.6 ms |
+| Cells of a blob, without proofs | 4.0 ms |
+| Cells and proofs of a blob | 350 ms |
+| The same with tables | 222 ms |
+| Check the 128 cells of a blob at once | 22.7 ms |
+| Check a column of 6 blobs | 5.2 ms |
+| All cells and proofs from 64 cells | 377 ms |
+| The same with tables | 250 ms |
+
+So a cell costs 0.18 ms to check among 128 and 0.87 ms among 6: columns that arrive together should be checked together. A node that only checks doesn't need the tables.
+
+Recovery doesn't notice wrong cells. It gives back another blob, so cells have to be checked first.
+
+The official tests don't notice if only the first cell of a batch is checked, or if a batch has no random factors. The tests in `pkg/kzg` do.
