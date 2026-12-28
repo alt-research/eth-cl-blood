@@ -1,0 +1,398 @@
+/// Many streams over one connection, `yamux` 1.0. A frame is a header of 12 bytes and perhaps
+/// data. Each side of a stream may only send as many bytes as the other allows.
+namespace libp2p
+
+const FRAME_HEADER: u64 = 12
+
+/// Kinds of frames, and their flags.
+const DATA: u8 = 0
+const WINDOW: u8 = 1
+const PING: u8 = 2
+const GO_AWAY: u8 = 3
+const SYN: u16 = 1
+const ACK: u16 = 2
+const FIN: u16 = 4
+const RST: u16 = 8
+
+/// What each side of a new stream may send before the other allows more.
+const FIRST_WINDOW: u64 = 262_144
+
+/// More than that no side can allow the other. Without an end the sum of many frames would wrap.
+const MOST_CREDIT: u64 = 0xffffffff
+
+/// Streams take turns, so nobody waits longer than for a frame of each other one.
+const LARGEST_FRAME: u64 = 16_384
+
+/// What the other side has to take of a stream in some time if so much waits. Less is as good as
+/// nothing: what waits would take up memory for as long as it likes.
+const LEAST_TAKEN: u64 = 65_536
+
+/// Streams that this side opened and the other side didn't answer yet.
+const MOST_UNANSWERED: u64 = 256
+
+/// Answers to pings and refused streams that wait to be sent. A peer that asks for more without
+/// reading any is cut off.
+const MOST_ANSWERS: u64 = 65_536
+
+/// What one peer may use of this side.
+@derive(Copy)
+pub struct Limits {
+    /// Streams of the peer at the same time. Others are refused.
+    pub most_streams: u64 = 128
+    /// Bytes of all streams that came and were not used yet.
+    pub most_held: u64 = 33_554_432
+}
+
+priv struct Stream {
+    id: u32
+    is_ours: bool
+    is_answered: bool
+    /// How many bytes this side lets the other send ahead of their use.
+    window: u64
+    /// How many of them it may still send, and how many came and were not used yet.
+    allowed: u64
+    held: u64
+    /// The other side sends nothing more.
+    is_ended: bool
+    /// How many bytes this side may still send.
+    credit: u64
+    waiting: Queue
+    /// This side sends nothing more than what waits, and has said so.
+    is_ending: bool
+    has_ended: bool
+    /// How many bytes this side has sent.
+    sent: u64
+    /// Since when more waits than the other side allows, and how many bytes it had allowed by then.
+    stuck: Option<(u64, u64)>
+}
+
+@derive(Eq, Show)
+pub enum StreamEvent {
+    /// The other side opened a stream.
+    Opened(u32)
+    Data { stream: u32, bytes: Vec<u8> }
+    /// The other side sends nothing more on it.
+    Finished(u32)
+    /// The stream is gone, in both directions.
+    Reset(u32)
+    /// The other side takes no new streams. 0 stands for a normal end.
+    GoAway(u32)
+}
+
+pub struct Yamux {
+    priv limits: Limits
+    priv is_dialer: bool
+    priv next: u64
+    /// The same places as in `streams`, close together for the search.
+    priv ids: Vec<u32>
+    priv streams: Vec<Stream>
+    /// Frames without data, which go first.
+    priv answers: Queue
+    /// The stream whose turn it is.
+    priv turn: u64
+    priv held: u64
+    priv unanswered: u64
+    /// Streams of the peer.
+    priv theirs: u64
+    /// Neither side opens streams any more.
+    priv is_leaving: bool
+    /// The start of a header.
+    priv header: [u8; 12]
+    priv header_size: u64
+    /// The frame whose data is coming: how much is left, whose it is, and whether it is the last.
+    priv left: u64
+    priv reading: u32
+    priv is_last: bool
+}
+
+pub fn Yamux.new(is_dialer: bool, limits: Limits) -> Yamux {
+    Yamux {
+        limits, is_dialer, next: if is_dialer { 1 } else { 2 }, ids: [], streams: [], answers: Queue.new(), turn: 0,
+        held: 0, unanswered: 0, theirs: 0, is_leaving: false, header: [0; 12], header_size: 0, left: 0, reading: 0,
+        is_last: false,
+    }
+}
+
+priv fn push_header(mut out: std.bytes.Bytes, kind: u8, flags: u16, stream: u32, length: u64) {
+    let header: [u8; 12] = [0; 12]
+    header[1] = kind
+    header[3] = flags.to_u8()
+    std.bytes.store_u32_be_slice(mut header, 4, stream)
+    std.bytes.store_u32_be_slice(mut header, 8, length.to_u32())
+    out.push_bytes(header)
+}
+
+priv fn Yamux.answer(mut m: Yamux, kind: u8, flags: u16, stream: u32, length: u64) {
+    push_header(mut m.answers.bytes, kind, flags, stream, length)
+}
+
+priv fn Yamux.find(m: Yamux, id: u32) -> Option<u64> {
+    for i in 0..m.ids.len() {
+        if m.ids[i] == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Yamux.add(mut m: Yamux, id: u32, is_ours: bool, window: u64) {
+    m.ids.push(id)
+    m.streams.push(Stream {
+        id, is_ours, is_answered: !is_ours, window, allowed: window, held: 0, is_ended: false, credit: FIRST_WINDOW,
+        waiting: Queue.new(), sent: 0, is_ending: false, has_ended: false, stuck: .None,
+    })
+    if is_ours { m.unanswered += 1 } else { m.theirs += 1 }
+}
+
+priv fn Yamux.remove(mut m: Yamux, place: u64) {
+    if m.streams[place].is_ours {
+        if !m.streams[place].is_answered { m.unanswered -= 1 }
+    } else {
+        m.theirs -= 1
+    }
+    m.held -= m.streams[place].held
+    let _ = m.ids.try_remove(place)
+    let _ = m.streams.try_remove(place)
+    if m.turn > place { m.turn -= 1 }
+}
+
+/// Opens a stream. Nothing if the other side has left too many unanswered, or takes no more.
+/// The window says how much of what the other side sends may wait here, at least 256 KiB.
+pub fn Yamux.open(mut m: Yamux, window: u64) -> Option<u32> {
+    if m.is_leaving || m.unanswered >= MOST_UNANSWERED || m.next > std.u32.MAX { return .None }
+    let id = m.next.to_u32()
+    m.next += 2
+    let size = std.num.max<u64>(window, FIRST_WINDOW)
+    m.add(id, true, size)
+    m.answer(WINDOW, SYN, id, size - FIRST_WINDOW)
+    .Some(id)
+}
+
+/// Lets the other side send more ahead on a stream than so far.
+pub fn Yamux.widen(mut m: Yamux, id: u32, window: u64) {
+    if m.find(id) is .Some(place) {
+        if window > m.streams[place].window {
+            m.streams[place].window = window
+            m.allow_more(place)
+        }
+    }
+}
+
+/// Tells the other side of used bytes, once they are half of the window.
+priv fn Yamux.allow_more(mut m: Yamux, place: u64) {
+    let stream = m.streams[place].id
+    let window = m.streams[place].window
+    // A frame that has begun counts whole, although the rest of it is still to come.
+    let coming = if m.reading == stream { m.left } else { 0 }
+    let more = window - m.streams[place].allowed - m.streams[place].held - coming
+    if more >= window / 2 && !m.streams[place].is_ended {
+        m.streams[place].allowed += more
+        m.answer(WINDOW, 0, stream, more)
+    }
+}
+
+/// Says that some bytes of a stream were used, so that others may come.
+pub fn Yamux.consumed(mut m: Yamux, id: u32, count: u64) {
+    if m.find(id) is .Some(place) {
+        let used = std.num.min<u64>(count, m.streams[place].held)
+        m.streams[place].held -= used
+        m.held -= used
+        m.allow_more(place)
+    }
+}
+
+/// Leaves bytes to be sent. False if there is no such stream, or this side has ended it.
+pub fn Yamux.send(mut m: Yamux, id: u32, bytes: [u8]) -> bool {
+    match m.find(id) {
+        .Some(place) if !m.streams[place].is_ending => {
+            m.streams[place].waiting.push(bytes)
+            true
+        }
+        _ => false,
+    }
+}
+
+/// How many bytes of a stream wait to be sent.
+pub fn Yamux.waiting(m: Yamux, id: u32) -> u64 {
+    match m.find(id) {
+        .Some(place) => m.streams[place].waiting.len(),
+        .None => 0,
+    }
+}
+
+/// How many bytes of all streams wait to be sent.
+pub fn Yamux.waiting_in_all(m: Yamux) -> u64 {
+    let all: u64 = 0
+    for stream in m.streams { all += stream.waiting.len() }
+    all
+}
+
+/// The streams on which the other side has taken next to nothing for a time in milliseconds, although
+/// something waits. Has to be called more often than that.
+pub fn Yamux.stuck(mut m: Yamux, now: u64, limit: u64) -> Vec<u32> {
+    let stuck: Vec<u32> = []
+    for i in 0..m.streams.len() {
+        let needed = std.num.min<u64>(m.streams[i].waiting.len(), LEAST_TAKEN)
+        let allowed = m.streams[i].sent + m.streams[i].credit
+        if m.streams[i].credit >= needed {
+            m.streams[i].stuck = .None
+        } else if m.streams[i].stuck is .Some((since, before)) {
+            if passed(now, since) >= limit {
+                if allowed - before < LEAST_TAKEN { stuck.push(m.streams[i].id) } else { m.streams[i].stuck = .Some((now, allowed)) }
+            }
+        } else {
+            m.streams[i].stuck = .Some((now, allowed))
+        }
+    }
+    stuck
+}
+
+/// Sends what waits on a stream, and nothing after it. The other side may still send.
+pub fn Yamux.finish(mut m: Yamux, id: u32) {
+    if m.find(id) is .Some(place) { m.streams[place].is_ending = true }
+}
+
+/// Gives up a stream in both directions.
+pub fn Yamux.reset(mut m: Yamux, id: u32) {
+    if m.find(id) is .Some(place) {
+        m.remove(place)
+        m.answer(WINDOW, RST, id, 0)
+    }
+}
+
+/// Takes no new streams any more, and says so. 0 stands for a normal end, 1 for bytes that make
+/// no sense.
+pub fn Yamux.go_away(mut m: Yamux, code: u32) {
+    m.is_leaving = true
+    m.answer(GO_AWAY, 0, 0, code.to_u64())
+}
+
+/// How many streams are open.
+pub fn Yamux.len(m: Yamux) -> u64 { m.ids.len() }
+
+/// Adds frames to `out` until it has `room` bytes or a bit more, or nothing is left to send.
+/// The streams take turns.
+pub fn Yamux.write(mut m: Yamux, room: u64, mut out: std.bytes.Bytes) {
+    out.push_bytes(m.answers.view_of())
+    let size = m.answers.len()
+    m.answers.drop(size)
+    let idle: u64 = 0
+    while idle < m.streams.len() && out.len() < room {
+        if m.turn >= m.streams.len() { m.turn = 0 }
+        let count = m.streams.len()
+        if m.write_one(m.turn, mut out) { idle = 0 } else { idle += 1 }
+        // The next one has taken the place of a stream that has ended.
+        if m.streams.len() == count { m.turn += 1 }
+    }
+}
+
+/// Sends a frame of one stream. False if it has nothing to send, or may not.
+priv fn Yamux.write_one(mut m: Yamux, place: u64, mut out: std.bytes.Bytes) -> bool {
+    let waiting = m.streams[place].waiting.len()
+    let size = std.num.min<u64>(std.num.min<u64>(waiting, m.streams[place].credit), LARGEST_FRAME)
+    let is_last = m.streams[place].is_ending && !m.streams[place].has_ended && size == waiting
+    if size == 0 && !is_last { return false }
+    push_header(mut out, DATA, if is_last { FIN } else { 0 }, m.streams[place].id, size)
+    out.push_bytes(m.streams[place].waiting.view_of()[..size])
+    m.streams[place].waiting.drop(size)
+    m.streams[place].credit -= size
+    m.streams[place].sent += size
+    if is_last {
+        m.streams[place].has_ended = true
+        if m.streams[place].is_ended { m.remove(place) }
+    }
+    true
+}
+
+/// Reads bytes of any number of frames. False if they make no sense or the peer goes beyond a
+/// limit: then the connection has to end.
+pub fn Yamux.receive(mut m: Yamux, bytes: [u8], mut events: Vec<StreamEvent>) -> bool {
+    let at: u64 = 0
+    while at < bytes.len() {
+        if m.left > 0 {
+            let size = std.num.min<u64>(m.left, bytes.len() - at)
+            m.left -= size
+            // The stream may be gone since the frame began.
+            if m.find(m.reading) is .Some(place) {
+                m.streams[place].held += size
+                m.held += size
+                if m.held > m.limits.most_held { return false }
+                let data: Vec<u8> = Vec.with_capacity_u8(size)
+                data.push_bytes(bytes[at..at + size])
+                events.push(.Data { stream: m.reading, bytes: data })
+                if m.left == 0 && m.is_last { m.end(place, mut events) }
+            }
+            at += size
+            continue
+        }
+        let size = std.num.min<u64>(FRAME_HEADER - m.header_size, bytes.len() - at)
+        let _ = std.slice.copy_bytes(mut m.header[m.header_size..], bytes[at..at + size])
+        m.header_size += size
+        at += size
+        if m.header_size == FRAME_HEADER {
+            m.header_size = 0
+            if !m.begin(mut events) || m.answers.len() > MOST_ANSWERS { return false }
+        }
+    }
+    true
+}
+
+/// The other side sends nothing more on this stream.
+priv fn Yamux.end(mut m: Yamux, place: u64, mut events: Vec<StreamEvent>) {
+    m.streams[place].is_ended = true
+    events.push(.Finished(m.streams[place].id))
+    if m.streams[place].has_ended { m.remove(place) }
+}
+
+/// Acts on a whole header.
+priv fn Yamux.begin(mut m: Yamux, mut events: Vec<StreamEvent>) -> bool {
+    let kind = m.header[1]
+    let flags = std.bytes.load_u16_be(m.header, 2)
+    let id = std.bytes.load_u32_be(m.header, 4)
+    let length = std.bytes.load_u32_be(m.header, 8).to_u64()
+    if m.header[0] != 0 || kind > GO_AWAY || (id == 0) != (kind >= PING) { return false }
+    if kind == PING {
+        // A ping has the flag of a new stream, and its answer that of an answer.
+        if flags & SYN != 0 { m.answer(PING, ACK, 0, length) }
+        return true
+    }
+    if kind == GO_AWAY {
+        m.is_leaving = true
+        events.push(.GoAway(length.to_u32()))
+        return true
+    }
+    if flags & SYN != 0 {
+        if (id % 2 == 1) == m.is_dialer || m.find(id).is_some() { return false }
+        if m.is_leaving || m.theirs >= m.limits.most_streams {
+            m.answer(WINDOW, RST, id, 0)
+        } else {
+            m.add(id, false, FIRST_WINDOW)
+            m.answer(WINDOW, ACK, id, 0)
+            events.push(.Opened(id))
+        }
+    }
+    if kind == DATA {
+        m.left = length
+        m.reading = id
+        m.is_last = flags & FIN != 0
+    }
+    // Late frames of a stream that is gone are passed over.
+    let .Some(place) = m.find(id) else { return true }
+    if flags & ACK != 0 && !m.streams[place].is_answered {
+        m.streams[place].is_answered = true
+        m.unanswered -= 1
+    }
+    if flags & RST != 0 {
+        m.remove(place)
+        events.push(.Reset(id))
+        return true
+    }
+    if kind == WINDOW {
+        if m.streams[place].credit + length > MOST_CREDIT { return false }
+        m.streams[place].credit += length
+        if flags & FIN != 0 && !m.streams[place].is_ended { m.end(place, mut events) }
+        return true
+    }
+    if m.streams[place].is_ended || length > m.streams[place].allowed { return false }
+    m.streams[place].allowed -= length
+    if length == 0 && m.is_last { m.end(place, mut events) }
+    true
+}

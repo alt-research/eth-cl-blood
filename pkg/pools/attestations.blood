@@ -1,0 +1,194 @@
+/// Votes of committees until Izar, by what they vote for and the committee.
+namespace pools
+
+/// Of which committee some votes are, as whoever checked them found out.
+@derive(Copy)
+pub struct Duty {
+    /// The block that decided who is in the committee, from `transition.decision_root`. States
+    /// with another one have other committees, and can't use the votes.
+    pub decision: [u8; 32]
+    pub committee: u64
+    /// How many members it has.
+    pub length: u64
+}
+
+
+priv struct Committee {
+    index: u64
+    votes: Group
+}
+
+/// The votes for the same data.
+priv struct Entry {
+    data: types.AttestationData
+    decision: [u8; 32]
+    /// In the order of their numbers.
+    committees: Vec<Committee>
+}
+
+priv struct SlotVotes {
+    slot: u64
+    entries: Vec<Entry>
+    board: Board
+}
+
+/// How many different things are kept for the votes of one slot.
+priv const MOST_DATA_PER_SLOT: u64 = 256
+
+pub struct Attestations {
+    /// A few hundred slots at most, so they are gone through.
+    priv slots: Vec<SlotVotes>
+    /// The first slot whose votes a block can still have.
+    priv earliest: u64
+}
+
+pub fn Attestations.new() -> Attestations { Attestations { slots: [], earliest: 0 } }
+
+/// Adds the checked vote of one validator, which is at `place` in its committee.
+pub fn Attestations.add_single(mut pool: Attestations, data: types.AttestationData, duty: Duty, place: u64, signature: bls.Signature) -> Added {
+    if place >= duty.length { return .Wrong }
+    match find_group(mut pool, data, duty) {
+        .Err(added) => added,
+        .Ok((slot_at, entry_at, at)) => {
+            pool.slots[slot_at].entries[entry_at].committees[at].votes.add_single(place, signature)
+        }
+    }
+}
+
+/// Adds checked votes of one committee that are put together already.
+pub fn Attestations.add_sum(mut pool: Attestations, data: types.AttestationData, duty: Duty, bits: ssz.Bits<types.shape.AggregationBits>, signature: bls.Signature) -> Added needs { bls.Blst } {
+    if bits.len != duty.length || transition.count_bits(bits) == 0 { return .Wrong }
+    match find_group(mut pool, data, duty) {
+        .Err(added) => added,
+        .Ok((slot_at, entry_at, at)) => {
+            pool.slots[slot_at].entries[entry_at].committees[at].votes.add_sum(bits, signature)
+        }
+    }
+}
+
+/// The places of the slot, the data and the committee, which are made if they aren't there.
+priv fn find_group(mut pool: Attestations, data: types.AttestationData, duty: Duty) -> Result<(u64, u64, u64), Added> {
+    if data.slot < pool.earliest { return .Err(.Old) }
+    let slot_at = slot_place(pool, data.slot) ?? pool.slots.len()
+    if slot_at == pool.slots.len() { pool.slots.push(SlotVotes { slot: data.slot, entries: [], board: Board { seen: .None, seats: [], version: 0 } }) }
+    let entry_at = pool.slots[slot_at].entries.len()
+    for i in 0..pool.slots[slot_at].entries.len() { if pool.slots[slot_at].entries[i].data == data { entry_at = i } }
+    if entry_at == pool.slots[slot_at].entries.len() {
+        // Whoever floods the pool with votes for many things has only one vote for each of them.
+        if entry_at >= MOST_DATA_PER_SLOT { drop_smallest(mut pool.slots[slot_at].entries) }
+        entry_at = pool.slots[slot_at].entries.len()
+        pool.slots[slot_at].entries.push(Entry { data, decision: duty.decision, committees: [] })
+    }
+    if pool.slots[slot_at].entries[entry_at].decision != duty.decision { return .Err(.Wrong) }
+    let at: u64 = 0
+    for committee in pool.slots[slot_at].entries[entry_at].committees { if committee.index < duty.committee { at += 1 } }
+    let is_there = at < pool.slots[slot_at].entries[entry_at].committees.len()
+        && pool.slots[slot_at].entries[entry_at].committees[at].index == duty.committee
+    if !is_there {
+        let new = Committee { index: duty.committee, votes: Group.new(duty.length) }
+        pool.slots[slot_at].entries[entry_at].committees.insert(at, move new) ?? {}
+    } else if pool.slots[slot_at].entries[entry_at].committees[at].votes.length != duty.length {
+        return .Err(.Wrong)
+    }
+    .Ok((slot_at, entry_at, at))
+}
+
+priv fn slot_place(pool: Attestations, slot: u64) -> Option<u64> {
+    for i in 0..pool.slots.len() { if pool.slots[i].slot == slot { return .Some(i) } }
+    .None
+}
+
+/// How many voted for an entry's data, as far as that is known.
+priv fn count_votes(entry: Entry) -> u64 {
+    let count: u64 = 0
+    for committee in entry.committees { count += committee.votes.count() }
+    count
+}
+
+/// Drops the entry with the fewest votes, and of those the oldest.
+priv fn drop_smallest(mut entries: Vec<Entry>) {
+    let smallest: u64 = 0
+    let least = std.u64.MAX
+    for i in 0..entries.len() {
+        let count = count_votes(entries[i])
+        if count < least {
+            least = count
+            smallest = i
+        }
+    }
+    let _ = entries.try_remove(smallest)
+}
+
+/// How many different things were voted for.
+pub fn Attestations.len(pool: Attestations) -> u64 {
+    let count: u64 = 0
+    for votes in pool.slots { count += votes.entries.len() }
+    count
+}
+
+/// Forgets the votes that no block from a slot on can have, and puts older single votes together.
+pub fn Attestations.prune(mut pool: Attestations, s: spec.Spec, slot: u64) needs { bls.Blst } {
+    let start = slot - slot % s.slots_per_epoch
+    pool.earliest = std.num.max<u64>(pool.earliest, start.saturating_sub(s.slots_per_epoch))
+    let earliest = pool.earliest
+    pool.slots.retain { votes => votes.slot >= earliest }
+    for votes in mut pool.slots {
+        // By then, most sums have come.
+        if votes.slot + FOLDED_AFTER > slot { continue }
+        for entry in mut votes.entries { for committee in mut entry.committees { fold(mut committee.votes) } }
+    }
+}
+
+/// After how many slots the single votes that are left are put together.
+priv const FOLDED_AFTER: u64 = 3
+
+/// The largest sum of one committee's votes for the data with a root, for whoever has to send it.
+pub fn Attestations.aggregate(pool: Attestations, s: spec.Spec, slot: u64, data_root: [u8; 32], committee: u64) -> Option<types.Attestation> needs { bls.Blst } {
+    let .Some(slot_at) = slot_place(pool, slot) else { return .None }
+    for entry in pool.slots[slot_at].entries {
+        if ssz.Ssz.root(entry.data, s) != data_root { continue }
+        for it in entry.committees { if it.index == committee { return join_votes(s, entry.data, [Part { index: committee, choice: choose_most(it.votes) }]) } }
+    }
+    .None
+}
+
+/// The votes for a slot or of a committee, or all of them, for whoever wants to look at them.
+pub fn Attestations.list(pool: Attestations, s: spec.Spec, slot: Option<u64>, committee: Option<u64>) -> Vec<types.Attestation> needs { bls.Blst } {
+    let found: Vec<types.Attestation> = []
+    for votes in pool.slots {
+        if slot is .Some(wanted) && wanted != votes.slot { continue }
+        for entry in votes.entries {
+            for it in entry.committees {
+                if committee is .Some(wanted) && wanted != it.index { continue }
+                if join_votes(s, entry.data, [Part { index: it.index, choice: choose_most(it.votes) }]) is .Some(attestation) { found.push(attestation.clone()) }
+            }
+        }
+    }
+    found
+}
+
+/// Votes of some committees as one attestation. Before Electra it can only be one committee, whose
+/// number is in the data. `None` if the signatures cancel out.
+priv fn join_votes(s: spec.Spec, data: types.AttestationData, parts: [Part]) -> Option<types.Attestation> needs { bls.Blst } {
+    let length: u64 = 0
+    let points: Vec<bls.Signature> = []
+    for i in 0..parts.len() {
+        length += parts[i].choice.places.words.len() * 64
+        points.append_copy(parts[i].choice.signatures)
+    }
+    let sum = bls.Signature.sum(points)
+    if sum.is_infinity() { return .None }
+    let attestation = ssz.Ssz.zero<types.Attestation>(s)
+    attestation.data = data
+    attestation.signature = sum.write()
+    attestation.aggregation_bits = ssz.Bits { bytes: Vec.zeroed_u8(length / 8), len: length }
+    let offset: u64 = 0
+    for i in 0..parts.len() {
+        if s.has(.Electra) { transition.set_bit(mut attestation.committee_bits, parts[i].index, true) }
+        write_places(parts[i].choice.places, mut attestation.aggregation_bits, offset)
+        offset += parts[i].choice.length
+    }
+    attestation.aggregation_bits.len = offset
+    attestation.aggregation_bits.bytes.truncate((offset + 7) / 8)
+    .Some(attestation)
+}

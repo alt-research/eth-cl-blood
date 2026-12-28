@@ -1,0 +1,331 @@
+/// Random histories, and a slow search that is easy to check: it compares every message of a
+/// validator with every other one. Both have to find the same validators.
+namespace slasher
+
+priv struct Dice { state: u64 }
+
+/// A number less than `limit`.
+priv fn roll(mut dice: Dice, limit: u64) -> u64 {
+    dice.state = dice.state.wrapping_add(0x9e37_79b9_7f4a_7c15)
+    let x = dice.state
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+    (x ^ (x >> 31)) % limit
+}
+
+/// A vote or a header that the slasher got, and the first epoch that counted when it was compared.
+priv struct Given {
+    data: types.AttestationData
+    indices: Vec<u64>
+    first: u64
+}
+
+priv struct GivenHeader {
+    message: types.BeaconBlockHeader
+    first: u64
+}
+
+/// Which histories to make.
+@derive(Copy)
+priv struct Kind {
+    /// How many epochs the slasher looks back.
+    history: u64
+    reads: u64
+    /// How far apart the validators are. More makes larger pages, so that fewer are in memory.
+    apart: u64
+    /// Of 100 votes, how many are like those of a validator that does its duty.
+    honest: u64
+    /// How many steps there are at least, and how many epochs pass between two of them at most.
+    steps: u64
+    pace: u64
+    /// Of 100 steps, how many have many old votes.
+    bursts: u64
+    /// How seldom a validator votes: at most in one of so many.
+    absent: u64
+}
+
+priv const TEST_NETWORK: [u8; 32] = [7; 32]
+priv const TEST_SLOTS: u64 = 4
+
+/// The memory has room for a finding about each validator, twice.
+priv fn test_config(kind: Kind) -> Config {
+    Config { history: kind.history, most_validators: 1800, most_memory: 262144, most_disk: 1 << 30, most_reads: kind.reads }
+}
+
+priv fn open_test(config: Config) -> Slasher needs { std.sys.Fs } fails { Trouble } {
+    provide { std.sys.Random.Fixed } { Slasher.open("/slasher", TEST_NETWORK, TEST_SLOTS, config)? }
+}
+
+priv fn test_data(source: u64, target: u64, variant: u8) -> types.AttestationData {
+    types.AttestationData {
+        slot: target * TEST_SLOTS, index: 0, beacon_block_root: [variant; 32]
+        source: types.Checkpoint { epoch: source, root: [1; 32] }, target: types.Checkpoint { epoch: target, root: [2; 32] }
+    }
+}
+
+/// The signature says what it signs, so that a finding with a wrong one is noticed.
+priv fn test_signature(data: types.AttestationData, indices: [u64]) -> [u8; 96] {
+    let hash = std.hash.xxh64(data_bytes(data), 1)
+    for index in indices { hash = hash.wrapping_mul(31).wrapping_add(index) }
+    let signature: [u8; 96] = [0; 96]
+    std.bytes.store_u64_le_slice(mut signature, 0, hash)
+    signature
+}
+
+priv fn test_vote(data: types.AttestationData, indices: Vec<u64>) -> types.IndexedAttestation {
+    types.IndexedAttestation {
+        attesting_indices: ssz.Seq { items: indices.clone() }, data, signature: test_signature(data, indices)
+        pq_signatures: ssz.Seq { items: [] }
+    }
+}
+
+priv fn test_header(slot: u64, proposer: u64, variant: u8) -> types.SignedBeaconBlockHeader {
+    let message = types.BeaconBlockHeader {
+        slot, proposer_index: proposer, parent_root: [3; 32], state_root: [4; 32], body_root: [variant; 32]
+    }
+    types.SignedBeaconBlockHeader { message, signature: [variant; 96], pq_signature: ssz.Seq { items: [] } }
+}
+
+priv fn same_header(a: types.BeaconBlockHeader, b: types.BeaconBlockHeader) -> bool {
+    a.slot == b.slot && a.proposer_index == b.proposer_index && a.parent_root == b.parent_root
+        && a.state_root == b.state_root && a.body_root == b.body_root
+}
+
+/// All validators that broke a rule, by the slow search.
+priv fn slow_search(votes: Vec<Given>) -> Vec<u64> {
+    let guilty: Vec<u64> = []
+    for i in 0..votes.len() {
+        for k in i + 1..votes.len() {
+            let (old, new) = (votes[i].data, votes[k].data)
+            // The older one was gone already when the newer one came.
+            if old.target.epoch < votes[k].first { continue }
+            if !transition.is_slashable_attestation_data(old, new) && !transition.is_slashable_attestation_data(new, old) { continue }
+            for index in votes[i].indices { if votes[k].indices.contains(index) && !guilty.contains(index) { guilty.push(index) } }
+        }
+    }
+    guilty.sort_u64()
+    guilty
+}
+
+priv fn slow_headers(headers: Vec<GivenHeader>) -> Vec<u64> {
+    let guilty: Vec<u64> = []
+    for i in 0..headers.len() {
+        for k in i + 1..headers.len() {
+            let (old, new) = (headers[i].message, headers[k].message)
+            if old.slot / TEST_SLOTS < headers[k].first || old.slot != new.slot || old.proposer_index != new.proposer_index { continue }
+            if !same_header(old, new) && !guilty.contains(old.proposer_index) { guilty.push(old.proposer_index) }
+        }
+    }
+    guilty.sort_u64()
+    guilty
+}
+
+priv fn marked(marks: Vec<u64>) -> Vec<u64> { [i for i in 0..marks.len() * 64 if has_mark(marks, i)] }
+
+/// What is wrong with the findings of a slasher, or nothing.
+priv fn wrong_findings(slasher: Slasher, votes: Vec<Given>, headers: Vec<GivenHeader>) -> str {
+    let named: Vec<u64> = []
+    for found in slasher.memory.found {
+        let .Some(proof) = proof_of(found) else { return "a finding can't be read" }
+        match proof {
+            .Attester { slashing } => {
+                let (a, b) = (slashing.attestation_1, slashing.attestation_2)
+                if !transition.is_slashable_attestation_data(a.data, b.data) { return "two votes of a finding can live together" }
+                for vote in [a.clone(), b.clone()] {
+                    if vote.signature != test_signature(vote.data, vote.attesting_indices.items) { return "a signature has moved" }
+                    if !votes.any({ given => given.data == vote.data && given.indices == vote.attesting_indices.items }) { return "nobody gave this vote" }
+                }
+                let is_new = false
+                for index in a.attesting_indices.items {
+                    if !b.attesting_indices.items.contains(index) { continue }
+                    if !named.contains(index) { is_new = true; named.push(index) }
+                }
+                if !is_new { return "a finding names nobody new" }
+            }
+            .Proposer { slashing } => {
+                let (a, b) = (slashing.signed_header_1, slashing.signed_header_2)
+                if a.message.slot != b.message.slot || a.message.proposer_index != b.message.proposer_index { return "two blocks have nothing in common" }
+                if same_header(a.message, b.message) { return "a block was compared with itself" }
+                for header in [a.clone(), b.clone()] {
+                    if header.signature != ([header.message.body_root[0]; 96]) { return "a header's signature has moved" }
+                    if !headers.any({ given => same_header(given.message, header.message) }) { return "nobody gave this header" }
+                }
+            }
+        }
+    }
+    named.sort_u64()
+    if named != marked(slasher.memory.attesters) { return "marks and findings differ" }
+    ""
+}
+
+/// What came out of some histories, so that a test can see that they had something in them.
+@derive(Copy)
+priv struct Tally {
+    guilty: u64
+    reads: u64
+    restarts: u64
+    late: u64
+    surrounding: u64
+    surrounded: u64
+}
+
+/// A history while it is made.
+priv struct History {
+    dice: Dice
+    votes: Vec<Given>
+    headers: Vec<GivenHeader>
+    people: u64
+    epoch: u64
+    steps_left: u64
+    is_done: bool
+}
+
+/// Votes and headers for one step.
+priv fn give(mut slasher: Slasher, mut history: History, kind: Kind) -> str {
+    let (epoch, people) = (history.epoch, history.people)
+    let first = (epoch + 1).saturating_sub(kind.history)
+    // Sometimes many old ones come at once.
+    let is_burst = roll(mut history.dice, 100) < kind.bursts
+    let count = if is_burst { 20 } else { roll(mut history.dice, 5) }
+    for _ in 0..count {
+        let is_honest = roll(mut history.dice, 100) < kind.honest
+        // Mostly new ones, and sometimes from anywhere.
+        let is_new = !is_burst && (is_honest || roll(mut history.dice, 3) > 0)
+        let back = roll(mut history.dice, if is_new { 3 } else { epoch + 1 })
+        let target = (epoch + 1).saturating_sub(back)
+        let span = std.num.min<u64>(target, 6 + roll(mut history.dice, 20)) + 1
+        let source = if is_honest { target.saturating_sub(1) } else { target - roll(mut history.dice, span) }
+        let variant = if is_honest { 0u8 } else { (roll(mut history.dice, 8) / 7).to_u8() }
+        let indices: Vec<u64> = []
+        let share = 1 + roll(mut history.dice, if is_burst { 30 } else { kind.absent })
+        for i in 0..people { if roll(mut history.dice, share) == 0 { indices.push(i * kind.apart) } }
+        if indices.is_empty() { continue }
+        let data = test_data(source, target, variant)
+        if !slasher.take_vote(test_vote(data, indices)) { return "a vote wasn't taken" }
+        if target >= first { history.votes.push(Given { data, indices, first }) }
+    }
+    if roll(mut history.dice, 3) == 0 {
+        let slot = (epoch * TEST_SLOTS).saturating_sub(roll(mut history.dice, 12)) + roll(mut history.dice, 4)
+        let header = test_header(slot, roll(mut history.dice, people), roll(mut history.dice, 3).to_u8())
+        if !slasher.take_header(header) { return "a header wasn't taken" }
+        if slot / TEST_SLOTS >= first { history.headers.push(GivenHeader { message: header.message, first }) }
+    }
+    ""
+}
+
+/// Goes on with a history until the slasher is closed, by chance or because it's the end. Says what
+/// is wrong, or nothing.
+priv fn go_on(mut history: History, kind: Kind, mut tally: Tally) -> str needs { std.sys.Fs } fails { Trouble } {
+    let slasher = open_test(test_config(kind))?
+    defer Slasher.close(move slasher)
+    let wrong = ""
+    let is_open = true
+    while is_open && wrong == "" && history.steps_left > 0 {
+        history.steps_left -= 1
+        if roll(mut history.dice, 3) == 0 { history.epoch += roll(mut history.dice, kind.pace + 1) }
+        wrong = give(mut slasher, mut history, kind)
+        slasher.step(history.epoch)?
+        if slasher.sizes().waiting + slasher.sizes().searches > 0 { tally.late += 1 }
+        is_open = roll(mut history.dice, 8) > 0
+    }
+    let is_busy = slasher.sizes().waiting + slasher.sizes().searches > 0
+    history.is_done = history.steps_left == 0
+    let rounds: u64 = 0
+    while history.is_done && is_busy && wrong == "" {
+        slasher.step(history.epoch)?
+        rounds += 1
+        if rounds > 200 { wrong = "searches don't end" }
+        is_busy = slasher.sizes().waiting + slasher.sizes().searches > 0
+    }
+    let counts = slasher.counts()
+    tally.restarts += 1
+    tally.reads += counts.reads
+    tally.surrounding += counts.surrounding_votes
+    tally.surrounded += counts.surrounded_votes
+    if counts.crowded + counts.unsearched + counts.lost + counts.damaged > 0 { return "something got lost" }
+    if !history.is_done || wrong != "" { return wrong }
+    let guilty = slow_search(history.votes)
+    tally.guilty += guilty.len()
+    let found = marked(slasher.memory.attesters)
+    if found != guilty { return "found $found, and it was $guilty" }
+    let proposers = slow_headers(history.headers)
+    let found = marked(slasher.memory.proposers)
+    if found != proposers { return "found proposers $found, and it was $proposers" }
+    // Old findings leave with their epochs, so only a history without an end has them all.
+    if kind.history < 1000 { return "" }
+    wrong_findings(slasher, history.votes, history.headers)
+}
+
+/// One history from a seed.
+priv fn try_history(seed: u64, kind: Kind, mut tally: Tally) -> str {
+    let dice = Dice { state: seed.wrapping_mul(0x1_0000_0001) }
+    let steps = kind.steps + roll(mut dice, 30)
+    let people = 2 + roll(mut dice, 14)
+    let epoch = roll(mut dice, 6)
+    let history = History { dice, votes: [], headers: [], people, epoch, steps_left: steps, is_done: false }
+    provide { std.sys.MemFs } {
+        while !history.is_done {
+            let wrong = try { go_on(mut history, kind, mut tally)? } catch { trouble => "$trouble" }
+            if wrong != "" { return wrong }
+        }
+    }
+    ""
+}
+
+/// Some histories of a kind. Says which one went wrong.
+priv fn try_histories(from: u64, count: u64, kind: Kind, mut tally: Tally) -> str {
+    for seed in from..from + count {
+        let wrong = try_history(seed, kind, mut tally)
+        if wrong != "" { return "history $seed: $wrong" }
+    }
+    ""
+}
+
+priv const NOTHING: Tally = Tally { guilty: 0, reads: 0, restarts: 0, late: 0, surrounding: 0, surrounded: 0 }
+
+/// Tries many histories, and makes sure that they had enough of everything in them.
+priv fn expect_same(from: u64, count: u64, kind: Kind, least: Tally) needs { std.test.Asserts } {
+    let tally = NOTHING
+    let wrong = try_histories(from, count, kind, mut tally)
+    std.test.assert_eq(wrong, wrong, "")
+    let has_enough = tally.guilty >= least.guilty && tally.reads >= least.reads && tally.restarts >= least.restarts
+        && tally.late >= least.late && tally.surrounding >= least.surrounding && tally.surrounded >= least.surrounded
+    let all = "guilty ${tally.guilty} reads ${tally.reads} restarts ${tally.restarts} late ${tally.late} surrounding ${tally.surrounding} surrounded ${tally.surrounded}"
+    std.test.assert_eq(all, has_enough, true)
+}
+
+/// Everything fits in memory, and many break the rules.
+priv const EASY: Kind = Kind { history: 4096, reads: 64, apart: 1, honest: 60, steps: 6, pace: 3, bursts: 2, absent: 6 }
+/// Few pages fit in memory, and each step may read few of the others.
+priv const TIGHT: Kind = Kind { history: 4096, reads: 8, apart: 112, honest: 80, steps: 70, pace: 6, bursts: 8, absent: 6 }
+/// Old epochs leave all the time.
+priv const SHORT: Kind = Kind { history: 9, reads: 1073741824, apart: 7, honest: 70, steps: 6, pace: 3, bursts: 2, absent: 6 }
+/// Most do their duty, and vote seldom.
+priv const SELDOM: Kind = Kind { history: 4096, reads: 8, apart: 112, honest: 99, steps: 70, pace: 6, bursts: 8, absent: 20 }
+
+priv fn compare_easy(from: u64) needs { std.test.Asserts } {
+    expect_same(from, 1500, EASY, Tally { guilty: 10000, reads: 5000, restarts: 4000, late: 0, surrounding: 1500, surrounded: 250 })
+}
+
+priv fn compare_tight(from: u64) needs { std.test.Asserts } {
+    expect_same(from, 150, TIGHT, Tally { guilty: 1000, reads: 5000, restarts: 1000, late: 1000, surrounding: 100, surrounded: 10 })
+}
+
+priv fn compare_short(from: u64) needs { std.test.Asserts } {
+    expect_same(from, 1500, SHORT, Tally { guilty: 10000, reads: 5000, restarts: 4000, late: 0, surrounding: 1250, surrounded: 200 })
+}
+
+priv fn compare_seldom(from: u64) needs { std.test.Asserts } {
+    expect_same(from, 150, SELDOM, Tally { guilty: 300, reads: 10000, restarts: 1500, late: 1250, surrounding: 60, surrounded: 5 })
+}
+
+// Each has two parts, which can run side by side.
+
+test "the same as a slow search, with everything in memory" { compare_easy(0) }
+test "the same as a slow search, with everything in memory, second part" { compare_easy(1500) }
+test "the same as a slow search, with few pages in memory and few reads" { compare_tight(100_000) }
+test "the same as a slow search, with few pages in memory and few reads, second part" { compare_tight(100_150) }
+test "the same as a slow search, with a short history" { compare_short(200_000) }
+test "the same as a slow search, with a short history, second part" { compare_short(201_500) }
+test "the same as a slow search, when most do their duty" { compare_seldom(300_000) }
+test "the same as a slow search, when most do their duty, second part" { compare_seldom(300_150) }

@@ -1,0 +1,657 @@
+namespace libp2p.quic
+
+/// The packets with which somebody starts a connection.
+priv fn greeting(mut e: Endpoint, to: u64, now: u64) -> Vec<Vec<u8>> needs { Engine } {
+    let list: Vec<Vec<u8>> = []
+    if e.dial(address_of_node(to), .None, [ECHO], now) is .Some(c) {
+        e.fill(mut c, now)
+        for packet in e.take_packets() { list.push(packet.bytes.clone()) }
+    }
+    list
+}
+
+/// Puts a packet into the network that comes from any address, and gives its size.
+priv fn forge(mut w: World, from: u64, to: u64, bytes: [u8]) -> u64 {
+    w.flights.push(Flight { at: w.now + MS, from, to, bytes: bytes.to_vec() })
+    bytes.len()
+}
+
+priv fn size_of(packets: [Outgoing]) -> u64 {
+    let size: u64 = 0
+    for packet in packets { size += packet.bytes.len() }
+    size
+}
+
+/// Whether a packet asks for proof of an address: a long header with the last kind.
+priv fn asks_for_proof(bytes: [u8]) -> bool { bytes.len() > 7 && bytes[0] & 0xf0 == 0xf0 && bytes[4] == 1 }
+
+test "peers that break a rule" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        // What is wrong, whether the one who dials does it, and what the other one makes of it.
+        let cases: Vec<(u32, bool, Ending)> = [
+            (1, true, .Broken(0x100 + 116)), (2, true, .Certificate(.Count)), (3, true, .Broken(0x100 + 120)),
+            (1, false, .Broken(0x100 + 40)), (2, false, .Certificate(.Count)), (3, false, .NotLibp2p),
+        ]
+        for (how, is_dialer, ending) in cases {
+            let w = world(2, Limits {}, Weather {})
+            let bad: u64 = if is_dialer { 0 } else { 1 }
+            let _ = Engine.tls_spoil(w.nodes[bad].endpoint.for_dialing, how)
+            let _ = Engine.tls_spoil(w.nodes[bad].endpoint.for_listening, how)
+            let _ = join(mut w, 0, 1, .None)
+            run(mut w, SECOND)
+            // For the one who has the bad peer, nothing has happened.
+            assert w.nodes[1 - bad].links[0].events.len() == 0
+            if is_dialer || how != 1 { assert w.nodes[1 - bad].links[0].ending == .Some(ending) }
+            // The bad one is told by an alert.
+            let told: Option<Ending> = if w.nodes[bad].links.len() > 0 { w.nodes[bad].links[0].ending } else { .None }
+            assert told.is_some()
+            if ending == .Certificate(.Count) { assert told == .Some(.Refused(0x100 + 42)) }
+            if ending == .NotLibp2p { assert told == .Some(.Refused(0x100 + 120)) }
+            if is_dialer { if ending is .Broken(code) { assert told == .Some(.Refused(code)) } }
+            assert w.nodes[0].endpoint.len() == 0 && w.nodes[1].endpoint.len() == 0
+            end(move w)
+        }
+    }
+}
+
+/// An endpoint whose certificate isn't right.
+priv fn bad_endpoint(name: u8, how: u64) -> Endpoint needs { Engine, secp256k1.Native } {
+    match move Engine.key_new() {
+        .Some(key) => {
+            let secret = secret_of(name)
+            let own = public_key(key)
+            let extensions: Vec<u8> = []
+            if how == 1 { own[own.len() - 1] = own[own.len() - 1] ^ 1 }
+            if how != 2 { push_extension(mut extensions, PEER, true, write_peer(secret, own)) }
+            let draft = Draft { extensions }
+            if how == 3 { draft.until = "251231235959Z" }
+            if how == 4 { draft.from = "260101000001Z" }
+            let certificate = sign_body(key, write_body(public_key(key), draft)) ?? []
+            secret.wipe()
+            match move endpoint_with(move key, certificate, [9; 32], [9; 32], Limits {}, THEN) {
+                .Some(made) => move made,
+                .None => endpoint_of(name, Limits {}),
+            }
+        }
+        .None => endpoint_of(name, Limits {}),
+    }
+}
+
+test "peers with a certificate that isn't right" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let reasons: Vec<CertificateError> = [.PeerSignature, .NoPeer, .Expired, .NotYetValid]
+        for i in 0..reasons.len() {
+            let w = world(2, Limits {}, Weather {})
+            let old = std.mem.replace(mut w.nodes[1].endpoint, bad_endpoint(1, i + 1))
+            old.close()
+            let _ = join(mut w, 0, 1, .Some(key_of(1).peer_id()))
+            run(mut w, SECOND)
+            let _ = join(mut w, 1, 0, .Some(key_of(0).peer_id()))
+            run(mut w, SECOND)
+            for link in 0..2 {
+                assert w.nodes[0].links[link].ending == .Some(.Certificate(reasons[i]))
+                assert w.nodes[0].links[link].events.len() == 0
+                assert w.nodes[1].links[link].ending == .Some(.Refused(0x100 + 42))
+            }
+            end(move w)
+        }
+    }
+}
+
+test "somebody who doesn't answer gets no more than three times what came" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let w = world(1, Limits {}, Weather {})
+        let dialer = endpoint_of(5, Limits {})
+        let came: u64 = 0
+        for packet in greeting(mut dialer, 0, w.now) { came += forge(mut w, 50, 0, packet) }
+        run(mut w, SECOND)
+        assert w.nodes[0].links.len() == 1 && w.strays.len() > 0
+        // It would send the rest again and again.
+        run(mut w, 20 * SECOND)
+        assert size_of(w.strays) <= 3 * came && size_of(w.strays) > came
+        assert w.nodes[0].links[0].ending == .Some(.TooSlow) && w.nodes[0].endpoint.len() == 0
+
+        // With the first of two packets alone it's the same.
+        let w2 = world(1, Limits {}, Weather {})
+        let packets = greeting(mut dialer, 0, w2.now)
+        let came = forge(mut w2, 50, 0, packets[0])
+        run(mut w2, 20 * SECOND)
+        assert size_of(w2.strays) <= 3 * came
+        dialer.close()
+        end(move w2)
+        end(move w)
+    }
+}
+
+test "proof of an address" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        // Everybody has to give it here, and can.
+        let w = world(2, Limits { proof_from: 0 }, Weather {})
+        assert connect(mut w)
+        assert w.nodes[1].links.len() == 1
+        end(move w)
+
+        let w = world(1, Limits { proof_from: 0 }, Weather {})
+        let dialer = endpoint_of(5, Limits {})
+        let .Some(c) = dialer.dial(address_of_node(0), .None, [ECHO], w.now) else { assert false }
+        dialer.fill(mut c, w.now)
+        for packet in dialer.take_packets() { let _ = forge(mut w, 50, 0, packet.bytes) }
+        run(mut w, 10 * MS)
+        // One of these for each packet, and nothing is kept.
+        assert w.strays.len() > 0 && w.nodes[0].endpoint.slots.len() == 0
+        for packet in w.strays { assert asks_for_proof(packet.bytes) && packet.bytes.len() < 256 }
+        let _ = dialer.receive(address_of_node(0), w.strays[0].bytes, w.now)
+        dialer.fill(mut c, w.now)
+        let again = dialer.take_packets()
+        assert again.len() > 0
+        w.strays.clear()
+
+        // From another address, or with another token, nobody hears anything.
+        let _ = forge(mut w, 51, 0, again[0].bytes)
+        run(mut w, 10 * MS)
+        // The token is behind both names and its size, which takes two bytes.
+        let theirs = again[0].bytes[5].to_u64()
+        let token = 9 + theirs + again[0].bytes[6 + theirs].to_u64()
+        let other = again[0].bytes.clone()
+        other[token + 40] = other[token + 40] ^ 1
+        let _ = forge(mut w, 50, 0, other)
+        run(mut w, 10 * MS)
+        assert w.strays.len() == 0 && w.nodes[0].endpoint.slots.len() == 0
+        // One of another kind, that some other server has given, counts as none.
+        let other = again[0].bytes.clone()
+        other[token] = 0x36
+        let _ = forge(mut w, 50, 0, other)
+        run(mut w, 10 * MS)
+        assert w.strays.len() == 1 && asks_for_proof(w.strays[0].bytes) && w.nodes[0].endpoint.slots.len() == 0
+        w.strays.clear()
+
+        for packet in again { let _ = forge(mut w, 50, 0, packet.bytes) }
+        run(mut w, 10 * MS)
+        assert w.nodes[0].links.len() == 1 && w.strays.len() > 1 && !asks_for_proof(w.strays[0].bytes)
+        w.strays.clear()
+
+        // It is no proof any more after ten seconds.
+        run(mut w, 11 * SECOND)
+        assert w.nodes[0].endpoint.len() == 0
+        w.strays.clear()
+        for packet in again { let _ = forge(mut w, 50, 0, packet.bytes) }
+        run(mut w, 10 * MS)
+        assert w.nodes[0].links.len() == 1 && w.strays.len() == 0
+        dialer.close()
+        end(move w)
+    }
+}
+
+test "a flood of first packets" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        let dialer = endpoint_of(5, Limits {})
+        let came: u64 = 0
+        for i in 0..300 {
+            for packet in greeting(mut dialer, 0, w.now) { came += forge(mut w, 100 + i, 0, packet) }
+        }
+        run(mut w, 100 * MS)
+        // From then on all have to prove their address, for which nothing is kept.
+        assert w.nodes[0].endpoint.len() == 16 && w.nodes[0].links.len() == 16
+        assert size_of(w.strays) <= 3 * came
+        let asked: u64 = 0
+        for packet in w.strays { if asks_for_proof(packet.bytes) { asked += 1 } }
+        assert asked >= 284
+        // Somebody honest still gets through.
+        let _ = join(mut w, 1, 0, .Some(key_of(0).peer_id()))
+        run(mut w, SECOND)
+        assert w.nodes[1].links[0].connection.is_ready()
+        run(mut w, 20 * SECOND)
+        assert w.nodes[0].endpoint.len() == 1 && size_of(w.strays) <= 3 * came + 10_000
+        dialer.close()
+        end(move w)
+    }
+}
+
+test "a flood from one address" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        let dialer = endpoint_of(5, Limits {})
+        for i in 0..50 { for packet in greeting(mut dialer, 0, w.now) { let _ = forge(mut w, 50, 0, packet) } }
+        run(mut w, 100 * MS)
+        assert w.nodes[0].endpoint.len() == 2
+        // For others nothing has changed.
+        w.strays.clear()
+        for packet in greeting(mut dialer, 0, w.now) { let _ = forge(mut w, 51, 0, packet) }
+        run(mut w, 100 * MS)
+        assert w.nodes[0].endpoint.len() == 3
+        for packet in w.strays { assert !asks_for_proof(packet.bytes) }
+        dialer.close()
+        end(move w)
+    }
+}
+
+test "handshakes that ended a moment ago count too" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let e = endpoint_of(0, Limits { proof_from: 3, proof_from_one: 2 })
+        let dialer = endpoint_of(5, Limits {})
+        let asked: Vec<bool> = []
+        // The last one comes when the others are forgotten.
+        for (from, now) in [(50u64, 1u64), (50, 1), (50, 1), (51, 1), (52, 1), (50, 6)] {
+            let now = now * SECOND
+            if e.due() <= now { e.wake(now) }
+            let number: Option<Number> = .None
+            for packet in greeting(mut dialer, 0, now) {
+                if e.receive(address_of_node(from), packet, now) is .Some(new) { number = .Some(new) }
+            }
+            asked.push(e.take_packets().any({ packet => asks_for_proof(packet.bytes) }))
+            assert asked[asked.len() - 1] == number.is_none()
+            if number is .Some(number) { e.refuse(number, now) }
+            assert e.len() == 0
+        }
+        assert asked == [false, false, true, false, true, false]
+        e.close()
+        dialer.close()
+    }
+}
+
+test "as many open handshakes as allowed" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let e = endpoint_of(0, Limits { most_unready: 2, proof_from: 100 })
+        let dialer = endpoint_of(5, Limits {})
+        for from in 50..54u64 {
+            let taken = e.len()
+            for packet in greeting(mut dialer, 0, SECOND) { let _ = e.receive(address_of_node(from), packet, SECOND) }
+            assert e.len() == std.num.min<u64>(taken + 1, 2)
+        }
+        e.close()
+        dialer.close()
+    }
+}
+
+test "as many connections as allowed" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let w = world(3, Limits { most: 3, most_from_one: 2 }, Weather {})
+        for _ in 0..4 {
+            let _ = join(mut w, 1, 0, .None)
+            run(mut w, SECOND)
+        }
+        // Two may come from one address. Nobody is kept from dialing.
+        assert w.nodes[1].links.len() == 4 && w.nodes[1].endpoint.len() == 4
+        assert w.nodes[0].endpoint.len() == 2 && !w.nodes[1].links[2].connection.is_ready()
+        let _ = join(mut w, 2, 0, .None)
+        run(mut w, SECOND)
+        assert w.nodes[2].links[0].connection.is_ready() && w.nodes[0].endpoint.len() == 3
+        let .Some(own) = w.nodes[0].endpoint.dial(address_of_node(2), .None, [ECHO], w.now) else { assert false }
+        assert w.nodes[0].endpoint.len() == 4
+        w.nodes[0].endpoint.drop(mut own, w.now)
+        let _ = join(mut w, 2, 0, .None)
+        run(mut w, 11 * SECOND)
+        assert w.nodes[2].links[1].ending == .Some(.TooSlow) && w.nodes[0].endpoint.len() == 3
+
+        // Once one has gone there is room again, also right away.
+        w.nodes[0].endpoint.drop(mut w.nodes[0].links[0].connection, w.now)
+        assert w.nodes[0].endpoint.len() == 2
+        run(mut w, SECOND)
+        assert w.nodes[1].links[0].ending == .Some(.Left(0)) && w.nodes[1].endpoint.len() == 1
+        let _ = join(mut w, 1, 0, .None)
+        run(mut w, SECOND)
+        assert w.nodes[1].links[4].connection.is_ready() && w.nodes[0].endpoint.len() == 3
+        end(move w)
+    }
+}
+
+test "other versions" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let w = world(1, Limits {}, Weather {})
+        let dialer = endpoint_of(5, Limits {})
+        let packet = greeting(mut dialer, 0, w.now)[0].clone()
+        packet[1] = 0x6b
+        let _ = forge(mut w, 50, 0, packet)
+        // Too short for an answer, an answer itself, and noise after the version.
+        let _ = forge(mut w, 50, 0, packet[..1199])
+        let answer = packet.clone()
+        let _ = std.slice.copy_bytes(mut answer[1..], [0, 0, 0, 0])
+        let _ = forge(mut w, 50, 0, answer)
+        run(mut w, SECOND)
+        assert w.strays.len() == 1 && w.nodes[0].endpoint.slots.len() == 0
+        let size = packet[5].to_u64()
+        let own = packet[7 + size..7 + size + packet[6 + size].to_u64()]
+        let expected: Vec<u8> = [w.strays[0].bytes[0], 0, 0, 0, 0, own.len().to_u8()]
+        expected.push_bytes(own)
+        expected.push_bytes(packet[5..6 + size])
+        expected.push_bytes([0, 0, 0, 1])
+        assert w.strays[0].bytes == expected && expected[0] & 0x80 != 0
+        dialer.close()
+        end(move w)
+    }
+}
+
+test "packets that are only noise" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        assert connect(mut w)
+        let bytes = noise(200_000)
+        let dialer = endpoint_of(5, Limits {})
+        let greetings = greeting(mut dialer, 0, w.now)
+        for i in 0..2000 {
+            // Any bytes of any length, half of them from an address that has a connection.
+            let start = chance(mut w, 190_000)
+            let size = if i % 4 == 0 { chance(mut w, 40) } else { chance(mut w, 1600) }
+            let packet = bytes[start..start + size].to_vec()
+            if i % 3 == 0 && size > 5 {
+                // Those that look like a first packet of version 1.
+                packet[0] = 0xc0
+                let _ = std.slice.copy_bytes(mut packet[1..], [0, 0, 0, 1])
+                packet[5] = chance(mut w, 24).to_u8()
+            }
+            let _ = forge(mut w, if i % 2 == 0 { 1 } else { 50 }, 0, packet)
+            // And one that is right but for one byte, or its end.
+            let near = greetings[i % greetings.len()].clone()
+            if i % 5 == 0 {
+                near.truncate(chance(mut w, near.len()))
+            } else {
+                near[chance(mut w, near.len())] = chance(mut w, 256).to_u8()
+            }
+            let _ = forge(mut w, 50 + i, 0, near)
+            run(mut w, 2 * MS)
+        }
+        run(mut w, 20 * SECOND)
+        assert w.nodes[0].endpoint.len() == 1 && w.nodes[0].links[0].ending == .None
+        assert exchange(mut w, 3, 10_000, 5 * SECOND) == ""
+        dialer.close()
+        end(move w)
+    }
+}
+
+test "a peer that was started again" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        assert connect(mut w)
+        let secret = secret_of(1)
+        let .Some(new) = Endpoint.new(secret, [77; 32], Limits {}, THEN) else { assert false }
+        secret.wipe()
+        let old = std.mem.replace(mut w.nodes[1].endpoint, move new)
+        old.close()
+        w.nodes[1].links.clear()
+        // The next packet that the first one sends has an answer that ends it.
+        run(mut w, 6 * SECOND)
+        assert w.nodes[0].links[0].ending == .Some(.Refused(0)) && w.nodes[0].endpoint.len() == 0
+        // Nobody else can end one so, not even from the right address.
+        w.nodes[0].links.clear()
+        assert connect(mut w)
+        let packet: Vec<u8> = noise(43)
+        packet[0] = packet[0] & 0x3f | 0x40
+        for _ in 0..50 { let _ = forge(mut w, 1, 0, packet) }
+        run(mut w, 6 * SECOND)
+        assert w.nodes[0].links[0].ending == .None && w.nodes[0].endpoint.len() == 1
+        end(move w)
+    }
+}
+
+test "only the right peer can end a connection without a key" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        assert connect(mut w)
+        let names = w.nodes[1].endpoint.slots[0].names.clone()
+        let .Some(i) = names.find_index({ name => name.size == NAME_SIZE }) else { assert false }
+        let packet: Vec<u8> = Vec.filled(43, 0u8)
+        assert Engine.forget(w.nodes[1].endpoint.resets, std.bytes.load_u64_be(names[i].bytes, 0), mut packet) == 1
+        // From any other address, the connection doesn't even get to see it.
+        let _ = w.nodes[0].endpoint.receive(address_of_node(50), packet, w.now)
+        assert !w.nodes[0].endpoint.has_touched()
+        run(mut w, SECOND)
+        assert w.nodes[0].links[0].ending == .None
+        let _ = w.nodes[0].endpoint.receive(address_of_node(1), packet, w.now)
+        run(mut w, SECOND)
+        assert w.nodes[0].links[0].ending == .Some(.Refused(0))
+        end(move w)
+    }
+}
+
+test "packets for connections that nobody knows" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        // Each answer is shorter than what it answers, so this ends.
+        let packet: Vec<u8> = noise(1200)
+        packet[0] = 0x40
+        let _ = forge(mut w, 1, 0, packet)
+        run(mut w, 60 * SECOND)
+        assert w.count > 2 && w.count < 30 && w.nodes[0].sent < 1200
+        // One that is too short has none.
+        let before = w.count
+        let _ = forge(mut w, 1, 0, packet[..21])
+        run(mut w, SECOND)
+        assert w.count == before
+        let _ = forge(mut w, 1, 0, packet[..22])
+        run(mut w, SECOND)
+        assert w.count == before + 1
+        end(move w)
+    }
+}
+
+test "packets after the end" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        assert connect(mut w)
+        // The last packet gets lost, so the other side goes on.
+        w.weather.lost = 1000
+        w.nodes[1].endpoint.drop(mut w.nodes[1].links[0].connection, w.now)
+        run(mut w, 5 * MS)
+        w.weather.lost = 0
+        assert w.nodes[1].endpoint.len() == 0
+        let .Some(stream) = w.nodes[0].links[0].connection.open([ECHO], 0) else { assert false }
+        assert w.nodes[0].links[0].connection.send(stream, noise(5000))
+        let before = w.nodes[1].sent
+        flush(mut w, 0, 0)
+        run(mut w, SECOND)
+        assert w.nodes[0].links[0].ending == .Some(.Left(0))
+        // It was sent again, but not for each packet.
+        assert w.nodes[1].sent > before && w.nodes[1].sent - before < 500
+        // Later nothing is left of the connection.
+        run(mut w, 5 * SECOND)
+        for i in 0..2 {
+            assert w.nodes[i].endpoint.routes.len() == 0 && w.nodes[i].endpoint.buried == 0
+            assert w.nodes[i].endpoint.free.len() == w.nodes[i].endpoint.slots.len()
+            assert w.nodes[i].endpoint.due() == std.u64.MAX
+        }
+        end(move w)
+    }
+}
+
+test "the last packet goes out again, but ever more seldom" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        assert connect(mut w)
+        let names = w.nodes[1].endpoint.slots[0].names.clone()
+        let .Some(i) = names.find_index({ name => name.size == NAME_SIZE }) else { assert false }
+        w.nodes[1].endpoint.drop(mut w.nodes[1].links[0].connection, w.now)
+        let last = w.nodes[1].endpoint.take_packets()
+        assert last.len() == 1 && last[0].bytes.len() > 27
+        let packet: Vec<u8> = noise(40)
+        packet[0] = 0x40
+        let _ = std.slice.copy_bytes(mut packet[1..], names[i].bytes[..NAME_SIZE])
+        // Nothing for one that is so short that the answer would have more than three times its size.
+        assert w.nodes[1].endpoint.receive(address_of_node(0), packet[..9], w.now) == .None
+        assert w.nodes[1].endpoint.take_packets().len() == 0
+        let answered: Vec<u64> = []
+        for n in 2u64..70 {
+            assert w.nodes[1].endpoint.receive(address_of_node(0), packet, w.now) == .None
+            for answer in w.nodes[1].endpoint.take_packets() {
+                assert answer.bytes == last[0].bytes && answer.to == address_of_node(0)
+                answered.push(n)
+            }
+        }
+        assert answered.view_of().eq([2, 4, 8, 16, 32, 64])
+        end(move w)
+    }
+}
+
+test "more packets than there is room for" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        assert connect(mut w)
+        let .Some(stream) = w.nodes[0].links[0].connection.open([ECHO], 0) else { assert false }
+        assert w.nodes[0].links[0].connection.send(stream, b"later")
+        let stray: Vec<u8> = noise(100)
+        stray[0] = 0x40
+        let _ = w.nodes[0].endpoint.receive(address_of_node(50), stray, w.now)
+        assert w.nodes[0].endpoint.take_packets().len() == 1 && !w.nodes[0].endpoint.has_touched()
+        // As if the socket hadn't taken any for a long time.
+        w.nodes[0].endpoint.used = MOST_WAITING + 1
+        let _ = w.nodes[0].endpoint.receive(address_of_node(50), stray, w.now)
+        assert w.nodes[0].endpoint.packets.len() == 0
+        // The connection isn't forgotten, and goes on when there is room.
+        flush(mut w, 0, 0)
+        assert w.nodes[0].endpoint.packets.len() == 0 && w.nodes[0].endpoint.has_touched()
+        assert w.nodes[0].endpoint.take_packets().len() == 0
+        run(mut w, SECOND)
+        assert data_of(w.nodes[1].links[0].events, stream).view_of().eq(b"later")
+        end(move w)
+    }
+}
+
+test "who counts as one peer" {
+    let groups: Vec<(u64, bool)> = []
+    for octets in [[32u8, 1, 13, 184, 0, 0, 0, 1], [32, 1, 13, 184, 0, 0, 0, 2]] {
+        for last in [1u8, 2] {
+            let ip: [u8; 16] = [0; 16]
+            let _ = std.slice.copy_bytes(mut ip, octets)
+            ip[15] = last
+            groups.push(group_of(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(ip), 9000 + last.to_u16())))
+        }
+    }
+    assert groups[0] == groups[1] && groups[2] == groups[3] && groups[0] != groups[2]
+    let one = std.sys.Ipv4Addr.from_octets([10, 0, 0, 1])
+    let other = std.sys.Ipv4Addr.from_octets([10, 0, 0, 2])
+    assert group_of(std.sys.SocketAddr.v4(one, 1)) == group_of(std.sys.SocketAddr.v4(one, 2))
+    assert group_of(std.sys.SocketAddr.v4(one, 1)) != group_of(std.sys.SocketAddr.v4(other, 1))
+}
+
+test "no more than some ended connections are remembered" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let e = endpoint_of(1, Limits {})
+        for i in 0..400 {
+            let .Some(c) = e.dial(address_of_node(i), .None, [ECHO], SECOND) else { assert false }
+            e.fill(mut c, SECOND)
+            e.drop(mut c, SECOND)
+            let _ = e.take_packets()
+        }
+        assert e.buried <= MOST_BURIED && e.len() == 0 && e.slots.len() <= MOST_BURIED + 1
+        assert e.routes.len() <= 2 * MOST_BURIED && e.take_touched().len() == 0
+        e.wake(5 * SECOND)
+        assert e.routes.len() == 0 && e.buried == 0
+        e.close()
+    }
+}
+
+test "time" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        assert connect(mut w)
+        // It stays up without anything to say.
+        run(mut w, 300 * SECOND)
+        assert w.nodes[0].links[0].ending == .None && w.nodes[1].links[0].ending == .None
+        // Nothing gets through any more.
+        w.weather.lost = 1000
+        run(mut w, 25 * SECOND)
+        assert w.nodes[0].links[0].ending == .None
+        run(mut w, 15 * SECOND)
+        assert w.nodes[0].links[0].ending == .Some(.Silent) && w.nodes[1].links[0].ending == .Some(.Silent)
+        // Nobody is there.
+        let _ = join(mut w, 0, 1, .None)
+        run(mut w, 9 * SECOND)
+        assert w.nodes[0].links[1].ending == .None
+        run(mut w, 2 * SECOND)
+        assert w.nodes[0].links[1].ending == .Some(.TooSlow)
+        assert w.nodes[0].endpoint.len() == 0
+        end(move w)
+    }
+}
+
+test "a peer whose address changes" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        assert connect(mut w)
+        // As a router does it that has forgotten who asked.
+        w.nodes[0].at = 9
+        assert exchange(mut w, 3, 50_000, 5 * SECOND) == ""
+        assert w.nodes[1].endpoint.address(w.nodes[1].links[0].connection.number) == .Some(address_of_node(9))
+        end(move w)
+    }
+}
+
+test "a name that the other side gives back" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        assert connect(mut w)
+        let names = w.nodes[1].endpoint.slots[0].names.clone()
+        let count = w.nodes[1].endpoint.routes.len()
+        assert names.len() > 2 && count == names.len()
+        // The last one, since the first one is in use.
+        forget_name(mut w.nodes[1].endpoint, 0, names[names.len() - 1])
+        assert w.nodes[1].endpoint.slots[0].names.len() == count - 1 && w.nodes[1].endpoint.routes.len() == count - 1
+        assert w.nodes[1].endpoint.routes.get_cloned(names[names.len() - 1]) == .None
+        forget_name(mut w.nodes[1].endpoint, 0, names[names.len() - 1])
+        assert w.nodes[1].endpoint.routes.len() == count - 1 && exchange(mut w, 1, 1000, SECOND) == ""
+        end(move w)
+    }
+}
+
+test "names of connections that were used before" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        assert connect(mut w)
+        let old = w.nodes[0].links[0].connection.number
+        w.nodes[0].endpoint.drop(mut w.nodes[0].links[0].connection, w.now)
+        run(mut w, 5 * SECOND)
+        let _ = join(mut w, 0, 1, .None)
+        run(mut w, SECOND)
+        let new = w.nodes[0].links[1].connection.number
+        assert new.place == old.place && new != old
+        assert w.nodes[0].endpoint.address(old) == .None && w.nodes[0].endpoint.address(new).is_some()
+        // The old one can do nothing to the new one.
+        let events: Vec<libp2p.Event> = []
+        assert (try w.nodes[0].endpoint.advance(mut w.nodes[0].links[0].connection, mut events)) == .Err(.Dropped)
+        w.nodes[0].endpoint.drop(mut w.nodes[0].links[0].connection, w.now)
+        w.nodes[0].endpoint.refuse(old, w.now)
+        assert w.nodes[0].endpoint.len() == 1
+        end(move w)
+    }
+}
+
+/// Whoever only begins with handshakes can't keep others out, however many addresses are theirs.
+test "handshakes that don't go on make room for others" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let e = endpoint_of(0, Limits { most_unready: 6, proof_from: 0 })
+        let dialer = endpoint_of(5, Limits {})
+        let numbers: Vec<Number> = []
+        let gone: Vec<u64> = []
+        // The first address has one, the next three, then two more have one each. All are proved.
+        let froms: Vec<u64> = [50, 51, 51, 51, 52, 53, 54, 55, 56, 57]
+        for i in 0..froms.len() {
+            let from = froms[i]
+            let now = SECOND + i * MS
+            let .Some(c) = dialer.dial(address_of_node(0), .None, [ECHO], now) else { assert false }
+            for _ in 0..2 {
+                dialer.fill(mut c, now)
+                for packet in dialer.take_packets() {
+                    if e.receive(address_of_node(from), packet.bytes, now) is .Some(number) { numbers.push(number) }
+                }
+                let answers = e.take_packets()
+                if answers.len() > 0 && asks_for_proof(answers[0].bytes) {
+                    let _ = dialer.receive(address_of_node(0), answers[0].bytes, now)
+                }
+            }
+            assert numbers.len() == i + 1
+            for place in 0..numbers.len() {
+                if e.address(numbers[place]).is_none() { continue }
+                if e.slots[numbers[place].place.to_u64()].state == .Ended(.TooSlow) {
+                    gone.push(place)
+                    e.refuse(numbers[place], now)
+                }
+            }
+            assert e.len() == std.num.min<u64>(i + 1, 6)
+            dialer.drop(mut c, now)
+        }
+        // First those of the one with the most, and then the oldest.
+        assert gone == [1, 2, 0, 3]
+        e.close()
+        dialer.close()
+    }
+}

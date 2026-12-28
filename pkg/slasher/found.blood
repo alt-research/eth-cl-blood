@@ -1,0 +1,159 @@
+/// What was found: kept until a state refuses it, and given out only after the state transition has
+/// agreed.
+namespace slasher
+
+/// A slashing that a block can take.
+pub enum Proof {
+    Attester { slashing: types.AttesterSlashing }
+    Proposer { slashing: types.ProposerSlashing }
+}
+
+pub struct Finding {
+    pub way: Way
+    /// Who can be slashed for it, in the state that it was checked with.
+    pub validators: Vec<u64>
+    pub proof: Proof
+    /// Whether blocks may have it now. Networks can turn attester slashings off for a time (EIP-8560).
+    pub is_usable: bool
+}
+
+priv fn found_size(slasher: Slasher) -> u64 {
+    let sum: u64 = 0
+    for found in slasher.memory.found { sum += found.pair.len() + 64 }
+    sum
+}
+
+/// Notes a finding, for the log and for whoever asks.
+priv fn find(mut slasher: Slasher, way: Way, pair: Vec<u8>) {
+    if !note_found(mut slasher, way, pair) { return }
+    push_finding(mut slasher.batch, way, pair)
+    match way {
+        .Double => { slasher.counts.double_votes += 1 }
+        .Surrounding => { slasher.counts.surrounding_votes += 1 }
+        .Surrounded => { slasher.counts.surrounded_votes += 1 }
+        .Blocks => { slasher.counts.double_blocks += 1 }
+    }
+}
+
+/// Marks everyone whom a finding is about, so that they aren't looked at again. If there is no room for it,
+/// it is lost, and they aren't marked.
+priv fn note_found(mut slasher: Slasher, way: Way, pair: Vec<u8>) -> bool {
+    let room = found_room(slasher.config)
+    if found_size(slasher) + pair.len() > room {
+        // Those that were given out have been used already.
+        slasher.memory.found.retain { found => !found.is_given }
+        if found_size(slasher) + pair.len() > room {
+            slasher.counts.lost += 1
+            return false
+        }
+    }
+    if way == .Blocks {
+        let .Some((first, _)) = read_headers(pair) else { return false }
+        set_mark(mut slasher.memory.proposers, first.message.proposer_index)
+    } else {
+        for index in both_of(pair) { set_mark(mut slasher.memory.attesters, index.to_u64()) }
+    }
+    slasher.memory.found.push(Found { way, pair: pair.clone(), is_given: false })
+    true
+}
+
+/// The validators that are in both votes.
+priv fn both_of(pair: Vec<u8>) -> Vec<u32> {
+    let .Some((first, second)) = read_votes(pair) else { return [] }
+    let a: Vec<u32> = []
+    let b: Vec<u32> = []
+    if !read_list(pair.view_range(first.from, first.to), first.count, mut a) { return [] }
+    if !read_list(pair.view_range(second.from, second.to), second.count, mut b) { return [] }
+    common(a, b)
+}
+
+/// Lets findings go that are older than the history.
+priv fn forget_found(mut slasher: Slasher) {
+    let first = first_epoch(slasher)
+    let slots = slasher.slots
+    slasher.memory.found.retain { found => epoch_of(found, slots) >= first }
+}
+
+/// The newer epoch of the two messages.
+priv fn epoch_of(found: Found, slots: u64) -> u64 {
+    if found.way == .Blocks {
+        let .Some((first, _)) = read_headers(found.pair) else { return 0 }
+        return first.message.slot / slots
+    }
+    let .Some((first, second)) = read_votes(found.pair) else { return 0 }
+    std.num.max<u64>(first.data.target.epoch, second.data.target.epoch)
+}
+
+priv fn attestation_of(pair: Vec<u8>, vote: Vote) -> types.IndexedAttestation {
+    let list: Vec<u32> = []
+    let _ = read_list(pair.view_range(vote.from, vote.to), vote.count, mut list)
+    types.IndexedAttestation {
+        attesting_indices: ssz.Seq { items: [index.to_u64() for index in list] }
+        data: vote.data, signature: vote.signature, pq_signatures: ssz.Seq { items: [] }
+    }
+}
+
+priv fn signed_of(header: Header) -> types.SignedBeaconBlockHeader {
+    types.SignedBeaconBlockHeader { message: header.message, signature: header.signature, pq_signature: ssz.Seq { items: [] } }
+}
+
+priv fn proof_of(found: Found) -> Option<Proof> {
+    if found.way == .Blocks {
+        let .Some((first, second)) = read_headers(found.pair) else { return .None }
+        return .Some(.Proposer(types.ProposerSlashing { signed_header_1: signed_of(first), signed_header_2: signed_of(second) }))
+    }
+    let .Some((first, second)) = read_votes(found.pair) else { return .None }
+    .Some(.Attester(types.AttesterSlashing {
+        attestation_1: attestation_of(found.pair, first), attestation_2: attestation_of(found.pair, second)
+    }))
+}
+
+/// Who can be slashed for something, by the rules of the state transition with both signatures.
+priv fn check_proof(proof: Proof, state: types.BeaconState, s: spec.Spec, mut c: transition.Context, seed: [u8; 32]) -> Vec<u64>
+    needs { bls.Blst } fails { transition.Invalid } {
+    let validators: Vec<u64> = match proof {
+        .Attester { slashing } => transition.check_attester_slashing(state, s, mut c, slashing)?
+        .Proposer { slashing } => [transition.check_proposer_slashing(state, s, mut c, slashing)?]
+    }
+    c.verify_claims(state, seed)?
+    validators
+}
+
+/// Gives out what was found and not given out since the start, `most` of it at most. Everything is
+/// checked with `state` before: the head's state, brought to the slot of the next block, with the rules
+/// of its fork. What this state refuses is forgotten, such as slashings of validators that were
+/// slashed already. `c` must have no claims that wait, and nobody may know `seed` before.
+///
+/// After a start, what was found before comes once more, since nobody knows whether a block has it.
+/// Blocks of Izar can't take what was signed before it, so then there is nothing to give.
+pub fn Slasher.take_found(mut slasher: Slasher, state: types.BeaconState, s: spec.Spec, mut c: transition.Context, seed: [u8; 32], most: u64) -> Vec<Finding>
+    needs { bls.Blst } {
+    let given: Vec<Finding> = []
+    if s.has(.Izar) { return given }
+    let epoch = transition.get_current_epoch(state, s)
+    let i: u64 = 0
+    let left = most
+    while i < slasher.memory.found.len() && left > 0 {
+        if slasher.memory.found[i].is_given { i += 1; continue }
+        left -= 1
+        let way = slasher.memory.found[i].way
+        let proof = proof_of(slasher.memory.found[i])
+        let validators: Vec<u64> = if proof is .Some(some) {
+            try { check_proof(some, state, s, mut c, seed)? } catch {
+                transition.Invalid { .. } => { c.drop_claims(); [] }
+            }
+        } else {
+            []
+        }
+        let .Some(proof) = move proof else { continue }
+        if validators.is_empty() {
+            slasher.counts.refused += 1
+            let _ = try slasher.memory.found.remove(i)
+            continue
+        }
+        given.push(Finding { way, validators, proof, is_usable: way == .Blocks || s.slashes_attesters(epoch) })
+        slasher.memory.found[i].is_given = true
+        i += 1
+    }
+    given
+}

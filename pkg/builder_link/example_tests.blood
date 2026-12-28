@@ -1,0 +1,197 @@
+/// Tests with the builder specs' own examples, in both forms. Their blobs stand in `examples.jsonl`
+/// as `BLOB`, and are made up here.
+namespace builder_link
+
+priv struct Example {
+    name: str
+    s: spec.Spec
+    /// As it is sent.
+    json: str
+    ssz: Vec<u8>
+}
+
+/// What stands between two texts.
+priv fn between(line: str, before: str, after: str) -> str {
+    let start = line.find(before) ?? { return "" }
+    let rest: str = line[start + before.len()..].clone()
+    let end = std.text.rfind(rest, after) ?? { return "" }
+    rest[..end].clone()
+}
+
+priv fn examples(name: str) -> Vec<Example> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    let text = std.sys.Fs.read_text("pkg/builder_link/examples.jsonl")?
+    let found: Vec<Example> = []
+    let blob = std.text.repeat("0123456789abcdef", 16_384)
+    for line in text.lines() {
+        if !line.starts_with("{\"name\":\"$name\",") { continue }
+        let rest = between(line, "\"fork\":\"", "\"")
+        let end = rest.find("\"") ?? 0
+        let fork: str = rest[..end].clone()
+        let whole = line.replace("BLOB", blob)
+        found.push(Example {
+            name: name.clone(), s: spec.Spec.mainnet(spec.Fork.from_name(fork) ?? .Phase0), json: between(whole, "\"answer\":", ",\"ssz\":\"")
+            ssz: ssz.digits_to_bytes(std.bytes.of_str(between(whole, ",\"ssz\":\"", "\"}")).view_of()) ?? []
+        })
+    }
+    found
+}
+
+priv fn text_of(bytes: [u8]) -> str { std.bytes.Bytes.from_vec(bytes.to_vec()).to_str() ?? "" }
+
+/// Whether two JSON texts say the same, but for the order of members: they have the same parts between
+/// commas and brackets.
+priv fn is_same(ours: str, theirs: str) -> bool { ours.len() == theirs.len() && parts_of(ours) == parts_of(theirs) }
+
+priv fn parts_of(text: str) -> Vec<str> {
+    let parts: Vec<str> = [part.clone() for part in text.replace("{", ",").replace("}", ",").replace("[", ",").replace("]", ",").split(",")]
+    std.slice.sort(mut parts)
+    parts
+}
+
+/// The answers of a builder with this example, in both forms.
+priv fn answers_with(example: Example) -> (Answer, Answer) {
+    (
+        Answer { status: 200, form: .Json, version: .None, body: std.bytes.of_str(example.json).view_of().to_vec() },
+        Answer { status: 200, form: .Ssz, version: .Some(example.s.fork.name()), body: example.ssz.clone() },
+    )
+}
+
+/// The value in both answers, which has to be the same, and to be written again as it was.
+priv fn read_both<T: ssz.Ssz>(example: Example) -> T needs { std.test.Asserts } fails { Trouble } {
+    let (json, binary) = answers_with(example)
+    if (try read_data<T>(example.s, json)) is .Err(trouble) { std.test.assert_eq("${example.name} of ${example.s.fork.name()}: $trouble, ${example.json.len()}, ${example.ssz.len()}", 1u64, 0u64) }
+    let first = read_data<T>(example.s, json)?
+    let second = read_data<T>(example.s, binary)?
+    let written = ssz.encode(first, example.s)
+    assert written == example.ssz && ssz.encode(second, example.s) == example.ssz
+    assert is_same(text_of(ssz.to_json(first, example.s).view_of()), between(example.json, "\"data\":", "}"))
+    first
+}
+
+test "official examples of bids" {
+    let seen: Vec<str> = []
+    for example in provide { std.sys.SystemFs } { examples("signed_builder_bid")? } {
+        let signed = read_both<types.SignedBuilderBid>(example)?
+        let (json, binary) = answers_with(example)
+        assert read_bid(example.s, json)? is .Some(_)
+        assert read_bid(example.s, binary)? is .Some(_)
+        assert signed.message.header.gas_limit == 1
+        assert !Wei.of_bytes(signed.message.value).is_zero()
+        seen.push(example.s.fork.name())
+    }
+    assert seen == ["bellatrix", "capella", "deneb", "electra", "fulu"]
+}
+
+test "official examples of payloads" {
+    let count: u64 = 0
+    for example in provide { std.sys.SystemFs } { examples("execution_payload")? } {
+        assert read_both<types.ExecutionPayload>(example)?.transactions.items.len() == 1
+        count += 1
+    }
+    for example in provide { std.sys.SystemFs } { examples("execution_payload_and_blobs_bundle")? } {
+        let whole = read_both<PayloadAndBlobs>(example)?
+        assert whole.blobs_bundle.blobs.items.len() == 1 && whole.blobs_bundle.commitments.items.len() == 1
+        assert whole.blobs_bundle.proofs.items.len() == (if example.s.has(.Fulu) { 128 } else { 1 })
+        count += 1
+    }
+    assert count == 5
+}
+
+test "official examples of what a node sends" {
+    let relay = Address.of_relay("http://relay.example")?
+    let count: u64 = 0
+    for example in provide { std.sys.SystemFs } { examples("signed_blinded_beacon_block")? } {
+        let signed = ssz.Ssz.read<types.SignedBlindedBeaconBlock>(example.s, example.ssz)?
+        let call = submit(relay, example.s, signed, .Json)
+        assert is_same(text_of(call.body), example.json) && submit(relay, example.s, signed, .Ssz).body == example.ssz
+        count += 1
+    }
+    assert count == 5
+    for example in provide { std.sys.SystemFs } { examples("signed_validator_registrations")? } {
+        let size = example.ssz.len()
+        let one = ssz.Ssz.read<types.SignedValidatorRegistration>(example.s, example.ssz)?
+        let calls = register(relay, example.s, [one])
+        assert size == 180 && calls.len() == 1 && is_same(text_of(calls[0].body), example.json)
+        count += 1
+    }
+    for example in provide { std.sys.SystemFs } { examples("signed_builder_request_auth")? } {
+        let auth = ssz.Ssz.read<types.SignedBuilderRequestAuth>(example.s, example.ssz)?
+        let question = test_question()
+        assert is_same(text_of(ask_direct(relay, example.s, question, auth, 5, 500).body), example.json)
+        count += 1
+    }
+    for example in provide { std.sys.SystemFs } { examples("builder_preferences_request")? } {
+        let request = ssz.Ssz.read<PreferencesRequest>(example.s, example.ssz)?
+        let entry = ssz.Ssz.zero<types.BuilderPreferencesEntry>(example.s)
+        entry.max_execution_payment = request.preferences.max_execution_payment
+        entry.auth = request.auth
+        assert is_same(text_of(tell_preferences(relay, example.s, entry).body), example.json)
+        count += 1
+    }
+    for example in provide { std.sys.SystemFs } { examples("builder_preferences")? } {
+        let preferences = ssz.Ssz.read<Preferences>(example.s, example.ssz)?
+        assert is_same(text_of(ssz.to_json(preferences, example.s).view_of()), example.json)
+        count += 1
+    }
+    assert count == 9
+}
+
+priv fn test_question() -> Question {
+    Question {
+        slot: 1234, proposer: [0xaa; 48], parent_hash: [0xbb; 32], parent_gas_limit: 30_000_000, parent_root: [0xcc; 32],
+        fee_recipient: [0xdd; 20], gas_limit: 30_000_000
+    }
+}
+
+priv fn fields_of(call: Call) -> str {
+    let all = ["$name: $value" for (name, value) in call.fields]
+    std.text.join(all, "; ")
+}
+
+test "requests as the specs have them" {
+    let (relay, s) = (Address.of_relay("http://relay.example:1/base/")?, spec.Spec.mainnet(.Electra))
+    let status = ask_status(relay)
+    assert !status.is_post && status.url == "http://relay.example:1/base/eth/v1/builder/status" && status.fields.is_empty()
+    let header = ask_header(relay, 77, [0x1f; 32], [0x2e; 48], 1_700_000_000_123, 950)
+    assert !header.is_post && header.timeout_ms == 950 && header.body.is_empty()
+    assert header.url == "http://relay.example:1/base/eth/v1/builder/header/77/0x${std.text.repeat("1f", 32)}/0x${std.text.repeat("2e", 48)}"
+    assert fields_of(header) == "Accept: application/octet-stream;q=1.0,application/json;q=0.9; Date-Milliseconds: 1700000000123; X-Timeout-Ms: 950"
+    let block = ssz.Ssz.zero<types.SignedBlindedBeaconBlock>(s)
+    let call = submit(relay, s, block, .Ssz)
+    assert call.is_post && call.url == "http://relay.example:1/base/eth/v1/builder/blinded_blocks"
+    assert fields_of(call) == "Content-Type: application/octet-stream; Eth-Consensus-Version: electra; Accept: application/octet-stream;q=1.0,application/json;q=0.9"
+    assert fields_of(submit(relay, s, block, .Json)) == "Content-Type: application/json; Eth-Consensus-Version: electra; Accept: application/json"
+    let fulu = s.at(.Fulu)
+    let call = submit(relay, fulu, block, .Ssz)
+    assert call.url == "http://relay.example:1/base/eth/v2/builder/blinded_blocks"
+    assert fields_of(call) == "Content-Type: application/octet-stream; Eth-Consensus-Version: fulu"
+    // From Gloas on.
+    let gloas = s.at(.Gloas)
+    let call = ask_direct(relay, gloas, test_question(), ssz.Ssz.zero<types.SignedBuilderRequestAuth>(gloas), 1_700_000_000_123, 500)
+    assert call.is_post && call.timeout_ms == 500
+    assert call.url == "http://relay.example:1/base/eth/v1/builder/execution_payload_bid/1234/0x${std.text.repeat("bb", 32)}/0x${std.text.repeat("cc", 32)}/0x${std.text.repeat("aa", 48)}"
+    assert fields_of(call) == "Content-Type: application/json; Eth-Consensus-Version: gloas; Accept: application/octet-stream;q=1.0,application/json;q=0.9; Date-Milliseconds: 1700000000123; X-Timeout-Ms: 500"
+    let entry = ssz.Ssz.zero<types.BuilderPreferencesEntry>(gloas)
+    let call = tell_preferences(relay, gloas, entry)
+    assert call.url == "http://relay.example:1/base/eth/v1/builder/builder_preferences/0x${std.text.repeat("00", 48)}"
+    assert fields_of(call) == "Content-Type: application/json; Eth-Consensus-Version: gloas"
+    let call = tell_block(relay, gloas, ssz.Ssz.zero<types.SignedBeaconBlock>(gloas))
+    assert call.url == "http://relay.example:1/base/eth/v1/builder/beacon_blocks"
+    assert fields_of(call) == "Content-Type: application/octet-stream; Eth-Consensus-Version: gloas"
+}
+
+test "many registrations go in several requests" {
+    let relay = Address.of_relay("http://relay.example")?
+    let s = spec.Spec.mainnet(.Fulu)
+    let signed = [test_registration(1, i, 30) for i in 0..2500u64]
+    let calls = register(relay, s, signed)
+    assert calls.len() == 3 && register(relay, s, []).is_empty()
+    let together: Vec<types.SignedValidatorRegistration> = []
+    for call in calls {
+        assert call.url == "http://relay.example:18550/eth/v1/builder/validators" && fields_of(call) == "Content-Type: application/json"
+        let list = std.json.Cursor.new(call.body.view_of())
+        while list.next_elem()? is .Some(one) { together.push(ssz.Ssz.from_json<types.SignedValidatorRegistration>(s, one)?) }
+    }
+    assert together.len() == signed.len()
+    for i in 0..signed.len() { assert ssz.encode(together[i], s) == ssz.encode(signed[i], s) }
+}

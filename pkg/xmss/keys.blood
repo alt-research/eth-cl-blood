@@ -1,0 +1,369 @@
+/// Keys that sign, made from a secret seed of 32 bytes, as `keygen` of the leanXMSS specification
+/// makes them.
+///
+/// A key is a tree of height 32 over one-time keys, one at each leaf. It may be pruned to the
+/// leaves below `2^height`, for tests: then at each level from `height` up, node 1 is a number from
+/// the seed that stands for the subtree that the key doesn't have. A seed makes one key: it must
+/// never be used with two heights.
+///
+/// Nobody keeps a whole tree, since its 2^32 leaves would take 160 GB. A key keeps the levels from
+/// `kept` up, and those below that only around the leaf where it signs. As leaves are used one
+/// after another, the lowest part changes every 1024 signatures, and the one above it every
+/// `2^kept`. A whole key takes 160 MB with `kept` at 10, and 2.6 MB at 16.
+namespace xmss
+
+/// The levels below this one are made at once, with their 1024 leaves.
+priv const PART: u32 = 10
+/// The height of the tree, for shifts.
+priv const TOP: u32 = 32
+/// How many random numbers are tried at most. All of them failing is as likely as guessing a key.
+priv const TRIES: u64 = 0x1_0000_0000
+
+// What a hash is for, as in FIPS 205, and two kinds of leanXMSS's own.
+priv const SECRETS: u8 = 5
+priv const SURROGATE: u8 = 8
+priv const KEYS: u8 = 9
+
+/// What comes before the key's first and last leaf in what makes its number.
+priv const TAG: [u8; 8] = b"leanXMSS"
+
+/// The place of a part that wasn't made yet.
+priv const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
+
+/// Some levels of the tree, under one node.
+priv struct Part {
+    low: u32
+    /// The level of the node above them, and its index.
+    high: u32
+    above: u64
+    /// From `low` up to the one below `high`.
+    levels: Vec<Vec<[u8; 20]>>
+}
+
+/// A key that signs. It holds its seed, so it is as secret as that.
+pub linear struct Key {
+    priv seed: std.crypto.Secret<[u8; 32]>
+    /// What its random numbers come from.
+    priv random: std.crypto.Secret<[u8; 32]>
+    priv public_key: [u8; 40]
+    priv height: u32
+    /// The highest first, which has the root above it and stays.
+    priv parts: Vec<Part>
+}
+
+priv fn node_of(hash: [u8; 32]) -> [u8; 20] {
+    let node: [u8; 20] = [0; 20]
+    put(mut node, 0, hash[..NODE])
+    node
+}
+
+/// What SHAKE256 makes of the key's number, a place and the seed. Only the seed's holder can know
+/// it.
+priv fn secret_bytes(own: [u8], seed: [u8], kind: u8, a: u32, b: u32, c: u32, mut out: [u8]) {
+    let place: [u8; 42] = [0; 42]
+    begin(mut place, own, kind, a, b, c)
+    let hasher = std.crypto.Shake256.new()
+    hasher.update(place)
+    hasher.update(seed)
+    hasher.finish_into_wipe(mut out)
+}
+
+/// The key's own number and the secret for its random numbers. They depend on the seed and on the
+/// key's last leaf.
+priv fn numbers_of(seed: [u8], height: u32) -> ([u8; 20], std.crypto.Secret<[u8; 32]>) {
+    let place: [u8; 20] = [0; 20]
+    put(mut place, 0, TAG)
+    put_number(mut place, 16, last_leaf(height))
+    let both: [u8; 64] = [0; 64]
+    defer std.crypto.Wipe.wipe_in_place(mut both)
+    secret_bytes(place, seed, KEYS, 0, 0, 0, mut both)
+    let own: [u8; 20] = [0; 20]
+    put(mut own, 0, both[..NODE])
+    (own, std.crypto.Secret.init_with<[u8; 32]>([0; 32]) { mut to => put(mut to, 0, both[NODE..NODE + 32]) })
+}
+
+priv fn last_leaf(height: u32) -> u32 { ((1u64 << height) - 1).to_u32() }
+
+/// Goes along a chain of a leaf, whose value is at the end of `step`. Each step hashes the value
+/// with its place.
+priv fn walk(mut step: [u8; 62], chain: u64, from: u8, to: u8) {
+    put_number(mut step, 34, chain.to_u32())
+    for at in from..to {
+        step[41] = at
+        let hash = std.crypto.keccak256(step)
+        put(mut step, START, hash[..NODE])
+    }
+}
+
+/// The leaf of a one-time key: the hash of the ends of its chains.
+priv fn one_time(own: [u8], seed: [u8], number: u32) -> [u8; 20] {
+    let starts: Vec<u8> = Vec.zeroed_u8(CHAINS * NODE)
+    defer std.crypto.Wipe.wipe_in_place(mut starts)
+    secret_bytes(own, seed, SECRETS, number, 0, 0, mut starts)
+    let ends: [u8; 1642] = [0; 1642]
+    begin(mut ends, own, LEAF, number, 0, 0)
+    let step: [u8; 62] = [0; 62]
+    begin(mut step, own, CHAIN, number, 0, 0)
+    for i in 0..CHAINS {
+        put(mut step, START, starts[i * NODE..(i + 1) * NODE])
+        walk(mut step, i, 0, 3)
+        put(mut ends, START + i * NODE, step[START..])
+    }
+    node_of(std.crypto.keccak256(ends))
+}
+
+/// Makes the levels from `low` to `high` from all nodes of `low` under node `above` of `high`.
+/// Gives that node too.
+priv fn climb(
+    own: [u8], seed: [u8], height: u32, low: u32, high: u32, above: u64, move nodes: Vec<[u8; 20]>,
+) -> (Part, [u8; 20]) {
+    let levels: Vec<Vec<[u8; 20]>> = []
+    let pair: [u8; 82] = [0; 82]
+    for at in low..high {
+        if at >= height {
+            let missing: [u8; 20] = [0; 20]
+            secret_bytes(own, seed, SURROGATE, 0, at, 1, mut missing)
+            nodes.push(missing)
+        }
+        let first = above << (high - at - 1)
+        let next: Vec<[u8; 20]> = Vec.with_capacity(nodes.len() / 2)
+        for i in 0..nodes.len() / 2 {
+            begin(mut pair, own, TREE, 0, at + 1, (first + i).to_u32())
+            put(mut pair, START, nodes[2 * i])
+            put(mut pair, START + NODE, nodes[2 * i + 1])
+            next.push(node_of(std.crypto.keccak256(pair)))
+        }
+        levels.push(nodes)
+        nodes = next
+    }
+    (Part { low, high, above, levels }, nodes[0])
+}
+
+/// Makes a part from the leaves under it, and the node above it.
+priv fn make_part(own: [u8], seed: [u8], height: u32, low: u32, high: u32, above: u64) -> (Part, [u8; 20]) {
+    let first = above << (high - low)
+    let count = 1u64 << (high - low)
+    let nodes: Vec<[u8; 20]> = Vec.with_capacity(count)
+    for i in first..first + count {
+        nodes.push(if low == 0 { one_time(own, seed, i.to_u32()) } else { make_part(own, seed, height, 0, low, i).1 })
+    }
+    climb(own, seed, height, low, high, above, nodes)
+}
+
+priv fn Part.node(part: Part, height: u32, index: u64) -> [u8; 20] {
+    part.levels[(height - part.low).to_u64()][index - (part.above << (part.high - height))]
+}
+
+/// How many pieces a key is made of, each with up to 1024 leaves.
+pub fn pieces(height: u32) -> u64 { 1u64 << height.saturating_sub(PART) }
+
+/// One piece of a key, of `pieces(height)`. They don't depend on each other, so they can be made at
+/// the same time. Nothing if there is no such piece.
+pub fn piece(seed: std.crypto.Secret<[u8; 32]>, height: u32, index: u64) -> Option<[u8; 20]> {
+    if height > TOP || index >= pieces(height) { return .None }
+    let (own, random) = numbers_of(seed.expose_bytes(), height)
+    random.wipe()
+    .Some(make_part(own, seed.expose_bytes(), height, 0, std.num.min<u32>(height, PART), index).1)
+}
+
+/// The key of a seed with the leaves below `2^height`. This makes all of them, which takes hours for
+/// a whole key: see `piece`. Nothing if the height is above 32.
+pub fn Key.generate(seed: std.crypto.Secret<[u8; 32]>, height: u32) -> Option<Key> {
+    if height > TOP { return .None }
+    let all: Vec<[u8; 20]> = Vec.with_capacity(pieces(height))
+    for i in 0..pieces(height) {
+        let .Some(node) = piece(seed, height, i) else { return .None }
+        all.push(node)
+    }
+    Key.from_pieces(seed, height, PART, all)
+}
+
+/// A key from all of its pieces in their order. Nothing if they are too few or too many.
+pub fn Key.from_pieces(
+    seed: std.crypto.Secret<[u8; 32]>, height: u32, kept: u32, move all: Vec<[u8; 20]>,
+) -> Option<Key> {
+    if height > TOP || all.len() != pieces(height) { return .None }
+    .Some(put_together(seed, height, kept, std.num.min<u32>(height, PART), 0, all))
+}
+
+/// A key from all nodes of `level` below `2^height`. Of what is below `kept`, it keeps the part
+/// around the leaf `next`.
+priv fn put_together(
+    seed: std.crypto.Secret<[u8; 32]>, height: u32, wanted: u32, level: u32, next: u32, move nodes: Vec<[u8; 20]>,
+) -> Key {
+    let bytes = seed.expose_bytes()
+    let (own, random) = numbers_of(bytes, height)
+    let low = std.num.min<u32>(height, PART)
+    let kept = std.num.max<u32>(level, std.num.min<u32>(wanted, height))
+    let parts: Vec<Part> = []
+    let around: Option<Part> = .None
+    if level < kept {
+        let size = 1u64 << (kept - level)
+        let tops: Vec<[u8; 20]> = Vec.with_capacity(nodes.len() / size)
+        for above in 0..nodes.len() / size {
+            let some: Vec<[u8; 20]> = nodes[above * size..(above + 1) * size].to_vec()
+            let (part, top) = climb(own, bytes, height, level, kept, above, some)
+            tops.push(top)
+            if level == low && next.to_u64() >> kept == above { around = .Some(part) }
+        }
+        nodes = tops
+    }
+    let (upper, root) = climb(own, bytes, height, kept, TOP, 0, nodes)
+    parts.push(upper)
+    if kept > low { parts.push(around ?? Part { low, high: kept, above: NOWHERE, levels: [] }) }
+    if low > 0 { parts.push(Part { low: 0, high: low, above: NOWHERE, levels: [] }) }
+    let public_key: [u8; 40] = [0; 40]
+    put(mut public_key, 0, own)
+    put(mut public_key, NODE, root)
+    let copy = std.crypto.Secret.init_with<[u8; 32]>([0; 32]) { mut to => put(mut to, 0, bytes) }
+    Key { seed: move copy, random: move random, public_key, height, parts }
+}
+
+/// What can be kept beside a key, so that it needn't be made again: its first and last leaf and its
+/// lowest nodes that are always there. Nothing in it is secret. With `kept` at 10, it's the cache of
+/// py-lean-pq, 80 MB for a whole key. A key with fewer than 1024 leaves has its node of level 10.
+pub fn Key.cache(key: Key) -> Vec<u8> {
+    let upper: view Part = key.parts[0]
+    let level = std.num.max<u32>(upper.low, PART)
+    let count = 1u64 << key.height.saturating_sub(level)
+    let out: Vec<u8> = Vec.with_capacity(8 + count * NODE)
+    out.push_u32_le(0)
+    out.push_u32_le(last_leaf(key.height))
+    for i in 0..count { out.push_bytes(upper.node(level, i)) }
+    out
+}
+
+/// A key from its seed, its public key and its cache. `next` is the leaf where it signs next.
+///
+/// Anybody may have written the cache, so it has to lead to the public key, and that has to come
+/// from somewhere else: a cache and a public key that are made up could make the key sign with a
+/// one-time key twice. Nothing if they don't fit together.
+pub fn Key.from_cache(
+    seed: std.crypto.Secret<[u8; 32]>, public_key: [u8; 40], cache: [u8], kept: u32, next: u32,
+) -> Option<Key> {
+    if cache.len() < 8 || (cache.len() - 8) % NODE != 0 || std.bytes.load_u32_le(cache, 0) != 0 { return .None }
+    let last = std.bytes.load_u32_le(cache, 4)
+    let height = last.popcount()
+    if last != last_leaf(height) { return .None }
+    let count = (cache.len() - 8) / NODE
+    let made: Option<Key> = if height < PART {
+        // Its leaves are few, so they are made again.
+        Key.generate(seed, height)
+    } else if count == 0 || count & (count - 1) != 0 || count > pieces(height) {
+        .None
+    } else {
+        let nodes: Vec<[u8; 20]> = Vec.with_capacity(count)
+        for i in 0..count {
+            let node: [u8; 20] = [0; 20]
+            put(mut node, 0, cache[8 + i * NODE..8 + (i + 1) * NODE])
+            nodes.push(node)
+        }
+        let level = height - count.trailing_zeros().to_u32()
+        .Some(put_together(seed, height, kept, level, next, nodes))
+    }
+    let .Some(key) = move made else { return .None }
+    if key.public_key != public_key || (height < PART && key.cache() != cache) {
+        key.wipe()
+        return .None
+    }
+    .Some(key)
+}
+
+/// The key's own number and the root of its tree.
+pub fn Key.public_key(key: Key) -> [u8; 40] { key.public_key }
+
+/// How many leaves it has.
+pub fn Key.leaves(key: Key) -> u64 { 1u64 << key.height }
+
+pub fn Key.wipe(move key: Key) {
+    let Key { seed, random, .. } = key
+    seed.wipe()
+    random.wipe()
+}
+
+/// Makes the parts of the tree around a leaf, if they aren't there yet, which signing at it needs.
+/// That takes a while at the first leaf of a part, so a program can do it ahead of time. False if
+/// the key has no such leaf.
+pub fn Key.prepare(mut key: Key, leaf: u32) -> bool {
+    if leaf.to_u64() >= key.leaves() { return false }
+    for i in 1..key.parts.len() {
+        let (low, high) = (key.parts[i].low, key.parts[i].high)
+        let above = leaf.to_u64() >> high
+        if key.parts[i].above != above {
+            let (part, _) = make_part(key.public_key[..NODE], key.seed.expose_bytes(), key.height, low, high, above)
+            key.parts[i] = part
+        }
+    }
+    true
+}
+
+/// What the digits of eight bytes add up to, two bits each.
+priv fn sum_of(word: u64) -> u64 {
+    (word & 0x5555_5555_5555_5555).popcount() + 2 * (word & 0xaaaa_aaaa_aaaa_aaaa).popcount()
+}
+
+/// The first random number whose digest has digits that add up to `SUM`, from one on that nobody
+/// else can know. One in about 75,000 does. The same message gives the same one again, so signing
+/// it twice at a leaf gives nothing away.
+priv fn find_random(key: Key, leaf: [u8; 4], message: [u8; 40]) -> Option<[u8; 20]> {
+    let hasher = std.crypto.Keccak256.new()
+    hasher.update(key.random.expose_bytes())
+    hasher.update(key.public_key[..NODE])
+    hasher.update(FRAME)
+    hasher.update(message)
+    hasher.update(leaf)
+    let random = node_of(hasher.finish())
+    let whole: [u8; 124] = [0; 124]
+    put(mut whole, 20, key.public_key)
+    put(mut whole, 60, FRAME)
+    put(mut whole, 80, message)
+    put(mut whole, 120, leaf)
+    for _ in 0..TRIES {
+        put(mut whole, 0, random)
+        let hash = std.crypto.keccak256(whole)
+        let last = std.bytes.load_u32_le(hash, 16).to_u64()
+        let sum = sum_of(std.bytes.load_u64_le(hash, 0)) + sum_of(std.bytes.load_u64_le(hash, 8)) + sum_of(last)
+        if sum == SUM { return .Some(random) }
+        // One more, with the highest byte first.
+        for i in 0..NODE {
+            let at = NODE - 1 - i
+            random[at] = random[at].wrapping_add(1u8)
+            if random[at] != 0 { break }
+        }
+    }
+    .None
+}
+
+/// The signature of a message at a leaf.
+///
+/// A leaf must never sign two messages: whoever sees both can sign others with it. So before this,
+/// it has to be on disk that the leaf is used. Nothing if the key has no such leaf.
+pub fn Key.sign(mut key: Key, leaf: u32, message: [u8; 40]) -> Option<Vec<u8>> {
+    if !key.prepare(leaf) { return .None }
+    let number: [u8; 4] = [0; 4]
+    put_number(mut number, 0, leaf)
+    let .Some(random) = find_random(key, number, message) else { return .None }
+    let (digits, _) = digits_of(key.public_key, number, message, random)
+    let signature: Vec<u8> = Vec.with_capacity(SIGNATURE_SIZE)
+    signature.push_bytes(number)
+    signature.push_bytes(random)
+
+    let own = key.public_key[..NODE]
+    let starts: Vec<u8> = Vec.zeroed_u8(CHAINS * NODE)
+    defer std.crypto.Wipe.wipe_in_place(mut starts)
+    secret_bytes(own, key.seed.expose_bytes(), SECRETS, leaf, 0, 0, mut starts)
+    let step: [u8; 62] = [0; 62]
+    begin(mut step, own, CHAIN, leaf, 0, 0)
+    for i in 0..CHAINS {
+        put(mut step, START, starts[i * NODE..(i + 1) * NODE])
+        walk(mut step, i, 0, digits[i])
+        signature.push_bytes(step[START..])
+    }
+    for height in 0..TOP {
+        let other = (leaf.to_u64() >> height) ^ 1
+        for part in key.parts {
+            if part.low <= height && height < part.high { signature.push_bytes(part.node(height, other)) }
+        }
+    }
+    .Some(signature)
+}

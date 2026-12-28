@@ -1,0 +1,255 @@
+/// The messages that this side has, and the ids of those that it had.
+namespace libp2p.gossip
+
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    /// It is good, and is passed on.
+    Accept
+    /// Not worth passing on, but nobody's fault.
+    Ignore
+    /// It breaks the rules, and whoever sent it is punished.
+    Reject
+}
+
+/// How often a peer has asked for a message.
+@derive(Copy)
+priv struct Asked { peer: Peer, count: u64 }
+
+priv struct Message {
+    id: MessageId
+    topic: u64
+    verdict: Option<Verdict>
+    /// The heartbeat after which it was accepted.
+    beat: u64
+    /// It is there for peers that ask, or waits for its verdict.
+    is_kept: bool
+    /// How many peers have to get it still.
+    users: u64
+    /// How much memory it takes while it waits for its verdict: these bytes, and what they unpack to,
+    /// which the rest of the program has by then.
+    load: u64
+    /// Without it no chain can go on, see `Topic.is_vital`.
+    is_vital: bool
+    /// The RPC that has only this message, with its length. All peers get the same bytes.
+    rpc: Vec<u8>
+    senders: Vec<Peer>
+    asked: Vec<Asked>
+}
+
+/// How many messages wait for a verdict, and how much memory they take.
+@derive(Copy)
+priv struct Load { count: u64 = 0, bytes: u64 = 0 }
+
+/// What is known of an id: the message, while there is one, and whether it was bad.
+@derive(Copy)
+priv struct Known { place: Option<u64>, is_bad: bool }
+
+/// The ids that came between two heartbeats, and when the second one was.
+priv struct Batch { until: u64, ids: Vec<MessageId> }
+
+pub struct Messages {
+    known: std.SecureMap<MessageId, Known>
+    batches: std.VecDeque<Batch>
+    batch: Vec<MessageId>
+    list: Vec<Message>
+    free: Vec<u64>
+    /// Those that were accepted, in this order.
+    accepted: std.VecDeque<u64>
+    pending: u64
+    pending_bytes: u64
+    /// Those that wait, in the order in which they came, and some that did.
+    waiting: std.VecDeque<(MessageId, u64)>
+    /// How much of that isn't vital, and how much came first from the peer in each place.
+    spare: Load
+    by_peer: Vec<Load>
+    kept_bytes: u64
+    /// The bytes of all messages, also of those that only wait for slow peers.
+    bytes: u64
+}
+
+pub fn Messages.new(key: std.crypto.SipKey) -> Messages {
+    Messages {
+        known: std.SecureMap.with_key(key), batches: std.VecDeque.new(), batch: [], list: [], free: [],
+        accepted: std.VecDeque.new(), pending: 0, pending_bytes: 0, waiting: std.VecDeque.new(), spare: Load {}, by_peer: [],
+        kept_bytes: 0, bytes: 0,
+    }
+}
+
+pub fn Messages.has(m: Messages, id: MessageId) -> bool { m.known.contains(id) }
+
+/// The place of a message that is there still.
+pub fn Messages.find(m: Messages, id: MessageId) -> Option<u64> {
+    match m.known.get_cloned(id) {
+        .Some(known) => known.place,
+        .None => .None,
+    }
+}
+
+/// Whether another message may wait for its verdict. One peer can take a quarter of the room, and what
+/// isn't vital three quarters of the places and half of the bytes. So others are heard, and blocks come
+/// through, however much somebody sends.
+pub fn Messages.has_room(m: Messages, from: Peer, is_vital: bool, load: u64, config: Config) -> bool {
+    if m.pending >= config.most_pending || m.pending_bytes + load > config.most_pending_bytes { return false }
+    if !is_vital && (m.spare.count >= config.most_pending / 4 * 3 || m.spare.bytes + load > config.most_pending_bytes / 2) { return false }
+    let place = from.place.to_u64()
+    if place >= m.by_peer.len() { return true }
+    m.by_peer[place].count < config.most_pending / 4 && m.by_peer[place].bytes + load <= config.most_pending_bytes / 4
+}
+
+pub fn Messages.add(mut m: Messages, move message: Message) -> u64 {
+    let size = message.rpc.len()
+    let id = message.id
+    m.bytes += size
+    if message.verdict.is_none() {
+        m.pending += 1
+        m.pending_bytes += message.load
+        if !message.is_vital {
+            m.spare.count += 1
+            m.spare.bytes += message.load
+        }
+        for sender in message.senders {
+            let from = sender.place.to_u64()
+            while m.by_peer.len() <= from { m.by_peer.push(Load {}) }
+            m.by_peer[from].count += 1
+            m.by_peer[from].bytes += message.load
+        }
+    } else {
+        m.kept_bytes += size
+    }
+    let place = match m.free.try_pop() {
+        .Some(place) => {
+            m.list[place] = message
+            place
+        }
+        .None => {
+            m.list.push(message)
+            m.list.len() - 1
+        }
+    }
+    m.known.insert(id, Known { place: .Some(place), is_bad: false })
+    m.batch.push(id)
+    if m.list[place].verdict.is_some() { m.accepted.push_back(place) }
+    place
+}
+
+/// Notes an id whose message isn't kept.
+pub fn Messages.add_bad(mut m: Messages, id: MessageId) {
+    m.known.insert(id, Known { place: .None, is_bad: true })
+    m.batch.push(id)
+}
+
+/// Notes the verdict on a message that waits for it.
+pub fn Messages.decide(mut m: Messages, place: u64, verdict: Verdict, beat: u64) {
+    let size = m.list[place].rpc.len()
+    m.list[place].verdict = .Some(verdict)
+    m.pending -= 1
+    m.pending_bytes -= m.list[place].load
+    let load = m.list[place].load
+    if !m.list[place].is_vital {
+        m.spare.count -= 1
+        m.spare.bytes -= load
+    }
+    // Others may have sent it since, but only the first one has taken the room.
+    if m.list[place].senders.len() > 0 {
+        let from = m.list[place].senders[0].place.to_u64()
+        m.by_peer[from].count -= 1
+        m.by_peer[from].bytes -= load
+    }
+    if verdict == .Accept {
+        m.list[place].beat = beat
+        m.kept_bytes += size
+        m.accepted.push_back(place)
+    } else {
+        if verdict == .Reject { m.known.insert(m.list[place].id, Known { place: .Some(place), is_bad: true }) }
+        m.let_go(place)
+    }
+}
+
+/// Gives up messages that have waited for their verdict for too long. By then everybody else has them,
+/// and perhaps the rest of the program has lost them.
+pub fn Messages.give_up(mut m: Messages, now: u64, config: Config) {
+    loop {
+        let .Some(front) = m.waiting.front() else { return }
+        let id = front.0
+        let since = front.1
+        if m.find(id) is .Some(place) {
+            if m.list[place].verdict.is_none() {
+                if passed(now, since) <= config.longest_verdict { return }
+                m.decide(place, .Ignore, 0)
+            }
+        }
+        let _ = m.waiting.pop_front()
+    }
+}
+
+/// Drops the oldest accepted message for those that may ask. It stays for those that wait for it.
+pub fn Messages.drop_oldest(mut m: Messages) {
+    if m.accepted.pop_front() is .Some(place) {
+        m.kept_bytes -= m.list[place].rpc.len()
+        m.let_go(place)
+    }
+}
+
+pub fn Messages.let_go(mut m: Messages, place: u64) {
+    m.list[place].is_kept = false
+    m.clean(place)
+}
+
+/// One peer less waits for a message.
+pub fn Messages.release(mut m: Messages, place: u64) {
+    m.list[place].users -= 1
+    m.clean(place)
+}
+
+/// Frees the place of a message that nobody needs.
+pub fn Messages.clean(mut m: Messages, place: u64) {
+    if m.list[place].is_kept || m.list[place].users > 0 { return }
+    m.bytes -= m.list[place].rpc.len()
+    let id = m.list[place].id
+    if m.known.get_cloned(id) is .Some(known) {
+        if known.place == .Some(place) { m.known.insert(id, Known { place: .None, is_bad: known.is_bad }) }
+    }
+    m.list[place].rpc = []
+    m.list[place].senders = []
+    m.list[place].asked = []
+    m.free.push(place)
+}
+
+/// Forgets messages from before a heartbeat, and ids from before some time.
+pub fn Messages.age(mut m: Messages, first_beat: u64, now: u64, config: Config) {
+    loop {
+        let .Some(place) = m.accepted.front() else { break }
+        if m.list[place].beat >= first_beat && m.kept_bytes <= config.most_kept_bytes { break }
+        m.drop_oldest()
+    }
+    if m.batch.len() > 0 { m.batches.push_back(Batch { until: now, ids: std.mem.take(mut m.batch) }) }
+    loop {
+        let .Some(batch) = m.batches.front() else { break }
+        if passed(now, batch.until) <= config.seen_ttl && m.known.len() <= config.most_seen { break }
+        let .Some(old) = m.batches.pop_front() else { break }
+        for id in old.ids {
+            // One that never got a verdict is given up.
+            if m.find(id) is .Some(place) {
+                if m.list[place].verdict.is_none() { m.decide(place, .Ignore, 0) }
+            }
+            let _ = m.known.remove(id)
+        }
+    }
+}
+
+/// The whole RPC for a message: data and topic, and nothing else that came along with them.
+priv fn write_message(name: str, data: [u8]) -> Vec<u8> {
+    let text: [u8] = name
+    let inner = field_size(data.len()) + field_size(text.len())
+    let outer = field_size(inner)
+    let out: Vec<u8> = Vec.with_capacity_u8(outer + 5)
+    libp2p.push_varint(mut out, outer)
+    libp2p.push_varint(mut out, 2 << 3 | 2)
+    libp2p.push_varint(mut out, inner)
+    push_field(mut out, 2, data)
+    push_field(mut out, 4, text)
+    out
+}
+
+/// How long a field is that has so many bytes in it.
+priv fn field_size(size: u64) -> u64 { 1 + libp2p.varint_size(size) + size }

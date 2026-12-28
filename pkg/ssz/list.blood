@@ -113,6 +113,16 @@ pub fn List.release<T: std.Portable + std.Shareable, S>(move xs: List<T, S>) {
 
 pub fn List.len<T, S>(xs: List<T, S>) -> u64 { xs.items.len() }
 
+/// About how many bytes of memory only this copy has: for its items, and for its hash tree. What lies
+/// elsewhere, as the lists inside items do, isn't counted.
+pub fn List.own_bytes<T: std.Portable + std.Shareable, S>(xs: List<T, S>) -> (u64, u64) {
+    let nodes: u64 = 0
+    if Shared.strong_count(xs.cache) == 1 {
+        Shared.with(xs.cache) { c => for i in 0..c.levels.len() { nodes += c.levels[i].own_bytes() } }
+    }
+    (xs.items.own_bytes(), nodes)
+}
+
 /// A copy of an item. The program stops if there is none at this place, here and below.
 pub fn List.at<T: Item + std.Storable + std.Portable + std.Shareable, S>(xs: List<T, S>, i: u64) -> T { xs.items.at(i) }
 
@@ -126,6 +136,9 @@ pub fn List.each<T: std.Portable + std.Shareable, S>(xs: List<T, S>, f: |u64, T|
 pub fn List.each_in<T: std.Portable + std.Shareable, S>(xs: List<T, S>, from: u64, to: u64, f: |u64, T| -> ()) { xs.items.each_in(from, to, f) }
 
 pub fn List.to_vec<T: Item + std.Storable + std.Portable + std.Shareable, S>(xs: List<T, S>) -> Vec<T> { xs.items.to_vec() }
+
+/// Appends the items `from..to`.
+pub fn List.append_to<T: Item + std.Storable + std.Portable + std.Shareable, S>(xs: List<T, S>, from: u64, to: u64, mut out: Vec<T>) { xs.items.append_to(from, to, mut out) }
 
 // ── Changing ──
 
@@ -144,6 +157,20 @@ priv fn List.note<T: Ssz, S>(mut xs: List<T, S>, i: u64) {
 
 /// Sorts places, and leaves out those that repeat or are past the end.
 priv fn tidy(mut places: Vec<u64>, end: u64) {
+    // Many of them are sorted sooner by noting each in a row of bits.
+    if places.len() >= 64 && places.len() >= end / 64 {
+        let bits: Vec<u64> = Vec.filled(end / 64 + 1, 0u64)
+        for place in places { if place < end { bits[place / 64] = bits[place / 64] | (1u64 << (place % 64)) } }
+        places.clear()
+        for i in 0..bits.len() {
+            let left = bits[i]
+            while left != 0 {
+                places.push(i * 64 + left.trailing_zeros())
+                left = left & (left - 1)
+            }
+        }
+        return
+    }
     places.sort_u64()
     lift(mut places, 0)
     while places.len() > 0 && places[places.len() - 1] >= end { places.truncate(places.len() - 1) }
@@ -225,6 +252,32 @@ pub fn List.drop_first<T: Ssz + Item + std.Storable + std.Portable + std.Shareab
 
 /// The root, which follows the changes since the last one.
 pub fn List.root<T: Ssz + Item + std.Storable + std.Portable + std.Shareable, S: Shape>(mut xs: List<T, S>, s: spec.Spec) -> [u8; 32] {
+    root_with(mut xs, s) { items, c, floor, places =>
+        hash_floor(c, floor, places) { from, to, mut out => add_list_chunks(items, s, from, to, mut out) }
+    }
+}
+
+/// How many nodes a task hashes at once.
+priv const SHARE: u64 = 256
+
+/// The same root, with as many threads as `Tasks` gives. Each of them hashes a part of the nodes that
+/// changed.
+pub fn List.root_parallel<T: Ssz + Item + std.Storable + std.Portable + std.Shareable, S: Shape>(mut xs: List<T, S>, s: spec.Spec) -> [u8; 32] needs { std.tasks.Tasks } {
+    root_with(mut xs, s) { items, c, floor, places =>
+        let count = places.len()
+        if count <= SHARE { return hash_floor(c, floor, places) { from, to, mut out => add_list_chunks(items, s, from, to, mut out) } }
+        let starts: Vec<u64> = Vec.from_fn((count - 1) / SHARE + 1) { i => i * SHARE }
+        let shares = std.tasks.par_map_dynamic(starts, 1) { start =>
+            hash_floor(c, floor, places[start..std.num.min<u64>(start + SHARE, count)]) { from, to, mut out => add_list_chunks(items, s, from, to, mut out) }
+        }
+        let nodes: Vec<[u8; 32]> = Vec.with_capacity(count)
+        for share in shares { nodes.append_copy(share) }
+        nodes
+    }
+}
+
+/// The root, where `hash` makes the nodes of a floor of the tree.
+priv fn root_with<T: Ssz + Item + std.Storable + std.Portable + std.Shareable, S: Shape>(mut xs: List<T, S>, s: spec.Spec, hash: |Pages<T>, Cache, Floor, Vec<u64>| -> Vec<[u8; 32]>) -> [u8; 32] {
     let kind = Shape.of<S>(s)
     let per = per_chunk<T>()
     let outline = outline_of(kind, per)
@@ -233,22 +286,48 @@ pub fn List.root<T: Ssz + Item + std.Storable + std.Portable + std.Shareable, S:
     if knows_tree && xs.root is .Some(root) { return root }
     let List { items, cache, changed, .. } = move xs
     let chunks = chunk_count(items.len(), per)
-    tidy(mut changed, chunks)
     // Following a change costs more than a chunk's share of a new tree. Where items have trees of
     // their own, those cost the most, and only the changed ones are hashed again.
-    let c = if knows_tree && (!is_packed || changed.len() <= chunks / 4) {
-        let own = own_cache(move cache)
-        refresh(mut own, chunks, changed) { from, to, mut out => add_list_chunks(items, s, from, to, mut out) }
-        move own
-    } else {
-        release_cache(move cache)
-        renew(outline, lowest_of<T>(), chunks) { from, to, mut out => add_list_chunks(items, s, from, to, mut out) }
+    let is_kept = knows_tree
+    if is_kept {
+        tidy(mut changed, chunks)
+        is_kept = !is_packed || changed.len() <= chunks / 4
     }
+    let c = if is_kept { own_cache(move cache) } else {
+        release_cache(move cache)
+        changed = all_places(outline, lowest_of<T>(), chunks)
+        new_cache(outline, lowest_of<T>())
+    }
+    refresh(
+        mut c,
+        chunks,
+        changed,
+        |from: u64, to: u64, mut out: Vec<[u8; 32]>| -> () { add_list_chunks(items, s, from, to, mut out) },
+        |c: Cache, floor: Floor, places: Vec<u64>| -> Vec<[u8; 32]> { hash(items, c, floor, places) },
+    )
     let root = root_of(c)
     if kind is .Vector(_) { } else { root = mix_in_length(root, items.len()) }
     changed.clear()
     xs = List { items: move items, cache: Shared.new(move c), changed, is_stale: false, fork: s.fork, root: .Some(root) }
     root
+}
+
+/// Nodes of the list's hash tree that cover all its items in order, each those of `height` levels of
+/// chunks or a few more. If a list has the same node over the same places in the same fork, now or
+/// later and on any branch, it has the same items there. So whoever remembers these nodes finds what
+/// changed. `None` if the list changed since its last root, or if that was in another fork.
+pub fn List.landmarks<T: Ssz + std.Portable + std.Shareable, S>(xs: List<T, S>, s: spec.Spec, height: u64) -> Option<Vec<Landmark>> {
+    if xs.is_stale || xs.root is .None || xs.fork != s.fork { return .None }
+    let per = per_chunk<T>()
+    let count = xs.items.len()
+    let marks = Shared.with(xs.cache) { c => landmarks_of(c, chunk_count(count, per), height) }
+    if per > 1 {
+        for i in 0..marks.len() {
+            marks[i].from *= per
+            marks[i].to = std.num.min(marks[i].to * per, count)
+        }
+    }
+    .Some(marks)
 }
 
 impl<T: Ssz + Item + std.Storable + std.Portable + std.Shareable, S: Shape> Live for List<T, S> {

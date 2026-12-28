@@ -1,0 +1,440 @@
+/// The whole program in a made-up network, in virtual time: what it sends, when, and what it doesn't.
+///
+/// Each run begins shortly before the epoch that it is about, since a run in the interpreter has
+/// memory for some fifteen slots only.
+namespace validator
+
+
+/// A machine whose disk is memory and whose clock runs as fast as it can.
+layer Virtual = { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock }
+
+/// Runs the program during each of some spans, one after another with the same disk, and gives why
+/// each run ended. Times are in milliseconds after the genesis.
+fn play(world: std.sync.Shared<std.sync.Mutex<World>>, options: Options, spans: [Slots]) -> str
+    needs { Nodes, validator_core.Signer, Diary, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let endings: Vec<str> = []
+    for i in 0..spans.len() {
+        let how = options.clone()
+        how.is_new = i == 0
+        endings.push(run_between(world, how, .All, spans[i].from, spans[i].to))
+    }
+    std.text.join(endings, "; ")
+}
+
+const PULLED: str = "the plug was pulled"
+
+/// A time in a slot.
+fn at(slot: u64, late: u64) -> u64 { slot * SECONDS * 1000 + late }
+
+fn made(w: World) -> std.sync.Shared<std.sync.Mutex<World>> { std.sync.Shared.new_mutex(w.clone()) }
+
+/// The world after a run. Whatever else happened, no rule may have been broken.
+fn after(world: std.sync.Shared<std.sync.Mutex<World>>) -> World needs { std.test.Asserts } {
+    let w = std.sync.Shared.with_mutex(world) { w => w.clone() }
+    let faults = faults_of(w)
+    if faults != "" { std.test.fail_msg("$faults\n${show(w)}") }
+    w
+}
+
+/// What the program did wrong, whatever its nodes did.
+fn faults_of(w: World) -> str {
+    for i in 0..w.sent.len() {
+        let one = w.sent[i]
+        let start = w.start_of(one.slot)
+        // Preferences are for a slot to come. All else is of its own slot, and never early or late.
+        if one.kind == .Preferences {
+            if one.time >= start { return "preferences for slot ${one.slot} came too late" }
+        } else if one.time < start || one.time >= start + w.spec.slot_duration_ms {
+            return "${one.kind} of slot ${one.slot} was sent at ${one.time}"
+        }
+        for j in 0..i {
+            let old = w.sent[j]
+            if old.kind != one.kind || old.who != one.who { continue }
+            let is_same = match one.kind {
+                .Vote => old.slot / EPOCH == one.slot / EPOCH,
+                .Block => old.slot == one.slot,
+                _ => false,
+            }
+            if is_same && old.signature != one.signature { return "validator ${one.who} signed two different ${one.kind}s in slots ${old.slot} and ${one.slot}" }
+            if old.node == one.node && old.signature == one.signature && old.slot == one.slot { return "node ${one.node} got the same ${one.kind} of slot ${one.slot} twice" }
+        }
+    }
+    ""
+}
+
+fn show(w: World) -> str {
+    let lines: Vec<str> = w.lines.clone()
+    for one in w.sent { lines.push("${one.kind} of ${one.who} for slot ${one.slot} to node ${one.node}, ${one.time.saturating_sub(w.start_of(one.slot))} ms after its start") }
+    std.text.join(lines, "\n")
+}
+
+/// How often something was sent to a node in some slots.
+fn count_of(w: World, node: u64, kind: Kind, slots: Slots) -> u64 {
+    let count: u64 = 0
+    for one in w.sent { if one.kind == kind && one.node == node && is_in(slots, one.slot) { count += 1 } }
+    count
+}
+
+/// Who sent something of a kind in a slot, to the first node.
+fn who_in(w: World, kind: Kind, slot: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for one in w.sent { if one.kind == kind && one.node == 0 && one.slot == slot { found.push(one.who) } }
+    found
+}
+
+/// When the first of a kind was sent in a slot, after its start.
+fn time_of(w: World, kind: Kind, slot: u64) -> u64 {
+    for one in w.sent { if one.kind == kind && one.slot == slot { return one.time - w.start_of(slot) } }
+    999_999
+}
+
+fn has_line(w: World, text: str) -> bool {
+    for line in w.lines { if line.contains(text) { return true } }
+    false
+}
+
+/// Fails with all that happened unless it holds.
+fn hold(is_so: bool, what: str, w: World) needs { std.test.Asserts } { if !is_so { std.test.fail_msg("not so: $what\n${show(w)}") } }
+
+test "each duty is done once and in time" {
+    let world = made(new_world(small_spec([(.Fulu, 0)]), 8, [Manner {}]))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Virtual, Nodes.StandIn(world), validator_core.Signer.StandIn(world), Diary.Kept(world) } { assert play(world, world_options(), [Slots { from: at(2, 100), to: at(9, 5_000) }]) == PULLED }
+    let w = after(world)
+    for slot in 3..10u64 {
+        hold(who_in(w, .Block, slot) == [slot % 8], "the block of slot $slot", w)
+        hold(who_in(w, .Vote, slot) == [slot % 4, slot % 4 + 4], "the votes of slot $slot", w)
+        hold(who_in(w, .Sum, slot) == [slot % 4, slot % 4 + 4], "the sums of slot $slot", w)
+        hold(who_in(w, .SyncMessage, slot) == [0], "the message of the sync committee in slot $slot", w)
+        hold(who_in(w, .SyncSum, slot) == [0, 0], "the sums of the sync committee in slot $slot", w)
+        hold(time_of(w, .Block, slot) < 100, "a block at once in slot $slot", w)
+        // The block comes after a second. Votes follow it, and sums come after two thirds of the slot.
+        hold(time_of(w, .Vote, slot) >= 1_000 && time_of(w, .Vote, slot) < 1_100, "votes once the block of slot $slot is there", w)
+        hold(time_of(w, .Sum, slot) >= 4_000 && time_of(w, .Sum, slot) < 4_100, "sums after two thirds of slot $slot", w)
+    }
+    // No node is asked more often than it takes.
+    hold(w.asked[0] < 160, "${w.asked[0]} questions in eight slots", w)
+    // In the slot in which it began, someone may have done everything already.
+    hold(count_of(w, 0, .Vote, Slots { from: 0, to: 3 }) == 0, "nothing in the first slot", w)
+    let chain = chain_of(w.spec)
+    for one in w.sent {
+        if one.kind != .Vote { continue }
+        let is_right = match chain.vote(vote_of(w, w.nodes[0], one.slot, one.time)).message() {
+            .Vote { root, .. } => root == one.root(),
+            _ => false,
+        }
+        hold(is_right, "the votes of slot ${one.slot} are those of the node", w)
+    }
+}
+
+fn fulu() -> spec.Spec { small_spec([(.Fulu, 0)]) }
+
+test "nodes that contradict each other don't make it sign twice" {
+    // Each has a chain of its own. The second one is quicker.
+    let nodes = [Manner { delay: 60 }, Manner { branch: 1, delay: 5, head_at: 900 }]
+    let world = made(new_world(fulu(), 8, nodes))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Virtual, Nodes.StandIn(world), validator_core.Signer.StandIn(world), Diary.Kept(world) } {
+        assert play(world, world_options(), [Slots { from: at(2, 100), to: at(8, 5_000) }]) == PULLED
+    }
+    let w = after(world)
+    let slots = Slots { from: 3, to: 9 }
+    for node in 0..2 {
+        hold(count_of(w, node, .Vote, slots) == 12, "all votes for node $node", w)
+        hold(count_of(w, node, .Block, slots) == 6, "all blocks for node $node", w)
+        hold(count_of(w, node, .Sum, slots) == 12, "all sums for node $node", w)
+        hold(count_of(w, node, .SyncMessage, slots) == 6, "all messages of the sync committee for node $node", w)
+    }
+}
+
+test "a slow node holds up nothing" {
+    let world = made(new_world(fulu(), 8, [Manner { delay: 1_900 }, Manner {}]))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Virtual, Nodes.StandIn(world), validator_core.Signer.StandIn(world), Diary.Kept(world) } {
+        assert play(world, world_options(), [Slots { from: at(2, 100), to: at(7, 5_000) }]) == PULLED
+    }
+    let w = after(world)
+    hold(count_of(w, 1, .Vote, Slots { from: 3, to: 8 }) == 10, "all votes for the quick node", w)
+    hold(count_of(w, 0, .Vote, Slots { from: 3, to: 8 }) == 10, "all votes for the slow node", w)
+    for one in w.sent {
+        if one.node != 1 { continue }
+        let late = one.time - w.start_of(one.slot)
+        let last: u64 = match one.kind { .Block => 1_700, .Vote | .SyncMessage => 1_600, _ => 4_600 }
+        hold(late < last, "the ${one.kind} of slot ${one.slot} for the quick node in time", w)
+    }
+}
+
+test "a node that hangs is as good as none" {
+    let world = made(new_world(fulu(), 8, [Manner { delay: 1_000_000 }, Manner {}]))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Virtual, Nodes.StandIn(world), validator_core.Signer.StandIn(world), Diary.Kept(world) } {
+        assert play(world, world_options(), [Slots { from: at(2, 100), to: at(7, 5_000) }]) == PULLED
+    }
+    let w = after(world)
+    hold(count_of(w, 1, .Vote, Slots { from: 3, to: 8 }) == 10 && time_of(w, .Vote, 5) < 1_100, "all votes in time", w)
+    hold(has_line(w, "node 1 can't be used: it took too long"), "it says so", w)
+}
+
+test "what can't be done in its slot is left out" {
+    let world = made(new_world(fulu(), 8, [Manner { away: Slots { from: 4, to: 6 } }]))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Virtual, Nodes.StandIn(world), validator_core.Signer.StandIn(world), Diary.Kept(world) } {
+        assert play(world, world_options(), [Slots { from: at(2, 100), to: at(8, 5_000) }]) == PULLED
+    }
+    let w = after(world)
+    hold(count_of(w, 0, .Vote, Slots { from: 3, to: 4 }) == 2, "the votes before", w)
+    for one in w.sent { hold(!is_in(Slots { from: 4, to: 6 }, one.slot) || one.kind == .Preferences, "nothing of the slots without a node", w) }
+    hold(has_line(w, "slot 4: no votes") && has_line(w, "slot 5: no block of validator 5"), "it says what was missed", w)
+    // It's back some time after slot 6 began.
+    hold(count_of(w, 0, .Vote, Slots { from: 6, to: 9 }) == 6, "the votes after", w)
+    hold(time_of(w, .Vote, 7) < 1_100 && time_of(w, .Block, 7) < 100, "all in time again", w)
+}
+
+test "a late block or none doesn't hold up the votes" {
+    // Slot 5 has no block at all, and all others are late.
+    let node = Manner { head_at: 3_000, empty: Slots { from: 5, to: 6 } }
+    let world = made(new_world(fulu(), 8, [node]))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Virtual, Nodes.StandIn(world), validator_core.Signer.StandIn(world), Diary.Kept(world) } {
+        assert play(world, world_options(), [Slots { from: at(2, 100), to: at(7, 5_000) }]) == PULLED
+    }
+    let w = after(world)
+    for slot in 3..8u64 {
+        hold(who_in(w, .Vote, slot).len() == 2, "votes in slot $slot", w)
+        hold(time_of(w, .Vote, slot) >= 1_999 && time_of(w, .Vote, slot) < 2_100, "votes after a third of slot $slot", w)
+        hold(time_of(w, .SyncMessage, slot) >= 1_999 && time_of(w, .SyncMessage, slot) < 2_100, "the sync committee in slot $slot, too", w)
+    }
+    for one in w.sent {
+        if one.kind != .Vote { continue }
+        let head = if one.slot == 6 { 4 } else { one.slot - 1 }
+        hold(one.about == root_in(head, 0, w.split, one.slot), "the votes of slot ${one.slot} are for the block of slot $head", w)
+    }
+}
+
+test "nothing is signed for a head that nobody checked, or far from the head" {
+    // The clock goes on from one to the next.
+    let first: u64 = 2
+    for node in [Manner { is_optimistic: true }, Manner { distance: 9 }, Manner { lie: "another network" }] {
+        let world = made(new_world(fulu(), 2, [node.clone()]))
+        defer std.sync.Shared.release_mutex(move world)
+        provide { Virtual, Nodes.StandIn(world), validator_core.Signer.StandIn(world), Diary.Kept(world) } {
+            assert play(world, world_options(), [Slots { from: at(first, 100), to: at(first + 3, 5_000) }]) == PULLED
+        }
+        let w = after(world)
+        hold(w.sent.is_empty() && w.signed.is_empty(), "nothing is signed", w)
+        hold(has_line(w, "node 1 can't be used"), "it says so", w)
+        first += 8
+    }
+}
+
+test "what doesn't fit to a duty isn't signed" {
+    // The first node lies. The second one doesn't, and is there from the fourth slot on.
+    // The clock goes on from one to the next.
+    let first: u64 = 2
+    for lie in ["another slot", "far target", "another recipient"] {
+        let nodes = [Manner { lie: lie.clone() }, Manner { away: Slots { from: 0, to: first + 3 } }]
+        let world = made(new_world(fulu(), 2, nodes))
+        defer std.sync.Shared.release_mutex(move world)
+        provide { Virtual, Nodes.StandIn(world), validator_core.Signer.StandIn(world), Diary.Kept(world) } {
+            assert play(world, world_options(), [Slots { from: at(first, 100), to: at(first + 4, 5_000) }]) == PULLED
+        }
+        let w = after(world)
+        let kind: Kind = if lie == "another recipient" { .Block } else { .Vote }
+        hold(count_of(w, 0, kind, Slots { from: 0, to: first + 3 }) == 0, "nothing of what is wrong", w)
+        // Validators 0 and 1 vote in the first two slots of an epoch.
+        hold(count_of(w, 0, kind, Slots { from: first + 3, to: first + 5 }) >= 1, "all that is right", w)
+        for one in w.sent {
+            if one.kind != .Vote { continue }
+            let is_right = match chain_of(w.spec).vote(vote_of(w, w.nodes[1], one.slot, one.time)).message() {
+                .Vote { root, .. } => root == one.root(),
+                _ => false,
+            }
+            hold(is_right || lie == "another recipient", "the honest node's data", w)
+        }
+        first += 8
+    }
+}
+
+test "duties that change in the middle of an epoch" {
+    // In slot 9, all blocks since slot 3 are replaced, and each votes one slot later in epoch 2.
+    let start = new_world(fulu(), 8, [Manner {}])
+    start.split = Split { from: 3, at: 9 }
+    let world = made(start)
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Virtual, Nodes.StandIn(world), validator_core.Signer.StandIn(world), Diary.Kept(world) } {
+        assert play(world, world_options(), [Slots { from: at(5, 100), to: at(11, 5_000) }]) == PULLED
+    }
+    let w = after(world)
+    hold(who_in(w, .Vote, 8) == [0, 4], "slot 8 as it was", w)
+    // The new duties come in the middle of slot 9. Whoever has voted by then doesn't once more.
+    hold(who_in(w, .Vote, 9) == [1, 5], "slot 9 with the old duties", w)
+    hold(who_in(w, .Vote, 10).is_empty(), "nobody votes a second time in slot 10", w)
+    hold(who_in(w, .Vote, 11) == [2, 6], "slot 11 with the new duties", w)
+    hold(has_line(w, "slot 10: the key 0x020202020202 doesn't sign, since that could get it slashed"), "it says why", w)
+}
+
+test "a restart between writing down and sending" {
+    // The votes of slot 9 are written down and signed, but the node never takes them. After the
+    // restart the chain is another one, on which the same validators vote in slot 11.
+    let node = Manner { swallows: Slots { from: 9, to: 10 } }
+    let start = new_world(fulu(), 8, [node])
+    start.split = Split { from: 3, at: 10, by: 2 }
+    let world = made(start)
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Virtual, Nodes.StandIn(world), validator_core.Signer.StandIn(world), Diary.Kept(world) } {
+        let spans = [Slots { from: at(6, 100), to: at(9, 1_500) }, Slots { from: at(10, 100), to: at(12, 5_000) }]
+        assert play(world, world_options(), spans) == "$PULLED; $PULLED"
+    }
+    let w = after(world)
+    hold(who_in(w, .Vote, 9).is_empty() && who_in(w, .Block, 9) == [1], "no votes of slot 9 came through", w)
+    hold(who_in(w, .Vote, 11).is_empty(), "they aren't replaced by others", w)
+    hold(who_in(w, .Vote, 12).len() == 2, "in the next epoch they go on", w)
+    hold(has_line(w, "slot 11: the key 0x020202020202 doesn't sign, since that could get it slashed"), "it says why", w)
+}
+
+test "a restart does nothing again" {
+    // It is stopped in the middle of slot 7, and starts again at once.
+    let world = made(new_world(fulu(), 8, [Manner {}]))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Virtual, Nodes.StandIn(world), validator_core.Signer.StandIn(world), Diary.Kept(world) } {
+        let spans = [Slots { from: at(5, 100), to: at(7, 1_500) }, Slots { from: at(7, 1_501), to: at(9, 5_000) }]
+        assert play(world, world_options(), spans) == "$PULLED; $PULLED"
+    }
+    let w = after(world)
+    for slot in 6..10u64 {
+        hold(who_in(w, .Vote, slot).len() == 2 && who_in(w, .Block, slot).len() == 1, "slot $slot once", w)
+    }
+}
+
+test "a disk that refuses a write ends it before anything is signed" {
+    let world = made(new_world(fulu(), 4, [Manner {}]))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock, Nodes.StandIn(world), validator_core.Signer.StandIn(world), Diary.Kept(world) } {
+        let ending = race {
+            play(world, world_options(), [Slots { from: at(2, 100), to: at(8, 0) }]),
+            {
+                // Before the votes of slot 5, but after its block.
+                let _ = pause(GENESIS * 1000 + at(5, 500))
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+                let _ = pause(1_000_000_000)
+                ""
+            },
+        }
+        hold(ending.starts_with("slashing protection can't be written"), "it ends with $ending", after(world))
+    }
+    let w = after(world)
+    hold(who_in(w, .Vote, 4) == [0] && who_in(w, .Block, 5) == [1], "all before that", w)
+    hold(count_of(w, 0, .Vote, Slots { from: 5, to: 9 }) + count_of(w, 0, .Block, Slots { from: 6, to: 9 }) == 0, "nothing after it", w)
+    let .Vote { root, .. } = chain_of(w.spec).vote(vote_of(w, w.nodes[0], 5, w.start_of(5) + 1_100)).message() else { std.test.fail_msg("nothing is there"); return }
+    hold(!w.signed.contains(root), "the vote wasn't even signed", w)
+}
+
+test "a fork while it runs" {
+    let world = made(new_world(small_spec([(.Fulu, 0), (.Gloas, 2)]), 8, [Manner {}]))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Virtual, Nodes.StandIn(world), validator_core.Signer.StandIn(world), Diary.Kept(world) } {
+        assert play(world, world_options(), [Slots { from: at(4, 100), to: at(10, 5_500) }]) == PULLED
+    }
+    let w = after(world)
+    let chain = chain_of(w.spec)
+    for slot in 5..11u64 {
+        let has_forked = slot >= 8
+        hold(who_in(w, .Block, slot) == [slot % 8] && who_in(w, .Vote, slot).len() == 2, "the block and the votes of slot $slot", w)
+        hold(who_in(w, .Payload, slot).len() == (if has_forked { 1 } else { 0 }), "a payload of its own in slot $slot", w)
+        hold(who_in(w, .PayloadVote, slot) == (if has_forked { [slot % 8] } else { [] }), "a vote about the payload in slot $slot", w)
+        // Sums come after two thirds of a slot, and from Gloas on after half of it.
+        let due: u64 = if has_forked { 3_000 } else { 4_000 }
+        hold(time_of(w, .Sum, slot) >= due - 1 && time_of(w, .Sum, slot) < due + 100, "the sums of slot $slot", w)
+        let head = root_in(slot, 0, w.split, slot)
+        for one in w.sent {
+            if one.slot == slot && one.kind == .SyncMessage { hold(one.root() == chain.sync_message(slot, head).root(), "the fork's domain in slot $slot", w) }
+        }
+    }
+    hold(who_in(w, .Preferences, 8) == [0], "what the first proposer after the fork wants is known before", w)
+}
+
+test "votes are due earlier after a fork" {
+    let world = made(new_world(small_spec([(.Fulu, 0), (.Gloas, 2)]), 8, [Manner { head_at: 5_000 }]))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Virtual, Nodes.StandIn(world), validator_core.Signer.StandIn(world), Diary.Kept(world) } {
+        assert play(world, world_options(), [Slots { from: at(5, 100), to: at(9, 5_500) }]) == PULLED
+    }
+    let w = after(world)
+    for slot in 6..10u64 {
+        let due: u64 = if slot < 8 { 2_000 } else { 1_500 }
+        hold(time_of(w, .Vote, slot) >= due - 1 && time_of(w, .Vote, slot) < due + 100, "the votes of slot $slot", w)
+        // Nobody has seen a block by then, so nobody says anything about its payload.
+        hold(who_in(w, .PayloadVote, slot).is_empty(), "nothing about a payload", w)
+    }
+}
+
+test "it looks out for others with the same keys before it signs" {
+    let world = made(new_world(fulu(), 2, [Manner {}]))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Virtual, Nodes.StandIn(world), validator_core.Signer.StandIn(world), Diary.Kept(world) } {
+        let options = world_options()
+        options.looks_out = true
+        assert play(world, options, [Slots { from: at(2, 100), to: at(14, 0) }]) == PULLED
+    }
+    let w = after(world)
+    // It began in epoch 0. That nobody signed in epoch 1 is known in the last slot of epoch 2.
+    hold(count_of(w, 0, .Block, Slots { from: 0, to: 12 }) == 0 && count_of(w, 0, .Vote, Slots { from: 0, to: 12 }) == 0, "it keeps quiet", w)
+    hold(who_in(w, .Vote, 12) == [0] && who_in(w, .Vote, 13) == [1] && who_in(w, .Block, 12) == [0], "then it begins", w)
+}
+
+test "someone else with the same key ends it" {
+    let start = new_world(fulu(), 2, [Manner {}])
+    start.others = Slots { from: 1, to: 2 }
+    let world = made(start)
+    defer std.sync.Shared.release_mutex(move world)
+    let ending = provide { Virtual, Nodes.StandIn(world), validator_core.Signer.StandIn(world), Diary.Kept(world) } {
+        let options = world_options()
+        options.looks_out = true
+        play(world, options, [Slots { from: at(2, 100), to: at(14, 0) }])
+    }
+    let w = after(world)
+    hold(ending.starts_with("someone else signs with the key 0x010101010101"), "it ends with $ending", w)
+    hold(w.sent.is_empty(), "nothing was sent", w)
+}
+
+test "a duty that comes twice is done once" {
+    let world = made(new_world(small_spec([(.Gloas, 0)]), 8, [Manner {}]))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Virtual, Nodes.StandIn(world), validator_core.Signer.StandIn(world), Diary.Kept(world) } {
+        let options = world_options()
+        options.is_new = true
+        assert run_between(world, options, .Twice, at(5, 100), at(7, 0)) == "all was done twice"
+    }
+    let w = after(world)
+    for kind in [Kind.Block, Kind.Payload, Kind.SyncMessage, Kind.PayloadVote] { hold(who_in(w, kind, 6).len() == 1, "one $kind", w) }
+    hold(who_in(w, .Vote, 6) == [2, 6] && who_in(w, .Sum, 6) == [2, 6] && who_in(w, .SyncSum, 6) == [0, 0], "each vote and each sum once", w)
+}
+
+test "after a run that was cut off while it wrote, nothing that can be slashed until the next epoch" {
+    let world = made(new_world(fulu(), 8, [Manner {}]))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Virtual, Nodes.StandIn(world), validator_core.Signer.StandIn(world), Diary.Kept(world) } {
+        assert play(world, world_options(), [Slots { from: at(2, 100), to: at(4, 3_000) }]) == PULLED
+        // The end of what was written last is missing.
+        let bytes = std.sys.Fs.read("/data/signed")?
+        bytes.truncate(bytes.len() - 3)
+        std.sys.Fs.write("/data/signed", bytes)?
+        assert play(world, world_options(), [Slots { from: at(4, 3_100), to: at(9, 5_000) }]) == PULLED
+    }
+    let w = after(world)
+    let rest = Slots { from: 5, to: 8 }
+    hold(count_of(w, 0, .Vote, rest) + count_of(w, 0, .Block, rest) == 0, "no votes and no blocks in the rest of epoch 1", w)
+    hold(count_of(w, 0, .SyncMessage, rest) == 3, "all else goes on", w)
+    hold(who_in(w, .Vote, 8) == [0, 4] && who_in(w, .Block, 8) == [0], "all of it in epoch 2", w)
+}
+
+test "a node whose turn comes too late isn't asked any more" {
+    let world = made(new_world(fulu(), 8, [Manner { delay: 1_900 }, Manner {}]))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Virtual, Nodes.StandIn(world), validator_core.Signer.StandIn(world), Diary.Kept(world) } {
+        let options = world_options()
+        options.is_new = true
+        let why = run_between(world, options, .Hurried, at(2, 100), at(5, 0))
+        if !why.contains("it took too long, ") { std.test.fail_msg(why) }
+    }
+}

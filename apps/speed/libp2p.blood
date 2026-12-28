@@ -1,0 +1,320 @@
+/// Times of the connections between nodes, of their bytes and of messages of gossip.
+namespace speed
+
+const DIGEST: [u8; 4] = [1, 2, 3, 4]
+const ECHO: str = "/echo"
+
+/// The time of the fastest of five runs in nanoseconds. Each run says how long it took.
+priv fn best(run: () -> u64) -> u64 {
+    let best = std.u64.MAX
+    for _ in 0..5 { best = std.num.min<u64>(best, run()) }
+    best
+}
+
+priv fn keys_of(number: u8) -> libp2p.NoiseKeys needs { secp256k1.Native } {
+    let bytes: [u8; 32] = [number; 32]
+    match move secp256k1.SecretKey.read(bytes) {
+        .Some(secret) => {
+            let keys = libp2p.NoiseKeys.new(secret, [number + 100; 32])
+            secret.wipe()
+            keys
+        }
+        .None => { assert false },
+    }
+}
+
+/// Bytes that Snappy can't make smaller.
+priv fn noise(size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let count: u64 = 0
+    while out.len() < size {
+        out.push_bytes(std.crypto.sha256("noise $count"))
+        count += 1
+    }
+    out.truncate(size)
+    out
+}
+
+// Connections in memory.
+
+priv struct Pair { first: libp2p.Connection, second: libp2p.Connection, one: libp2p.NoiseKeys, two: libp2p.NoiseKeys }
+
+/// Gives what one side has to the other, and says how much it was.
+priv fn pass(mut from: libp2p.Connection, mut to: libp2p.Connection, keys: libp2p.NoiseKeys, mut events: Vec<libp2p.Event>) -> u64
+    needs { secp256k1.Native } {
+    from.fill()
+    let size = from.output.len()
+    let _ = try to.receive(keys, from.output.view_of(), mut events)
+    from.output.drop(size)
+    size
+}
+
+priv fn connect() -> Pair needs { secp256k1.Native } {
+    let one = keys_of(1)
+    let two = keys_of(2)
+    let names: Vec<str> = [ECHO]
+    let p = Pair {
+        first: libp2p.Connection.dial(one, [10; 32], .None, names, libp2p.Limits {}, 0),
+        second: libp2p.Connection.listen(two, [20; 32], names, libp2p.Limits {}, 0), one, two,
+    }
+    settle(mut p)
+    p
+}
+
+priv fn settle(mut p: Pair) needs { secp256k1.Native } {
+    let events: Vec<libp2p.Event> = []
+    while pass(mut p.first, mut p.second, p.two, mut events) + pass(mut p.second, mut p.first, p.one, mut events) > 0 {}
+}
+
+/// Nanoseconds for a connection from the first byte until streams can be opened, on both sides.
+priv fn handshake_time(count: u64) -> u64 needs { secp256k1.Native } {
+    let start = std.perf.now_ns()
+    for _ in 0..count { let _ = connect().first.is_ready().black_box() }
+    (std.perf.now_ns() - start) / count
+}
+
+/// Nanoseconds for the bytes of one stream, encrypted and decrypted by the same thread.
+priv fn stream_time(text: [u8]) -> u64 needs { secp256k1.Native } {
+    let p = connect()
+    let stream = p.first.open([ECHO], 262_144) ?? 0
+    settle(mut p)
+    let start = std.perf.now_ns()
+    let _ = p.first.send(stream, text)
+    let got: u64 = 0
+    let events: Vec<libp2p.Event> = []
+    while got < text.len() {
+        let _ = pass(mut p.first, mut p.second, p.two, mut events)
+        for event in events {
+            if event is .Data { stream: from, bytes } {
+                got += bytes.len()
+                p.second.consumed(from, bytes.len())
+            }
+        }
+        events.clear()
+        let _ = pass(mut p.second, mut p.first, p.one, mut events)
+    }
+    std.perf.now_ns() - start
+}
+
+/// Nanoseconds to take a chunk of a response apart, which came in pieces of a record each.
+priv fn reading_time(text: [u8]) -> u64 {
+    let bytes: Vec<u8> = []
+    let limits = libp2p.reqresp.Limits { least: 1, most: text.len() }
+    libp2p.reqresp.push_chunk(mut bytes, .BlocksByRange, DIGEST, text)
+    let rules: Vec<libp2p.reqresp.Rule> = [libp2p.reqresp.Rule { digest: DIGEST, limits }]
+    let reader = libp2p.reqresp.ResponseReader.new(.BlocksByRange, 1, rules)
+    let chunks: Vec<libp2p.reqresp.Chunk> = []
+    let at: u64 = 0
+    let start = std.perf.now_ns()
+    while at < bytes.len() {
+        let end = std.num.min<u64>(at + 65_519, bytes.len())
+        let _ = try reader.receive(bytes[at..end], mut chunks)
+        at = end
+    }
+    let time = std.perf.now_ns() - start
+    assert chunks.len() == 1
+    time
+}
+
+priv fn writing_time(text: [u8]) -> u64 {
+    let start = std.perf.now_ns()
+    let bytes: Vec<u8> = []
+    libp2p.reqresp.push_chunk(mut bytes, .BlocksByRange, DIGEST, text)
+    let _ = bytes.len().black_box()
+    std.perf.now_ns() - start
+}
+
+// Nodes over loopback, each with a thread of its own.
+
+priv fn service(number: u8) -> (libp2p.node.Service, u16, libp2p.PeerId)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, libp2p.quic.Engine, secp256k1.Native } fails { std.sys.IoError } {
+    let bytes: [u8; 32] = [number; 32]
+    match move secp256k1.SecretKey.read(bytes) {
+        .Some(secret) => {
+            let settings = libp2p.node.Settings { agent: "speed", served: [.BlocksByRange] }
+            let host = libp2p.node.Host.new(
+                secret, [number; 32], settings, spec.Spec.mainnet(.Fulu), libp2p.gossip.Config.new(libp2p.gossip.Pace {}),
+                libp2p.node.clock(),
+            )
+            secret.wipe()
+            host.gossip.digests = [DIGEST]
+            let id = host.id
+            let node = libp2p.node.Node.open(host, .Some(std.sys.SocketAddr.localhost(0)))?
+            let port = node.port() ?? 0
+            (libp2p.node.Service.new(move node)?, port, id)
+        }
+        .None => { assert false },
+    }
+}
+
+/// Answers every request with so many chunks of the same bytes, until the peer has gone.
+priv fn answer(s: libp2p.node.Service, chunk: [u8], count: u64) {
+    let frames = snappy.compress_frame(chunk)
+    loop {
+        let .Some(events) = s.next() else { return }
+        for event in events {
+            if event is .Asked { conn, stream, .. } {
+                for _ in 0..count {
+                    let _ = s.tell(.RespondFramed { conn, stream, digest: DIGEST, length: chunk.len(), frames: frames.clone() })
+                }
+                let _ = s.tell(.EndResponse { conn, stream })
+            }
+            if event is .Disconnected { .. } {
+                let _ = s.tell(.Stop)
+            }
+        }
+    }
+}
+
+/// Nanoseconds until a node has a response with so many chunks, the best of five.
+priv fn ask(s: libp2p.node.Service, port: u16, id: libp2p.PeerId, size: u64, count: u64) -> u64 {
+    let _ = s.tell(.Dial { tcp: .Some(std.sys.SocketAddr.localhost(port)), quic: .None, id: .Some(id) })
+    let best = std.u64.MAX
+    let start: u64 = 0
+    let request: u64 = 0
+    let chunks: u64 = 0
+    loop {
+        let .Some(events) = s.next() else { return best }
+        for event in events {
+            let peer: Option<libp2p.node.Conn> = .None
+            if event is .Connected { conn, .. } { peer = .Some(conn) }
+            if event is .Chunk { .. } { chunks += 1 }
+            if event is .Answered { conn, .. } {
+                if chunks == count { best = std.num.min<u64>(best, std.perf.now_ns() - start) }
+                peer = .Some(conn)
+            }
+            if event is .Failed { .. } { let _ = s.tell(.Stop) }
+            let .Some(conn) = peer else { continue }
+            if request == 5 {
+                let _ = s.tell(.Stop)
+                continue
+            }
+            request += 1
+            chunks = 0
+            start = std.perf.now_ns()
+            let limits = libp2p.reqresp.Limits { least: 1, most: size }
+            let rules: Vec<libp2p.reqresp.Rule> = [libp2p.reqresp.Rule { digest: DIGEST, limits }]
+            let what = libp2p.node.Ask { protocol: .BlocksByRange, ssz: Vec.filled(24, 1u8), most: count, rules }
+            let _ = s.tell(.Ask { conn, request, asks: [what] })
+        }
+    }
+}
+
+priv fn loopback_time(text: [u8], count: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, libp2p.node.Ends, libp2p.quic.Engine, secp256k1.Native, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let (first, _, _) = service(1)?
+    let other = match move try service(2) {
+        .Ok(other) => move other,
+        .Err(e) => {
+            first.release()
+            fail e
+        }
+    }
+    let (second, port, id) = move other
+    let time = scope {
+        let one = fork { first.run()? }
+        let two = fork { second.run()? }
+        let three = fork { answer(second, text, count) }
+        let time = ask(first, port, id, text.len(), count)
+        let _ = one.join()
+        three.join_ok()
+        let _ = two.join()
+        time
+    }
+    first.release()
+    second.release()
+    time
+}
+
+// Gossip.
+
+priv fn id_of(number: u64) -> libp2p.PeerId {
+    let key: [u8; 37] = [7; 37]
+    std.bytes.store_u64_le_slice(mut key, 0, number)
+    libp2p.PeerId.from_key(key)
+}
+
+priv fn push_field(mut out: Vec<u8>, field: u64, bytes: [u8]) { libp2p.push_bytes_field(mut out, field, bytes) }
+
+/// Nanoseconds for one message of some size that comes from a peer, is good, and goes to the rest
+/// of the mesh, whose bytes are written too. `copies` more peers send the same.
+priv fn gossip_time(size: u64, copies: u64, verdicts: bool) -> u64 {
+    let g = libp2p.gossip.Gossip.new(libp2p.gossip.Config.new(libp2p.gossip.Pace {}), [1; 32], 0)
+    g.digests = [DIGEST]
+    let topic = libp2p.gossip.Topic.Vote(1)
+    let _ = g.subscribe(DIGEST, topic, topic.config(libp2p.gossip.Pace {}, 500_000.0), 0)
+    let peers: Vec<libp2p.gossip.Peer> = []
+    let events: Vec<libp2p.gossip.Event> = []
+    let name = topic.name(DIGEST)
+    for i in 0..100 {
+        let peer = g.connect(id_of(i), .V12, i % 2 == 0, [], 0)
+        let body: Vec<u8> = []
+        libp2p.push_number_field(mut body, 1, 1)
+        push_field(mut body, 2, std.bytes.of_str(name))
+        let rpc: Vec<u8> = []
+        push_field(mut rpc, 1, body)
+        let _ = g.receive(peer, rpc, 0, mut events)
+        peers.push(peer)
+    }
+    g.heartbeat(1, mut events)
+    let mesh = g.mesh(DIGEST, topic)
+    let out: Vec<u8> = []
+    for peer in peers { while g.next_rpc(peer, 1, mut out) {} }
+    let count: u64 = if size > 10_000 { 100 } else { 2000 }
+    let rpcs: Vec<Vec<u8>> = []
+    let text = noise(size + count)
+    for i in 0..count {
+        let body: Vec<u8> = []
+        push_field(mut body, 2, (try snappy.compress(text[i..i + size])).ok() ?? [])
+        push_field(mut body, 4, std.bytes.of_str(name))
+        let rpc: Vec<u8> = []
+        push_field(mut rpc, 2, body)
+        rpcs.push(rpc)
+    }
+    let sent: u64 = 0
+    let start = std.perf.now_ns()
+    for rpc in rpcs {
+        events.clear()
+        for i in 0..copies + 1 { let _ = g.receive(mesh[i], rpc, 2, mut events) }
+        if verdicts {
+            for event in events { if event is .Message { id, .. } { g.report(id, .Accept, 2) } }
+        }
+        for peer in g.take_waiting() {
+            out.clear()
+            while g.next_rpc(peer, 2, mut out) {}
+            sent += out.len()
+        }
+    }
+    let time = (std.perf.now_ns() - start) / count
+    if verdicts && copies == 0 { assert sent >= count * size * 7 }
+    time
+}
+
+priv fn print_time(name: str, time: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$name: ${time / 1000}.${time % 1000 / 100} µs\n")?
+}
+
+priv fn print_rate(name: str, bytes: u64, time: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$name: ${bytes * 1000 / std.num.max<u64>(time, 1)} MB/s\n")?
+}
+
+pub fn report_libp2p()
+    needs {
+        std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, libp2p.node.Ends, libp2p.quic.Engine, secp256k1.Native,
+        std.tasks.Tasks,
+    } fails { std.sys.IoError } {
+    print_time("both sides of a new connection", best({ => handshake_time(20) }))?
+    let text = noise(32_000_000)
+    let time = best({ => stream_time(text) })
+    print_rate("a stream in memory, both sides in one thread", text.len(), time)?
+    let chunk = noise(8_000_000)
+    print_rate("a chunk of a response, to write", chunk.len(), best({ => writing_time(chunk) }))?
+    print_rate("the same, to read", chunk.len(), best({ => reading_time(chunk) }))?
+    print_rate("a response between two nodes", 32_000_000, loopback_time(chunk, 4)?)?
+    for size in [240u64, 100_000] {
+        print_time("a message of $size bytes, for 7 others", best({ => gossip_time(size, 0, true) }))?
+        print_time("the same, and 7 copies", best({ => gossip_time(size, 7, true) }))?
+        print_time("the same without a verdict", best({ => gossip_time(size, 0, false) }))?
+    }
+}

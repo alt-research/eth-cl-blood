@@ -1,0 +1,139 @@
+/// A socket with all its connections, which is as much of a node as this program needs.
+namespace quic_probe
+
+struct Link {
+    connection: libp2p.quic.Connection
+    events: Vec<libp2p.Event>
+    ending: Option<libp2p.quic.Ending>
+    is_dialed: bool
+    is_told: bool
+    was_ready: bool
+    /// When it was made, in nanoseconds.
+    since: u64
+    pings: Option<u32>
+}
+
+linear struct Station {
+    endpoint: libp2p.quic.Endpoint
+    port: libp2p.quic.Port
+    poller: std.sys.Poller
+    links: Vec<Link>
+    key: libp2p.PublicKey
+    names: Vec<str>
+    /// The socket takes no more now.
+    is_full: bool
+}
+
+priv const TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+
+fn Station.open(secret: [u8; 32], random: [u8; 32], limits: libp2p.quic.Limits, at: std.sys.SocketAddr) -> Station
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, libp2p.quic.Engine, secp256k1.Native } fails { std.sys.IoError } {
+    let .Some(key) = move secp256k1.SecretKey.read(secret) else { fail std.sys.io(std.sys.IoKind.Invalid, "key") }
+    let public = libp2p.PublicKey.from_secret(key)
+    let made = libp2p.quic.Endpoint.new(key, random, limits, std.sys.Clock.wall().ns.to_u64() / 1_000_000_000)
+    key.wipe()
+    let .Some(endpoint) = move made else { fail std.sys.io(std.sys.IoKind.Invalid, "certificate") }
+    match move try libp2p.quic.Port.open(at, mut endpoint) {
+        .Err(why) => {
+            endpoint.close()
+            fail why
+        }
+        .Ok(port) => Station.start(move endpoint, move port, public)?,
+    }
+}
+
+priv fn Station.start(move endpoint: libp2p.quic.Endpoint, move port: libp2p.quic.Port, key: libp2p.PublicKey) -> Station
+    needs { std.sys.Net, std.sys.Poll, libp2p.quic.Engine } fails { std.sys.IoError } {
+    let fd = port.fd
+    let made: Result<std.sys.Poller, std.sys.IoError> = try {
+        let poller = std.sys.Poll.open()?
+        std.sys.Poll.register(mut poller, fd, TOKEN, std.sys.Interest.of(.Readable))?
+        .Ok(poller)
+    } catch { why => .Err(why) }
+    match made {
+        .Err(why) => {
+            endpoint.close()
+            port.close()
+            fail why
+        }
+        .Ok(poller) => Station {
+            endpoint: move endpoint, port: move port, poller, links: [], key,
+            names: [libp2p.IDENTIFY_PROTOCOL, libp2p.PING_PROTOCOL], is_full: false,
+        },
+    }
+}
+
+fn Station.close(move s: Station) needs { std.sys.Net, std.sys.Poll, libp2p.quic.Engine } {
+    // The last packets are for peers that would wait otherwise.
+    let _ = s.port.send(mut s.endpoint)
+    let Station { endpoint, port, poller, .. } = move s
+    endpoint.close()
+    port.close()
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+priv fn Station.add(mut s: Station, move connection: libp2p.quic.Connection, is_dialed: bool, now: u64) {
+    s.links.push(Link {
+        connection, events: [], ending: .None, is_dialed, is_told: false, was_ready: false, since: now, pings: .None,
+    })
+}
+
+/// False if that can't be done at all.
+fn Station.dial(mut s: Station, to: std.sys.SocketAddr, expected: Option<libp2p.PeerId>) -> bool
+    needs { std.sys.Clock, libp2p.quic.Engine } {
+    let now = std.sys.Clock.now()
+    let made = s.endpoint.dial(to, expected, s.names, now)
+    if made is .Some(connection) { s.add(connection, true, now) }
+    s.links.len() > 0
+}
+
+/// Ends a connection on this side.
+fn Station.leave(mut s: Station, i: u64) needs { std.sys.Clock, libp2p.quic.Engine } {
+    s.links[i].ending = .Some(.Dropped)
+    s.endpoint.drop(mut s.links[i].connection, std.sys.Clock.now())
+}
+
+/// Has a connection say what was left for it since its turn.
+fn Station.fill(mut s: Station, i: u64) needs { std.sys.Clock, libp2p.quic.Engine } {
+    s.endpoint.fill(mut s.links[i].connection, std.sys.Clock.now())
+}
+
+/// Sends what waits, waits until something comes or has to be done, at most until some time, and
+/// leaves the events with the connections.
+fn Station.turn(mut s: Station, until: u64)
+    needs { std.sys.Poll, std.sys.Clock, libp2p.quic.Engine, secp256k1.Native } fails { std.sys.IoError } {
+    // As long as the socket takes everything, it goes on with those whose turn was over.
+    let is_full = !s.port.send(mut s.endpoint)
+    if is_full != s.is_full {
+        s.is_full = is_full
+        let interest = std.sys.Interest.of(.Readable)
+        if is_full { interest = interest.with(.Writable) }
+        std.sys.Poll.modify(mut s.poller, s.port.fd, TOKEN, interest)?
+    }
+    let now = std.sys.Clock.now()
+    let due = std.num.min<u64>(s.endpoint.due(), until)
+    let wait = if due <= now || (s.endpoint.has_touched() && !is_full) { 0 } else { due - now }
+    let ready: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut s.poller, mut ready, .Some(wait))?
+    let now = std.sys.Clock.now()
+    if ready.any({ event => event.readable }) {
+        let new: Vec<libp2p.quic.Number> = []
+        for _ in 0..8 { if !s.port.receive(mut s.endpoint, now, mut new)? { break } }
+        for number in new { s.add(s.endpoint.accept(number, s.names, now), false, now) }
+    }
+    if s.endpoint.due() <= now { s.endpoint.wake(now) }
+    for number in s.endpoint.take_touched() { s.serve(number, now) }
+}
+
+priv fn Station.serve(mut s: Station, number: libp2p.quic.Number, now: u64) needs { libp2p.quic.Engine } {
+    let .Some(i) = s.links.find_index({ link => link.connection.number == number }) else { return }
+    if s.links[i].ending.is_some() { return }
+    let result = try s.endpoint.advance(mut s.links[i].connection, mut s.links[i].events)
+    match result {
+        .Ok(_) => s.endpoint.fill(mut s.links[i].connection, now),
+        .Err(why) => {
+            s.links[i].ending = .Some(why)
+            s.endpoint.drop(mut s.links[i].connection, now)
+        }
+    }
+}

@@ -1,0 +1,501 @@
+/// A host beside somebody who follows no rules.
+namespace libp2p.node
+
+/// The other side, which is only a connection.
+priv struct Rough {
+    host: Host
+    conn: Conn
+    keys: libp2p.NoiseKeys
+    connection: libp2p.Connection
+    events: Vec<libp2p.Event>
+    now: u64
+}
+
+priv const GOSSIP: str = "/meshsub/1.2.0"
+priv const RANGE: str = "/eth2/beacon_chain/req/beacon_blocks_by_range/2/ssz_snappy"
+
+/// Both have done the first steps, and the host's own streams aren't answered yet.
+priv fn rough(names: Vec<str>) -> Rough needs { secp256k1.Native } fails { std.NotFound } {
+    let h = make_host(1, [.StatusV2, .Ping, .BlocksByRange, .MetaDataV3])?
+    let bytes: [u8; 32] = [77; 32]
+    let .Some(secret) = move secp256k1.SecretKey.read(bytes) else { fail std.NotFound {} }
+    let keys = libp2p.NoiseKeys.new(secret, [78; 32])
+    secret.wipe()
+    let connection = libp2p.Connection.dial(keys, [79; 32], .Some(h.id), names, libp2p.Limits {}, 0)
+    let conn = h.accept(address(77), [80; 32], 0)
+    let r = Rough { host: h, conn, keys, connection, events: [], now: 0 }
+    let _ = r.tell()
+    loop {
+        // One byte at a time, so that the rest waits once the connection is ready.
+        while !r.connection.is_ready() && r.host.output(conn).len() > 0 {
+            let byte = r.host.output(conn)[0]
+            r.host.sent(conn, 1)
+            let _ = try r.connection.receive(r.keys, [byte], mut r.events)
+        }
+        if r.connection.is_ready() { break }
+        let _ = r.tell()
+    }
+    r
+}
+
+/// Gives what the rough side has to the host.
+priv fn Rough.tell(mut r: Rough) -> u64 needs { secp256k1.Native } {
+    r.connection.fill()
+    let bytes = r.connection.output.view_of().to_vec()
+    r.connection.output.drop(bytes.len())
+    r.host.receive(r.conn, bytes, r.now)
+    bytes.len()
+}
+
+/// Gives what the host has to the rough side.
+priv fn Rough.hear(mut r: Rough) -> u64 needs { secp256k1.Native } {
+    r.host.fill(r.conn, r.now)
+    let bytes = r.host.output(r.conn).to_vec()
+    r.host.sent(r.conn, bytes.len())
+    let _ = try r.connection.receive(r.keys, bytes, mut r.events)
+    bytes.len()
+}
+
+priv fn Rough.talk(mut r: Rough) needs { secp256k1.Native } {
+    while r.tell() + r.hear() > 0 {}
+}
+
+/// Opens a stream and sends something on it.
+priv fn Rough.open(mut r: Rough, name: str, bytes: [u8]) -> u32 fails { std.NotFound } {
+    let .Some(stream) = r.connection.open([name.clone()], 262_144) else { fail std.NotFound {} }
+    let _ = r.connection.send(stream, bytes)
+    stream
+}
+
+priv fn Rough.news(mut r: Rough) -> Vec<str> { kinds(r.host.take_events()) }
+
+/// What came on a stream since the last time.
+priv fn Rough.heard(r: Rough, stream: u32) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for event in r.events {
+        if event is .Data { stream: other, bytes } { if other == stream { all.push_bytes(bytes) } }
+    }
+    all
+}
+
+priv fn Rough.has(r: Rough, expected: libp2p.Event) -> bool { r.events.any({ event => event == expected }) }
+
+/// Whether the host has cut a stream off, maybe before the rough side heard of the protocol.
+priv fn Rough.lost(r: Rough, stream: u32) -> bool { r.has(.Reset(stream)) || r.has(.Refused(stream)) }
+
+/// An RPC with a subscription for blocks, and its length.
+priv fn subscription() -> Vec<u8> {
+    let part: Vec<u8> = []
+    libp2p.push_number_field(mut part, 1, 1)
+    libp2p.push_bytes_field(mut part, 2, b"/eth2/01020304/beacon_block/ssz_snappy")
+    let rpc: Vec<u8> = []
+    libp2p.push_bytes_field(mut rpc, 1, part)
+    let framed: Vec<u8> = []
+    libp2p.push_framed(mut framed, rpc)
+    framed
+}
+
+priv fn gossip_names() -> Vec<str> { [GOSSIP] }
+
+test "gossip that comes early" {
+    provide { secp256k1.Native } {
+        let r = rough(gossip_names())?
+        assert r.host.gossip.subscribe(DIGEST, .Block, block_config(), 0)
+        assert r.news() == ["connected"]
+        let _ = r.open(GOSSIP, subscription())?
+        let _ = r.tell()
+        // The host doesn't know yet how the peer takes gossip.
+        assert r.host.links[0].connection.held() == subscription().len()
+        assert r.news().len() == 0
+        r.talk()
+        assert r.news() == ["subscribed"]
+        // Nothing is kept of what was read, and what came early counts as used.
+        let long: Vec<u8> = []
+        let rpc: Vec<u8> = []
+        libp2p.push_bytes_field(mut rpc, 15, Vec.filled(2_000_000, 0u8))
+        libp2p.push_framed(mut long, rpc)
+        let r = rough(gossip_names())?
+        let stream = r.open(GOSSIP, long)?
+        r.talk()
+        assert r.connection.waiting(stream) == 0
+        for other in r.host.links[0].streams { if other.role is .GossipIn(input) { assert input.len() == 0 } }
+        assert r.host.links[0].connection.held() == 0
+        // More than the window isn't taken before that.
+        let r = rough(gossip_names())?
+        let stream = r.open(GOSSIP, Vec.filled(1_000_000, 0u8))?
+        for _ in 0..5 { let _ = r.tell() }
+        let left = r.connection.waiting(stream)
+        assert left >= 1_000_000 - 262_144 && left < 1_000_100 - 262_144
+    }
+}
+
+test "gossip on several streams" {
+    provide { secp256k1.Native } {
+        let r = rough(gossip_names())?
+        assert r.host.gossip.subscribe(DIGEST, .Block, block_config(), 0)
+        let streams: Vec<u32> = []
+        for _ in 0..5 { streams.push(r.open(GOSSIP, subscription()[..3])?) }
+        r.talk()
+        for i in 0..4 { assert r.lost(streams[i]) }
+        assert !r.lost(streams[4]) && r.news() == ["connected"]
+        assert r.connection.send(streams[4], subscription()[3..])
+        r.talk()
+        assert r.news() == ["subscribed"]
+        // An end of its stream is no reason to part.
+        r.connection.finish(streams[4])
+        r.talk()
+        assert r.has(.Finished(streams[4])) && r.news().len() == 0
+        let _ = r.open(GOSSIP, subscription())?
+        r.talk()
+        assert !r.host.is_over(r.conn)
+    }
+}
+
+test "gossip that makes no sense" {
+    provide { secp256k1.Native } {
+        // The most that an RPC may have, and one more.
+        let most: Vec<u8> = []
+        libp2p.push_varint(mut most, 12_234_442)
+        let long: Vec<u8> = []
+        libp2p.push_varint(mut long, 12_234_443)
+        for case in 0..5 {
+            let r = rough(gossip_names())?
+            r.talk()
+            let bytes: Vec<u8> = match case {
+                0 => long.clone(),
+                1 => [3, 0xff, 0xff, 0xff],
+                2 => [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+                // A good one after a bad one doesn't help.
+                3 => {
+                    let both: Vec<u8> = [3, 0xff, 0xff, 0xff]
+                    both.push_bytes(subscription())
+                    both
+                }
+                _ => most.clone(),
+            }
+            let _ = r.open(GOSSIP, bytes)?
+            r.talk()
+            assert r.host.is_over(r.conn) == (case < 4)
+            if case < 4 { assert r.news() == ["connected", "disconnected Why.BadGossip"] }
+        }
+        // What came after it isn't looked at.
+        let r = rough(gossip_names())?
+        r.talk()
+        let _ = r.open(GOSSIP, [3, 0xff, 0xff, 0xff])?
+        let _ = r.open(RANGE, libp2p.reqresp.write_request(.BlocksByRange, [9; 24]))?
+        r.talk()
+        assert r.news() == ["connected", "disconnected Why.BadGossip"]
+        // Without gossip there is no use for a peer.
+        let r = rough([])?
+        r.talk()
+        assert r.news() == ["connected", "disconnected Why.BadGossip"]
+    }
+}
+
+test "pings of the peer" {
+    provide { secp256k1.Native } {
+        let r = rough(gossip_names())?
+        let first = r.open(libp2p.PING_PROTOCOL, [5; 32])?
+        let second = r.open(libp2p.PING_PROTOCOL, [6; 40])?
+        let third = r.open(libp2p.PING_PROTOCOL, [7; 32])?
+        r.talk()
+        assert r.heard(first) == [5u8; 32] && r.heard(second) == [6u8; 32] && r.lost(third)
+        // One that is over makes room for another.
+        r.connection.finish(first)
+        r.talk()
+        assert r.has(.Finished(first))
+        let fourth = r.open(libp2p.PING_PROTOCOL, [8; 64])?
+        r.talk()
+        assert r.heard(fourth) == [8u8; 64]
+        // The answers wait here if the peer doesn't take them, but not all of them.
+        let size: u64 = 0
+        while !r.lost(fourth) && size < 2_000_000 {
+            let _ = r.connection.send(fourth, Vec.filled(32_768, 9u8))
+            size += 32_768
+            r.talk()
+        }
+       
+        assert size >= 393_216 && size <= 600_000 && !r.host.is_over(r.conn)
+    }
+}
+
+test "requests that make no sense" {
+    provide { secp256k1.Native } {
+        let r = rough(gossip_names())?
+        r.talk()
+        let _ = r.news()
+        // A wrong length, and an end before all is there.
+        let first = r.open(RANGE, [25, 0xff])?
+        let second = r.open(RANGE, [24, 0xff])?
+        r.connection.finish(second)
+        r.talk()
+        assert r.news() == ["asked badly", "asked badly"]
+        for stream in [first, second] {
+            let answer = r.heard(stream)
+            assert answer[0] == 1 && r.has(.Finished(stream))
+        }
+        // Two may be on their way, and nobody waits for the others.
+        let slow: Vec<u32> = []
+        for _ in 0..3 { slow.push(r.open(RANGE, [24, 0xff])?) }
+        r.talk()
+        assert r.news().len() == 0 && r.heard(slow[2])[0] == 139 && r.has(.Finished(slow[2]))
+        assert r.heard(slow[0]).len() == 0
+        r.now = 9_999
+        r.host.tick(r.now)
+        r.talk()
+        assert !r.lost(slow[0])
+        r.now = 10_000
+        r.host.tick(r.now)
+        r.talk()
+        assert r.lost(slow[0]) && r.lost(slow[1]) && r.news().len() == 0
+        assert !r.host.is_over(r.conn)
+        // A good one after all of that.
+        let good = r.open(RANGE, libp2p.reqresp.write_request(.BlocksByRange, [9; 24]))?
+        r.talk()
+        assert r.news() == ["asked"] && r.heard(good).len() == 0
+        // The peer may give it up.
+        r.connection.reset(good)
+        r.talk()
+        assert r.news() == ["dropped"] && !r.host.respond(r.conn, good, DIGEST, b"too late")
+    }
+}
+
+test "what the peer says of itself" {
+    provide { secp256k1.Native } {
+        for case in 0..3 {
+            let r = rough([libp2p.IDENTIFY_PROTOCOL, GOSSIP])?
+            r.talk()
+            let stream: u32 = 0
+            for event in r.events {
+                if event is .Agreed { stream: other, place: 0, is_ours: false } { stream = other }
+            }
+            assert stream != 0 && r.news() == ["connected"]
+            let info = libp2p.Info { agent: b"rough" }
+            let bytes = info.write()
+            if case == 1 { bytes = [0xff, 0xff, 0x7f] }
+            if case == 2 { bytes.truncate(3) }
+            let _ = r.connection.send(stream, bytes)
+            r.talk()
+            assert r.news() == if case == 0 { ["identified"] } else { [] }
+            assert r.lost(stream) == (case < 2)
+            r.now = 10_000
+            r.host.tick(r.now)
+            r.talk()
+            assert r.lost(stream) && !r.host.is_over(r.conn)
+        }
+    }
+}
+
+test "a peer that goes away" {
+    provide { secp256k1.Native } {
+        for case in 0..2 {
+            let r = rough(gossip_names())?
+            r.talk()
+            if case == 0 { r.connection.go_away(0) } else { r.connection.output.push([1; 300]) }
+            r.talk()
+            let events = r.host.take_events()
+            assert events.len() == 2 && events[0] is .Connected { .. }
+            let .Disconnected { why, conn } = events[1] else { assert false }
+            assert conn == r.conn && (if case == 0 { why == .Left } else { why is .Broken(_) })
+            // Nothing that comes later counts.
+            r.host.receive(r.conn, [1; 100], 0)
+            r.host.closed(r.conn, 0)
+            assert r.host.take_events().len() == 0
+        }
+    }
+}
+
+/// Pings that are answered wrongly, or not at all.
+test "answers to pings" {
+    provide { secp256k1.Native } {
+        for case in 0..3 {
+            let r = rough(if case == 2 { gossip_names() } else { [libp2p.PING_PROTOCOL, GOSSIP] })?
+            r.talk()
+            let _ = r.news()
+            r.now = 15_000
+            r.host.tick(r.now)
+            r.talk()
+            let stream: u32 = 0
+            let ping: Vec<u8> = []
+            for event in r.events {
+                if event is .Data { stream: other, bytes } {
+                    stream = other
+                    ping = bytes.clone()
+                }
+            }
+            assert (ping.len() == 32) == (case < 2)
+            if case == 0 {
+                ping[31] ^= 1
+                let _ = r.connection.send(stream, ping)
+                r.talk()
+                assert r.news() == ["disconnected Why.Silent"]
+                continue
+            }
+            // It isn't asked again if it doesn't know such streams.
+            for now in [34_999u64, 35_000, 60_000] {
+                r.now = now
+                r.host.tick(r.now)
+                r.talk()
+                assert r.host.is_over(r.conn) == (case == 1 && now >= 35_000)
+            }
+        }
+    }
+}
+
+/// How many bytes of a stream go before the rough side hears anything.
+priv fn Rough.push(mut r: Rough, stream: u32, bytes: [u8]) -> u64 needs { secp256k1.Native } {
+    let _ = r.connection.send(stream, bytes)
+    while r.tell() > 0 {}
+    bytes.len() - r.connection.waiting(stream)
+}
+
+/// The stream on which the host asks for blocks.
+priv fn Rough.asked(r: Rough) -> u32 fails { std.NotFound } {
+    for event in r.events {
+        if event is .Agreed { stream, place: 1, is_ours: false } { return stream }
+    }
+    fail std.NotFound {}
+}
+
+/// Four times as much as a new stream may have, for whatever is long.
+test "how much a peer may send ahead" {
+    provide { secp256k1.Native } {
+        let names: Vec<str> = [GOSSIP, RANGE]
+        let r = rough(names)?
+        r.talk()
+        let _ = r.news()
+        r.host.ask(r.conn, 1, [blocks(1)], 0)
+        r.talk()
+        let stream = r.asked()?
+        // The request comes once, although the peer hasn't agreed yet when it's sent.
+        assert r.heard(stream) == libp2p.reqresp.write_request(.BlocksByRange, [9; 24])
+        let block: Vec<u8> = []
+        for i in 0..100_000 { block.push_bytes(std.crypto.sha256("block $i")) }
+        let bytes: Vec<u8> = []
+        libp2p.reqresp.push_chunk(mut bytes, .BlocksByRange, DIGEST, block)
+        let sent = r.push(stream, bytes)
+        assert sent > 1_048_000 && sent <= 1_048_576
+        r.talk()
+        // More can't come, so the host is done with the stream.
+        assert r.news() == ["chunk", "answered"] && r.lost(stream)
+        // An RPC with a field that nobody knows.
+        let stream = r.open(GOSSIP, subscription())?
+        r.talk()
+        let rpc: Vec<u8> = []
+        libp2p.push_bytes_field(mut rpc, 15, block)
+        let bytes: Vec<u8> = []
+        libp2p.push_framed(mut bytes, rpc)
+        let sent = r.push(stream, bytes)
+        assert sent > 1_048_000 && sent <= 1_048_576
+        r.talk()
+        assert r.connection.waiting(stream) == 0 && !r.host.is_over(r.conn)
+    }
+}
+
+/// Asks the host for blocks.
+priv fn Rough.ask(mut r: Rough) -> u32 needs { secp256k1.Native } fails { std.NotFound } {
+    let stream = r.open(RANGE, libp2p.reqresp.write_request(.BlocksByRange, [9; 24]))?
+    r.talk()
+    assert r.news() == ["asked"]
+    stream
+}
+
+/// Lets the time go on in steps.
+priv fn Rough.wait(mut r: Rough, end: u64) needs { secp256k1.Native } {
+    while r.now < end {
+        r.now += 700
+        r.host.tick(r.now)
+        r.talk()
+    }
+}
+
+/// The rough side never says that it has used something, so 256 KiB is all that it takes.
+test "responses that nobody takes" {
+    provide { secp256k1.Native } {
+        let r = rough(gossip_names())?
+        r.talk()
+        let _ = r.news()
+        let block: Vec<u8> = Vec.filled(5_000_000, 0u8)
+        let first = r.ask()?
+        let count: u64 = 0
+        while r.host.respond_framed(r.conn, first, DIGEST, 5_000_000, block) { count += 1 }
+        r.host.end_response(r.conn, first)
+        // With the end of the response the peer may ask again, but there is no more room for that.
+        let second = r.ask()?
+        assert count == 7 && !r.host.respond(r.conn, second, DIGEST, b"a block")
+        r.wait(10_500)
+        assert r.host.waiting(r.conn, first) > 34_000_000 && !r.lost(first)
+        r.wait(11_200)
+        assert r.lost(first) && r.host.links[0].connection.waiting_in_all() == 0
+        // The other one had nothing to wait for.
+        assert !r.lost(second) && r.news().len() == 0
+        assert r.host.respond_framed(r.conn, second, DIGEST, 5_000_000, block)
+        r.talk()
+        r.wait(30_000)
+        assert r.lost(second) && r.news() == ["dropped"]
+    }
+}
+
+/// Being slow is allowed, and whoever sends hears when it's time for more.
+test "responses that somebody takes slowly" {
+    provide { secp256k1.Native } {
+        let r = rough(gossip_names())?
+        r.talk()
+        let _ = r.news()
+        let stream = r.ask()?
+        assert r.host.respond_framed(r.conn, stream, DIGEST, 700_000, Vec.filled(700_000, 0u8))
+        let taken: u64 = 0
+        for i in 1..7 {
+            r.wait(i * 8000)
+            assert !r.lost(stream)
+            let size = r.heard(stream).len() - taken
+            taken += size
+            r.connection.consumed(stream, size)
+            r.talk()
+        }
+        assert r.heard(stream).len() == 1 + 4 + 3 + 700_000 && r.news() == ["taken"]
+        // One that never had to wait says nothing.
+        assert r.host.respond(r.conn, stream, DIGEST, b"a short one")
+        r.host.end_response(r.conn, stream)
+        r.talk()
+        assert r.has(.Finished(stream)) && r.news().len() == 0
+    }
+}
+
+
+/// Not everybody answers pings, and once is enough to find that out.
+test "a peer without pings" {
+    provide { secp256k1.Native } {
+        let r = rough(gossip_names())?
+        r.talk()
+        assert r.host.links[0].pinged == 0
+        r.wait(15_400)
+        assert r.host.links[0].pinged == std.u64.MAX && r.host.links[0].pings.is_none()
+        r.wait(60_000)
+        assert !r.host.is_over(r.conn)
+    }
+}
+
+/// Two requests of a kind may be open, and one counts until its response has ended.
+test "requests that were taken count" {
+    provide { secp256k1.Native } {
+        let r = rough(gossip_names())?
+        r.talk()
+        let _ = r.news()
+        let request = libp2p.reqresp.write_request(.BlocksByRange, [9; 24])
+        let first = r.open(RANGE, request)?
+        let second = r.open(RANGE, request)?
+        let third = r.open(RANGE, request)?
+        r.talk()
+        assert r.news() == ["asked", "asked"]
+        assert r.heard(first).len() == 0 && r.heard(second).len() == 0 && r.heard(third)[0] == 139
+        // One for metadata has no bytes, so nothing has to come after its name, not even the end.
+        let _ = r.open("/eth2/beacon_chain/req/metadata/3/ssz_snappy", [])?
+        r.talk()
+        assert r.news() == ["asked"]
+        r.host.end_response(r.conn, first)
+        let fourth = r.open(RANGE, request)?
+        r.talk()
+        assert r.news() == ["asked"] && r.heard(fourth).len() == 0
+    }
+}

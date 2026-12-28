@@ -1,0 +1,223 @@
+/// What a validator signs.
+///
+/// Two kinds of messages can get a validator slashed: blocks and votes. `Chain` gives them as
+/// `Slashable`, and only `Guard.approve` makes a `Permit` of that, once slashing protection has
+/// them on disk. All others come as `Harmless`, which only this file makes. A key signs nothing but
+/// a `Permit`, so a program can't sign a vote or a block without asking, nor by mistake.
+namespace validator_core
+
+/// `DOMAIN_APPLICATION_BUILDER` of the builder specs.
+priv const DOMAIN_REGISTRATION: [u8; 4] = [0, 0, 0, 1]
+
+/// `TARGET_AGGREGATORS_PER_COMMITTEE` of the consensus specs.
+priv const AGGREGATORS: u64 = 16
+/// `TARGET_AGGREGATORS_PER_SYNC_SUBCOMMITTEE`.
+priv const SYNC_AGGREGATORS: u64 = 16
+/// `SYNC_COMMITTEE_SUBNET_COUNT`.
+pub const SUBCOMMITTEES: u64 = 4
+
+/// Which keys sign: those of BLS until Izar, and post-quantum ones from then on.
+@derive(Copy, Eq, Show)
+pub enum KeyKind {
+    Bls
+    PostQuantum
+}
+
+/// A block or a vote, as slashing protection sees it.
+@derive(Copy)
+pub struct Slashable {
+    priv message: slashing_protection.Message
+    priv kind: KeyKind
+}
+
+/// A message that nobody gets slashed for.
+@derive(Copy)
+pub struct Harmless {
+    priv root: [u8; 32]
+    priv kind: KeyKind
+}
+
+/// What one key may sign now.
+pub struct Permit {
+    priv pubkey: [u8; 48]
+    priv root: [u8; 32]
+    priv kind: KeyKind
+}
+
+pub fn Permit.pubkey(permit: Permit) -> [u8; 48] { permit.pubkey }
+pub fn Permit.root(permit: Permit) -> [u8; 32] { permit.root }
+pub fn Permit.kind(permit: Permit) -> KeyKind { permit.kind }
+
+pub fn Slashable.message(slashable: Slashable) -> slashing_protection.Message { slashable.message }
+pub fn Harmless.root(harmless: Harmless) -> [u8; 32] { harmless.root }
+
+/// Lets a key sign it.
+pub fn Harmless.by(harmless: Harmless, pubkey: [u8; 48]) -> Permit {
+    Permit { pubkey, root: harmless.root, kind: harmless.kind }
+}
+
+/// Only for `Guard.approve`, which has the message on disk.
+priv fn permit_of(approved: slashing_protection.Approved, kind: KeyKind) -> Permit {
+    Permit { pubkey: approved.pubkey(), root: approved.root(), kind }
+}
+
+/// A network, whose forks and genesis are part of all that is signed.
+pub struct Chain {
+    pub spec: spec.Spec
+    pub genesis_validators_root: [u8; 32]
+}
+
+pub fn Chain.epoch_of(chain: Chain, slot: u64) -> u64 { slot / chain.spec.slots_per_epoch }
+
+/// The rules in a slot.
+pub fn Chain.spec_at(chain: Chain, slot: u64) -> spec.Spec {
+    chain.spec.at(chain.fork_of(slot))
+}
+
+pub fn Chain.fork_of(chain: Chain, slot: u64) -> spec.Fork { chain.spec.fork_at(chain.epoch_of(slot)) }
+
+/// The period whose sync committee signs in a slot. What is signed in a slot goes into the block
+/// of the next one, so the last slot of a period belongs to the next committee.
+pub fn Chain.sync_period(chain: Chain, slot: u64) -> u64 {
+    chain.epoch_of(slot.saturating_add(1)) / chain.spec.epochs_per_sync_committee_period
+}
+
+/// The keys that sign what is of an epoch.
+pub fn Chain.key_kind(chain: Chain, epoch: u64) -> KeyKind {
+    if chain.spec.fork_at(epoch) >= spec.Fork.Izar { .PostQuantum } else { .Bls }
+}
+
+/// The version is that of the epoch's fork, and not that of the state which a node has: around a
+/// fork, these differ.
+priv fn domain_in(chain: Chain, purpose: [u8; 4], epoch: u64) -> [u8; 32] {
+    let version = chain.spec.version_of(chain.spec.fork_at(epoch))
+    transition.compute_domain(purpose, version, chain.genesis_validators_root, chain.spec)
+}
+
+/// The signing root of something of a slot.
+priv fn root_in<T: ssz.Ssz>(chain: Chain, x: T, purpose: [u8; 4], slot: u64) -> [u8; 32] {
+    transition.compute_signing_root(x, domain_in(chain, purpose, chain.epoch_of(slot)), chain.spec_at(slot))
+}
+
+priv fn harmless_in<T: ssz.Ssz>(chain: Chain, x: T, purpose: [u8; 4], slot: u64) -> Harmless {
+    Harmless { root: root_in(chain, x, purpose, slot), kind: chain.key_kind(chain.epoch_of(slot)) }
+}
+
+// ── What can be slashed ──
+
+/// `block` has to be of the fork of its slot.
+pub fn Chain.block(chain: Chain, block: types.BeaconBlock) -> Slashable {
+    Slashable {
+        message: .Block { slot: block.slot, root: root_in(chain, block, transition.DOMAIN_BEACON_PROPOSER, block.slot) }
+        kind: chain.key_kind(chain.epoch_of(block.slot))
+    }
+}
+
+/// The epoch of a vote is that of its target, which is also that of its slot in every vote that
+/// `check_vote` lets through.
+pub fn Chain.vote(chain: Chain, data: types.AttestationData) -> Slashable {
+    let domain = domain_in(chain, transition.DOMAIN_BEACON_ATTESTER, data.target.epoch)
+    Slashable {
+        message: .Vote {
+            source: data.source.epoch
+            target: data.target.epoch
+            root: transition.compute_signing_root(data, domain, chain.spec_at(data.slot))
+        }
+        kind: chain.key_kind(data.target.epoch)
+    }
+}
+
+// ── What can't ──
+
+/// What a proposer reveals in its block of a slot, until Izar.
+pub fn Chain.randao(chain: Chain, slot: u64) -> Harmless {
+    harmless_in(chain, chain.epoch_of(slot), transition.DOMAIN_RANDAO, slot)
+}
+
+/// Its signature says who aggregates the votes of a committee, until Izar.
+pub fn Chain.selection(chain: Chain, slot: u64) -> Harmless {
+    harmless_in(chain, slot, transition.DOMAIN_SELECTION_PROOF, slot)
+}
+
+pub fn Chain.aggregate(chain: Chain, message: types.AggregateAndProof) -> Harmless {
+    harmless_in(chain, message, transition.DOMAIN_AGGREGATE_AND_PROOF, message.aggregate.data.slot)
+}
+
+/// A member of a sync committee signs the root of the head, from Altair until Izar.
+pub fn Chain.sync_message(chain: Chain, slot: u64, head: [u8; 32]) -> Harmless {
+    harmless_in(chain, head, transition.DOMAIN_SYNC_COMMITTEE, slot)
+}
+
+/// Its signature says who adds up the signatures of a quarter of the sync committee.
+pub fn Chain.sync_selection(chain: Chain, slot: u64, subcommittee: u64) -> Harmless {
+    let data = types.SyncAggregatorSelectionData { slot, subcommittee_index: subcommittee }
+    harmless_in(chain, data, transition.DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF, slot)
+}
+
+pub fn Chain.contribution(chain: Chain, message: types.ContributionAndProof) -> Harmless {
+    harmless_in(chain, message, transition.DOMAIN_CONTRIBUTION_AND_PROOF, message.contribution.slot)
+}
+
+/// The payload for a block of ours, from Gloas on. Only the one that the block promises is of any
+/// use, so nobody gets slashed for another one.
+pub fn Chain.payload(chain: Chain, envelope: types.ExecutionPayloadEnvelope) -> Harmless {
+    harmless_in(chain, envelope, transition.DOMAIN_BEACON_BUILDER, envelope.payload.slot_number)
+}
+
+/// What a member of a payload committee has seen, from Gloas on.
+pub fn Chain.payload_vote(chain: Chain, data: types.PayloadAttestationData) -> Harmless {
+    harmless_in(chain, data, transition.DOMAIN_PTC_ATTESTER, data.slot)
+}
+
+/// What a proposer wants of builders' bids for a slot, from Gloas on.
+pub fn Chain.preferences(chain: Chain, preferences: types.ProposerPreferences) -> Harmless {
+    harmless_in(chain, preferences, transition.DOMAIN_PROPOSER_PREFERENCES, preferences.proposal_slot)
+}
+
+/// That a validator leaves for good, until Izar. From Deneb on, the version stays Capella's, so
+/// that an exit that was signed once is good forever (EIP-7044). From Izar on, exits go through a
+/// contract, and none can be signed here.
+pub fn Chain.exit(chain: Chain, exit: types.VoluntaryExit, now: u64) -> Option<Harmless> {
+    let fork = chain.spec.fork_at(now)
+    if fork >= spec.Fork.Izar { return .None }
+    let used = if fork >= spec.Fork.Deneb { spec.Fork.Capella } else { chain.spec.fork_at(exit.epoch) }
+    let version = chain.spec.version_of(used)
+    let domain = transition.compute_domain(
+        transition.DOMAIN_VOLUNTARY_EXIT, version, chain.genesis_validators_root, chain.spec,
+    )
+    .Some(Harmless { root: transition.compute_signing_root(exit, domain, chain.spec), kind: .Bls })
+}
+
+/// What a validator tells builders up to Fulu.
+@derive(Copy, ssz.Ssz)
+pub struct ValidatorRegistration {
+    pub fee_recipient: [u8; 20]
+    pub gas_limit: u64
+    /// In seconds.
+    pub timestamp: u64
+    pub pubkey: [u8; 48]
+}
+
+/// It is signed for the network, but not for a fork.
+pub fn Chain.registration(chain: Chain, registration: ValidatorRegistration) -> Harmless {
+    let version = chain.spec.version_of(.Phase0)
+    let domain = transition.compute_domain(DOMAIN_REGISTRATION, version, [0; 32], chain.spec)
+    Harmless { root: transition.compute_signing_root(registration, domain, chain.spec), kind: .Bls }
+}
+
+// ── Who aggregates ──
+
+/// Whether the hash of a signature is one of `1 / modulo` of all.
+priv fn is_selected(proof: [u8; 96], modulo: u64) -> bool {
+    std.bytes.load_u64_le(std.crypto.sha256(proof), 0) % std.num.max<u64>(modulo, 1) == 0
+}
+
+/// Whether the signature of `Chain.selection` makes someone an aggregator.
+pub fn is_aggregator(committee_length: u64, proof: [u8; 96]) -> bool {
+    is_selected(proof, committee_length / AGGREGATORS)
+}
+
+/// The same for `Chain.sync_selection`.
+pub fn is_sync_aggregator(s: spec.Spec, proof: [u8; 96]) -> bool {
+    is_selected(proof, s.sync_committee_size / SUBCOMMITTEES / SYNC_AGGREGATORS)
+}

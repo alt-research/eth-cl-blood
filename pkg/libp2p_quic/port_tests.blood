@@ -1,0 +1,300 @@
+namespace libp2p.quic
+
+/// An endpoint with its socket and connections, on the address of this machine that nobody else
+/// reaches.
+priv linear struct Station {
+    node: Node
+    port: Port
+}
+
+priv fn station(name: u8, limits: Limits) -> Station
+    needs { Engine, secp256k1.Native, std.sys.Net } {
+    let endpoint = endpoint_of(name, limits)
+    match move try Port.open(std.sys.SocketAddr.localhost(0), mut endpoint) {
+        .Ok(port) => Station {
+            node: Node { endpoint: move endpoint, at: 0, links: [], reads: true, echoes: false, came: 0, sent: 0 }, port: move port,
+        },
+        .Err(_) => {
+            assert false
+        }
+    }
+}
+
+priv fn shut(move s: Station) needs { Engine, std.sys.Net } {
+    let Station { node, port } = move s
+    let Node { endpoint, .. } = move node
+    endpoint.close()
+    port.close()
+}
+
+/// Does all that can be done now, and tells whether that was something.
+priv fn serve(mut s: Station) -> bool
+    needs { Engine, secp256k1.Native, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let new: Vec<Number> = []
+    let is_more = (try s.port.receive(mut s.node.endpoint, now, mut new)) == .Ok(true)
+    for number in new {
+        let connection = s.node.endpoint.accept(number, [ECHO, OTHER], now)
+        s.node.links.push(Link { connection, events: [], ending: .None })
+    }
+    if s.node.endpoint.due() <= now { s.node.endpoint.wake(now) }
+    let touched = s.node.endpoint.take_touched()
+    for number in touched { serve_link(mut s.node, number, now) }
+    let _ = s.port.send(mut s.node.endpoint)
+    is_more || touched.len() > 0
+}
+
+/// Lets two of them talk until something is so, or for ten seconds.
+priv fn talk(mut a: Station, mut b: Station, is_done: (Station, Station) -> bool) -> bool
+    needs { Engine, secp256k1.Native, std.sys.Clock } {
+    let end = std.sys.Clock.now() + 10 * SECOND
+    while !is_done(a, b) {
+        if std.sys.Clock.now() > end { return false }
+        let _ = serve(mut a)
+        let _ = serve(mut b)
+    }
+    true
+}
+
+priv fn call(mut a: Station, b: Station, expected: Option<libp2p.PeerId>) -> bool
+    needs { Engine, std.sys.Net, std.sys.Clock } {
+    let to = std.sys.SocketAddr.localhost(b.port.number() ?? 0)
+    let made = a.node.endpoint.dial(to, expected, [ECHO, OTHER], std.sys.Clock.now())
+    match made {
+        .Some(connection) => {
+            a.node.links.push(Link { connection, events: [], ending: .None })
+            true
+        }
+        .None => false,
+    }
+}
+
+priv fn are_up(a: Station, b: Station) -> bool {
+    a.node.links.len() > 0 && b.node.links.len() == a.node.links.len()
+        && a.node.links.all({ link => link.connection.is_ready() }) && b.node.links.all({ link => link.connection.is_ready() })
+}
+
+test "both ends on one machine" {
+    provide { std.sys.Host, libp2p.ngtcp2.Live, secp256k1.Native } {
+        let a = station(0, Limits {})
+        let b = station(1, Limits {})
+        assert call(mut a, b, .Some(key_of(1).peer_id())) && talk(mut a, mut b, are_up)
+        assert b.node.endpoint.address(b.node.links[0].connection.number) == .Some(std.sys.SocketAddr.localhost(a.port.number() ?? 0))
+        // Three streams in each direction at the same time, and each is right to the last byte.
+        let bytes = noise(3_000_000)
+        for i in 0..3 {
+            let .Some(stream) = a.node.links[0].connection.open([ECHO], 0) else { assert false }
+            assert a.node.links[0].connection.send(stream, bytes[i..])
+            a.node.links[0].connection.finish(stream)
+            let .Some(stream) = b.node.links[0].connection.open([ECHO], 0) else { assert false }
+            assert b.node.links[0].connection.send(stream, bytes[i..])
+            b.node.links[0].connection.finish(stream)
+        }
+        let now = std.sys.Clock.now()
+        a.node.endpoint.fill(mut a.node.links[0].connection, now)
+        b.node.endpoint.fill(mut b.node.links[0].connection, now)
+        assert talk(mut a, mut b, { x, y => x.node.came == 8_999_997 && y.node.came == 8_999_997 })
+        for i in 0..3u32 {
+            assert data_of(b.node.links[0].events, 2 * i).view_of().eq(bytes[i.to_u64()..])
+            assert data_of(a.node.links[0].events, 2 * i + 1).view_of().eq(bytes[i.to_u64()..])
+        }
+        // One end leaves, and the other hears of it.
+        a.node.links[0].connection.go_away(7)
+        a.node.endpoint.drop(mut a.node.links[0].connection, std.sys.Clock.now())
+        assert talk(mut a, mut b, { _, y => y.node.links[0].ending.is_some() })
+        assert b.node.links[0].ending == .Some(.Left(7)) && b.node.endpoint.len() == 0
+        shut(move a)
+        shut(move b)
+    }
+}
+
+test "many connections through one socket" {
+    provide { std.sys.Host, libp2p.ngtcp2.Live, secp256k1.Native } {
+        let a = station(0, Limits { most_from_one: 100, proof_from: 5, proof_from_one: 5, most_unready: 100 })
+        let b = station(1, Limits { most_from_one: 100, proof_from: 5, proof_from_one: 5, most_unready: 100 })
+        for _ in 0..30 { assert call(mut a, b, .None) }
+        assert talk(mut a, mut b, are_up) && a.node.links.len() == 30
+        // Each has its own bytes.
+        for i in 0..30 {
+            let .Some(stream) = a.node.links[i].connection.open([ECHO], 0) else { assert false }
+            assert a.node.links[i].connection.send(stream, noise(50_000 + i))
+            a.node.endpoint.fill(mut a.node.links[i].connection, std.sys.Clock.now())
+        }
+        assert talk(mut a, mut b, { _, y => y.node.came == 30 * 50_000 + 435 })
+        let sizes: Vec<u64> = []
+        for link in b.node.links {
+            let bytes = data_of(link.events, 0)
+            assert bytes == noise(bytes.len())
+            sizes.push(bytes.len())
+        }
+        sizes.sort()
+        for i in 0..30 { assert sizes[i] == 50_000 + i }
+        shut(move a)
+        shut(move b)
+    }
+}
+
+test "packets in one piece and apart" {
+    provide { std.sys.Host, libp2p.ngtcp2.Live, secp256k1.Native } {
+        let a = station(0, Limits {})
+        let b = station(1, Limits {})
+        let to = place_of(std.sys.SocketAddr.localhost(b.port.number() ?? 0))
+        // The system takes the first in one piece, but not one with so many as the second has.
+        for (count, size) in [(10u64, 100u64), (250, 100), (1, 100), (3, 1)] {
+            let bytes = noise(count * size + 7)
+            let whole = Packet { start: 0, size: bytes.len().to_u32(), segment: size.to_u32(), place: to, unused: 0 }
+            assert Engine.send(a.port.fd, bytes, [whole], 0) == 1
+            let came: Vec<u8> = []
+            let packets: u64 = 0
+            let end = std.sys.Clock.now() + 5 * SECOND
+            while came.len() < bytes.len() && std.sys.Clock.now() < end {
+                let read = Engine.receive(b.port.fd, mut b.port.buffer, LARGEST_READ, mut b.port.packets)
+                for i in 0..std.num.max<i32>(read, 0).to_u64() {
+                    let packet = b.port.packets[i]
+                    let start = packet.start
+                    came.push_bytes(b.port.buffer[start..start + packet.size.to_u64()])
+                    packets += (packet.size.to_u64() + packet.segment.to_u64() - 1) / packet.segment.to_u64()
+                    assert address_of(packet.place) == std.sys.SocketAddr.localhost(a.port.number() ?? 0)
+                }
+            }
+            assert came == bytes && packets == (bytes.len() + size - 1) / size
+        }
+        // One that no network takes counts as sent, and those behind it are.
+        let bytes = noise(65_600)
+        let large = Packet { start: 0, size: 65_600, segment: 65_600, place: to, unused: 0 }
+        let small = Packet { start: 9, size: 50, segment: 50, place: to, unused: 0 }
+        assert Engine.send(a.port.fd, bytes, [large, small], 0) == 2
+        let read: i32 = 0
+        while read == 0 {
+            read = Engine.receive(b.port.fd, mut b.port.buffer, LARGEST_READ, mut b.port.packets)
+        }
+        assert read == 1 && b.port.buffer[..50].eq(bytes[9..59])
+        shut(move a)
+        shut(move b)
+    }
+}
+
+test "packets that the socket took before" {
+    provide { std.sys.Host, libp2p.ngtcp2.Live, secp256k1.Native } {
+        let a = station(0, Limits {})
+        let b = station(1, Limits {})
+        a.node.endpoint.joins_packets = false
+        assert call(mut a, b, .None)
+        a.node.endpoint.fill(mut a.node.links[0].connection, std.sys.Clock.now())
+        // The greeting of TLS has two. The first of them went before the socket was full.
+        assert a.node.endpoint.packets.len() == 2
+        a.node.endpoint.sent = 1
+        assert a.port.send(mut a.node.endpoint) && a.node.endpoint.packets.len() == 0 && a.node.endpoint.sent == 0
+        let count: i32 = 0
+        let end = std.sys.Clock.now() + 1_000_000_000
+        while count <= 0 && std.sys.Clock.now() < end {
+            count = Engine.receive(b.port.fd, mut b.port.buffer, LARGEST_READ, mut b.port.packets)
+        }
+        assert count == 1
+        // It is sent again, so this is no harm.
+        assert talk(mut a, mut b, are_up)
+        shut(move a)
+        shut(move b)
+    }
+}
+
+test "an address that is taken" {
+    provide { std.sys.Host, libp2p.ngtcp2.Live, secp256k1.Native } {
+        let a = station(0, Limits {})
+        let e = endpoint_of(1, Limits {})
+        let made = try Port.open(std.sys.SocketAddr.localhost(a.port.number() ?? 0), mut e)
+        match move made {
+            .Ok(port) => {
+                port.close()
+                assert false
+            }
+            .Err(why) => assert "$why".contains("Address already in use"),
+        }
+        e.close()
+        shut(move a)
+    }
+}
+
+/// Puts a packet where an endpoint keeps those that wait.
+priv fn leave(mut e: Endpoint, to: Place, bytes: [u8]) {
+    let start = e.used
+    e.used += std.slice.copy_bytes(mut e.out[start..], bytes)
+    let size = bytes.len().to_u32()
+    e.packets.push(Packet { start, size, segment: size, place: to, unused: 0 })
+}
+
+test "more packets than one call of the system takes" {
+    provide { std.sys.Host, libp2p.ngtcp2.Live, secp256k1.Native } {
+        let a = station(0, Limits {})
+        let b = station(1, Limits {})
+        a.node.endpoint.joins_packets = false
+        let to = place_of(std.sys.SocketAddr.localhost(b.port.number() ?? 0))
+        // Each has 20 bytes and its number in front. They are too short for a connection to look at.
+        for i in 0u64..150 {
+            let bytes = noise(20)
+            bytes[0] = i.to_u8()
+            leave(mut a.node.endpoint, to, bytes)
+        }
+        assert a.port.send(mut a.node.endpoint) && a.node.endpoint.packets.len() == 0
+        let came: u64 = 0
+        let end = std.sys.Clock.now() + 5 * SECOND
+        while came < 150 && std.sys.Clock.now() < end {
+            let read = Engine.receive(b.port.fd, mut b.port.buffer, LARGEST_READ, mut b.port.packets)
+            for i in 0..std.num.max<i32>(read, 0).to_u64() {
+                assert b.port.buffer[b.port.packets[i].start].to_u64() == came
+                came += 1
+            }
+        }
+        assert came == 150
+        // Whoever reads learns that there is more.
+        for i in 0u64..20 { leave(mut a.node.endpoint, to, noise(20 + i)) }
+        assert a.port.send(mut a.node.endpoint)
+        let new: Vec<Number> = []
+        let now = std.sys.Clock.now()
+        assert (try b.port.receive(mut b.node.endpoint, now, mut new)) == .Ok(true)
+        assert (try b.port.receive(mut b.node.endpoint, now, mut new)) == .Ok(false) && new.len() == 0
+        shut(move a)
+        shut(move b)
+    }
+}
+
+test "a socket that takes no more now, or none at all" {
+    provide { std.sys.Host, libp2p.ngtcp2.Live, secp256k1.Native } {
+        let a = station(0, Limits {})
+        // This machine takes everything for itself over UDP at once. A connection of TCP doesn't.
+        let options = std.sys.ListenOptions { backlog: 1 }
+        let .Ok(listener) = move try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), options) else { assert false }
+        let port = (try std.sys.Net.local_port(listener)).ok() ?? 0
+        let .Ok(near) = move try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) else { assert false }
+        let .Ok(other) = move try std.sys.Net.accept(listener) else { assert false }
+        let raw = std.os.into_raw(move near)
+        let own = std.mem.replace(mut a.port.fd, raw)
+        a.node.endpoint.joins_packets = false
+        let to = place_of(std.sys.SocketAddr.localhost(port))
+        let bytes = noise(1000)
+        while a.port.send(mut a.node.endpoint) {
+            assert a.node.endpoint.packets.len() == 0
+            for _ in 0..1000 { leave(mut a.node.endpoint, to, bytes) }
+        }
+        let left = a.node.endpoint.packets.len() - a.node.endpoint.sent
+        assert a.node.endpoint.packets.len() == 1000 && left > 0
+        assert !a.port.send(mut a.node.endpoint) && a.node.endpoint.packets.len() - a.node.endpoint.sent == left
+        // Once the other side has read some, the rest goes.
+        let into = std.bytes.Bytes.new()
+        while !a.port.send(mut a.node.endpoint) {
+            into.clear()
+            assert (try std.sys.Net.recv_upto(other, mut into, 1_000_000)).is_ok()
+        }
+        assert a.node.endpoint.packets.len() == 0
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+        std.sys.Net.close_quiet(other)
+        std.sys.Net.close_quiet(listener)
+
+        // One that isn't there says so when it is read.
+        a.port.fd = 1_000_000
+        let new: Vec<Number> = []
+        assert (try a.port.receive(mut a.node.endpoint, std.sys.Clock.now(), mut new)).is_err() && new.len() == 0
+        a.port.fd = own
+        shut(move a)
+    }
+}
