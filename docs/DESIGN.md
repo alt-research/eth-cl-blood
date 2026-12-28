@@ -124,6 +124,60 @@ The participation takes most of the root after a block: so many random votes tou
 - A changed validator is hashed alone. Eight changed ones side by side could use the vectors at every level.
 - Dropping the first items of a queue makes the whole list and its tree anew.
 
+## Light clients
+
+`light.Client` follows the chain with updates, and never needs a state. `light.Collector` is the other side: it takes in blocks with their states and keeps what clients ask for.
+
+Data from before a fork keeps its proofs when its form changes. So every index comes from the slot of the block that a proof is about, and only the length of a branch comes from the form.
+
+A state hashes its fields once (`ssz.Live.tree`), and the three branches that clients need are hashes that are there already. So they cost about as much as the root.
+
+The official tests only have updates that are right. The refusals are tested on a made up chain in `pkg/light`, which has the few parts of states and blocks that clients look at.
+
+## Upgrades
+
+The state has one type, so an upgrade changes it in place and says only what is new. Fields with a fixed number of entries are empty before their fork, so the upgrade has to make them. It has to give them their length too, which the encoding doesn't show: `fork` tests passed without it, and one of `transition` failed.
+
+`transition.upgrade_to` only goes to the next fork. If several start at once, `process_slots` goes through them one by one.
+
+With a million validators, on one thread of a busy machine (more programs than threads), best and worst of two runs:
+
+| Upgrade to | Time |
+|---|---|
+| Electra | 0.23 to 0.31 s |
+| Gloas, without the builders in the queue of deposits | 0.46 to 0.68 s |
+| Izar, with a registered key for everyone | 2.1 to 2.6 s |
+
+The root after it is not in there. Izar changes every validator, so its whole registry has to be hashed anew.
+
+## The end of an epoch
+
+The specifications go through all validators once for each of many steps. `transition.process_epoch` does it once, and writes down what later steps need in a few columns: a byte of marks for each validator, its effective balance, who the registry has to look at, who pays for being slashed, and whose keys the waiting deposits have. The steps are there one by one as well, since the official tests call them alone, and our tests compare both ways on random states. As both share some code, the columns, votes, balances and the registry are also compared with plain definitions as the specifications have them.
+
+What made it faster:
+
+- **A light loop first.** Eight validators take about 2 KB of memory, so most of the time goes to waiting for memory. A loop that only copies a few numbers of 256 validators, and the work on these copies after it, was 9 to 36% faster than one loop with all the work.
+- **Rewards once for each effective balance.** A million validators have a few thousand different ones at most.
+- **A shuffle in vectors.** A list is shuffled eight pairs at a time, and the hashes for it are made eight at a time. A million validators take 32 ms instead of 112 ms.
+- **One shuffle for two uses.** From Gloas on, the committees that watch payloads come from those of the attesters two epochs later. The context keeps these for when they attest.
+- **Lots only for those who have a chance.** Izar ranks validators by their balance, and draws lots among equals, with a hash for each. Counting the balances first tells who can't get into the core.
+
+The context also learns the next epoch's balances here, so the first block of an epoch needn't go through the validators.
+
+An epoch of a million validators, on one thread of a machine that was a third busy, medians of nine runs:
+
+| `speed epochs` | The end of the epoch | The root after it |
+|---|---|---|
+| Altair | 55 ms | 29 ms |
+| Electra | 53 ms | 29 ms |
+| Fulu | 55 ms | 29 ms |
+| Gloas | 100 ms | 31 ms |
+| Izar | 81 ms | 30 ms |
+
+These states have random participation and empty queues, hardly any effective balance changes, and no new sync committee is due. In another run, with times of its own for each part, the pass over the validators took 36 to 42 ms of each. In Gloas, the committees that watch payloads took another 47 ms, most of it for the shuffle. In Izar, the proposers took 10 ms and the attesting set 19 ms. All rewards and scores together took 1 to 6 ms.
+
+What could be better: a registry whose epochs and balances lie apart from the keys would need less memory for the pass, and several threads could share it. Neither is built.
+
 ## Signatures
 
 BLS is [blst](https://github.com/supranational/blst), called through a narrow binding of our own. Blood's own package `bls` refuses every point at infinity and has no batches with random factors, and Ethereum needs both.
@@ -205,3 +259,34 @@ Node records, discovery and libp2p use the curve secp256k1. `pkg/secp256k1` bind
 The library hashes the point of a key agreement. Discovery wants the point itself and RLPx its coordinate x, so a C file of a few lines (`shim.c`) gives the library a function that hands the point out. It has no branch and no table.
 
 A public key is kept as its two coordinates and not in the library's own form, which may change with each release. So keys can be compared, and a node's ID is the hash of the bytes that are there. A `SecretKey` holds its own blinded context and its public key, and has to be wiped.
+
+## Node discovery
+
+`pkg/discv5` speaks [discovery v5.1](https://github.com/ethereum/devp2p/blob/master/discovery/discv5/discv5.md) and knows nothing of the consensus layer: `eth2`, `attnets` or `cgc` are entries of a node record like any others, which the caller sets and reads as bytes, numbers and bits. So an execution client can use it as well.
+
+`Discovery` is a value without a socket, a clock or random numbers of its own. The caller brings packets with the time and gets back packets to send and events; all random numbers come from one seed. The package has no capabilities, so the compiler refuses code in it that would touch the network. `pkg/discv5_udp` adds the socket in about 100 lines. The tests run whole networks of nodes in one thread, lose packets, send them twice and change them.
+
+What keeps others from using or stopping a node:
+
+- **No amplification.** A packet that can't be decrypted is answered with 63 bytes, and is itself at least that long. Everything longer goes only to a node that has answered a challenge from its address.
+- **Floods.** Each IPv4 address, and each 64 bits of IPv6, may send 50 packets per second and 100 at once. That is checked before anything is decrypted. At most 8192 addresses are watched, and all others then share one limit. Answers to our own questions always get in.
+- **A bound for everything.** 1000 sessions, 1024 open challenges, 256 open questions, 8 of them to one node and 16 to one public address, 8 lookups with at most 64 questions each, and 16 nodes in each of the 256 buckets. The oldest goes first.
+- **Packets in another node's name.** A session belongs to a node and its address. It stays when a packet can't be decrypted, and a wrong handshake doesn't end the challenge. Somebody who can send with a false address can still start a challenge that the real node then can't answer, which holds up a new session between the two for up to three seconds each time. That is so in go-ethereum too.
+- **False nodes.** A node is named to others only after it has answered us. Nodes that others name count only at the distances that were asked for, with an address that the sender can know, and with a port above 1024. At most 2 nodes of one network (24 bits of IPv4, 64 of IPv6) are in a bucket and 10 in the table, except in private networks.
+
+A node sends the same packet again after a second without an answer. If that was a handshake, the message follows it in the new session, since the handshake may have come and only its answer may be lost.
+
+The mask over the header isn't a secret, because everybody knows the node ID that is its key. So that part of AES uses a table. The messages are encrypted with `std.crypto`'s AES-GCM.
+
+Times, the best of five runs while other programs kept the machine busy (`speed discovery`):
+
+| | |
+|---|---|
+| A ping with the handshake for it, four packets, both nodes together | 0.30 to 0.33 ms |
+| A ping and its answer in a session, both nodes together | 3.4 to 5.6 µs |
+| Write or read one packet, from a ping to 1280 bytes | 0.4 to 1.4 µs |
+| Challenge an unknown node | 0.7 to 1.1 µs |
+| Read a node record | 46 to 61 µs |
+| Sign, verify, agree on a point | 38 to 48, 46 to 65, 45 to 54 µs |
+
+Not written: the topics that the specification sketches, whose messages are ignored.
