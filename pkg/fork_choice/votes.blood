@@ -1,0 +1,121 @@
+/// The last vote of each validator, and what all of them add up to.
+///
+/// Going through a million votes takes longer than all the rest of finding the head. So the sums for
+/// each node stay, and a vote only takes a balance from one node and gives it to another.
+namespace fork_choice
+
+/// The last vote of a validator. They are looked at in no order, so they are small.
+@derive(Copy, Eq)
+pub struct Message {
+    priv slot: u64
+    /// Where the block is in the store, or one of the two numbers below.
+    priv place: u32
+    priv payload_present: bool
+}
+
+/// The place of a block that is no longer in the store. No store has nearly as many blocks.
+priv const GONE: u32 = 0xffff_ffff
+/// The validator hasn't voted.
+priv const NEVER: u32 = 0xffff_fffe
+
+priv const NO_MESSAGE: Message = Message { slot: 0, place: 0xffff_fffe, payload_present: false }
+
+/// If more than one in so many votes has moved since all were counted, they are counted again when
+/// someone asks, in one pass, instead of moved one by one. That is so while a node catches up.
+priv const FEW: u64 = 8
+
+/// With so many votes, it makes no difference.
+priv const ALWAYS_FEW: u64 = 4096
+
+/// The status of the node that a vote is for. A vote in the block's own slot can't know whether the
+/// payload will come.
+priv fn status_of(block: Block, slot: u64, payload_present: bool) -> Status {
+    if !block.has_late_payload() || block.slot >= slot { return .Pending }
+    if payload_present { .Full } else { .Empty }
+}
+
+/// Counts a vote of each of these validators. Older votes are passed over.
+priv fn count_votes(mut store: Store, data: types.AttestationData, place: u64, attesters: Vec<u64>) {
+    let is_gloas = store.rules[0].fork_at(data.target.epoch) >= .Gloas
+    let slots_per_epoch = store.rules[0].slots_per_epoch
+    if store.moved > std.num.max<u64>(store.messages.len() / FEW, ALWAYS_FEW) { store.is_tallied = false }
+    let new = Message { slot: data.slot, place: place.to_u32(), payload_present: data.index == 1 }
+    let to = status_of(store.blocks[place], data.slot, new.payload_present).index()
+    // Most votes of an attestation come from the same few nodes.
+    let last = NO_MESSAGE
+    let from: u64 = 0
+    let gained: u64 = 0
+    for validator in attesters {
+        while store.messages.len() <= validator { store.messages.push(NO_MESSAGE) }
+        let old = store.messages[validator]
+        if old.place != NEVER {
+            let is_newer = if is_gloas { data.slot > old.slot } else { data.target.epoch > old.slot / slots_per_epoch }
+            if !is_newer { continue }
+        }
+        store.messages[validator] = new
+        store.moved += 1
+        if !store.is_tallied || validator >= store.balances.len() { continue }
+        let balance = store.balances[validator]
+        if balance == 0 { continue }
+        gained = gained.saturating_add(balance)
+        if old.place >= NEVER { continue }
+        if old != last {
+            last = old
+            from = status_of(store.blocks[old.place.to_u64()], old.slot, old.payload_present).index()
+        }
+        let sum = store.tally[old.place.to_u64()][from]
+        store.tally[old.place.to_u64()][from] = sum.saturating_sub(balance)
+    }
+    if store.is_tallied { store.tally[place][to] = store.tally[place][to].saturating_add(gained) }
+}
+
+/// Adds up all votes for each node, if that isn't known.
+priv fn count_all(mut store: Store) {
+    if store.is_tallied { return }
+    let tally: Vec<[u64; 3]> = Vec.with_capacity(store.blocks.len())
+    // Votes from later slots than these say something about the payload.
+    let slots: Vec<u64> = Vec.with_capacity(store.blocks.len())
+    for block in store.blocks {
+        tally.push([0; 3])
+        slots.push(if block.has_late_payload() { block.slot } else { std.u64.MAX })
+    }
+    for i in 0..std.num.min<u64>(store.messages.len(), store.balances.len()) {
+        let message = store.messages[i]
+        if message.place >= NEVER { continue }
+        let place = message.place.to_u64()
+        let status: u64 = if slots[place] >= message.slot { 2 } else if message.payload_present { 1 } else { 0 }
+        tally[place][status] = tally[place][status].saturating_add(store.balances[i])
+    }
+    store.tally = move tally
+    store.is_tallied = true
+    store.moved = 0
+}
+
+/// Stops counting a validator who signed what excludes each other.
+priv fn exclude(mut store: Store, validator: u64) {
+    while store.equivocating.len() <= validator { store.equivocating.push(false) }
+    if store.equivocating[validator] { return }
+    store.equivocating[validator] = true
+    if validator >= store.balances.len() { return }
+    let balance = store.balances[validator]
+    store.balances[validator] = 0
+    if !store.is_tallied || validator >= store.messages.len() { return }
+    let message = store.messages[validator]
+    if message.place >= NEVER { return }
+    let place = message.place.to_u64()
+    let status = status_of(store.blocks[place], message.slot, message.payload_present).index()
+    store.tally[place][status] = store.tally[place][status].saturating_sub(balance)
+}
+
+/// Stops counting those who signed both attestations. Their indices are in order.
+priv fn exclude_attesters(mut store: Store, slashing: types.AttesterSlashing) {
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < slashing.attestation_1.attesting_indices.items.len() && k < slashing.attestation_2.attesting_indices.items.len() {
+        let one = slashing.attestation_1.attesting_indices.items[i]
+        let other = slashing.attestation_2.attesting_indices.items[k]
+        if one == other { exclude(mut store, one) }
+        if one <= other { i += 1 }
+        if other <= one { k += 1 }
+    }
+}
