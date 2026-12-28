@@ -40,6 +40,9 @@ priv const MOST_KEPT_BYTES: u64 = 256 << 20
 priv const EARLY_PAYLOAD_SLOTS: u64 = 2
 /// The most votes that wait for their blocks.
 pub const MOST_EARLY_VOTES: u64 = 4096
+/// Of these, so many keep the network waiting for a word, so that it can still pass them on. It has room for four times as
+/// many messages, and for as many of one peer.
+pub const MOST_OPEN_VOTES: u64 = 1024
 /// The most blocks that are asked for in a slot because votes name them.
 priv const MOST_ASKED_FOR: u64 = 16
 /// The most blocks that are remembered as wrong, and answers of the execution client.
@@ -173,6 +176,8 @@ pub struct Desk {
     has_execution: bool
     /// How many messages were wrong in a slot.
     complaints: (u64, u64)
+    /// What became of votes and small messages in this epoch.
+    tally: Tally
     state_epochs: u64
     believes_payloads: bool
     /// Random. The seeds for checking signatures come from it.
@@ -200,6 +205,8 @@ pub struct Desk {
     /// The slot and the payload that the execution client heard of last.
     told: Option<(u64, [u8; 32])>
     is_there: bool
+    /// Whether it still catches up, so that it can't say anything of new payloads.
+    is_syncing: bool
     /// Whether the head may be another one.
     is_moved: bool
     final_epoch: u64
@@ -228,13 +235,16 @@ pub fn Desk.new(move store: fork_choice.Store, move journal: Journal, settings: 
     let slot = store.current_slot()
     let final_epoch = store.finalized.epoch
     let now_ms = store.time_ms
+    let gate = gossip_rules.Gate.new(settings.network, ssz.hash_pair(secret, [2; 32]))
+    gate.counts_unchecked = !settings.has_execution
     Desk {
-        gate: gossip_rules.Gate.new(settings.network, ssz.hash_pair(secret, [2; 32]))
+        gate
         store: move store
         network: settings.network.clone()
         columns: settings.columns
         has_execution: settings.has_execution
         complaints: (0, 0)
+        tally: Tally.new()
         state_epochs: std.num.max<u64>(settings.state_epochs, 1)
         believes_payloads: settings.believes_payloads
         secret: ssz.hash_pair(secret, [3; 32])
@@ -258,6 +268,7 @@ pub fn Desk.new(move store: fork_choice.Store, move journal: Journal, settings: 
         head: HeadNow { root: first, slot: 0, status: .Pending, is_optimistic: false }
         told: .None
         is_there: settings.has_execution
+        is_syncing: false
         is_moved: true
         final_epoch
         state_epoch
@@ -416,7 +427,9 @@ pub fn Desk.tick(mut d: Desk, now_ms: u64) needs { bls.Blst } {
     d.store.on_tick(d.now_ms)
     let slot = d.store.current_slot()
     if slot == d.slot { return }
-    let is_new_epoch = d.store.epoch_of(slot) > d.store.epoch_of(d.slot)
+    let epoch = d.store.epoch_of(d.slot)
+    let is_new_epoch = d.store.epoch_of(slot) > epoch
+    if is_new_epoch && d.tally.take() is .Some(text) { d.out.lines.push("messages of epoch $epoch: $text") }
     d.slot = slot
     d.is_moved = true
     d.asked_for.clear()
@@ -456,7 +469,11 @@ pub fn Desk.forget_old(mut d: Desk) {
         stays
     }
     for root in lost { d.say(.Lost { root }) }
-    d.votes.retain { one => one.0 + 1 >= slot }
+    let kept: Vec<(u64, Letter)> = []
+    for (since, letter) in move std.mem.take(mut d.votes) {
+        if since + 1 >= slot { kept.push((since, letter)) } else { d.drop_vote(letter, "dropped because what they wait for never came") }
+    }
+    d.votes = kept
     let waiting: Vec<[u8; 32]> = []
     for held in d.blocks { waiting.push(held.root) }
     for held in d.payloads { waiting.push(held.root) }
@@ -473,7 +490,10 @@ pub fn Desk.forget_old(mut d: Desk) {
 pub fn Desk.step(mut d: Desk, inbox: Inbox) -> bool needs { bls.Blst, std.tasks.Tasks } {
     if d.trouble is .Some(_) { return false }
     d.gate.start(d.now_ms)
-    for ticket in inbox.lost_tickets() { d.judge(ticket, false, .Ignore) }
+    for ticket in inbox.lost_tickets() {
+        d.tally.note("others", "lost since the queues were full")
+        d.judge(ticket, false, .Ignore)
+    }
     if d.is_moved {
         d.find_head()
         return true
@@ -900,6 +920,7 @@ pub fn Desk.add_payload(mut d: Desk, held: HeldPayload, place: u64) {
 
 /// Takes what the execution client says of a payload.
 pub fn Desk.take_verdict(mut d: Desk, hash: [u8; 32], verdict: fork_choice.Verdict) {
+    d.set_execution(d.is_there, verdict is .Unknown)
     if verdict is .Unknown { return }
     d.verdicts.retain { one => one.0 != hash }
     if d.verdicts.len() >= MOST_VERDICTS { let _ = d.verdicts.try_remove(0) }
@@ -1102,6 +1123,29 @@ pub fn Desk.step_votes(mut d: Desk, inbox: Inbox) -> bool needs { bls.Blst } {
     true
 }
 
+/// Whether the execution client will soon say what a new payload is worth.
+pub fn Desk.expects_verdicts(d: Desk) -> bool { d.is_there && !d.is_syncing }
+
+/// Hears whether it can. If it can't, votes for payloads that nobody has checked count as the payloads do. That is what
+/// the head of a node without an execution client goes by. But they aren't passed on, as in all other clients.
+pub fn Desk.set_execution(mut d: Desk, is_there: bool, is_syncing: bool) {
+    let was = d.expects_verdicts()
+    d.is_there = is_there
+    d.is_syncing = is_syncing
+    d.gate.counts_unchecked = !d.expects_verdicts()
+    if was && !d.expects_verdicts() { d.release_votes() }
+}
+
+/// Whether a vote says that a payload is there which nobody has checked.
+pub fn Desk.is_for_unchecked(d: Desk, message: Message) -> bool {
+    let data = match message {
+        .Vote { attestation, .. } => attestation.data,
+        .Aggregate(signed) => signed.message.aggregate.data,
+        _ => return false,
+    }
+    data.index == 1 && d.fork_of(data.slot) >= .Gloas && d.store.find(data.beacon_block_root) is .Some(place) && d.store.blocks[place].payload == .Optimistic
+}
+
 /// What a vote is about, if it can't be looked at yet: a block that isn't known, or a payload of which
 /// nobody knows yet whether it is valid.
 pub fn Desk.wait_of_vote(d: Desk, message: Message) -> Option<Need> {
@@ -1113,8 +1157,9 @@ pub fn Desk.wait_of_vote(d: Desk, message: Message) -> Option<Need> {
         _ => return .None,
     }
     let .Some(place) = d.store.find(root) else { return .Some(.Block(root)) }
-    let is_about_payload = index == 1 && d.fork_of(slot) >= .Gloas && d.store.blocks[place].has_late_payload()
-    if is_about_payload && d.store.blocks[place].payload is .Missing | .Optimistic { .Some(.Envelope(root)) } else { .None }
+    if index != 1 || d.fork_of(slot) < .Gloas || !d.store.blocks[place].has_late_payload() { return .None }
+    let payload = d.store.blocks[place].payload
+    if payload == .Missing || payload == .Optimistic && d.expects_verdicts() { .Some(.Envelope(root)) } else { .None }
 }
 
 /// Lets those votes go on that needn't wait any more.
@@ -1141,10 +1186,11 @@ pub fn Desk.look_at_votes(mut d: Desk, move letters: Vec<Letter>) needs { bls.Bl
                 unsettled.push(open)
             }
             .Ok(.None) => {
+                d.note(letter.news.message, "good")
                 d.judge(letter.news.ticket, letter.is_judged, .Accept)
                 d.say(.Accepted { message: letter.news.message, voters: .None })
             }
-            .Err(refusal) => d.turn_down(letter.news.message.word(), letter.news.ticket, letter.is_judged, refusal),
+            .Err(refusal) => d.turn_down_vote(letter, refusal),
         }
     }
     if asked.is_empty() { return }
@@ -1153,20 +1199,41 @@ pub fn Desk.look_at_votes(mut d: Desk, move letters: Vec<Letter>) needs { bls.Bl
     d.out.checks.push(.Votes { letters: asked, unsettled, seed })
 }
 
-/// Keeps a vote until its block or payload comes, and asks for that, if it isn't here and waits, too.
+/// Turns down a vote or another small message, and counts why.
+pub fn Desk.turn_down_vote(mut d: Desk, letter: Letter, refusal: gossip_rules.Refusal) {
+    d.note_refusal(letter.news.message, refusal)
+    d.turn_down(letter.news.message.word(), letter.news.ticket, letter.is_judged, refusal)
+}
+
+/// Gives up a vote that has waited.
+pub fn Desk.drop_vote(mut d: Desk, letter: Letter, why: str) {
+    d.note(letter.news.message, why)
+    d.judge(letter.news.ticket, letter.is_judged, .Ignore)
+}
+
+/// Keeps a vote until its block or payload comes, and asks for that, if it isn't here and waits, too. Its sender hears
+/// what becomes of it then, so that the network passes it on.
 pub fn Desk.hold_vote(mut d: Desk, move letter: Letter, need: Need) {
     let ticket = letter.news.ticket
-    d.judge(ticket, letter.is_judged, .Ignore)
-    letter.is_judged = true
     let is_here = match need {
         .Block(root) => {
-            if d.is_refused(root) { return }
+            if d.is_refused(root) {
+                d.note(letter.news.message, "ignored because its block is wrong")
+                d.judge(ticket, letter.is_judged, .Ignore)
+                return
+            }
             d.held(root) is .Some(_)
         }
         .Envelope(root) => d.store.find(root) is .Some(place) && d.store.blocks[place].payload != .Missing || d.payloads.any({ held => held.root == root }),
         .Columns { .. } => true,
     }
-    if d.votes.len() >= MOST_EARLY_VOTES { let _ = d.votes.try_remove(0) }
+    d.note(letter.news.message, if need is .Block(_) { "waited for a block" } else { "waited for a payload" })
+    if d.votes.len() >= MOST_EARLY_VOTES && d.votes.try_remove(0) is .Some((_, oldest)) { d.drop_vote(oldest, "dropped because too many wait") }
+    // Who passes on a vote later than its block helps those that have less peers. A validator of this node hears at once.
+    if !letter.is_judged && (letter.news.origin != .Gossip || d.votes.count({ one => !one.1.is_judged }) >= MOST_OPEN_VOTES) {
+        d.judge(ticket, false, .Ignore)
+        letter.is_judged = true
+    }
     d.votes.push((d.slot, letter))
     if is_here || d.asked_for.contains(need) || d.asked_for.len() >= MOST_ASKED_FOR { return }
     d.asked_for.push(need)
@@ -1232,11 +1299,12 @@ pub fn Desk.settle_votes(mut d: Desk, move letters: Vec<Letter>, move unsettled:
         i += 1
         match (try d.gate.settle(open, is_signed)) {
             .Ok(voters) => {
-                d.judge(letter.news.ticket, letter.is_judged, .Accept)
+                d.note(letter.news.message, "good")
+                d.judge(letter.news.ticket, letter.is_judged, if d.is_for_unchecked(letter.news.message) { .Ignore } else { .Accept })
                 d.count(letter.news.message, voters)
                 d.say(.Accepted { message: letter.news.message, voters: .Some(voters) })
             }
-            .Err(refusal) => d.turn_down(letter.news.message.word(), letter.news.ticket, letter.is_judged, refusal),
+            .Err(refusal) => d.turn_down_vote(letter, refusal),
         }
     }
 }
@@ -1363,6 +1431,7 @@ pub fn Desk.find_head(mut d: Desk) needs { bls.Blst } {
     d.out.is_new = true
     let hash = if node.status == .Empty { block.parent_hash } else { block.block_hash }
     if new != d.head {
+        d.note_turn(node)
         d.head = new
         d.say(.Head { root: new.root, slot: new.slot, is_optimistic: new.is_optimistic })
     }
@@ -1372,6 +1441,16 @@ pub fn Desk.find_head(mut d: Desk) needs { bls.Blst } {
         d.out.choice = .Some(Choice { slot: new.slot, forkchoice })
     }
     if d.store.finalized.epoch > d.final_epoch { d.on_final() }
+}
+
+/// Says so if the new head isn't built on the last one. A line about each slot can't show that, since such a turn
+/// often lasts less than a slot.
+priv fn Desk.note_turn(mut d: Desk, node: fork_choice.Node) {
+    let .Some(before) = d.store.find(d.head.root) else { return }
+    let last = d.store.blocks[before].slot
+    if d.store.ancestor(node, last) is .Some(found) && found.place == before { return }
+    let block = d.store.blocks[node.place]
+    d.out.lines.push("${d.store.time_into_slot_ms()} ms into slot ${d.slot}: the head is ${block.slot} ${short(block.root)}, which isn't built on $last ${short(d.head.root)}")
 }
 
 /// The last payload that a checkpoint's block surely has in its chain.
@@ -1549,7 +1628,7 @@ pub fn Desk.take_answer(mut d: Desk, move answer: Answer) needs { bls.Blst } {
     match move answer {
         .Verdict { hash, verdict } => d.take_verdict(hash, verdict),
         .Execution { is_there, why } => {
-            d.is_there = is_there
+            d.set_execution(is_there, d.is_syncing)
             d.out.is_new = true
             d.say(.Execution { is_there })
             if is_there {
