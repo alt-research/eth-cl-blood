@@ -338,6 +338,7 @@ typedef struct {
     uint8_t is_done;
     uint8_t has_no_random;
     uint32_t segment;
+    uint64_t now; /* The latest time that was given. */
     stream *streams;
     stream *first_listed, *last_listed;
     lq_event *events;
@@ -604,6 +605,7 @@ static connection *new_connection(SSL_CTX *tls, const lq_place *local, const lq_
 
 static void fill(connection *c, ngtcp2_callbacks *calls, ngtcp2_settings *options, ngtcp2_transport_params *offer,
                  const lq_settings *settings, uint64_t now) {
+    c->now = now;
     memset(calls, 0, sizeof(*calls));
     calls->client_initial = c->is_server ? NULL : ngtcp2_crypto_client_initial_cb;
     calls->recv_retry = c->is_server ? NULL : ngtcp2_crypto_recv_retry_cb;
@@ -750,6 +752,12 @@ static int32_t outcome(connection *c, int result) {
     return FAILED;
 }
 
+/* ngtcp2 stops the whole program if the time goes back, so for it that never happens. */
+static uint64_t later(connection *c, uint64_t now) {
+    if (now > c->now) c->now = now;
+    return c->now;
+}
+
 /* Takes a packet that came from some place. */
 int32_t lq_read(connection *c, const uint8_t *packet, size_t size, const lq_place *from, uint64_t now) {
     address remote;
@@ -758,12 +766,12 @@ int32_t lq_read(connection *c, const uint8_t *packet, size_t size, const lq_plac
     int result;
     path.remote.addrlen = write_address(&remote, from);
     path.remote.addr = &remote.any;
-    result = ngtcp2_conn_read_pkt(c->quic, &path, &info, packet, size, now);
+    result = ngtcp2_conn_read_pkt(c->quic, &path, &info, packet, size, later(c, now));
     return outcome(c, result == NGTCP2_ERR_DISCARD_PKT ? 0 : result);
 }
 
 /* Has to be called when the time has come that lq_look says. */
-int32_t lq_wake(connection *c, uint64_t now) { return outcome(c, ngtcp2_conn_handle_expiry(c->quic, now)); }
+int32_t lq_wake(connection *c, uint64_t now) { return outcome(c, ngtcp2_conn_handle_expiry(c->quic, later(c, now))); }
 
 /* What was taken into a packet. */
 static void advance(connection *c, stream *s, size_t taken, int is_last) {
@@ -821,6 +829,7 @@ int32_t lq_write(connection *c, uint8_t *out, size_t room, lq_place *to, size_t 
     ngtcp2_ssize result;
     *written = 0;
     if (room < least) return GOES_ON;
+    now = later(c, now);
     if (quantum < 1452) quantum = 1452;
     ngtcp2_path_storage_zero(&path);
     result = ngtcp2_conn_write_aggregate_pkt2(c->quic, &path.path, &info, out, room < quantum ? room : quantum, &segment,
@@ -847,7 +856,7 @@ size_t lq_close(connection *c, uint32_t kind, uint64_t code, uint8_t *out, size_
     if (kind == 1) ngtcp2_ccerr_set_tls_alert(&c->why, (uint8_t)code, NULL, 0);
     if (kind == 2) ngtcp2_ccerr_set_application_error(&c->why, code, NULL, 0);
     ngtcp2_path_storage_zero(&path);
-    result = ngtcp2_conn_write_connection_close(c->quic, &path.path, &info, out, room, &c->why, now);
+    result = ngtcp2_conn_write_connection_close(c->quic, &path.path, &info, out, room, &c->why, later(c, now));
     if (result <= 0) return 0;
     read_address(to, path.path.remote.addr);
     return (size_t)result;

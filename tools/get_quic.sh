@@ -21,6 +21,8 @@ if [ -e "$folder" ]; then
 fi
 mkdir -p "$folder"
 folder=$(cd "$folder" && pwd)
+# Nothing half done stays after a failure.
+trap 'rm -rf "$folder"' EXIT
 work=$(mktemp -d "$folder/work.XXXXXX")
 
 fetch() { # URL FILE HASH
@@ -62,4 +64,5 @@ fetch "https://github.com/ngtcp2/ngtcp2/releases/download/v1.27.1/$ngtcp2.tar.gz
 cp "$work/$openssl/LICENSE.txt" "$folder/LICENSE.openssl"
 cp "$work/$ngtcp2/COPYING" "$folder/LICENSE.ngtcp2"
 rm -rf "$work"
+trap - EXIT
 ls "$folder"/lib/*.a

@@ -362,6 +362,24 @@ static void new_keys(void) {
     free_side(&b);
 }
 
+/* The clock was set back between two calls. */
+static void time_goes_back(void) {
+    static uint8_t out[65536];
+    side a = new_side(0), b = new_side(1);
+    lq_place place;
+    size_t written;
+    uint64_t now = talk(&a, &b, SECOND, SECOND, 0, 0);
+    a.c = lq_dial(a.tls, &HERE, &THERE, &SETTINGS, now);
+    now = talk(&a, &b, now, SECOND, 0, 0);
+    push_all(a.c, lq_open(a.c), out, 1000);
+    CHECK(lq_write(a.c, out, sizeof(out), &place, &written, now - SECOND) == GOES_ON && written > 1000);
+    CHECK(lq_read(b.c, out, written, &HERE, 0) == GOES_ON && lq_wake(b.c, 5) == GOES_ON);
+    look(&b);
+    CHECK(b.came == 1000 && lq_close(b.c, 2, 0, out, sizeof(out), &place, 0) > 0);
+    free_side(&a);
+    free_side(&b);
+}
+
 /* Bytes that nobody made, in the place of packets, tokens, keys and signatures. */
 static void noise(void) {
     static uint8_t bytes[2000], out[2000];
@@ -513,6 +531,7 @@ int main(void) {
     printf("connections\n");
     stolen_certificate();
     new_keys();
+    time_goes_back();
     noise();
     printf("noise\n");
     nothing_left(&memory_left);

@@ -1,0 +1,132 @@
+/// Tries libp2p over QUIC.
+///
+/// `quic_probe dial ADDRESS` connects to a peer at an address such as
+/// `/ip4/127.0.0.1/udp/9001/quic-v1`, with or without its name, shows what it says about itself
+/// and how long a ping takes. It asks for nothing else, and has a new key each time.
+/// `quic_probe listen SECONDS` waits for peers at a port of 127.0.0.1 that the system picks, and
+/// does the same with each.
+/// `quic_probe speed` compares QUIC with TCP, Noise and yamux.
+namespace quic_probe
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: quic_probe dial ADDRESS | listen SECONDS | speed")
+    2
+}
+
+fn random_32() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut bytes, std.sys.Random.bytes(32)?)
+    bytes
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$text\n")? }
+
+/// What a peer has written, without anything that a terminal would act on.
+priv fn words(bytes: [u8]) -> str {
+    let out: Vec<u8> = []
+    for byte in bytes { out.push(if byte >= 32 && byte < 127 { byte } else { '?' }) }
+    std.text.from_utf8_slice(out) ?? ""
+}
+
+/// Talks with the peers of a station for so many seconds, or until all of them have gone.
+priv fn talk(mut s: Station, seconds: u64, until_gone: bool)
+    needs {
+        std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, libp2p.quic.Native, secp256k1.Native,
+    } fails { std.sys.IoError, std.os.Errno } {
+    let end = std.sys.Clock.now() + seconds * 1_000_000_000
+    let readers: Vec<libp2p.InfoReader> = []
+    let pingers: Vec<libp2p.Pinger> = []
+    let echoes: Vec<libp2p.Echo> = []
+    while std.sys.Clock.now() < end && !(until_gone && s.links.len() > 0 && s.links.all({ link => link.ending.is_some() })) {
+        s.turn(end)?
+        while readers.len() < s.links.len() {
+            readers.push(libp2p.InfoReader.new())
+            pingers.push(libp2p.Pinger.new())
+            echoes.push(libp2p.Echo.new())
+        }
+        for i in 0..s.links.len() {
+            let now = std.sys.Clock.now() / 1_000_000
+            for event in std.mem.take(mut s.links[i].events) {
+                match event {
+                    .Secured(key) => say("peer $i is ${key.peer_id().text()}")?,
+                    .Ready => {
+                        say("peer $i is ready after ${(std.sys.Clock.now() - s.links[i].since) / 1000} µs")?
+                        let _ = s.links[i].connection.open([libp2p.IDENTIFY_PROTOCOL], 0)
+                    }
+                    .Agreed { stream, place, is_ours: true } => {
+                        if s.links[i].pings == .Some(stream) {
+                            let random = random_32()?
+                            if pingers[i].start(random, now) { let _ = s.links[i].connection.send(stream, random) }
+                        }
+                        let _ = place
+                    }
+                    // The peer has asked who this is.
+                    .Agreed { stream, place: 0, .. } => {
+                        let info = libp2p.Info { key: .Some(s.key), agent: std.bytes.of_str("quic_probe"), protocols: s.names.map({ name => std.bytes.of_str(name) }) }
+                        let _ = s.links[i].connection.send(stream, info.write())
+                        s.links[i].connection.finish(stream)
+                    }
+                    .Agreed { .. } => {}
+                    .Data { stream, bytes } => {
+                        s.links[i].connection.consumed(stream, bytes.len())
+                        if s.links[i].pings == .Some(stream) {
+                            if pingers[i].receive(bytes, now) is .Back(time) {
+                                say("peer $i has answered a ping after $time ms")?
+                                s.links[i].connection.go_away(0)
+                                s.leave(i)
+                            }
+                        } else if (stream % 2 == 0) == s.links[i].is_dialed {
+                            if readers[i].receive(bytes) is .Whole(info) {
+                                say("peer $i is a ${words(info.agent)} and speaks:")?
+                                for name in info.protocols { say("  ${words(name)}")? }
+                                s.links[i].pings = s.links[i].connection.open([libp2p.PING_PROTOCOL], 0)
+                            }
+                        } else {
+                            let out: Vec<u8> = []
+                            echoes[i].receive(bytes, mut out)
+                            let _ = s.links[i].connection.send(stream, out)
+                        }
+                    }
+                    .Refused(stream) => say("peer $i doesn't take stream $stream")?,
+                    _ => {}
+                }
+            }
+            if !s.links[i].is_told {
+                if s.links[i].ending is .Some(why) {
+                    s.links[i].is_told = true
+                    say("the connection with peer $i is over: $why")?
+                }
+            }
+            s.fill(i)
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno } {
+    provide { std.sys.Host, std.tasks.PoolTasks, libp2p.quic.Native, secp256k1.Native } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "speed" {
+            report()?
+            return 0
+        }
+        if args.len() != 2 { return usage() }
+        if args[0] == "dial" {
+            let .Some(address) = libp2p.Multiaddr.parse(args[1]) else { return usage() }
+            let .Some(socket) = libp2p.quic.quic_socket(address) else { return usage() }
+            let s = move Station.open(random_32()?, random_32()?, libp2p.quic.Limits {}, std.sys.SocketAddr.unspecified(0))?
+            defer s.close()
+            if !s.dial(socket, address.peer()) { return 1 }
+            talk(mut s, 15, true)?
+            return if s.links.all({ link => link.ending == .Some(.Dropped) }) { 0 } else { 1 }
+        }
+        if args[0] == "listen" {
+            let .Some(seconds) = (try std.text.parse_u64(args[1])).ok() else { return usage() }
+            let s = move Station.open(random_32()?, random_32()?, libp2p.quic.Limits {}, std.sys.SocketAddr.localhost(0))?
+            defer s.close()
+            say("${libp2p.quic.quic_address(std.sys.SocketAddr.localhost(s.port.number() ?? 0)).text()}/p2p/${s.key.peer_id().text()}")?
+            talk(mut s, seconds, false)?
+            return 0
+        }
+        usage()
+    }
+}
