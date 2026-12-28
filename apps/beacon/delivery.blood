@@ -1,0 +1,119 @@
+/// How signed blocks and payloads of this node's validators get to the network and into the chain.
+namespace beacon
+
+/// How long a block may take to get into the chain, in milliseconds. After that nobody waits for it any more.
+priv const DELIVERY_MS: u64 = 4_000
+
+/// Publishes a block. False if it went out, but this node can't use it.
+priv fn deliver_block(chain: Chain, hall: Hall, service: libp2p.node.Service, move block: beacon_api.SignedBlock, level: beacon_api.Level) -> bool
+    needs { kzg.Ckzg, std.sys.Clock } fails { web.Refusal } {
+    let beacon_api.SignedBlock { signed, blobs, .. } = move block
+    let slot = signed.message.slot
+    let s = hall.station.rules_of(hall.station.era_at_slot(slot).fork)
+    let root = ssz.Ssz.root(signed.message, s)
+    let promised = if s.has(.Gloas) { [] } else { signed.message.body.blob_kzg_commitments.items.clone() }
+    if !s.has(.Fulu) && !(promised.is_empty() && blobs.blobs.is_empty()) { fail wrong("blobs from before Fulu aren't published here") }
+    deliver(chain, hall, service, .Block(signed), slot, root, promised, blobs, level)?
+}
+
+/// Publishes a payload of a block that is in the chain, with its blobs.
+priv fn deliver_payload(chain: Chain, hall: Hall, service: libp2p.node.Service, move payload: beacon_api.SignedPayload, level: beacon_api.Level) -> bool
+    needs { kzg.Ckzg, std.sys.Clock } fails { web.Refusal } {
+    let beacon_api.SignedPayload { signed, blobs: given } = move payload
+    let slot = signed.message.payload.slot_number
+    let root = signed.message.beacon_block_root
+    let view = chain.board.view()
+    let i = view.find(root) ?? fail failed("the payload's block isn't in the chain here")
+    if !view.places[i].has_envelope || view.places[i].slot != slot { fail wrong("the block of this payload is of another slot") }
+    let .Some(state) = move chain.board.state(root) else { fail failed("the payload's block isn't in the chain here") }
+    let promised = state.latest_execution_payload_bid.blob_kzg_commitments.items.clone()
+    ssz.Live.release(move state)
+    let own: Option<beacon_api.Blobs> = if given is .Some(_) { .None } else {
+        Shared.with_mutex(hall.drafts) { mut drafts =>
+            for draft in drafts { if draft.root == root { return .Some(api_blobs(draft.blobs)) } }
+            .None
+        }
+    }
+    let blobs = given ?? own ?? if promised.is_empty() { beacon_api.Blobs.none() } else { fail wrong("the payload's blobs aren't known here") }
+    deliver(chain, hall, service, .Envelope(signed), slot, root, promised, blobs, level)?
+}
+
+/// Whether these are the blobs that came with the payload for a block of this node. Nobody has to prove those.
+priv fn are_own(hall: Hall, root: [u8; 32], blobs: beacon_api.Blobs) -> bool {
+    Shared.with_mutex(hall.drafts) { mut drafts =>
+        for draft in drafts {
+            if draft.root != root { continue }
+            if draft.blobs.proofs != blobs.proofs || draft.blobs.blobs.len() != blobs.blobs.len() { return false }
+            for i in 0..blobs.blobs.len() { if draft.blobs.blobs[i] != blobs.blobs[i].items { return false } }
+            return true
+        }
+        false
+    }
+}
+
+/// Makes the columns that go with a block or a payload.
+priv fn split_blobs(hall: Hall, message: Message, slot: u64, root: [u8; 32], promised: Vec<[u8; 48]>, blobs: beacon_api.Blobs, is_own: bool) -> Vec<types.DataColumnSidecar>
+    needs { kzg.Ckzg } fails { web.Refusal } {
+    if promised.len() != blobs.blobs.len() { fail wrong("the blobs aren't those of the block") }
+    if promised.is_empty() { return [] }
+    let s = hall.station.rules_of(hall.station.era_at_slot(slot).fork)
+    let cells = cells_of(hall, blobs.blobs)?
+    let made = if message is .Block(signed) { produce.column_sidecars(signed, cells, blobs.proofs, s) } else { produce.payload_column_sidecars(slot, root, cells, blobs.proofs, s) }
+    let .Some(columns) = made else { fail wrong("the blobs aren't those of the block") }
+    if is_own { return columns }
+    let is_right = Shared.with_mutex(hall.setups) { mut all => all.len_linear() > 0 && sidecars.are_columns_proved(all[0], columns, promised) }
+    if !is_right { fail wrong("the blobs aren't those of the block, or their proofs are wrong") }
+    columns
+}
+
+/// Gives a block or a payload to the chain, and to the network once it is right enough. The columns come after it:
+/// they take longer to make, and nobody can use them before.
+priv fn deliver(
+    chain: Chain, hall: Hall, service: libp2p.node.Service, move message: Message, slot: u64, root: [u8; 32], promised: Vec<[u8; 48]>, blobs: beacon_api.Blobs, level: beacon_api.Level
+) -> bool needs { kzg.Ckzg, std.sys.Clock } fails { web.Refusal } {
+    let s = hall.station.rules_of(hall.station.era_at_slot(slot).fork)
+    let is_own = are_own(hall, root, blobs)
+    // What somebody else has made may be wrong, and then nothing of it goes out.
+    let early = if is_own { [] } else { split_blobs(hall, message, slot, root, promised, blobs, false)? }
+    let (topic, bytes) = match message {
+        .Block(signed) => (libp2p.gossip.Topic.Block, ssz.encode(signed, s)),
+        .Envelope(signed) => (libp2p.gossip.Topic.Payload, ssz.encode(signed, s)),
+        _ => return false,
+    }
+    let .Some(counter) = chain.replies.open() else { fail beacon_api.is_behind() }
+    defer chain.replies.close(counter)
+    let (ticket, word) = chain.hand_in_one(counter, message.clone(), bytes.len())
+    match word {
+        .Taken => {}
+        // It has been published before, or another node has done that. Whoever asks again got no answer.
+        .Known | .Applied | .Base(_) => return true,
+        .Busy => fail beacon_api.is_behind(),
+        .Unready(why) | .Refused(why) => fail wrong(why.clone()),
+    }
+    let is_strict = level != .Gossip
+    if !is_strict { publish(hall, service, slot, topic, bytes.clone()) }
+    let columns = if is_own { split_blobs(hall, message, slot, root, promised, blobs, true)? } else { early }
+    for column in columns {
+        if !hall.station.columns.get(column.index) { continue }
+        let _ = chain.tell(News {
+            ticket: chain.replies.ticket(counter), origin: .Own, message: .Column { column: column.clone(), subnet: column.index % s.data_column_sidecar_subnet_count }
+            size: 2_048 * promised.len()
+        })
+    }
+    if !is_strict { publish_columns(hall, service, slot, columns, s) }
+    let end = chain.next_word(counter, ticket, DELIVERY_MS)
+    if !is_strict { return end is .Some(.Applied) }
+    match end {
+        .Some(.Applied) => {
+            publish(hall, service, slot, topic, bytes)
+            publish_columns(hall, service, slot, columns, s)
+            true
+        }
+        .Some(.Refused(why) | .Unready(why)) => fail wrong(why.clone()),
+        _ => fail failed("nobody could say in time whether it is right"),
+    }
+}
+
+priv fn publish_columns(hall: Hall, service: libp2p.node.Service, slot: u64, columns: Vec<types.DataColumnSidecar>, s: spec.Spec) {
+    for column in columns { publish(hall, service, slot, .Column(column.index % s.data_column_sidecar_subnet_count), ssz.encode(column, s)) }
+}

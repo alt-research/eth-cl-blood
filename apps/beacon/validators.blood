@@ -1,0 +1,417 @@
+/// What the node does for validators: it says what they can vote for, checks what they have signed, and
+/// hands it on to the network. Blocks have files of their own, `kitchen` and `delivery`.
+namespace beacon
+
+/// How many messages of validators the chain gets at once.
+priv const HANDED_AT_ONCE: u64 = 256
+/// How many parts the sync committee has.
+priv const SYNC_PARTS: u64 = 4
+/// Of how many epochs the number of committees is remembered.
+priv const MOST_SIZES: u64 = 4
+
+/// A signed message on its way to the network, as long as the chain hasn't said what it is worth.
+priv struct Missive {
+    /// Its place in the validator client's list.
+    index: u64
+    /// It goes to the network of this slot.
+    slot: u64
+    topic: libp2p.gossip.Topic
+    bytes: Vec<u8>
+}
+
+// ── To the network ──
+
+/// Tells the network something that is signed here. Nobody waits until it is sent.
+priv fn publish(hall: Hall, service: libp2p.node.Service, slot: u64, topic: libp2p.gossip.Topic, move bytes: Vec<u8>) {
+    let _ = service.tell(.Publish { digest: hall.station.era_at_slot(slot).digest, topic, ssz: bytes })
+}
+
+/// Gives the chain some messages, sends out those that are right and new, and notes the others with the reason.
+priv fn hand_over(chain: Chain, hall: Hall, service: libp2p.node.Service, counter: u64, move messages: Vec<(Message, u64)>, move missives: Vec<Missive>, mut refused: Vec<(u64, web.Refusal)>)
+    needs { std.sys.Clock } {
+    let replies = chain.hand_in(counter, move messages)
+    let i: u64 = 0
+    for missive in move missives {
+        let index = missive.index
+        let refusal: Option<web.Refusal> = match replies[i] {
+            .Taken => {
+                publish(hall, service, missive.slot, missive.topic, missive.bytes)
+                .None
+            }
+            // Whoever sends it again hasn't got an answer the first time.
+            .Known | .Applied | .Base(_) => .None,
+            .Busy => .Some(beacon_api.is_behind()),
+            .Unready(why) | .Refused(why) => .Some(wrong(why.clone())),
+        }
+        if refusal is .Some(one) && !refused.any({ other => other.0 == index }) { refused.push((index, one.clone())) }
+        i += 1
+    }
+}
+
+/// A proposer's preferences that were handed in here: it uses this node for its blocks.
+priv struct Own {
+    index: u64
+    validator: u64
+    recipient: [u8; 20]
+    epoch: u64
+}
+
+/// Checks what clients hand in, publishes it, and gives those that are refused.
+priv fn take_things(chain: Chain, hall: Hall, service: libp2p.node.Service, move things: Vec<beacon_api.Handed>) -> Vec<(u64, web.Refusal)> needs { std.sys.Clock } fails { web.Refusal } {
+    let .Some(counter) = chain.replies.open() else { fail beacon_api.is_behind() }
+    defer chain.replies.close(counter)
+    let refused: Vec<(u64, web.Refusal)> = []
+    let messages: Vec<(Message, u64)> = []
+    let missives: Vec<Missive> = []
+    let owners: Vec<Own> = []
+    let signers: Vec<(u64, u64)> = []
+    for thing in things { if thing is .SyncMessage(message) { signers.push((message.slot, message.validator_index)) } }
+    let parts = parts_of(chain, hall, signers)?
+    let signer: u64 = 0
+    let index: u64 = 0
+    for thing in move things {
+        if thing is .Preferences(signed) {
+            let wanted = signed.message
+            owners.push(Own { index, validator: wanted.validator_index, recipient: wanted.fee_recipient, epoch: hall.station.epoch_of(wanted.proposal_slot) })
+        }
+        let seats: Vec<u64> = []
+        if thing is .SyncMessage(_) {
+            seats = parts[signer].clone()
+            signer += 1
+        }
+        match (try address(chain, hall, index, thing, seats)) {
+            .Ok(found) => for (message, missive) in found {
+                messages.push((message.clone(), missive.bytes.len()))
+                missives.push(missive.clone())
+            },
+            .Err(refusal) => refused.push((index, refusal.clone())),
+        }
+        index += 1
+        if messages.len() >= HANDED_AT_ONCE { hand_over(chain, hall, service, counter, std.mem.take(mut messages), std.mem.take(mut missives), mut refused) }
+    }
+    if !messages.is_empty() { hand_over(chain, hall, service, counter, messages, missives, mut refused) }
+    // From Gloas on, validators say only this way who gets their fees.
+    owners.retain { one => !refused.any({ other => other.0 == one.index }) }
+    if !owners.is_empty() { Shared.with_mutex(hall.wishes) { mut wishes => for one in owners { let _ = wishes.prepare(one.validator, one.recipient, one.epoch) } } }
+    refused
+}
+
+priv fn pack<T: ssz.Ssz>(hall: Hall, index: u64, slot: u64, rules_slot: u64, topic: libp2p.gossip.Topic, value: T, move message: Message) -> (Message, Missive) {
+    (message, Missive { index, slot, topic, bytes: ssz.encode(value, hall.station.rules_of(hall.station.era_at_slot(rules_slot).fork)) })
+}
+
+/// Finds out where a message belongs in the network. `seats` are the parts of the sync committee that its signer is in: such
+/// a message goes to each of them.
+priv fn address(chain: Chain, hall: Hall, index: u64, thing: beacon_api.Handed, seats: Vec<u64>) -> Vec<(Message, Missive)> needs { std.sys.Clock } fails { web.Refusal } {
+    // What isn't about a slot goes to the network of now.
+    let now = hall.station.slot_at(chain.now_ms())
+    match thing {
+        .Vote(vote) => {
+            let subnet = subnet_of(chain, hall, vote, now)?
+            [pack(hall, index, vote.data.slot, vote.data.slot, .Vote(subnet), vote, .Vote { attestation: vote.clone(), subnet })]
+        }
+        .Aggregate(signed) => {
+            let slot = signed.message.aggregate.data.slot
+            [pack(hall, index, slot, slot, .Aggregate, signed, .Aggregate(signed.clone()))]
+        }
+        .SyncMessage(message) => {
+            if seats.is_empty() { fail wrong("the validator isn't in the sync committee") }
+            let all: Vec<(Message, Missive)> = []
+            for part in seats { all.push(pack(hall, index, message.slot, message.slot, .SyncMessage(part), message, .SyncMessage { message: message.clone(), subnet: part })) }
+            all
+        }
+        .Contribution(signed) => {
+            let slot = signed.message.contribution.slot
+            [pack(hall, index, slot, slot, .Contribution, signed, .Contribution(signed.clone()))]
+        }
+        .PayloadVote(vote) => [pack(hall, index, vote.data.slot, vote.data.slot, .PayloadVote, vote, .PayloadVote(vote.clone()))],
+        .Bid(signed) => [pack(hall, index, signed.message.slot, signed.message.slot, .Bid, signed, .Bid(signed.clone()))],
+        .Preferences(signed) => [pack(hall, index, now, signed.message.proposal_slot, .Preferences, signed, .Preferences(signed.clone()))],
+        .Exit(signed) => [pack(hall, index, now, now, .Exit, signed, .Exit(signed.clone()))],
+        .CredentialsChange(signed) => [pack(hall, index, now, now, .CredentialsChange, signed, .CredentialsChange(signed.clone()))],
+        .ProposerSlashing(slashing) => [pack(hall, index, now, now, .ProposerSlashing, slashing, .ProposerSlashing(slashing.clone()))],
+        .AttesterSlashing(slashing) => [pack(hall, index, now, now, .AttesterSlashing, slashing, .AttesterSlashing(slashing.clone()))],
+    }
+}
+
+/// The head's state, in the caller's own hands.
+priv fn head_state(chain: Chain) -> types.BeaconState fails { web.Refusal } {
+    let found = move chain.board.state(chain.board.view().head)
+    match move found {
+        .Some(state) => move state,
+        .None => fail beacon_api.is_behind(),
+    }
+}
+
+/// How many committees each slot of an epoch has. The epoch has to be near, since the head's state knows only then who votes.
+priv fn committees_in(chain: Chain, hall: Hall, epoch: u64) -> u64 fails { web.Refusal } {
+    let known: Option<u64> = Shared.with_mutex(hall.counts) { mut counts =>
+        for one in counts { if one.0 == epoch { return .Some(one.1) } }
+        .None
+    }
+    if known is .Some(count) { return count }
+    let state = move head_state(chain)?
+    defer ssz.Live.release(move state)
+    let found: Result<u64, transition.Invalid> = try transition.get_committee_count_per_slot(state, hall.station.rules_of(hall.station.era_at_slot(state.slot).fork), epoch)
+    let .Ok(count) = found else { fail failed("the committees aren't known") }
+    Shared.with_mutex(hall.counts) { mut counts =>
+        if counts.len() >= MOST_SIZES { let _ = counts.try_remove(0) }
+        counts.push((epoch, count))
+    }
+    count
+}
+
+/// The subnet of a vote.
+priv fn subnet_of(chain: Chain, hall: Hall, vote: types.SingleAttestation, now: u64) -> u64 fails { web.Refusal } {
+    let slot = vote.data.slot
+    let s = hall.station.rules_of(hall.station.era_at_slot(slot).fork)
+    if s.has(.Izar) { return 0 }
+    if slot > now + 1 { fail wrong("the slot hasn't started") }
+    let epoch = slot / s.slots_per_epoch
+    if epoch + 1 < now / s.slots_per_epoch { fail wrong("the epoch is over") }
+    let count = committees_in(chain, hall, epoch)?
+    if vote.committee_index >= count { fail wrong("there is no such committee") }
+    (count * (slot % s.slots_per_epoch) + vote.committee_index) % std.num.max<u64>(s.attestation_subnet_count, 1)
+}
+
+/// The seats of a sync committee, in the order of their keys, each with its part.
+priv struct Seats {
+    period: u64
+    list: Vec<([u8; 48], u64)>
+}
+
+priv fn seats_of(period: u64, committee: types.SyncCommittee) -> Seats {
+    let list: Vec<([u8; 48], u64)> = []
+    let size = std.num.max<u64>(committee.pubkeys.items.len() / SYNC_PARTS, 1)
+    for i in 0..committee.pubkeys.items.len() { list.push((committee.pubkeys.items[i], i / size)) }
+    list.sort_by { a, b => a.0.cmp(b.0) }
+    Seats { period, list }
+}
+
+/// The parts with a key, each once.
+priv fn Seats.parts(seats: Seats, key: [u8; 48]) -> Vec<u64> {
+    let (low, high) = (0u64, seats.list.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if seats.list[middle].0.cmp(key) == .Less { low = middle + 1 } else { high = middle }
+    }
+    let parts: Vec<u64> = []
+    while low < seats.list.len() && seats.list[low].0 == key {
+        if !parts.contains(seats.list[low].1) { parts.push(seats.list[low].1) }
+        low += 1
+    }
+    parts
+}
+
+/// The parts of the sync committee that validators are in when they sign at some slots. Looks through the committees
+/// once, however many ask.
+priv fn parts_of(chain: Chain, hall: Hall, asked: Vec<(u64, u64)>) -> Vec<Vec<u64>> fails { web.Refusal } {
+    if asked.is_empty() { return [] }
+    let state = move head_state(chain)?
+    defer ssz.Live.release(move state)
+    let s = hall.station.rules_of(hall.station.era_at_slot(state.slot).fork)
+    if !s.has(.Altair) { return Vec.filled(asked.len(), []) }
+    let current = state.slot / s.slots_per_epoch / s.epochs_per_sync_committee_period
+    let known: Vec<Seats> = []
+    let all: Vec<Vec<u64>> = Vec.with_capacity(asked.len())
+    for (slot, validator) in asked {
+        // What is signed in a period's last slot is for the first block of the next one.
+        let period = slot.saturating_add(1) / s.slots_per_epoch / s.epochs_per_sync_committee_period
+        if validator >= state.validators.len() || period != current && period != current + 1 {
+            all.push([])
+            continue
+        }
+        if !known.any({ one => one.period == period }) {
+            known.push(if period == current { state.current_sync_committee.with { committee => seats_of(period, committee) } } else { state.next_sync_committee.with { committee => seats_of(period, committee) } })
+        }
+        let key = state.validators.with(validator) { one => one.pubkey }
+        for one in known { if one.period == period { all.push(one.parts(key)) } }
+    }
+    all
+}
+
+// ── What to vote for ──
+
+/// What a vote in an epoch has to name as justified, if it is for this block. The fork choice doesn't know
+/// it: it takes the first block itself as justified.
+priv fn justified_for(chain: Chain, hall: Hall, place: Place, start: u64) -> types.Checkpoint needs { bls.Blst, std.tasks.Tasks } fails { web.Refusal } {
+    if place.slot >= start {
+        let .Some(state) = move chain.board.state(place.root) else { fail failed("the block isn't known any more") }
+        let found = state.current_justified_checkpoint
+        ssz.Live.release(move state)
+        return found
+    }
+    let .Some(one) = move Moved.find(hall.moved, chain.board, hall.station.network, place.root, start) else { fail failed("the block isn't known any more") }
+    let found = one.state.current_justified_checkpoint
+    StateOf.release(move one)
+    found
+}
+
+priv fn vote_data_of(chain: Chain, hall: Hall, slot: u64, committee: u64) -> types.AttestationData needs { bls.Blst, std.sys.Clock, std.tasks.Tasks } fails { web.Refusal } {
+    expect_ready(chain, hall)?
+    let now = hall.station.slot_at(chain.now_ms())
+    if slot > now { fail wrong("the slot hasn't started") }
+    let s = hall.station.rules_of(hall.station.era_at_slot(slot).fork)
+    let epoch = slot / s.slots_per_epoch
+    if epoch + 1 < now / s.slots_per_epoch { fail wrong("the epoch is over") }
+    let start = epoch * s.slots_per_epoch
+    let view = chain.board.view()
+    let (.Some(i), .Some(first)) = (view.last_at(slot), view.last_at(start)) else { fail failed("the block isn't known any more") }
+    let place = view.places[i]
+    let index: u64 = if s.has(.Gloas) {
+        // Nobody can say of a block of the same slot whether its payload is there. Before Gloas, blocks have theirs in them.
+        if place.slot < slot && place.is_full { 1 } else { 0 }
+    } else if s.has(.Electra) { 0 } else { committee }
+    types.AttestationData { slot, index, beacon_block_root: place.root, source: justified_for(chain, hall, place, start)?, target: types.Checkpoint { epoch, root: view.places[first].root } }
+}
+
+/// What the committee of a slot can say of its payload: only what was here in time counts.
+priv fn payload_data_of(chain: Chain, hall: Hall, slot: u64) -> Option<types.PayloadAttestationData> needs { std.sys.Clock } fails { web.Refusal } {
+    expect_ready(chain, hall)?
+    let now = hall.station.slot_at(chain.now_ms())
+    if slot > now || slot + 1 < now { fail wrong("the slot isn't this one or the last") }
+    let view = chain.board.view()
+    let i = view.last_at(slot) ?? fail failed("the block isn't known any more")
+    let place = view.places[i]
+    if place.slot != slot { return .None }
+    if !place.has_envelope { fail wrong("the block is from before Gloas") }
+    let s = hall.station.network
+    let due = hall.station.start_ms(slot) + s.slot_duration_ms * s.payload_due_bps / 10_000
+    .Some(types.PayloadAttestationData { beacon_block_root: place.root, slot, payload_present: place.seen_ms > 0 && place.seen_ms < due, blob_data_available: place.has_columns })
+}
+
+/// Whoever has a vote in the chain was at work. Votes that didn't get there aren't noticed.
+priv fn who_was_seen(chain: Chain, hall: Hall, epoch: u64, indices: Vec<u64>) -> Vec<bool> fails { web.Refusal } {
+    let state = move head_state(chain)?
+    defer ssz.Live.release(move state)
+    let current = state.slot / hall.station.network.slots_per_epoch
+    let seen: Vec<bool> = Vec.with_capacity(indices.len())
+    if epoch > current { return Vec.filled(indices.len(), false) }
+    if epoch + 1 < current { fail wrong("the epoch is over for too long") }
+    for index in indices {
+        seen.push(if epoch == current {
+            index < state.current_epoch_participation.len() && state.current_epoch_participation.at(index) != 0
+        } else { index < state.previous_epoch_participation.len() && state.previous_epoch_participation.at(index) != 0 })
+    }
+    seen
+}
+
+// ── What validators need ──
+
+/// How many validators there are. Whoever isn't one of them has nothing to wish for.
+priv fn count_validators(chain: Chain) -> u64 fails { web.Refusal } {
+    let state = move head_state(chain)?
+    let count = state.validators.len()
+    ssz.Live.release(move state)
+    count
+}
+
+/// Notes the subnets whose votes a validator will put together.
+priv fn join_subnets(hall: Hall, now: u64, validators: u64, wishes: Vec<beacon_api.CommitteeWish>) {
+    let network = hall.station.network
+    Shared.with_mutex(hall.wishes) { mut all =>
+        for wish in wishes {
+            // The others only need nodes to send their votes to.
+            if !wish.is_aggregator || wish.validator >= validators || wish.slot < now || wish.slot / network.slots_per_epoch > now / network.slots_per_epoch + 2 { continue }
+            if network.fork_at(wish.slot / network.slots_per_epoch) >= .Izar || wish.committees_at_slot > network.max_committees_per_slot || wish.committee >= wish.committees_at_slot { continue }
+            all.join_votes((wish.committees_at_slot * (wish.slot % network.slots_per_epoch) + wish.committee) % std.num.max<u64>(network.attestation_subnet_count, 1), wish.slot)
+        }
+    }
+}
+
+priv fn join_parts(hall: Hall, now: u64, validators: u64, wishes: Vec<beacon_api.SyncWish>) {
+    let network = hall.station.network
+    let size = std.num.max<u64>(network.sync_committee_size / SYNC_PARTS, 1)
+    // Nobody knows more than the next committee.
+    let last = now / network.slots_per_epoch + 2 * network.epochs_per_sync_committee_period
+    Shared.with_mutex(hall.wishes) { mut all =>
+        for wish in wishes {
+            if wish.validator >= validators { continue }
+            for place in wish.places { if place / size < SYNC_PARTS { all.join_messages(place / size, now, std.num.min<u64>(wish.until_epoch, last) * network.slots_per_epoch) } }
+        }
+    }
+}
+
+/// Notes who gets the fees, for validators that the chain knows.
+priv fn note_recipients(chain: Chain, hall: Hall, now: u64, wishes: Vec<beacon_api.FeeWish>) fails { web.Refusal } {
+    let count = count_validators(chain)?
+    let has_room = Shared.with_mutex(hall.wishes) { mut all =>
+        let is_room = true
+        for wish in wishes { if wish.validator < count && !all.prepare(wish.validator, wish.recipient, now / hall.station.network.slots_per_epoch) { is_room = false } }
+        is_room
+    }
+    if !has_room { fail failed("too many validators use this node") }
+}
+
+// ── The service ──
+
+/// The node as validators see it.
+pub layer NodeWork(chain: Chain, hall: Hall, service: libp2p.node.Service): beacon_api.Work
+    needs { Execution, bls.Blst, kzg.Ckzg, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    fn vote_data(slot: u64, committee: u64) -> types.AttestationData fails { web.Refusal } { vote_data_of(chain, hall, slot, committee)? }
+
+    fn aggregate(data_root: [u8; 32], slot: u64, committee: u64) -> types.Attestation fails { web.Refusal } {
+        let s = hall.station.rules_of(hall.station.era_at_slot(slot).fork)
+        if s.has(.Izar) { fail wrong("votes aren't put together from Izar on") }
+        let found: Option<types.Attestation> = Shared.with_mutex(hall.pools) { mut waiting => waiting.attestations.aggregate(s, slot, data_root, committee) }
+        found ?? fail web.Refusal { status: 404, why: "no such votes are known" }
+    }
+
+    fn contribution(slot: u64, subcommittee: u64, block_root: [u8; 32]) -> types.SyncCommitteeContribution fails { web.Refusal } {
+        let s = hall.station.rules_of(hall.station.era_at_slot(slot).fork)
+        let found: Option<types.SyncCommitteeContribution> = Shared.with_mutex(hall.pools) { mut waiting => waiting.sync.contribution(s, slot, block_root, subcommittee) }
+        found ?? fail web.Refusal { status: 404, why: "no such signatures are known" }
+    }
+
+    fn payload_data(slot: u64) -> Option<types.PayloadAttestationData> fails { web.Refusal } { payload_data_of(chain, hall, slot)? }
+
+    fn new_block(slot: u64, move reveal: beacon_api.Reveal, graffiti: [u8; 32], move wishes: beacon_api.Wishes) -> beacon_api.NewBlock fails { web.Refusal } {
+        cook(chain, hall, slot, move reveal, graffiti, move wishes)?
+    }
+
+    fn new_envelope(slot: u64, block_root: [u8; 32]) -> types.ExecutionPayloadEnvelope fails { web.Refusal } {
+        let found: Option<types.ExecutionPayloadEnvelope> = Shared.with_mutex(hall.drafts) { mut drafts =>
+            for draft in drafts { if draft.root == block_root && draft.slot == slot { return draft.envelope.clone() } }
+            .None
+        }
+        found ?? fail web.Refusal { status: 404, why: "no payload was built here for this block" }
+    }
+
+    fn take_block(move block: beacon_api.SignedBlock, level: beacon_api.Level) -> bool fails { web.Refusal } { deliver_block(chain, hall, service, move block, level)? }
+
+    fn take_payload(move payload: beacon_api.SignedPayload, level: beacon_api.Level) -> bool fails { web.Refusal } { deliver_payload(chain, hall, service, move payload, level)? }
+
+    fn take(move things: Vec<beacon_api.Handed>) -> Vec<(u64, web.Refusal)> fails { web.Refusal } { take_things(chain, hall, service, move things)? }
+
+    fn join_committees(wishes: Vec<beacon_api.CommitteeWish>) fails { web.Refusal } { join_subnets(hall, hall.station.slot_at(chain.now_ms()), count_validators(chain)?, wishes) }
+
+    fn join_sync_committees(wishes: Vec<beacon_api.SyncWish>) fails { web.Refusal } { join_parts(hall, hall.station.slot_at(chain.now_ms()), count_validators(chain)?, wishes) }
+
+    fn prepare(wishes: Vec<beacon_api.FeeWish>) fails { web.Refusal } { note_recipients(chain, hall, hall.station.slot_at(chain.now_ms()), wishes)? }
+
+    fn liveness(epoch: u64, indices: Vec<u64>) -> Vec<bool> fails { web.Refusal } { who_was_seen(chain, hall, epoch, indices)? }
+
+    fn pooled_votes(slot: Option<u64>, committee: Option<u64>) -> Vec<types.Attestation> fails { web.Refusal } {
+        let s = hall.station.rules_of(hall.station.era_at_slot(hall.station.slot_at(chain.now_ms())).fork)
+        Shared.with_mutex(hall.pools) { mut waiting => waiting.list_votes(s, slot, committee) }
+    }
+
+    fn pooled_attester_slashings() -> Vec<types.AttesterSlashing> fails { web.Refusal } { Shared.with_mutex(hall.pools) { mut waiting => waiting.operations.list_attester_slashings() } }
+
+    fn pooled_proposer_slashings() -> Vec<types.ProposerSlashing> fails { web.Refusal } { Shared.with_mutex(hall.pools) { mut waiting => waiting.operations.list_proposer_slashings() } }
+
+    fn pooled_exits() -> Vec<types.SignedVoluntaryExit> fails { web.Refusal } { Shared.with_mutex(hall.pools) { mut waiting => waiting.operations.list_exits() } }
+
+    fn pooled_credentials_changes() -> Vec<types.SignedBlsToExecutionChange> fails { web.Refusal } { Shared.with_mutex(hall.pools) { mut waiting => waiting.operations.list_changes() } }
+
+    fn pooled_payload_votes(slot: Option<u64>) -> Vec<types.PayloadAttestation> fails { web.Refusal } {
+        let s = hall.station.rules_of(std.num.max<spec.Fork>(hall.station.era_at_slot(hall.station.slot_at(chain.now_ms())).fork, .Gloas))
+        Shared.with_mutex(hall.pools) { mut waiting => waiting.payloads.list(s, slot) }
+    }
+
+    fn preferences(slot: Option<u64>, dependent_root: Option<[u8; 32]>) -> Vec<types.SignedProposerPreferences> fails { web.Refusal } {
+        let all = Shared.with_mutex(hall.wishes) { mut wishes => wishes.preferences() }
+        all.retain { one => (slot ?? one.message.proposal_slot) == one.message.proposal_slot && (dependent_root ?? one.message.dependent_root) == one.message.dependent_root }
+        all
+    }
+}

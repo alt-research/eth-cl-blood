@@ -332,7 +332,7 @@ The state on disk is the one of the checkpoint: that at the first slot of its ep
 
 ### The network, and a node that follows a chain
 
-`beacon follow` is a whole node without an API of its own. Three more tasks stand between the network and the chain:
+Three more tasks stand between the network and the chain:
 
     libp2p.node (sockets) ──> Front ──> Inbox of the chain
               ▲                 │ ▲
@@ -394,6 +394,39 @@ On orb-devnet-1, a public test network with all forks up to Izar from the start,
 An equal head means an equal state, since a block names the root of its state and the node checks it. In one of the two slots with another head, the public node stayed on the block before one that later lost. In the other, the slot was over between the two looks, and both nodes went back to the block before when the slot's votes counted, this one 27 ms into the next slot and the other one 29.
 
 The line about a slot is written when the next one begins, before the votes of the slot count. So the node also says when the head goes to another branch, and when that was. In a second run of 23 minutes, 113 of 115 heads were those of the other node. The two others are blocks that came after 2.94 and 2.85 seconds here, and that the other node named after 3.29 and 3.37. Three seconds are the limit for the bonus of a block that comes on time, so for the rest of those slots this node had them as the head and the other one didn't. Both blocks lost.
+
+### What validators ask, and blocks of their own
+
+`beacon node` is the same program with the servers for the Beacon API and the metrics (`beacon follow` is its old name and does the same). A request never waits for the chain's thread to be free, but where only the chain can say something:
+
+| Asked for | Who answers |
+|---|---|
+| The head, blocks, votes to sign | The `Board`: a list of the newest blocks and states that the chain puts up after each change |
+| States of a slot without a block, duties | `Moved`: states that were moved on to a slot, of which the last few stay |
+| Votes, signatures and blocks that are handed in | The chain, as with messages of peers: they go through the same checks. The one who asks hears whether it was taken, known, refused or not usable yet |
+| A block to sign | The `Kitchen` |
+
+From a third of a slot before each slot on, the kitchen moves the head's state on to it. If the proposer is one that has said who gets its fees, it has the execution client build. When the validator asks, only the votes have to be chosen and the payload has to be fetched. If the head has changed since, it begins again. The client gets at least half a second, or a twentieth of a slot if slots are short.
+
+A signed block goes to the chain first. It is published as soon as the checks for gossip are done, and its columns follow, since they take longer to make. With `broadcast_validation=consensus`, nothing goes out before the block is in the chain. The answer is 202 if a block went out and this node can't use it.
+
+The chain's news go through one more task, the keeper: it puts votes and other messages that were checked into the pools, and tells those who listen to `/eth/v1/events`.
+
+What clients of the API can ask for has its limits. Fee recipients and subnets count only for validators that the head's state has. A list of validators names each one once, however often a request repeats it. The sync committee is put in order once per request, not looked through for each signature. A block can be asked for from half a second before its slot on, and only with the proposer's reveal or with the words that skip it. From Gloas on, validators name who gets their fees only in their signed preferences, so those count as well once they were checked: else payloads would be ordered only when the block is asked for, which cost 100 ms per block in the private network.
+
+A node that has had all that its peers have, and then loses all of them, goes on answering its validators. Nobody says then that there is more, and a network in which every node waited for the others would stand still.
+
+#### Around a fork
+
+Peers join the topics of a fork an epoch before it, and each of them says that only once. Two mistakes with that cost blocks in the private network, and both are fixed:
+
+- A peer was a few milliseconds earlier, so it named topics that this node didn't take for real yet. They were dropped. Nobody noticed at the time, but after the fork this node's messages went out on topics that seemed to have no followers. Now topics of all forks that are planned count (`Station.heard`).
+- The first status from after the fork came before this node's own clock had got there, and it left the peer as one of another network. Now all digests count whose topics are followed.
+
+Two more came up when a network started in Heze and went on to Izar:
+
+- The first block isn't empty in a network that starts in Gloas or later: the bid that the first state has is in it. The node left it out, so it had another first block than all others. Now the block has to fit the root in the state, and else the node doesn't start (`first_block_of`).
+- Izar draws the duties of its first epoch anew, and validators have other keys in it. The node gave out the duties by the state from before, as it may in all other epochs. Now they come from a state of Izar, and before Izar begins the node says that nobody knows them.
 
 ### Saved blocks through the queues
 

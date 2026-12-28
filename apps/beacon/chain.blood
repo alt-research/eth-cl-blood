@@ -15,6 +15,8 @@ pub struct Chain {
     pub inbox: Inbox
     pub outbox: Outbox
     pub board: Board
+    /// Where tasks of this node hear what became of what they have told the chain.
+    pub replies: Replies
     /// What is on disk.
     pub reader: storage.Reader
     /// How far the chain's clock is ahead of the machine's, in milliseconds. Only for tests, and for
@@ -94,6 +96,7 @@ pub fn Chain.open(folder: str, settings: Settings, move anchor: Option<Anchor>, 
         inbox: Inbox.new()
         outbox: Outbox.new()
         board: move board
+        replies: Replies.new()
         reader: disk.reader.share()
         ahead_ms: Atomic.new(0)
         rests: Atomic.new(0)
@@ -132,7 +135,7 @@ priv fn name_of(network: spec.Spec) -> [u8; 32] {
 
 /// Gives back all that a chain has. Nobody may use it any more.
 pub fn Chain.close(move chain: Chain) needs { std.sys.Fs } {
-    let Chain { inbox, outbox, board, reader, office, desk, disk, checks, saves, jobs, .. } = move chain
+    let Chain { inbox, outbox, board, replies, reader, office, desk, disk, checks, saves, jobs, .. } = move chain
     std.sync.Channel.close_drain<Desk>(move desk) { move one => Desk.release(move one) }
     std.sync.Channel.close_drain<storage.Store>(move disk) { move one => storage.Store.close(move one) }
     std.sync.Channel.close_drain<Save>(move saves) { move one => drop_save(move one) }
@@ -141,6 +144,7 @@ pub fn Chain.close(move chain: Chain) needs { std.sys.Fs } {
     Inbox.release(move inbox)
     Outbox.release(move outbox)
     Board.release(move board)
+    Replies.release(move replies)
     Office.release(move office)
     storage.Reader.release(move reader)
 }
@@ -213,9 +217,10 @@ priv fn Chain.work(chain: Chain) -> Option<str> needs { bls.Blst, std.sys.Fs, st
 
 /// Gives the others what a step has left for them.
 priv fn Chain.hand_out(chain: Chain, mut desk: Desk) needs { std.sys.Fs, std.sys.Stdio, bls.Blst } {
-    let Out { events, questions, choice, checks, writes, states, again, is_new, lines } = std.mem.replace(mut desk.out, Out.new())
+    let Out { events, replies, questions, choice, checks, writes, states, again, is_new, lines } = std.mem.replace(mut desk.out, Out.new())
     // Who judges a message waits for the answer, and all else takes longer.
     if is_new { chain.board.show(desk) }
+    for (ticket, reply) in move replies { chain.replies.give(ticket, reply) }
     chain.outbox.put(events)
     for question in move questions { chain.office.ask(question) }
     for root in again { if desk.question_about(chain.reader, root) is .Some(question) { chain.office.ask(question) } }
@@ -259,5 +264,66 @@ pub fn Desk.know_columns(mut d: Desk, reader: storage.Reader) {
         let root = d.store.blocks[i].root
         let at = d.open_sides(root, d.store.blocks[i].slot)
         for index in reader.indices(.Column, root) { let _ = d.sides[at].have.set(index) }
+    }
+}
+
+// ── For tasks of this node that wait for an answer ──
+
+/// How long a task waits for the chain's word at most, in milliseconds. The chain can have the end of an
+/// epoch to do first.
+priv const PATIENCE_MS: u64 = 4_000
+
+/// Takes one of the counters for answers. Nothing if all are in use.
+pub fn Chain.open_counter(chain: Chain) -> Option<u64> { chain.replies.open() }
+
+/// Asks what a block of a slot has to build on. Nothing if there is no head, or no answer in time.
+pub fn Chain.base(chain: Chain, counter: u64, slot: u64) -> Option<Base> needs { std.sys.Clock } {
+    let ticket = chain.replies.ticket(counter)
+    chain.inbox.answer(.Ask { ticket, slot })
+    let until = std.sys.Clock.now() + PATIENCE_MS * 1_000_000
+    loop {
+        let .Some((given, reply)) = chain.replies.next_until(counter, until) else { return .None }
+        // An older question may only be answered now.
+        if given != ticket { continue }
+        if reply is .Base(base) { return base }
+    }
+}
+
+/// Tells the chain messages of this node, and waits for what becomes of them. The answers have the order
+/// of the messages.
+pub fn Chain.hand_in(chain: Chain, counter: u64, move messages: Vec<(Message, u64)>) -> Vec<Reply> needs { std.sys.Clock } {
+    let tickets: Vec<u64> = []
+    let replies: Vec<Reply> = []
+    for (message, size) in move messages {
+        let ticket = chain.replies.ticket(counter)
+        let told = chain.tell(News { ticket, origin: .Own, message, size })
+        replies.push(.Busy)
+        tickets.push(if told == .Taken { ticket } else { 0 })
+    }
+    let left = tickets.count { ticket => ticket != 0 }
+    let until = std.sys.Clock.now() + PATIENCE_MS * 1_000_000
+    while left > 0 {
+        let .Some((given, reply)) = chain.replies.next_until(counter, until) else { break }
+        let .Some(at) = tickets.find_index({ ticket => ticket == given }) else { continue }
+        replies[at] = reply
+        tickets[at] = 0
+        left -= 1
+    }
+    replies
+}
+
+/// Tells the chain one message of this node. Gives its ticket and the first word on it.
+pub fn Chain.hand_in_one(chain: Chain, counter: u64, move message: Message, size: u64) -> (u64, Reply) needs { std.sys.Clock } {
+    let ticket = chain.replies.ticket(counter)
+    if chain.tell(News { ticket, origin: .Own, message, size }) != .Taken { return (ticket, .Busy) }
+    (ticket, chain.next_word(counter, ticket, PATIENCE_MS) ?? .Busy)
+}
+
+/// The next word on a message, if it comes in time.
+pub fn Chain.next_word(chain: Chain, counter: u64, ticket: u64, time_ms: u64) -> Option<Reply> needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + time_ms * 1_000_000
+    loop {
+        let .Some((given, reply)) = chain.replies.next_until(counter, until) else { return .None }
+        if given == ticket { return .Some(reply) }
     }
 }
