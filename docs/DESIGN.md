@@ -300,6 +300,9 @@ The last four take turns, and give a batch each. New votes are worth more than o
 | A right column | its block's import | 256 MiB | as long as its block waits |
 | A vote | its block, or the verdict on its payload | 4,096 | 1 slot |
 | A checked vote | the next slot | 4,096 different ones | until then |
+| A block | the state of its parent, if that rests | 32, and 8 from one peer | 2 epochs |
+| A payload | the state of its block, if that rests | 8 from one peer, 2 for a block | 2 epochs |
+| A vote or another small message | a state that rests | 2,048, 8 MiB, and 256 from one peer | until states come back |
 
 A block only waits if its proposer has signed it. What is missing is said once with `Event.Need`, and `Event.Lost` says that nobody waits for it any more.
 
@@ -334,7 +337,22 @@ The program will implement the services `Chain`, `Work` and `Records` of `beacon
 
 ### Views for readers
 
-After each change of the head, the chain puts a new `View` on the board: the blocks since the last final one, which of them are in the head's chain, what is justified and final, and how the execution client is. States are there by the root of their block, and taking one shares its memory. The lock is only held to copy these few things, never during the work on a block.
+After each change of the head, the chain puts a new `View` on the board: the blocks since the last final one, which of them are in the head's chain, what is justified and final, and how the execution client is. States are there by the root of their block, as far as the chain has them in memory, and taking one shares its memory. The lock is only held to copy these few things, never during the work on a block.
+
+### States that rest
+
+While nothing is final, the chain keeps the states of the newest 64 blocks and a few older ones (`States that rest` in the section about fork choice says which). It lets the others go after each block and each change of the head, and so does a node that starts again while it goes through its blocks. The board lets go of its handles then, too, or the memory would stay in use.
+
+Whatever needs such a state fails with `fork_choice.RESTING`. That says nothing about the message, so nobody loses score for it. The message is put aside, within the limits of the table above, and `Desk.next_revival` gives the work to one of two tasks beside the chain. It takes the blocks from the disk, applies them on all threads, and gives the state back through a queue. After that, all that was put aside has another try. The second task only works on what the chain needs itself, such as the state of a new head, so that this doesn't wait for what strangers have asked for. If a state can't be made, the log says why, and the next slot is another chance. Whoever finds no share left in an epoch gets one in the next.
+
+- **A block from the network** that needs such a state gets the answer `Ignore` at once, since the network has forgotten it by the time the state is there. Until then nobody knows whether it was that proposer's turn. So neither the execution client nor other peers are asked for anything that belongs to it.
+- **Votes** get `Ignore`, too, and count for this node's own head later. The gate only looks at votes for four old blocks of other chains in an epoch, whatever their number.
+- **The head.** If the new head's state rests, the last head stays until the state is there. Blocks of our own build on that meanwhile.
+- **A search** waits for the state. If the epoch has no share left, it hears that the chain isn't ready, and nobody is blamed.
+- **The end.** The chain takes every revival back before it ends. One that is under way stops at the next block or epoch.
+- **The Beacon API** knows the root and the slot of each state, also of those that rest, and answers 404 to all other questions about them, as our client in Rattle does. Lodestar makes such a state again for whoever asks. That is kinder, but then a reader of the API can make the node work.
+
+`beacon_fork_choice_states` and `beacon_states_made_again_total` among the metrics say how many states are in memory and how many were made again.
 
 ### Ahead of time
 
