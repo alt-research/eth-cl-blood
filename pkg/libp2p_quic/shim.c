@@ -864,6 +864,7 @@ void lq_look(connection *c, lq_facts *out) {
     out->is_application = c->why.type == NGTCP2_CCERR_TYPE_APPLICATION;
     out->segment = c->segment;
     read_address(&out->remote, ngtcp2_conn_get_path2(c->quic)->remote.addr);
+    /* OpenSSL refuses a name that nobody has offered, so what this finds is that there is none. */
     SSL_get0_alpn_selected(c->ssl, &protocol, &size);
     out->is_libp2p = size == sizeof(PROTOCOL) - 1 && memcmp(protocol, PROTOCOL + 1, size) == 0;
 }
