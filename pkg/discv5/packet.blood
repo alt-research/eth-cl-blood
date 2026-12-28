@@ -1,0 +1,188 @@
+/// The packets that carry messages: their header under a mask, and the encrypted message.
+namespace discv5
+
+/// Sizes of a whole packet. The smallest is a challenge.
+pub const MIN_PACKET: u64 = 63
+pub const MAX_PACKET: u64 = 1280
+
+/// How many bytes of the header are the same in all packets, with the IV before them.
+priv const FIXED: u64 = 39
+/// The tag at the end of an encrypted message.
+priv const TAG: u64 = 16
+
+/// What a packet is for, with what its header says about that.
+@derive(Copy, Eq)
+pub enum Kind {
+    /// A message in a session, or random bytes from a node that has none yet.
+    Message { source: NodeId }
+    /// The challenge "who are you?": the packet with this nonce couldn't be decrypted. `sequence`
+    /// says which record of the other node is known here, and is 0 if there is none.
+    WhoAreYou { id_nonce: [u8; 16], sequence: u64 }
+    /// The answer to a challenge, together with the first message of the new session.
+    Handshake { source: NodeId, signature: [u8; 64], key: [u8; 33] }
+}
+
+pub struct Packet {
+    pub kind: Kind
+    /// The nonce with which the message is encrypted, or that of the packet that is challenged.
+    pub nonce: [u8; 12]
+    /// The whole packet without the mask.
+    priv bytes: Vec<u8>
+    /// Where the record starts that a handshake may bring with it.
+    priv record: u64
+    /// Where the header ends and the encrypted message starts.
+    priv message: u64
+}
+
+/// Takes the mask from a packet to this node, and reads its header.
+pub fn Packet.read(mask: Mask, packet: [u8]) -> Packet fails { Refused } {
+    if packet.len() < MIN_PACKET || packet.len() > MAX_PACKET { fail Refused.Size }
+    let bytes = packet.to_vec()
+    let iv: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut iv, bytes[..16])
+    put_mask(mask, iv, 0, mut bytes[16..FIXED])
+    if bytes[16..24] != b"discv5\x00\x01"[..] { fail Refused.Header }
+    let flag = bytes[24]
+    let nonce: [u8; 12] = [0; 12]
+    let _ = std.slice.copy_bytes(mut nonce, bytes[25..37])
+    let end = FIXED + (bytes[37].to_u64() << 8 | bytes[38].to_u64())
+    if end > bytes.len() { fail Refused.Header }
+    put_mask(mask, iv, FIXED - 16, mut bytes[FIXED..end])
+    let data = bytes[FIXED..end]
+    let kind: Kind = match flag {
+        0 => {
+            if data.len() != 32 || bytes.len() - end < TAG { fail Refused.Header }
+            .Message { source: read_id(data) }
+        }
+        1 => {
+            if data.len() != 24 || bytes.len() != end { fail Refused.Header }
+            let id_nonce: [u8; 16] = [0; 16]
+            let _ = std.slice.copy_bytes(mut id_nonce, data[..16])
+            .WhoAreYou { id_nonce, sequence: load_u64(data, 16) }
+        }
+        2 => {
+            // Both sizes are those of the only way to sign that there is.
+            if data.len() < 131 || data.len() > 131 + MAX_RECORD || data[32] != 64 || data[33] != 33 {
+                fail Refused.Header
+            }
+            if bytes.len() - end < TAG { fail Refused.Header }
+            let signature: [u8; 64] = [0; 64]
+            let _ = std.slice.copy_bytes(mut signature, data[34..98])
+            let key: [u8; 33] = [0; 33]
+            let _ = std.slice.copy_bytes(mut key, data[98..131])
+            .Handshake { source: read_id(data), signature, key }
+        }
+        _ => fail Refused.Header,
+    }
+    Packet { kind, nonce, bytes, record: if flag == 2 { FIXED + 131 } else { end }, message: end }
+}
+
+priv fn read_id(bytes: [u8]) -> NodeId {
+    let id: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut id, bytes[..32])
+    NodeId { bytes: id }
+}
+
+/// The header with the IV before it, without the mask. The message's tag also covers these bytes,
+/// and those of a challenge are what the handshake signs.
+pub fn Packet.header(packet: Packet) -> [u8] from { packet } { packet.bytes[..packet.message] }
+
+/// The record in a handshake. It is empty if there is none.
+pub fn Packet.record(packet: Packet) -> [u8] from { packet } { packet.bytes[packet.record..packet.message] }
+
+/// The message, if this is the right key.
+pub fn Packet.open(packet: Packet, key: std.crypto.AesGcmKey) -> std.bytes.Bytes fails { Refused } {
+    let out = std.bytes.Bytes.with_capacity(packet.bytes.len() - packet.message)
+    try {
+        key.open(packet.nonce, packet.header(), packet.bytes[packet.message..], mut out)?
+    } catch {
+        _ => fail Refused.Decryption,
+    }
+    out
+}
+
+/// What every packet starts with: the IV that also starts the mask, and the nonce.
+@derive(Copy)
+pub struct Start {
+    pub iv: [u8; 16]
+    pub nonce: [u8; 12]
+}
+
+/// The header without its mask.
+priv fn plain_header(start: Start, flag: u8, data: [u8]) -> Vec<u8> {
+    let header: Vec<u8> = Vec.with_capacity(FIXED + data.len())
+    header.push_bytes(start.iv)
+    header.push_bytes(b"discv5\x00\x01")
+    header.push(flag)
+    header.push_bytes(start.nonce)
+    header.push((data.len() >> 8).to_u8())
+    header.push((data.len() & 255).to_u8())
+    header.push_bytes(data)
+    header
+}
+
+/// The header under the mask, and behind it the message encrypted with `key`.
+priv fn seal(mask: Mask, start: Start, header: [u8], key: std.crypto.AesGcmKey, message: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(header.len() + message.len() + TAG, 0u8)
+    let _ = std.slice.copy_bytes(mut out, header)
+    put_mask(mask, start.iv, 0, mut out[16..header.len()])
+    try {
+        key.seal_into(start.nonce, header, message, mut out[header.len()..])?
+    } catch {
+        // It only fails for messages far longer than a packet.
+        _ => {}
+    }
+    out
+}
+
+/// A packet with a message in a session.
+pub fn write_message(mask: Mask, start: Start, source: NodeId, key: std.crypto.AesGcmKey, message: [u8]) -> Vec<u8> {
+    seal(mask, start, plain_header(start, 0, source.bytes), key, message)
+}
+
+/// A packet that nobody can decrypt, to be asked who this node is.
+pub fn write_random(mask: Mask, start: Start, source: NodeId, noise: [u8]) -> Vec<u8> {
+    let out = plain_header(start, 0, source.bytes)
+    let end = out.len()
+    put_mask(mask, start.iv, 0, mut out[16..end])
+    out.push_bytes(noise)
+    out
+}
+
+/// A challenge, and its bytes without the mask, which both sides use for the handshake.
+pub struct Challenge {
+    pub packet: Vec<u8>
+    pub data: Vec<u8>
+}
+
+/// Challenges the packet whose nonce is in `start`.
+pub fn write_challenge(mask: Mask, start: Start, id_nonce: [u8; 16], sequence: u64) -> Challenge {
+    let data: [u8; 24] = [0; 24]
+    let _ = std.slice.copy_bytes(mut data, id_nonce)
+    store_u64(mut data, 16, sequence)
+    let header = plain_header(start, 1, data)
+    let packet = header.clone()
+    put_mask(mask, start.iv, 0, mut packet[16..])
+    Challenge { packet, data: header }
+}
+
+/// The answer to a challenge. `record` is empty if the other node knows it.
+pub fn write_handshake(
+    mask: Mask,
+    start: Start,
+    source: NodeId,
+    signature: [u8; 64],
+    ephemeral: secp256k1.PublicKey,
+    record: [u8],
+    key: std.crypto.AesGcmKey,
+    message: [u8],
+) -> Vec<u8> {
+    let data: Vec<u8> = Vec.with_capacity(131 + record.len())
+    data.push_bytes(source.bytes)
+    data.push(64)
+    data.push(33)
+    data.push_bytes(signature)
+    data.push_bytes(ephemeral.write())
+    data.push_bytes(record)
+    seal(mask, start, plain_header(start, 2, data), key, message)
+}
