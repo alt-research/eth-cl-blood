@@ -543,20 +543,20 @@ All but `Node` and `Service` are values that get bytes and the time and give byt
 
 **Gossip.** Peers get scores with the formulas that Lighthouse has published and Teku uses too. Unlike in Teku, it costs nothing here if a peer delivers too few messages, since wrong numbers for that would punish good peers. Once a minute a mesh for blocks, payloads or columns swaps its slowest peer if that is 40 ms slower than the quickest, as in libp2p-rattle.
 
-Times, each the best of five, from three runs on an AMD EPYC 7B12 with 32 threads and a load of 15 from other programs (`speed libp2p`, lowest priority):
+Times, each the best of five, from six runs on an AMD EPYC 7B12 with 32 threads (`speed libp2p`, lowest priority). Other programs made a load of 15, so the runs differ much:
 
 | | |
 |---|---|
-| Open a connection until streams can be opened, both nodes together | 0.54 ms |
-| One stream in memory, encrypted and decrypted by one thread | 920 to 930 MB/s |
-| Write, and read, a response of 8 MB that can't be compressed | 2.0 to 2.4 GB/s each |
-| A response of 32 MB between two nodes over loopback, one thread for each, until the caller has it | 394 to 417 MB/s |
+| Open a connection until streams can be opened, both nodes together | 0.54 to 0.93 ms |
+| One stream in memory, encrypted and decrypted by one thread | 520 to 930 MB/s |
+| Write, and read, a response of 8 MB that can't be compressed | 1.5 to 2.4 GB/s each |
+| A response of 32 MB between two nodes over loopback, one thread for each, until the caller has it | 303 to 417 MB/s |
 | Check a gossip message of 240 bytes, unpack it and pass it on to 7 peers | 1.2 to 2.3 µs |
-| Each further copy of it | 0.4 µs |
-| The same for 100 KB | 101 µs |
-| Each further copy | 69 µs |
+| Each further copy of it | 0.3 to 0.6 µs |
+| The same for 100 KB | 101 to 113 µs |
+| Each further copy | 68 to 69 µs |
 
-With a load of 21 the same program was slower: 0.65 to 0.98 ms for a connection, 714 to 731 MB/s for a stream in memory, and 228 to 331 MB/s between two nodes.
+With a load of 21 the response between two nodes came with 228 to 331 MB/s.
 
 The times for gossip leave out encryption and the checks of the consensus layer. A long copy costs so much because its name is the hash of what is packed in it. IDONTWANT keeps most such copies away.
 
