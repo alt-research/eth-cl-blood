@@ -1,0 +1,125 @@
+/// The validators' keys from Izar on. A chain that gets there keeps only validators with such a key, and
+/// here all have registered one from the start (EIP-8530).
+///
+/// They are small, since a whole key takes a hundred hours. Each may sign only once at each of its
+/// leaves, so a validator client wants to know which ones are used: `leaves.json` says that none is.
+namespace genesis
+
+/// A key signs so many times, as a power of two.
+priv const HEIGHT: u32 = 12
+/// How many slots have a secret for RANDAO, too, and a whole tree's.
+priv const SLOTS: u32 = 16
+priv const WHOLE_TREE: u32 = 32
+priv const MAKERS: u64 = 16
+/// From here on, a balance is paid out, in ETH (EIP-8148).
+priv const SWEEP_THRESHOLD: u16 = 2_048
+
+/// A new key, without its secrets.
+priv struct NewKey { public_key: [u8; 40], vrf_root: [u8; 40], key_cache: Vec<u8>, tree_cache: Vec<u8> }
+
+/// What a validator registered, in `registrations.json`.
+@derive(std.Json)
+priv struct Registration { node: u64, validator: str, pq_data: str, leaves: u64 }
+
+@derive(std.Json)
+priv struct UsedAbout { interchange_format_version: str, genesis_validators_root: str }
+@derive(std.Json)
+priv struct UsedLeaves { pubkey: str, leaves: str, next_leaf_index: str }
+@derive(std.Json)
+priv struct UsedFile { metadata: UsedAbout, data: Vec<UsedLeaves> }
+
+/// A validator's seed, from the same words as its other key.
+priv fn new_seed(words: std.crypto.Secret<[u8; 64]>, use: str, number: u64) -> std.crypto.Secret<[u8; 32]> {
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(std.bytes.of_str("$use $number "))
+    hasher.update(words.expose_bytes())
+    let hash = hasher.finish()
+    defer std.crypto.Wipe.wipe_in_place(mut hash)
+    std.crypto.Secret.init_with<[u8; 32]>([0; 32]) { mut seed => let _ = std.slice.copy_bytes(mut seed, hash) }
+}
+
+priv fn new_key(words: std.crypto.Secret<[u8; 64]>, number: u64) -> Option<NewKey> {
+    let key_seed = new_seed(words, "xmss", number)
+    defer key_seed.wipe()
+    let vrf_seed = new_seed(words, "vrf", number)
+    defer vrf_seed.wipe()
+    let .Some(key) = move xmss.Key.generate(key_seed, HEIGHT) else { return .None }
+    defer key.wipe()
+    // Only the first slots of a whole tree have secrets.
+    let pieces = Vec.filled(vrf.pieces(WHOLE_TREE), [0u8; 40])
+    for i in 0..vrf.pieces(SLOTS) { pieces[i] = vrf.piece(vrf_seed, WHOLE_TREE, i) ?? return .None }
+    let .Some(tree) = move vrf.Tree.from_pieces(vrf_seed, WHOLE_TREE, pieces) else { return .None }
+    defer tree.wipe()
+    .Some(NewKey { public_key: key.public_key(), vrf_root: tree.root(), key_cache: key.cache(), tree_cache: tree.cache() })
+}
+
+/// Makes a second key for each validator, beside its first one, as `pq-NAME.json`.
+priv fn make_new_keys(settings: Settings, folder: str, deposits: Vec<types.DepositData>)
+    needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Trouble } {
+    let words = try { keystore.seed_of(settings.mnemonic, "")? } catch { bad => fail Trouble { why: "these words give no keys: $bad" } }
+    defer words.wipe()
+    let made = std.tasks.for_n_bounded(deposits.len(), MAKERS) { i => new_key(words, i) }
+    let all: Vec<Registration> = []
+    for node in 0..settings.validators.len() {
+        for _ in 0..settings.validators[node] {
+            let number = all.len()
+            let .Some(key) = made[number].clone() else { fail Trouble { why: "a new key can't be made" } }
+            let secrets = keystore.PqSecrets.new(new_seed(words, "xmss", number), new_seed(words, "vrf", number), key.public_key, key.vrf_root)
+            defer secrets.wipe()
+            let store = try { keystore.Keystore.seal_pq(secrets, PASSWORD, .Pbkdf2 { rounds: 1_000 })? } catch {
+                std.os.Errno { .. } => fail Trouble { why: "there are no random numbers" }
+                _ => fail Trouble { why: "a keystore can't be made" }
+            }
+            let validator = "0x${std.enc.hex_str(deposits[number].pubkey)}"
+            let file = "$folder/node${node + 1}/keys/pq-$validator"
+            write_file("$file.xmss-cache", key.key_cache)?
+            write_file("$file.vrf-cache", key.tree_cache)?
+            write_file("$file.json", std.bytes.of_str(store.write()))?
+            write_file("$folder/node${node + 1}/secrets/pq-$validator", std.bytes.of_str(PASSWORD))?
+            all.push(Registration {
+                node: node + 1
+                validator
+                pq_data: "0x${std.enc.hex_str(key.public_key)}${std.enc.hex_str(key.vrf_root)}"
+                leaves: 1u64 << HEIGHT
+            })
+        }
+    }
+    write_file("$folder/registrations.json", std.bytes.of_str(std.json.encode(all)))?
+}
+
+/// What the validators registered, if the chain ever gets to Izar.
+priv fn read_registrations(folder: str, s: spec.Spec) -> Vec<Registration> needs { std.sys.Fs } fails { Trouble } {
+    if s.start_of(.Izar) == spec.FAR_FUTURE { return [] }
+    try { std.json.decode_bytes<Vec<Registration>>(read_file("$folder/registrations.json")?)? } catch {
+        Trouble { why } => fail Trouble { why }
+        std.json.Bad { .. } => fail Trouble { why: "registrations.json isn't what `genesis network` wrote" }
+    }
+}
+
+/// Puts the registrations into a state with the rules of Heze, as if each had come in a request.
+priv fn register(mut state: types.BeaconState, s: spec.Spec, mut c: transition.Context, all: Vec<Registration>) fails { transition.Invalid, Trouble } {
+    for it in all {
+        let request = types.ValidatorPqRegistrationRequest { source_address: [0; 20], validator_pubkey: [0; 48], pq_data: [0; 80], sweep_threshold: SWEEP_THRESHOLD }
+        let _ = std.slice.copy_bytes(mut request.source_address, credentials()[12..])
+        fill("validator", it.validator.strip_prefix("0x") ?? "", mut request.validator_pubkey)?
+        fill("pq_data", it.pq_data.strip_prefix("0x") ?? "", mut request.pq_data)?
+        let before = state.validator_pq_registrations.len()
+        transition.process_validator_pq_registration(mut state, s, mut c, request)?
+        if state.validator_pq_registrations.len() == before { fail Trouble { why: "${it.validator} can't register its new key" } }
+    }
+}
+
+/// Says for each node that its keys have signed nothing, in the two forms that validator clients import.
+priv fn write_leaves(folder: str, all: Vec<Registration>, validators_root: [u8; 32]) needs { std.sys.Fs } fails { Trouble } {
+    let nodes: Vec<u64> = []
+    for it in all { if !nodes.contains(it.node) { nodes.push(it.node) } }
+    for node in nodes {
+        let data: Vec<UsedLeaves> = []
+        for it in all {
+            if it.node == node { data.push(UsedLeaves { pubkey: it.pq_data[..82].clone(), leaves: "${it.leaves}", next_leaf_index: "0" }) }
+        }
+        let metadata = UsedAbout { interchange_format_version: "xmss-leaves-1", genesis_validators_root: "0x${std.enc.hex_32(validators_root)}" }
+        write_file("$folder/node$node/signed.json", std.bytes.of_str("{\"metadata\":{\"interchange_format_version\":\"5\",\"genesis_validators_root\":\"0x${std.enc.hex_32(validators_root)}\"},\"data\":[]}"))?
+        write_file("$folder/node$node/leaves.json", std.bytes.of_str(std.json.encode(UsedFile { metadata, data })))?
+    }
+}

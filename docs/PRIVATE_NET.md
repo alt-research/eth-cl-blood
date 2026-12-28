@@ -31,12 +31,13 @@ This takes about two and a half minutes with slots of 2 s and epochs of 8 slots:
 |---|---|
 | `--nodes B/V/E,B/V/E` | The beacon node, validator client and execution client of each node. `rattle/rattle/eth-rattle` twice if nothing is said. There are `rattle` for the beacon node, `rattle` and `blood` for the validators, and `eth-rattle` and `eth-blood` for the execution client |
 | `--program NAME=FILE` | Where a program is, instead of the environment: `--program eth-blood=FILE` or `ETH_BLOOD=FILE` |
-| `--electra`, `--fulu`, `--gloas`, `--heze EPOCH` | When the forks come, or `never`. Electra and Fulu are there from the start, and the others don't come, if nothing is said |
+| `--electra`, `--fulu`, `--gloas`, `--heze`, `--izar EPOCH` | When the forks come, or `never`. Electra and Fulu are there from the start, and the others don't come, if nothing is said. `--izar` needs `--heze 0` |
 | `--validators 32,32` | How many each node has |
 | `--slot-ms 2000`, `--preset minimal` | The length of a slot, at least 1000, and `minimal` or `mainnet` |
 | `--port 21000` | The first of 20 ports. Each node has six: JSON-RPC, Engine API, Beacon API, TCP, discovery, QUIC |
 | `--epochs 6` | How many epochs are counted |
 | `--away 3-4` | Node 2 is stopped in these epochs and then comes back |
+| `--crash 2-4` | Node 2's validator client is killed in every second slot of these epochs and started again |
 
 A few that were run with nodes of eth-cl-rattle v0.5.2, all with 100 % of the blocks and votes:
 
@@ -47,6 +48,15 @@ private_net.py run NEW-FOLDER --epochs 9 --validators 48,16 --gloas 4 --away 3-4
 private_net.py run NEW-FOLDER --preset mainnet --gloas 2 --epochs 4 --validators 64,64    # seven minutes
 private_net.py run NEW-FOLDER --nodes rattle/rattle/eth-rattle,rattle/blood/eth-blood    # the validators and an execution client in Blood
 ```
+
+## With Izar
+
+```sh
+private_net.py run NEW-FOLDER --gloas 0 --heze 0 --izar 1 --nodes rattle/rattle/eth-rattle,rattle/blood/eth-rattle
+private_net.py run NEW-FOLDER --gloas 0 --heze 0 --izar 0 --epochs 7 --slot-ms 3000 --crash 2-4 --nodes rattle/rattle/eth-rattle,rattle/blood/eth-rattle
+```
+
+From Izar on, validators sign with post-quantum keys, and only those stay that registered one before. So `genesis network` makes a second key for each of them beside the first one, as `pq-NAME.json` with its two caches, and the first state has the registrations as if they had come in requests. The keys are small, with 4,096 signatures and secrets for 65,536 slots. A validator client signs only with keys whose leaves it counts: before it starts, it imports `signed.json` and `leaves.json`, which say that nothing is signed yet. Then the tool also looks in all blocks for a leaf that signed twice. With `--crash FIRST-LAST` it kills node 2's validator client in every second slot of these epochs, at any moment, and starts it again. Those epochs and the one after don't count, but their leaves do.
 
 ## What it checks
 
@@ -91,4 +101,4 @@ In between, an execution client has to start with `genesis.json`, and `BLOCK.jso
 - Both nodes are on one machine, with no delay between them.
 - The chain has no transactions and no blobs, and nobody deposits, exits or is slashed.
 - With 32 validators each, finality needs both nodes. eth-cl-rattle makes no blocks without another node.
-- There is no Izar, and eth-blood runs no Amsterdam yet, so it can't be used from Gloas on.
+- eth-blood runs no Amsterdam yet, so it can't be used from Gloas on.
