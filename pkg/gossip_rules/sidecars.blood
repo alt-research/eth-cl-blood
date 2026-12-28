@@ -1,0 +1,125 @@
+/// Blobs, columns of cells, and parts of columns.
+namespace gossip_rules
+
+/// `blob_sidecar_{subnet}`, in Deneb and Electra. `setup` is for its proof.
+pub fn Gate.blob(mut gate: Gate, mut store: fork_choice.Store, sidecar: types.BlobSidecar, subnet: u64, setup: kzg.Setup)
+    needs { bls.Blst, kzg.Ckzg } fails { Refusal } {
+    let header = sidecar.signed_block_header.message
+    let key = Key { slot: header.slot, a: header.proposer_index, b: sidecar.index }
+    or_known(!gate.seen.blobs.contains(key), "a blob is known already")?
+    let epoch = store.epoch_of(header.slot)
+    let s = rules_at(gate, epoch)
+    or_reject(sidecar.index < s.max_blobs(epoch), "a blob's index is too large")?
+    let subnets = if s.has(.Electra) { s.blob_sidecar_subnet_count_electra } else { s.blob_sidecar_subnet_count }
+    or_reject(subnets > 0 && sidecar.index % subnets == subnet, "a blob is on the wrong subnet")?
+    or_reject(sidecars.is_blob_included(s, sidecar), "a blob's commitment isn't in its block")?
+    let _ = check_header(mut gate, mut store, sidecar.signed_block_header)?
+    let is_proved = (try kzg.verify_blob_kzg_proof(setup, sidecar.blob.items, sidecar.kzg_commitment, sidecar.kzg_proof)) is .Ok(true)
+    or_reject(is_proved, "a blob isn't what its commitment says")?
+    gate.seen.blobs.insert(key, true)
+}
+
+/// The slot of a column. Until Fulu its header has it.
+priv fn slot_of(column: types.DataColumnSidecar) -> u64 {
+    if column.beacon_block_root == ssz.ZERO_ROOT { column.signed_block_header.message.slot } else { column.slot }
+}
+
+/// Whether the columns of a slot name their block, as from Gloas on, and don't have its header.
+priv fn names_block(gate: Gate, store: fork_choice.Store, slot: u64) -> bool { base(gate).fork_at(store.epoch_of(slot)) >= .Gloas }
+
+priv fn check_new_column(gate: Gate, store: fork_choice.Store, column: types.DataColumnSidecar) fails { Refusal } {
+    let slot = slot_of(column)
+    let is_known = if names_block(gate, store, slot) {
+        gate.seen.block_columns.contains(RootKey { slot, root: column.beacon_block_root, index: column.index })
+    } else {
+        gate.seen.columns.contains(Key { slot, a: column.signed_block_header.message.proposer_index, b: column.index })
+    }
+    or_known(!is_known, "a column is known already")?
+}
+
+/// The blobs that the bid in a known block of a slot promises.
+priv fn commitments_of(gate: Gate, store: fork_choice.Store, root: [u8; 32], slot: u64) -> Vec<[u8; 48]> fails { Refusal } {
+    let place = known(gate, store, root)?
+    or_reject(store.blocks[place].slot == slot, "a column is for another slot than its block")?
+    store.state(place).latest_execution_payload_bid.blob_kzg_commitments.items.clone()
+}
+
+/// `data_column_sidecar_{subnet}`, in Fulu and after: all but the proof of the cells, which takes the
+/// longest, and less for many columns at once. Gives the commitments that they have to fit. After
+/// `sidecars.is_column_proved`, `settle_column` has to follow.
+pub fn Gate.column(mut gate: Gate, mut store: fork_choice.Store, column: types.DataColumnSidecar, subnet: u64) -> Vec<[u8; 48]> needs { bls.Blst } fails { Refusal } {
+    let subnets = base(gate).data_column_sidecar_subnet_count
+    or_reject(subnets > 0 && column.index % subnets == subnet, "a column is on the wrong subnet")?
+    check_new_column(gate, store, column)?
+    let slot = slot_of(column)
+    let s = rules_at(gate, store.epoch_of(slot))
+    if s.has(.Gloas) {
+        or_ignore(!is_future(gate, store, slot), "a column is from the future")?
+        let commitments = commitments_of(gate, store, column.beacon_block_root, slot)?
+        or_reject(sidecars.is_column_whole(s, column, commitments), "a column isn't whole")?
+        return commitments
+    }
+    or_reject(sidecars.is_column_whole(s, column, column.kzg_commitments.items), "a column isn't whole")?
+    or_reject(sidecars.is_column_included(s, column), "a column's commitments aren't in its block")?
+    let _ = check_header(mut gate, mut store, column.signed_block_header)?
+    column.kzg_commitments.items.clone()
+}
+
+/// The last part of the checks of a column, with whether its cells were proved. The same one can have
+/// come between the two.
+pub fn Gate.settle_column(mut gate: Gate, store: fork_choice.Store, column: types.DataColumnSidecar, is_proved: bool) fails { Refusal } {
+    or_reject(is_proved, "a column isn't what its commitments say")?
+    check_new_column(gate, store, column)?
+    let slot = slot_of(column)
+    if names_block(gate, store, slot) {
+        gate.seen.block_columns.insert(RootKey { slot, root: column.beacon_block_root, index: column.index }, true)
+    } else {
+        gate.seen.columns.insert(Key { slot, a: column.signed_block_header.message.proposer_index, b: column.index }, true)
+    }
+}
+
+/// Checks what comes before the parts of columns, in Fulu.
+priv fn check_partial_header(mut gate: Gate, mut store: fork_choice.Store, header: types.PartialDataColumnHeader, root: [u8; 32]) needs { bls.Blst } fails { Refusal } {
+    let message = header.signed_block_header.message
+    let epoch = store.epoch_of(message.slot)
+    let s = rules_at(gate, epoch)
+    if gate.seen.partial_headers.get_view(BlockRoot { bytes: root }) is .Some(before) {
+        or_reject(ssz.encode(before, s) == ssz.encode(header, s), "a block has two headers for its columns")?
+    }
+    or_reject(ssz.Ssz.root(message, s) == root, "a header is for another block")?
+    let count = header.kzg_commitments.items.len()
+    or_reject(count > 0 && count <= s.max_blobs(epoch), "a block has no columns, or too many blobs")?
+    or_reject(sidecars.is_header_included(s, header), "a header's commitments aren't in its block")?
+    let _ = check_header(mut gate, mut store, header.signed_block_header)?
+    gate.on_partial_header(root, header)
+}
+
+/// Parts of columns on `data_column_sidecar_{subnet}`, in Fulu and after. `group` and `column` name
+/// what it is a part of.
+pub fn Gate.partial_column(
+    mut gate: Gate,
+    mut store: fork_choice.Store,
+    part: types.PartialDataColumnSidecar,
+    group: types.PartialDataColumnGroupId,
+    column: u64,
+    setup: kzg.Setup,
+) needs { bls.Blst, kzg.Ckzg } fails { Refusal } {
+    let root = group.beacon_block_root
+    let count = transition.count_bits(part.cells_present_bitmap)
+    or_reject(count > 0 || !part.header.items.is_empty(), "a part of a column is empty")?
+    or_reject(part.partial_column.items.len() == count && part.kzg_proofs.items.len() == count, "a part of a column has the wrong number of cells")?
+    // Groups have a slot from Gloas on.
+    let commitments = if names_block(gate, store, group.slot) {
+        commitments_of(gate, store, root, group.slot)?
+    } else {
+        if !part.header.items.is_empty() { check_partial_header(mut gate, mut store, part.header.items[0], root)? }
+        if count == 0 { return }
+        let .Some(header) = gate.seen.partial_headers.get_view(BlockRoot { bytes: root }) else {
+            fail Refusal.Ignore("a part of a column comes without a header")
+        }
+        check_age(gate, store, header.signed_block_header.message.slot)?
+        header.kzg_commitments.items.clone()
+    }
+    or_reject(part.cells_present_bitmap.len == commitments.len(), "a part of a column is of another size")?
+    or_reject(sidecars.is_partial_column_proved(setup, column, part, commitments), "a column isn't what its commitments say")?
+}

@@ -26,6 +26,7 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | Signatures and key agreement on secp256k1, on top of [libsecp256k1](https://github.com/bitcoin-core/secp256k1) | 959 of 1,215 cases of [Project Wycheproof](https://github.com/C2SP/wycheproof), 256 not run |
 | Node records and discovery v5.1 | 8 of 8 vectors on [its page](https://github.com/ethereum/devp2p/blob/master/discovery/discv5/discv5-wire-test-vectors.md) |
 | Fork choice of all forks, with late payloads and optimistic sync | 980 of 980 cases of `fork_choice`, 10 of 10 of `sync`, and 10,304 of 10,304 of the specs' compliance tests (minimal, Altair to Gloas) |
+| Which messages from the gossip network a node passes on, of all forks | 3,629 of 3,629 `gossip_*` cases of `networking` |
 | What a validator must not sign (EIP-3076), with a record on disk | 38 of 38 cases |
 | Blocks, payloads, blobs, columns and states on disk, which survive a stop at any write | The blocks, states and sidecars of 1,888 of these tests come back as they were |
 | Keystores and keys from seeds (EIP-2333, 2334, 2335 and BIP-39) | the examples in these EIPs |
@@ -48,6 +49,7 @@ blood check
 blood test
 blood build conformance.main -o conformance
 ./conformance consensus PATH/TO/TESTS minimal fulu ssz_static
+./conformance consensus PATH/TO/TESTS minimal fulu networking
 ./conformance bls PATH/TO/BLS-TESTS
 ./conformance kzg PATH/TO/KZG-TESTS
 ./conformance payloads PATH/TO/TESTS
@@ -90,6 +92,7 @@ The program names each case that fails, and counts those that it can't run yet.
 | `pkg/pools` | What waits for a block: votes, sync committees, slashings, exits, payload votes and bids |
 | `pkg/produce` | Blocks and blinded blocks, their sidecars, and the deposits that they need |
 | `pkg/network_config` | Reads the files that describe a network, and knows mainnet, Sepolia and Hoodi without |
+| `pkg/gossip_rules` | Which messages from other nodes are right and new, so that a node passes them on |
 | `pkg/sidecars` | Which columns a node keeps, and whether blobs and columns are those of their block |
 | `pkg/slashing_protection` | What a validator has signed, on disk before it signs again |
 | `pkg/storage` | What a node keeps on disk |

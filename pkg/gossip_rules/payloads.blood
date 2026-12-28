@@ -1,0 +1,205 @@
+/// Payloads that come apart from their blocks, what builders bid to make them, what proposers want
+/// from builders, and who saw them in time, all from Gloas on (EIP-7732).
+namespace gossip_rules
+
+/// How much a block's gas limit can differ from its parent's.
+priv fn gas_limit_step(limit: u64) -> u64 { (limit / 1024).saturating_sub(1) }
+
+/// Whether a gas limit is as close to the proposer's target as it can get in one block.
+priv fn is_towards_target(parent: u64, limit: u64, target: u64) -> bool {
+    let step = gas_limit_step(parent)
+    limit == std.num.min<u64>(std.num.max<u64>(target, parent.saturating_sub(step)), parent.saturating_add(step))
+}
+
+/// The gas limit of a block's payload.
+priv fn gas_limit_of(store: fork_choice.Store, place: u64) -> u64 {
+    if store.blocks[place].has_late_payload() {
+        store.state(place).latest_execution_payload_bid.gas_limit
+    } else {
+        store.state(place).latest_execution_payload_header.gas_limit
+    }
+}
+
+/// The gas limit of a payload that a block has or builds on, if it came: in gossip, with
+/// `Gate.on_payload`, or in a block from before Gloas.
+priv fn gas_limit_before(gate: Gate, store: fork_choice.Store, place: u64, hash: [u8; 32]) -> Option<u64> {
+    if gate.seen.payloads.get_cloned(BlockRoot { bytes: hash }) is .Some((_, limit)) { return .Some(limit) }
+    let before = place
+    if store.blocks[place].block_hash != hash {
+        let .Some(last) = store.last_payload_before(place) else { return .None }
+        before = last
+    }
+    let is_inside = store.blocks[before].block_hash == hash && !store.blocks[before].has_late_payload()
+    if is_inside { .Some(gas_limit_of(store, before)) } else { .None }
+}
+
+/// `execution_payload`. What it gives is for `Store.finish_payload`: the signature needn't be checked
+/// again.
+pub fn Gate.envelope(mut gate: Gate, mut store: fork_choice.Store, signed: types.SignedExecutionPayloadEnvelope) -> fork_choice.BegunPayload
+    needs { bls.Blst } fails { Refusal } {
+    let envelope = signed.message
+    let payload = envelope.payload
+    let key = RootKey { slot: payload.slot_number, root: envelope.beacon_block_root, index: envelope.builder_index }
+    or_known(!gate.seen.envelopes.contains(key), "a block's payload is known already")?
+    or_ignore(payload.slot_number >= finalized_slot(gate, store), "a payload is older than what is final")?
+    let place = known(gate, store, envelope.beacon_block_root)?
+    // The gas limit of the last payload bounds how many transactions fit.
+    let most = if store.last_payload_before(place) is .Some(before) {
+        let limit = gas_limit_of(store, before)
+        limit.saturating_add(gas_limit_step(limit))
+    } else {
+        gas_limit_of(store, place)
+    }
+    let least = std.num.max<u64>(base(gate).min_transaction_gas, 1)
+    or_reject(payload.transactions.items.len() <= most / least, "a payload has too many transactions")?
+    let begun = must(try store.begin_payload(signed))?
+    let s = rules_at(gate, store.epoch_of(payload.slot_number))
+    let hash = payload_hash.block_hash(s, payload, envelope.parent_beacon_block_root, envelope.execution_requests)
+    or_reject(hash == payload.block_hash, "a payload has another hash")?
+    gate.seen.envelopes.insert(key, true)
+    gate.on_payload(payload.block_hash, payload.slot_number, payload.gas_limit)
+    begun
+}
+
+/// `payload_attestation_message`. Gives what is left to check, see `which_are_signed`.
+pub fn Gate.payload_attestation(mut gate: Gate, mut store: fork_choice.Store, signed: types.PayloadAttestationMessage) -> Unsettled
+    needs { bls.Blst } fails { Refusal } {
+    let data = signed.data
+    let index = signed.validator_index
+    or_reject(names_block(gate, store, data.slot), "a payload attestation is from before Gloas")?
+    let note = Note.PayloadVote { key: Key { slot: data.slot, a: index, b: 0 } }
+    check_new(gate, note)?
+    let epoch = store.epoch_of(data.slot)
+    let is_new = is_izar(gate, epoch)
+    or_ignore(is_new == is_izar(gate, store.current_epoch()), "a payload attestation is from the other side of Izar's start")?
+    or_ignore(is_now(gate, store, data.slot), "a payload attestation isn't for this slot")?
+    let place = known(gate, store, data.beacon_block_root)?
+    or_ignore(store.blocks[place].slot == data.slot, "a payload attestation isn't for its slot's block")?
+    let claim = Claim {
+        message: message_for(gate, store, data, transition.DOMAIN_PTC_ATTESTER, epoch)
+        signature: signed.signature
+        pq_signature: signed.pq_signature.items.clone()
+    }
+    let found = look_at_head(mut gate, mut store) { state, s, mut c =>
+        try {
+            let committee = should(try transition.get_ptc(state, s, data.slot))?
+            let voters = Voters {
+                places: [], validators: [], committee: 0, length: committee.len(), decision: ssz.ZERO_ROOT, signature: .None, pq_key: .None
+            }
+            for i in 0..committee.len() {
+                if committee[i] == index {
+                    voters.places.push(i)
+                    voters.validators.push(index)
+                }
+            }
+            or_reject(!voters.places.is_empty(), "a validator isn't in the payload committee")?
+            expect_claim(state, s, mut c, index, is_new, claim)?
+            take_signatures(state, mut c, voters)?
+        }
+    }?
+    unsettled(move found, move note)
+}
+
+/// `proposer_preferences`
+pub fn Gate.proposer_preferences(mut gate: Gate, mut store: fork_choice.Store, signed: types.SignedProposerPreferences) needs { bls.Blst } fails { Refusal } {
+    let wanted = signed.message
+    let slot = wanted.proposal_slot
+    let key = RootKey { slot, root: wanted.dependent_root, index: 0 }
+    or_known(!gate.seen.preferences.contains(key), "a proposer's preferences are known already")?
+    or_ignore(names_block(gate, store, slot), "there are no builders yet")?
+    or_ignore(!has_started(gate, store, slot), "a proposer's slot has started")?
+    let epoch = store.epoch_of(slot)
+    // Izar draws the proposers of its first epoch when it starts, so nobody knows them.
+    or_ignore(epoch == 0 || epoch != base(gate).start_of(.Izar), "a proposer's slot is in the first epoch of Izar")?
+    let decided = epoch.saturating_sub(base(gate).min_seed_lookahead)
+    let first = start_of(gate, decided)
+    or_ignore(!is_future(gate, store, first), "the slot's proposer isn't known yet")?
+    let .Some(place) = store.find(wanted.dependent_root) else { fail Refusal.Ignore("the block before the proposers isn't known") }
+    let last = first.saturating_sub(1)
+    or_reject(store.blocks[place].slot <= last, "a block is too new to decide who proposes")?
+    // It decides if no other block came in between.
+    let decides = head_of(mut gate, mut store)?.place == place
+    for i in 0..store.blocks.len() { if store.blocks[i].parent == .Some(place) && store.blocks[i].slot > last { decides = true } }
+    or_ignore(decides, "a block doesn't decide who proposes")?
+    let proposer = proposer_of(mut gate, mut store, place, decided, slot)?
+    or_reject(proposer == wanted.validator_index, "a validator doesn't propose in the slot")?
+    let claim = Claim {
+        message: message_for(gate, store, wanted, transition.DOMAIN_PROPOSER_PREFERENCES, epoch)
+        signature: signed.signature
+        pq_signature: signed.pq_signature.items.clone()
+    }
+    check_signer(mut gate, mut store, proposer, epoch, claim)?
+    gate.seen.preferences.insert(key, wanted)
+}
+
+/// Checks that a bid is for now, and that nothing in it is wrong by itself.
+priv fn check_bid(gate: Gate, store: fork_choice.Store, bid: types.ExecutionPayloadBid) fails { Refusal } {
+    or_ignore(bid.slot > 0, "a bid is for the first slot")?
+    let previous = bid.slot - 1
+    or_ignore(is_now(gate, store, bid.slot) || is_now(gate, store, previous), "a bid is for another slot")?
+    let due = start_ms(gate, store, previous).saturating_add(store.moment_ms(base(gate).payload_attestation_due_bps))
+    or_ignore(gate.time_ms >= due, "a bid comes before the last payload is judged")?
+    or_reject(bid.execution_payment == 0, "a bid pays outside the chain")?
+    or_reject(bid.block_hash != bid.parent_block_hash, "a bid's payload is its own parent")?
+    let epoch = store.epoch_of(bid.slot)
+    or_reject(bid.blob_kzg_commitments.items.len() <= rules_at(gate, epoch).max_blobs(epoch), "a bid has too many blobs")?
+}
+
+/// Checks that a bid is what the proposer of its slot wants. `parent` is the place of its block.
+priv fn check_wishes(mut gate: Gate, mut store: fork_choice.Store, bid: types.ExecutionPayloadBid, parent: u64) needs { bls.Blst } fails { Refusal } {
+    let epoch = store.epoch_of(bid.slot)
+    let .Some(decider) = store.dependent_block(parent, epoch) else { fail Refusal.Ignore("the block before the proposers isn't known") }
+    let .Some(wanted) = gate.preferences(bid.slot, store.blocks[decider].root) else { fail Refusal.Ignore("a proposer's preferences aren't known") }
+    or_ignore(bid.fee_recipient == wanted.fee_recipient, "a bid pays someone else than the proposer wants")?
+    let .Some(limit) = gas_limit_before(gate, store, parent, bid.parent_block_hash) else { fail Refusal.Ignore("the payload before a bid isn't known") }
+    or_ignore(is_towards_target(limit, bid.gas_limit, wanted.target_gas_limit), "a bid has another gas limit than the proposer wants")?
+    let head = head_of(mut gate, mut store)?
+    or_ignore(store.is_useful_parent(head, bid.slot, bid.parent_block_root, bid.parent_block_hash), "a bid doesn't build on the head")?
+}
+
+/// Whether a builder wants to leave with the payload that a bid builds on.
+priv fn is_leaving(state: types.BeaconState, s: spec.Spec, builder: types.Builder, index: u64, exits: Vec<types.BuilderExitRequest>) -> bool {
+    exits.any { request => request.source_address == builder.execution_address && transition.find_builder(state, s, request.pubkey) == .Some(index) }
+}
+
+/// `execution_payload_bid`
+pub fn Gate.bid(mut gate: Gate, mut store: fork_choice.Store, signed: types.SignedExecutionPayloadBid) needs { bls.Blst } fails { Refusal } {
+    let bid = signed.message
+    let index = bid.builder_index
+    let key = RootKey { slot: bid.slot, root: ssz.hash_pair(bid.parent_block_hash, bid.parent_block_root), index: 0 }
+    let own_key = RootKey { slot: bid.slot, root: key.root, index }
+    if gate.seen.best_bids.get_cloned(key) is .Some(best) { or_ignore(bid.value > best, "there is a better bid")? }
+    check_bid(gate, store, bid)?
+    let .Some(parent) = store.find(bid.parent_block_root) else { fail Refusal.Ignore("a bid's block isn't known") }
+    or_reject(bid.slot > store.blocks[parent].slot, "a bid isn't newer than its block")?
+    let epoch = store.epoch_of(bid.slot)
+    let known_until = own_epoch(store, parent).saturating_add(base(gate).min_seed_lookahead)
+    or_ignore(epoch <= known_until, "a bid's proposer isn't known yet")?
+    check_wishes(mut gate, mut store, bid, parent)?
+    let mix = transition.get_randao_mix(store.state(parent), base(gate), own_epoch(store, parent))
+    or_reject(bid.prev_randao == mix, "a bid has the wrong randomness")?
+
+    // The builder has to be able to pay.
+    let count = gate.seen.bid_counts.get_cloned(own_key) ?? 0
+    let exits: Vec<types.BuilderExitRequest> = []
+    if store.blocks[parent].block_hash == bid.parent_block_hash {
+        if store.blocks[parent].requests is .Some(requests) { exits = requests.builder_exits.items.clone() }
+    }
+    let seed = next_seed(mut gate)
+    look_at(mut store, parent, epoch) { state, s, mut c =>
+        try {
+            let builder = must(try transition.get_builder(state, index))?
+            or_reject(builder.version == transition.PAYLOAD_BUILDER_VERSION, "a builder isn't for payloads")?
+            or_reject(transition.is_active_builder(state, builder), "a builder isn't active")?
+            or_ignore(!is_leaving(state, s, builder, index, exits), "a builder is about to leave")?
+            // Each whole ether lets it bid once.
+            let debt = must(try transition.get_pending_balance_to_withdraw_for_builder(state, index))?
+            or_ignore(count < builder.balance.saturating_sub(debt) / 1_000_000_000, "a builder has bid too often")?
+            or_ignore(must(try transition.can_builder_cover_bid(state, s, index, bid.value))?, "a builder can't pay its bid")?
+            must(try transition.expect_bid_signature(state, s, mut c, signed))?
+            must(try c.verify_claims(state, seed))?
+        }
+    }?
+    gate.seen.bid_counts.insert(own_key, count.saturating_add(1))
+    gate.seen.best_bids.insert(key, bid.value)
+}
