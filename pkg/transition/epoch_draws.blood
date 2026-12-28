@@ -1,0 +1,118 @@
+/// Draws of validators for the duties that the end of an epoch fixes, from its columns.
+///
+/// They give the same as those in `committees.blood`, which take each balance from the registry.
+/// Here a duty takes about seven tries, and the registry is so large that each look at it has to
+/// wait for the memory.
+namespace transition
+
+/// Picks validators at random, those with more balance more often, as from Electra on. It goes
+/// through them in the order that a shuffle gives, or in their own if that has no rounds.
+priv fn draw_by_balance(effective: Vec<u64>, s: spec.Spec, indices: [u32], order: Shuffle, seed: [u8; 32], size: u64) -> Vec<u64> fails { Invalid } {
+    let total = indices.len()
+    check(total > 0, "there are no active validators")?
+    let randomness = Randomness.new(seed)
+    let most = largest_effective_balance(s)
+    let drawn: Vec<u64> = Vec.with_capacity(size)
+    let i: u64 = 0
+    let place: u64 = 0
+    while drawn.len() < size {
+        check(i < size * TRIES, "the active validators have too little balance")?
+        let index = indices[order.at(place)].to_u64()
+        check(index < effective.len(), "there is no such validator")?
+        if multiply(effective[index], 0xffff)? >= most * randomness.pair(i) { drawn.push(index) }
+        i += 1
+        place += 1
+        if place == total { place = 0 }
+    }
+    drawn
+}
+
+/// The proposers of the first epoch without known ones, one for each slot.
+priv fn draw_proposers(state: types.BeaconState, s: spec.Spec, c: Columns) -> Vec<u64> fails { Invalid } {
+    let epoch = epoch_to_fix(state, s)
+    let candidates = c.later.clone()
+    // From Gloas on, those who were slashed can't propose (EIP-8045).
+    if s.has(.Gloas) { candidates = unslashed(c) }
+    let seed = get_seed(state, s, epoch, DOMAIN_BEACON_PROPOSER)
+    let first = compute_start_slot_at_epoch(epoch, s)?
+    let proposers: Vec<u64> = Vec.with_capacity(s.slots_per_epoch)
+    for i in 0..s.slots_per_epoch {
+        let own = hash_with_number(seed, first + i)
+        let order = Shuffle.new(own, candidates.len(), s.shuffle_round_count)
+        proposers.push(draw_by_balance(c.effective, s, candidates, order, own, 1)?[0])
+    }
+    proposers
+}
+
+/// Who is active in the first epoch without known duties and isn't slashed.
+priv fn unslashed(c: Columns) -> Vec<u32> {
+    let left: Vec<u32> = Vec.with_capacity(c.later.len())
+    for index in c.later { if c.marks[index.to_u64()] & SLASHED == 0 { left.push(index) } }
+    left
+}
+
+/// The committees that watch payloads in the first epoch without known ones, one for each slot.
+/// They come from the attesters of the same slots, and the context keeps those for their epoch.
+priv fn draw_ptcs(state: types.BeaconState, s: spec.Spec, mut ctx: Context, c: Columns) -> Vec<ssz.Seq<u64, types.shape.PtcSize>> fails { Invalid } {
+    let epoch = epoch_to_fix(state, s)
+    let committees = if s.has(.Izar) {
+        shuffle_committees(state, s, epoch, ssz.ZERO_ROOT)?
+    } else {
+        let members = c.later.clone()
+        let seed = get_seed(state, s, epoch, DOMAIN_BEACON_ATTESTER)
+        if members.len() > 0 { Shuffle.new(seed, members.len(), s.shuffle_round_count).apply(mut members) }
+        Committees { epoch, decision: ssz.ZERO_ROOT, is_set: false, per_slot: committees_for(members.len(), s), members }
+    }
+    let first = compute_start_slot_at_epoch(epoch, s)?
+    let ptcs: Vec<ssz.Seq<u64, types.shape.PtcSize>> = []
+    let count = committees.members.len()
+    for i in 0..s.slots_per_epoch {
+        // The committees of a slot lie next to each other.
+        let attesters = committees.members[count * i / s.slots_per_epoch..count * (i + 1) / s.slots_per_epoch]
+        let seed = get_slot_seed(state, s, first + i, DOMAIN_PTC_ATTESTER)
+        let order = Shuffle.new(seed, attesters.len(), 0)
+        ptcs.push(ssz.Seq { items: draw_by_balance(c.effective, s, attesters, order, seed, s.ptc_seats())? })
+    }
+    if last_block(state, s) is .Some(root) {
+        committees.decision = root
+        ctx.keep_committees(move committees)
+    }
+    ptcs
+}
+
+/// The root of the last block, if the state already noted it for the epoch's last slot. It decides
+/// about the next epoch and about the duties in the one after it.
+priv fn last_block(state: types.BeaconState, s: spec.Spec) -> Option<[u8; 32]> {
+    let root = ssz.Ssz.root(state.latest_block_header, s)
+    if (state.slot + 1) % s.slots_per_epoch == 0 && state.block_roots.at(state.slot % s.slots_per_historical_root) == root {
+        .Some(root)
+    } else {
+        .None
+    }
+}
+
+/// Keeps the committees of an epoch, unless they are there.
+priv fn Context.keep_committees(mut ctx: Context, move committees: Committees) {
+    for known in ctx.committees { if are_of(known, committees.epoch, committees.decision, committees.is_set) { return } }
+    if ctx.committees.len() >= COMMITTEES_KEPT { ctx.committees.drop_front(1) }
+    ctx.committees.push(move committees)
+}
+
+/// Tells the context what the next epoch starts with, so that its first block needn't go through
+/// all validators.
+priv fn learn_next(mut ctx: Context, state: types.BeaconState, s: spec.Spec, c: Columns, next: Sum) fails { Invalid } {
+    let .Some(decision) = last_block(state, s) else { return }
+    let moment = Moment { epoch: c.epoch + 1, decision, fork: s.fork }
+    ctx.active = .Some((moment, active_of(state, s, c, moment.epoch, next)?))
+}
+
+/// What the context knows of an epoch, given all active validators in it.
+priv fn active_of(state: types.BeaconState, s: spec.Spec, c: Columns, epoch: u64, all: Sum) -> Active fails { Invalid } {
+    let stake = at_least_one(s, all.balance)
+    if !s.has(.Izar) { return Active { balance: stake, stake, count: all.count } }
+    let members = members_of(state, s, epoch)?
+    let balance: u64 = 0
+    for index in members.core { balance = balance.saturating_add(c.effective[index]) }
+    for index in members.orbit { balance = balance.saturating_add(c.effective[index]) }
+    Active { balance: at_least_one(s, balance), stake, count: members.core.len() + members.orbit.len() }
+}

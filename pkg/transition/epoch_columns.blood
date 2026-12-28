@@ -18,8 +18,10 @@ priv const ELIGIBLE: u8 = 8
 priv const IN_ORBIT: u8 = 16
 /// It's active in the next epoch.
 priv const ACTIVE_NEXT: u8 = 32
-/// More of its balance counts than of others', from Electra on.
+/// More of its balance counts than of others'. From Electra until Izar.
 priv const COMPOUNDS: u8 = 64
+/// It isn't leaving. From Izar on, in the same bit.
+priv const LASTS: u8 = 64
 priv const SLASHED: u8 = 128
 
 /// The balance of some validators, and how many they are.
@@ -50,18 +52,25 @@ pub struct Columns {
     priv unsettled: Vec<u64>
     /// Who is slashed and pays for it at the end of this epoch.
     priv punished: Vec<u64>
-    /// Who can propose in the first epoch without known duties, from Fulu on, or is active in it.
-    priv candidates: Vec<u64>
+    /// Who is active in the first epoch without known duties, slashed or not. Only from Fulu on,
+    /// which fixes the duties so early.
+    priv later: Vec<u32>
+}
+
+/// The columns alone, for a single step.
+pub fn Columns.of(state: types.BeaconState, s: spec.Spec) -> Columns fails { Invalid } {
+    look_at_all(state, s, mut no_search())?
 }
 
 /// Goes through all validators once. It only knows the votes from Altair until Izar.
 /// `count_votes` marks them for the other forks.
-pub fn Columns.of(state: types.BeaconState, s: spec.Spec) -> Columns fails { Invalid } {
+priv fn look_at_all(state: types.BeaconState, s: spec.Spec, mut search: KeySearch) -> Columns fails { Invalid } {
     let n = state.validators.len()
+    check(n <= std.u32.MAX.to_u64(), "there are too many validators")?
     let epoch = get_current_epoch(state, s)
     let previous = epoch.saturating_sub(1)
     let next = epoch + 1
-    let later = next + s.min_seed_lookahead
+    let later_epoch = next + s.min_seed_lookahead
     let punished_at = epoch + s.epochs_per_slashings_vector / 2
 
     let has_flags = s.has(.Altair) && !s.has(.Izar)
@@ -74,15 +83,15 @@ pub fn Columns.of(state: types.BeaconState, s: spec.Spec) -> Columns fails { Inv
     }
     let is_electra = s.has(.Electra)
     let is_izar = s.has(.Izar)
-    let refuses_slashed = s.has(.Gloas)
-    let has_candidates = s.has(.Fulu)
+    let fixes_duties = s.has(.Fulu)
     let ejection_balance = s.ejection_balance
     let least = if is_electra { s.min_activation_balance } else { s.max_effective_balance }
+    let is_searching = search.keys.len() > 0
 
     let marks: Vec<u8> = Vec.with_capacity(n)
     let effective: Vec<u64> = Vec.with_capacity(n)
     let limits: Vec<u64> = if is_izar { Vec.with_capacity(n) } else { [] }
-    let candidates: Vec<u64> = if has_candidates { Vec.with_capacity(n) } else { [] }
+    let later: Vec<u32> = if fixes_duties { Vec.with_capacity(n) } else { [] }
     let unsettled: Vec<u64> = []
     let punished: Vec<u64> = []
     let active = Sum { balance: 0, count: 0 }
@@ -115,16 +124,22 @@ pub fn Columns.of(state: types.BeaconState, s: spec.Spec) -> Columns fails { Inv
             active.count += 1
         }
         if v.activation_epoch <= next && next < v.exit_epoch { mark = mark | ACTIVE_NEXT }
-        if is_electra && v.withdrawal_credentials[0] == COMPOUNDING_WITHDRAWAL_PREFIX { mark = mark | COMPOUNDS }
-        if is_izar { limits.push(v.max_effective_balance) }
+        if is_izar {
+            if v.exit_epoch == spec.FAR_FUTURE { mark = mark | LASTS }
+            limits.push(v.max_effective_balance)
+        } else if is_electra && v.withdrawal_credentials[0] == COMPOUNDING_WITHDRAWAL_PREFIX {
+            mark = mark | COMPOUNDS
+        }
 
         let is_new = v.activation_eligibility_epoch == spec.FAR_FUTURE
         let has_enough = if is_electra { balance >= least } else { balance == least }
         let is_poor = is_active && balance <= ejection_balance && v.exit_epoch == spec.FAR_FUTURE
         if is_poor || (if is_new { has_enough } else { v.activation_epoch == spec.FAR_FUTURE }) { unsettled.push(i) }
 
-        if has_candidates && v.activation_epoch <= later && later < v.exit_epoch && !(refuses_slashed && v.slashed) {
-            candidates.push(i)
+        if fixes_duties && v.activation_epoch <= later_epoch && later_epoch < v.exit_epoch { later.push(i.to_u32()) }
+        if is_searching {
+            let byte = if is_izar { v.pq_pubkey[12] } else { v.pubkey[20] }
+            if search.has_byte[byte.to_u64()] { search.look(i, name_of(v, s)) }
         }
         marks.push(mark)
         effective.push(balance)
@@ -141,8 +156,43 @@ pub fn Columns.of(state: types.BeaconState, s: spec.Spec) -> Columns fails { Inv
         includers: []
         unsettled
         punished
-        candidates
+        later
     }
+}
+
+/// The public keys of deposits, whose validators the pass finds on its way.
+priv struct KeySearch {
+    keys: Vec<[u8; 48]>
+    /// Which key each found validator has: a place in `keys`, and one in the registry.
+    found: Vec<(u64, u64)>
+    /// Most validators can be passed over by one byte of their key.
+    has_byte: [bool; 256]
+}
+
+priv fn no_search() -> KeySearch { KeySearch { keys: [], found: [], has_byte: [false; 256] } }
+
+priv fn search_for(keys: Vec<[u8; 48]>) -> KeySearch {
+    let search = no_search()
+    for key in keys { search.has_byte[key[20].to_u64()] = true }
+    search.keys = keys.clone()
+    search
+}
+
+@inline(never)
+priv fn KeySearch.look(mut search: KeySearch, place: u64, name: [u8; 48]) {
+    for i in 0..search.keys.len() { if search.keys[i] == name { search.found.push((i, place)) } }
+}
+
+/// Tells the context what was found and what wasn't, in a registry of `count` validators.
+priv fn tell_found(search: KeySearch, mut ctx: Context, count: u64) {
+    let is_found = Vec.filled(search.keys.len(), false)
+    for (i, place) in search.found {
+        // The first one with a key counts.
+        if is_found[i] { continue }
+        is_found[i] = true
+        ctx.places.insert(Name { bytes: search.keys[i] }, place)
+    }
+    for i in 0..search.keys.len() { if !is_found[i] { ctx.absent.insert(Name { bytes: search.keys[i] }, count) } }
 }
 
 priv fn short() -> Invalid { Invalid { why: "a state's list is too short" } }
@@ -152,3 +202,21 @@ priv fn at_least_one(s: spec.Spec, balance: u64) -> u64 { std.num.max(balance, s
 
 /// The balance of all active validators.
 pub fn Columns.active_balance(c: Columns, s: spec.Spec) -> u64 { at_least_one(s, c.active.balance) }
+
+/// Divides by the same number many times, which takes one multiplication each instead of a division.
+@derive(Copy)
+priv struct Divider {
+    by: u64
+    /// 2^64 divided by it, rounded down.
+    inverse: u64
+}
+
+/// `by` is at least 2.
+priv fn divider_of(by: u64) -> Divider { Divider { by, inverse: std.u64.MAX / by } }
+
+@inline(always)
+priv fn divided(x: u64, d: Divider) -> u64 {
+    // The inverse is a bit too small, so this can be one less than the quotient.
+    let quotient = x.mul_hi(d.inverse)
+    if x.wrapping_sub(quotient.wrapping_mul(d.by)) >= d.by { quotient + 1 } else { quotient }
+}
