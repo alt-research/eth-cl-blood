@@ -7,6 +7,12 @@ The code here is written anew from the [consensus specs](https://github.com/ethe
 | Containers of all forks | [eth-cl-rattle](https://github.com/alt-research/eth-cl-rattle) `crates/types` | One type for all forks, with the forks written at each field, instead of one type per fork. The specs' own list of names for the official tests. |
 | | [Lighthouse](https://github.com/sigp/lighthouse), [Teku](https://github.com/Consensys/teku), [Lodestar](https://github.com/ChainSafe/lodestar) | They have a type or schema for each fork, which makes a new fork a lot of text. |
 | Hashing | eth-cl-rattle `crates/hashes`, [ethlambda](https://github.com/lambdaclass/ethlambda) `ssz-tree` | Hash a whole level of the tree at once, several pairs side by side in vectors. |
+| Merkle proofs | eth-cl-rattle `crates/ssz/src/proof.rs` | A branch has exactly the length that its index asks for, and only light clients' branches of older forks may have zeros in front. |
+| | Teku `infrastructure/ssz` (`GIndexUtil`, `MerkleUtil`) | A generalized index fits into 64 bits, since no real value has a node deeper than 63 levels. The index of a part is put together from those of the steps. |
+| | Lodestar `src/persistent_merkle_tree/proof.zig` | The number of hashes is checked before the first one is used. Its trees keep all nodes, so a proof only collects them; without such trees, all nodes of one proof should come from one pass over the value. |
+| | Lodestar `packages/params`, `packages/beacon-node/src/chain/lightClient/proofs.ts` | Indices are constants there, with new ones for some forks. Here they come from the types, and the constants are in the tests. |
+| | ethlambda `crates/blockchain/state_transition/tests` | For each official proof, also make it ourselves, and see that it fails at the place next to its own. |
+| Tests of generic SSZ | eth-cl-rattle `tests/conformance` | A type can be given as data. The order in which the rules of an encoding are checked, which the tests' reasons depend on. |
 | Lists in the state | Lighthouse (its library milhouse), ethlambda `ssz-tree` | Pages of items with the hash of each page, shared between states. Many writes are folded into the tree in one pass. |
 | | Teku `infrastructure/ssz`, Lodestar (`persistent-merkle-tree`) | Trees that are never changed, where a write makes a new path. That is simple with a garbage collector, and costs a small allocation per node. |
 | | eth-cl-rattle `crates/ssz/src/pages.rs` | Flat pages instead of a tree of nodes: a count for a copy, and one page for a change. |
