@@ -1,0 +1,249 @@
+/// How the chain's part starts: from a state that someone trusts, or from what it had on disk.
+namespace beacon
+
+/// For how many slots after the final one blocks are looked for on disk, if no journal tells of them.
+priv const MOST_SLOTS_TO_READ: u64 = 1 << 17
+
+/// Why a chain can't start.
+pub enum BadStart {
+    /// Something is wrong with the folder.
+    Disk(str)
+    /// There is nothing in the folder, and nothing else to start from.
+    Nothing
+    /// The state or the block to start from can't be used.
+    Start(str)
+}
+
+/// What to start from if the folder is empty: a state that is final, and the block that led to it.
+pub linear struct Anchor {
+    pub state: types.BeaconState
+    pub block: types.SignedBeaconBlock
+}
+
+pub fn Anchor.release(move anchor: Anchor) {
+    let Anchor { state, .. } = move anchor
+    ssz.Live.release(move state)
+}
+
+/// A store of fork choice as it was when its node last wrote to the disk.
+priv linear struct Restored {
+    store: fork_choice.Store
+    journal: Journal
+    /// The head at that time, as the journal says, and as it comes out now.
+    was: Option<Head>
+    /// The epoch of the newest state on disk.
+    state_epoch: u64
+    lines: Vec<str>
+}
+
+/// What is wrong with a folder, as the end of a sentence.
+priv fn words_of_disk(trouble: storage.Trouble) -> str {
+    match trouble {
+        .Locked => "another program is using it",
+        .Foreign { path } => "$path isn't one of this program's files",
+        .Newer { version } => "a newer version of this program made it ($version)",
+        .OtherNetwork => "it belongs to another network",
+        .Damaged { path, at } => "$path is damaged at byte $at",
+        .Disk { error } => "$error",
+        .Stopped => "a write failed before",
+        .Refused { why } => why.clone(),
+    }
+}
+
+priv fn as_trouble<T: ?Discard>(move answer: Result<T, storage.Trouble>) -> T fails { BadStart } {
+    match move answer {
+        .Ok(value) => value,
+        .Err(error) => fail BadStart.Disk(words_of_disk(error)),
+    }
+}
+
+/// Makes the state after a final block the one of its checkpoint. If there was no block in the first
+/// slot of the checkpoint's epoch, that state is later than the block. Fork choice needs that one,
+/// since the checkpoint's epoch is the one that is final.
+priv fn to_checkpoint(mut anchor: Anchor, network: spec.Spec, root: [u8; 32]) needs { bls.Blst } fails { BadStart } {
+    let slot = anchor.block.message.slot
+    let epoch = slot / network.slots_per_epoch
+    let s = network.at(network.fork_at(epoch))
+    let wrong = "the state isn't the one that its block leads to"
+    if anchor.state.slot < slot { fail BadStart.Start(wrong) }
+    if anchor.state.slot == slot && anchor.block.message.state_root != ssz.Live.root(mut anchor.state, s) { fail BadStart.Start(wrong) }
+    let is_there = anchor.state.slot % network.slots_per_epoch == 0 || anchor.state.slot / network.slots_per_epoch > epoch
+    let last_epoch = if is_there { anchor.state.slot / network.slots_per_epoch } else { epoch + 1 }
+    if network.fork_at(last_epoch) != s.fork { fail BadStart.Start("the state's checkpoint is of another fork than its block: start from another one") }
+    if !is_there {
+        let c = transition.Context.new(std.crypto.SipKey.from_bytes([0; 16]))
+        try { transition.process_slots(mut anchor.state, mut s, mut c, last_epoch * network.slots_per_epoch)? } catch {
+            transition.Invalid { why } => fail BadStart.Start("the state can't be used: $why"),
+        }
+    }
+    if anchor.state.slot > slot && ssz.Ssz.root(anchor.state.latest_block_header, s) != root { fail BadStart.Start(wrong) }
+}
+
+/// Puts a first state and its block into an empty folder.
+priv fn begin_folder(mut disk: storage.Store, network: spec.Spec, mut anchor: Anchor) needs { std.sys.Fs, bls.Blst } fails { BadStart } {
+    let slot = anchor.block.message.slot
+    let s = network.at(network.fork_at(slot / network.slots_per_epoch))
+    let root = ssz.Ssz.root(anchor.block.message, s)
+    to_checkpoint(mut anchor, network, root)?
+    let state_root = ssz.Live.root(mut anchor.state, s)
+    let item = as_trouble(try storage.Item.block(root, ssz.encode(anchor.block, s)))?
+    let _ = as_trouble(try disk.put([item]))?
+    let written: Option<storage.Draft> = as_trouble(try disk.reader.write_state(s, root, state_root, anchor.state))?
+    if move written is .Some(draft) { let _ = as_trouble(try disk.put_state(move draft))? }
+    let head = Head { root, status: 0 }
+    as_trouble(try disk.finalize(slot, root, [(JOURNAL, Journal.new().encode(head))]))?
+}
+
+/// Reads the newest final state, and lives through all that is on disk after it.
+priv fn restore(reader: storage.Reader, network: spec.Spec, believes_payloads: bool, secret: [u8; 32]) -> Restored
+    needs { std.sys.Fs, bls.Blst, std.tasks.Tasks } fails { BadStart } {
+    let .Some((final_slot, final_root)) = reader.report().finalized else { fail BadStart.Nothing }
+    let newest: Option<(storage.Saved, u64)> = .None
+    for saved in reader.states() {
+        // The state of a checkpoint may be later than its block.
+        let .Some(slot) = reader.slot_of(saved.block) else { continue }
+        if slot > final_slot || !reader.roots_at(slot).contains(saved.block) { continue }
+        if newest is .Some((before, _)) && before.slot >= saved.slot { continue }
+        newest = .Some((saved, slot))
+    }
+    let .Some((saved, slot)) = newest else { fail BadStart.Disk("it has no state to start from") }
+    let s = network.at(network.fork_at(saved.slot / network.slots_per_epoch))
+    let .Some(signed) = as_trouble(try reader.read<types.SignedBeaconBlock>(s, .Block, saved.block, 0))? else { fail BadStart.Disk("the block of its last state is missing") }
+    let found: Option<types.BeaconState> = as_trouble(try reader.state(s, saved.root))?
+    let state = match move found {
+        .Some(value) => value,
+        .None => fail BadStart.Disk("its last state is missing"),
+    }
+    let store = match (try fork_choice.Store.new(network, move state, signed.message, secret)) {
+        .Ok(value) => value,
+        .Err(transition.Invalid { why }) => fail BadStart.Disk(why),
+    }
+    // On all threads now, so that no block has to wait for them later.
+    let _ = try store.at_epoch(0, store.epoch_of(store.blocks[0].state_slot)) { state, rules, mut c => c.learn_keys_parallel(state, rules) }
+    match (try live_through(mut store, reader, network, believes_payloads, slot, final_slot, final_root)) {
+        .Ok((journal, was, lines)) => Restored { store: move store, journal, was, state_epoch: saved.slot / network.slots_per_epoch, lines }
+        .Err(error) => {
+            fork_choice.Store.release(move store)
+            fail error
+        }
+    }
+}
+
+priv fn live_through(mut store: fork_choice.Store, reader: storage.Reader, network: spec.Spec, believes_payloads: bool, from: u64, final_slot: u64, final_root: [u8; 32]) -> (Journal, Option<Head>, Vec<str>)
+    needs { std.sys.Fs, bls.Blst } fails { BadStart } {
+    let lines: Vec<str> = []
+    // The payload of the first block, and then the final blocks. When each of them came doesn't matter any more.
+    let first = store.blocks[0].root
+    if believes_payloads { believe_payload(mut store, 0) }
+    add_stored_payload(mut store, reader, network, first, from)
+    for slot in from + 1..final_slot + 1 {
+        for root in reader.roots_at(slot) {
+            store.on_tick(store.genesis_time_ms + slot * network.slot_duration_ms)
+            add_stored_block(mut store, reader, network, believes_payloads, root, slot)?
+            add_stored_payload(mut store, reader, network, root, slot)
+        }
+    }
+    if store.find(final_root) is .None { fail BadStart.Disk("the final blocks don't lead to the last one") }
+    let read: Result<(Journal, Head), Unreadable> = try read_journal(reader.value(JOURNAL) ?? [])
+    let journal = Journal.new()
+    let was: Option<Head> = .None
+    if read is .Ok((found, head)) {
+        journal = found.clone()
+        was = .Some(head)
+    } else {
+        // Another version may have written it. The blocks are still there.
+        lines.push("the journal can't be read: votes from before now are forgotten")
+        for slot in final_slot + 1..final_slot + MOST_SLOTS_TO_READ { if !reader.roots_at(slot).is_empty() { journal.base = slot } }
+    }
+    // Without finality for long, blocks from before the journal are on disk, and some of them may
+    // build on blocks that were dropped.
+    for slot in final_slot + 1..journal.base + 1 {
+        for root in reader.roots_at(slot) {
+            store.on_tick(store.genesis_time_ms + slot * network.slot_duration_ms)
+            if (try add_stored_block(mut store, reader, network, believes_payloads, root, slot)) is .Ok(_) { add_stored_payload(mut store, reader, network, root, slot) }
+        }
+    }
+    let lost: u64 = 0
+    let first_why = ""
+    for noted in journal.list {
+        store.on_tick(noted.time_ms)
+        if relive(mut store, reader, network, believes_payloads, noted.entry) is .Some(why) {
+            if lost == 0 { first_why = why }
+            lost += 1
+        }
+    }
+    if lost > 0 { lines.push("$lost entries of the journal couldn't be used again: $first_why") }
+    (journal, was, lines)
+}
+
+/// Does once more what an entry of the journal says. Says why that isn't possible.
+priv fn relive(mut store: fork_choice.Store, reader: storage.Reader, network: spec.Spec, believes_payloads: bool, entry: Entry) -> Option<str> needs { std.sys.Fs, bls.Blst } {
+    match entry {
+        .Block { root, slot } => {
+            match (try add_stored_block(mut store, reader, network, believes_payloads, root, slot)) {
+                .Ok(_) => .None,
+                .Err(.Disk(why) | .Start(why)) => .Some(why),
+                .Err(.Nothing) => .Some("the block of slot $slot is missing"),
+            }
+        }
+        .Payload { root, slot } => {
+            add_stored_payload(mut store, reader, network, root, slot)
+            if store.find(root) is .Some(place) && store.blocks[place].payload != .Missing { .None } else { .Some("the payload of slot $slot is missing") }
+        }
+        .Verdict { hash, verdict } => {
+            store.on_payload_info(hash, verdict)
+            .None
+        }
+        .Votes(group) => {
+            let attestation = group.attestation(store.rules_of(network.fork_at(group.data.target.epoch)))
+            why_not(try store.on_checked_attestation(attestation))
+        }
+        .PayloadVotes { data, validators } => {
+            let s = network.at(network.fork_at(data.slot / network.slots_per_epoch))
+            for validator in validators {
+                let message = ssz.Ssz.zero<types.PayloadAttestationMessage>(s)
+                message.validator_index = validator
+                message.data = data
+                let _ = try store.on_checked_payload_vote(message)
+            }
+            .None
+        }
+        .Slashing { epoch, bytes } => {
+            let read: Result<types.AttesterSlashing, ssz.Fault> = try ssz.Ssz.read<types.AttesterSlashing>(store.rules_of(network.fork_at(epoch)), bytes)
+            let .Ok(slashing) = read else { return .Some("a slashing can't be read") }
+            why_not(try store.on_attester_slashing(slashing))
+        }
+    }
+}
+
+priv fn why_not(outcome: Result<(), transition.Invalid>) -> Option<str> { if outcome is .Err(transition.Invalid { why }) { .Some(why.clone()) } else { .None } }
+
+priv fn add_stored_block(mut store: fork_choice.Store, reader: storage.Reader, network: spec.Spec, believes_payloads: bool, root: [u8; 32], slot: u64)
+    needs { std.sys.Fs, bls.Blst } fails { BadStart } {
+    if store.find(root) is .Some(_) { return }
+    let s = network.at(network.fork_at(slot / network.slots_per_epoch))
+    let .Some(signed) = as_trouble(try reader.read<types.SignedBeaconBlock>(s, .Block, root, 0))? else { fail BadStart.Disk("the block of slot $slot is missing") }
+    try {
+        if store.begin_block(signed, true)? is .Some(begun) { store.finish_block(signed, move begun, .Unknown)? }
+    } catch {
+        transition.Invalid { why } => fail BadStart.Disk("the block of slot $slot can't be applied: $why"),
+    }
+    if believes_payloads && store.find(root) is .Some(place) { believe_payload(mut store, place) }
+}
+
+/// Takes a payload for there that never came. See `Settings.believes_payloads`.
+pub fn believe_payload(mut store: fork_choice.Store, place: u64) {
+    if store.blocks[place].has_late_payload() && store.blocks[place].payload == .Missing { store.blocks[place].payload = .Optimistic }
+}
+
+/// Adds the payload of a block, if it came apart from it and is on disk. What the execution client
+/// has said about it isn't on disk, or else in the journal.
+priv fn add_stored_payload(mut store: fork_choice.Store, reader: storage.Reader, network: spec.Spec, root: [u8; 32], slot: u64) needs { std.sys.Fs, bls.Blst } {
+    let .Some(place) = store.find(root) else { return }
+    if store.blocks[place].payload != .Missing { return }
+    let s = network.at(network.fork_at(slot / network.slots_per_epoch))
+    let read: Result<Option<types.SignedExecutionPayloadEnvelope>, storage.Trouble> = try reader.read<types.SignedExecutionPayloadEnvelope>(s, .Envelope, root, 0)
+    let .Ok(.Some(signed)) = read else { return }
+    let .Ok(begun) = try store.begin_payload(signed) else { return }
+    let _ = try store.finish_payload(begun, .Unknown)
+}

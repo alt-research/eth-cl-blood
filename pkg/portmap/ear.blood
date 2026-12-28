@@ -1,0 +1,158 @@
+/// The sockets: datagrams to the router, and requests over HTTP. Nothing here waits longer than it
+/// was told, whatever comes.
+namespace portmap
+
+/// A UDP socket on a port that the system has picked, and what waits for datagrams.
+priv linear struct Ear {
+    fd: std.os.Fd
+    poller: std.sys.Poller
+}
+
+/// Listens on one of this machine's addresses only, which also decides the way that a search takes.
+priv fn open_ear(own: std.sys.Ipv4Addr) -> Ear needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = move std.sys.bind_udp(std.sys.SocketAddr.v4(own, 0))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poller = move std.sys.Poll.open()?
+    errdefer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    Ear { fd: move fd, poller: move poller }
+}
+
+priv fn close_ear(move ear: Ear) needs { std.sys.Net, std.sys.Poll } {
+    let Ear { fd, poller } = move ear
+    let _ = try std.sys.Poll.close(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// The next datagram from an address, until a time of the clock. Others are thrown away.
+priv fn hear(mut ear: Ear, from: std.sys.Ipv4Addr, port: Option<u16>, end: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= end { return .None }
+        let got = std.bytes.Bytes.with_capacity(MOST_SEARCH_ANSWER)
+        let sender = try { Option<std.sys.SocketAddr>.Some(std.sys.Net.recv_from(ear.fd, mut got, MOST_SEARCH_ANSWER)?.addr) } catch {
+            why => {
+                // Otherwise it was too long.
+                if why.kind is .WouldBlock { let _ = try std.sys.Poll.wait(mut ear.poller, mut events, .Some(end - now)) }
+                .None
+            }
+        }
+        let .Some(.V4 { ip, port: sent_from }) = sender else { continue }
+        if ip == from && (port is .None || port == .Some(sent_from)) { return .Some(got.view_of().to_vec()) }
+    }
+    .None
+}
+
+/// Why the router didn't do something.
+@derive(Copy, Eq, Show)
+pub enum Problem {
+    /// It said no, or something that can't be read.
+    Refused { why: Refusal }
+    /// It couldn't be reached, or didn't answer.
+    Silent
+    /// There was no time left to ask.
+    NoTime
+}
+
+/// How long one exchange over HTTP may take, and the least time with which one begins, in
+/// milliseconds.
+priv const HTTP_MS: u64 = 3000
+priv const LEAST_MS: u64 = 250
+
+/// The longest head of an answer, in bytes.
+priv const MOST_HEAD: u64 = 8192
+
+priv fn left_ms(end: u64) -> u64 needs { std.sys.Clock } { end.saturating_sub(std.sys.Clock.now()) / 1_000_000 }
+
+/// Sends one request to the router, and gives the status and the body. An answer that leads
+/// elsewhere isn't followed.
+priv fn call_router(place: Place, method: str, fields: Vec<web.Field>, body: str, most: u64, end: u64) -> (u64, Vec<u8>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { Problem } {
+    let time = std.num.min(HTTP_MS, left_ms(end))
+    if time < LEAST_MS { fail .NoTime }
+    try {
+        let client = move web.Client.open("http://${place.ip.text()}:${place.port}", web.Limits { connect_time: time, most_head: MOST_HEAD, most_body: most })?
+        defer client.close()
+        let reply = client.call(method, place.path, fields, std.bytes.of_str(body).view_of(), time)?
+        (reply.status, reply.body.view_of().to_vec())
+    } catch {
+        web.Failure.Away { .. } => fail Problem.Silent,
+        web.Failure.Broken => fail Problem.Silent,
+        web.Failure.TooLate => fail Problem.Silent,
+        _ => fail Problem.Refused { why: .Strange },
+    }
+}
+
+/// Asks a service of UPnP.
+priv fn ask_service(request: Request, end: u64) -> (u64, Vec<u8>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { Problem } {
+    let fields: Vec<web.Field> = [
+        web.Field { name: "Content-Type", value: "text/xml; charset=\"utf-8\"" }, web.Field { name: "SOAPAction", value: request.action.clone() },
+        web.Field { name: "Connection", value: "close" },
+    ]
+    call_router(request.at, "POST", fields, request.body, MOST_ANSWER, end)?
+}
+
+/// How long the search for a router may take, and when it is sent again, in milliseconds.
+priv const SEARCH_MS: u64 = 3000
+priv const SEARCH_AGAIN_MS: u64 = 1000
+
+/// How many descriptions a router may name.
+priv const MOST_DESCRIPTIONS: u64 = 4
+
+/// Searches for a service of UPnP on the gateway. Only what comes from its address counts, and only
+/// a description on this address is read.
+priv fn search_service(own: std.sys.Ipv4Addr, gateway: std.sys.Ipv4Addr, search_at: std.sys.SocketAddr, end: u64) -> Option<Service>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { std.sys.IoError } {
+    let ear = move open_ear(own)?
+    defer close_ear(move ear)
+    let start = std.sys.Clock.now()
+    let until = std.num.min(end, start + SEARCH_MS * 1_000_000)
+    let again = start + SEARCH_AGAIN_MS * 1_000_000
+    let tried: Vec<Place> = []
+    let search = std.bytes.of_str(search_text())
+    let _ = std.sys.Net.send_to(ear.fd, search_at, search.view_of())?
+    let is_sent_again = false
+    while std.sys.Clock.now() < until && tried.len() < MOST_DESCRIPTIONS {
+        // Datagrams get lost.
+        if !is_sent_again && std.sys.Clock.now() >= again {
+            is_sent_again = true
+            let _ = try std.sys.Net.send_to(ear.fd, search_at, search.view_of())
+        }
+        let answer = hear(mut ear, gateway, .None, if is_sent_again { until } else { std.num.min(again, until) }) ?? { continue }
+        let place = read_search_answer(gateway, answer) ?? { continue }
+        if tried.contains(place) { continue }
+        tried.push(place.clone())
+        let (status, description) = try { call_router(place, "GET", [web.Field { name: "Connection", value: "close" }], "", MOST_DOCUMENT, end)? } catch { _ => continue }
+        if status != 200 { continue }
+        if read_description(place, description) is .Some(service) { return .Some(service) }
+    }
+    .None
+}
+
+/// How long the gateway has for its first answer with NAT-PMP, in milliseconds, and how often it is
+/// asked, with twice as long each time. The RFC says nine times, which would take a minute.
+priv const PMP_MS: u64 = 250
+priv const PMP_TRIES: u64 = 4
+
+/// Asks the gateway with NAT-PMP.
+priv fn ask_gateway(own: std.sys.Ipv4Addr, gateway: std.sys.Ipv4Addr, port: u16, request: Vec<u8>, end: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    if left_ms(end) < LEAST_MS { fail .NoTime }
+    let ear = move (open_ear(own) ?? { fail Problem.Silent })
+    defer close_ear(move ear)
+    let wait = PMP_MS
+    for _ in 0..PMP_TRIES {
+        let _ = try std.sys.Net.send_to(ear.fd, std.sys.SocketAddr.v4(gateway, port), request)
+        let until = std.num.min(end, std.sys.Clock.now() + wait * 1_000_000)
+        while std.sys.Clock.now() < until {
+            // Only the port that was asked answers (section 3.2).
+            let answer = hear(mut ear, gateway, .Some(port), until) ?? { break }
+            if is_pmp_answer(answer, request) { return answer }
+        }
+        wait *= 2
+    }
+    fail .Silent
+}

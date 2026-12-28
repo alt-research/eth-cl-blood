@@ -1,0 +1,391 @@
+/// Two of these programs that talk with each other in memory, and answers of peers that are wrong.
+namespace peer_probe
+
+/// The start of Hoodi's epoch 146,501, in milliseconds.
+priv const NOW: u64 = (1_742_213_400 + 146_501 * 32 * 12) * 1000
+
+/// Slot 0 of epoch 146,498, so that epoch 146,499 can be shown to be final.
+priv const FIRST: u64 = 146_498 * 32
+
+priv fn hoodi() -> network_config.Network fails { std.NotFound } {
+    let .Some(n) = network_config.built_in("hoodi") else { fail std.NotFound {} }
+    n
+}
+
+/// The bytes of an empty block and its root.
+priv fn block_after(c: Chain, slot: u64, parent: [u8; 32]) -> (Vec<u8>, [u8; 32]) {
+    let s = c.rules_at(slot)
+    let block = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+    block.message.slot = slot
+    block.message.parent_root = parent
+    (ssz.encode(block, s), ssz.Ssz.root(block.message, s))
+}
+
+priv fn chain_of(count: u64) -> Chain fails { std.NotFound, Trouble } { chain_with(count, 2)? }
+
+/// A chain with a block in each slot, or each second one, and so on, from `FIRST` on.
+priv fn chain_with(count: u64, step: u64) -> Chain fails { std.NotFound, Trouble } {
+    let c = Chain.new(hoodi()?, NOW)?
+    let parent: [u8; 32] = [7; 32]
+    for i in 0..count {
+        let (bytes, root) = block_after(c, FIRST + step * i, parent)
+        c.add(FIRST + step * i, bytes)?
+        parent = root
+    }
+    c
+}
+
+test "the digests are those that Hoodi has had" {
+    let n = hoodi()?
+    let .Some(genesis) = n.genesis else { assert false }
+    let digests = digests_until(n.s, genesis.validators_root, 146_500)
+    // Phase0 to Deneb began together, then came Electra, Fulu, two changes of its blobs, and Gloas.
+    assert digests.map({ d => d.1 }) == [.Deneb, .Electra, .Fulu, .Fulu, .Fulu, .Gloas]
+    assert digests_until(n.s, genesis.validators_root, 143_615).len() == 5
+    assert digests[5].0 == transition.compute_fork_digest(146_500, genesis.validators_root, n.s)
+}
+
+test "a chain takes only blocks in a row" {
+    let c = chain_of(40)?
+    assert c.blocks.len() == 40 && c.head == (FIRST + 78, c.blocks[39].block.root)
+    let (bytes, _) = block_after(c, FIRST + 80, [1; 32])
+    let result = try c.add(FIRST + 80, bytes)
+    assert result is .Err(_)
+    let (bytes, _) = block_after(c, FIRST + 81, c.head.1)
+    let result = try c.add(FIRST + 80, bytes)
+    assert result is .Err(_)
+    let result = try c.add(FIRST + 81, bytes[1..].to_vec())
+    assert result is .Err(_)
+    c.add(FIRST + 81, bytes)?
+    assert c.head.0 == FIRST + 81
+}
+
+test "an epoch is final with the last block until its first slot" {
+    let c = chain_of(40)?
+    c.finalize(146_499)?
+    assert c.finalized == (146_499, c.blocks[16].block.root) && c.blocks[16].block.slot == FIRST + 32
+    let result = try c.finalize(146_501)
+    assert result is .Err(_)
+    let result = try c.finalize(146_497)
+    assert result is .Err(_)
+    let status = c.status()
+    assert status.earliest_available_slot == FIRST && status.head_slot == FIRST + 78 && status.fork_digest == c.digest()
+}
+
+test "a status that can't be true is noticed" {
+    let c = chain_of(40)?
+    c.finalize(146_499)?
+    let slot = c.slot(NOW)
+    assert slot == 146_501 * 32
+    assert c.doubts(c.status(), slot).len() == 0
+    assert c.doubts(libp2p.reqresp.StatusV2 { fork_digest: [1; 4], ..c.status() }, slot).len() == 1
+    assert c.doubts(libp2p.reqresp.StatusV2 { head_slot: slot + 1, ..c.status() }, slot).len() == 0
+    assert c.doubts(libp2p.reqresp.StatusV2 { head_slot: slot + 2, ..c.status() }, slot).len() == 1
+    assert c.doubts(libp2p.reqresp.StatusV2 { finalized_root: [1; 32], ..c.status() }, slot).len() == 1
+    assert c.doubts(libp2p.reqresp.StatusV2 { finalized_epoch: 146_501, ..c.status() }, slot).len() == 1
+    assert c.doubts(libp2p.reqresp.StatusV2 { finalized_epoch: 146_501, finalized_root: c.head.1, ..c.status() }, slot).len() == 0
+}
+
+test "blocks that don't belong into a range are noticed" {
+    let c = chain_of(6)?
+    let blocks = c.blocks.map({ held => held.block })
+    let head = (FIRST + 10, blocks[5].root)
+    let whole = check_range(blocks, FIRST, 11, head)
+    assert whole.len() == 0
+    let late = check_range(blocks, FIRST + 1, 11, head)
+    assert late.len() == 1
+    let early = check_range(blocks, FIRST, 10, (FIRST + 20, [0; 32]))
+    assert early.len() == 1
+    let other_head = check_range(blocks, FIRST, 11, (FIRST + 10, [1; 32]))
+    assert other_head.len() == 1
+    let without_head = check_range(blocks[..5], FIRST, 11, head)
+    assert without_head.len() == 1
+    let gap = [blocks[0], blocks[2]]
+    assert check_range(gap, FIRST, 11, (FIRST + 20, [0; 32])).len() == 1
+    let backwards = [blocks[1], blocks[0]]
+    assert check_range(backwards, FIRST, 11, (FIRST + 20, [0; 32])).len() == 2
+}
+
+test "the entry of a record names the fork" {
+    let c = chain_of(1)?
+    let entry = fork_entry(c)
+    assert entry.len() == 16 && entry[..4] == c.digest() && entry[4..8] == c.s.version_of(.Gloas) && entry[8..] == [255; 8]
+    // In the epoch before Gloas, it is the next.
+    let before = Chain.new(hoodi()?, (1_742_213_400 + 143_615 * 32 * 12) * 1000)?
+    let entry = fork_entry(before)
+    assert entry[4..8] == c.s.version_of(.Gloas) && entry[8..] == number(143_616)
+}
+
+// ── Two programs ──
+
+priv struct Pair {
+    hosts: Vec<libp2p.node.Host>
+    conns: Vec<libp2p.node.Conn>
+    talks: Vec<Talk>
+    chains: Vec<Chain>
+    now: u64
+}
+
+priv fn host_of(c: Chain, secret: u8, served: [libp2p.reqresp.Protocol]) -> libp2p.node.Host needs { secp256k1.Native } fails { std.NotFound } {
+    let .Some(key) = move secp256k1.SecretKey.read([secret; 32]) else { fail std.NotFound {} }
+    let config = libp2p.gossip.Config.new(libp2p.gossip.Pace {})
+    let settings = libp2p.node.Settings { agent: "node $secret", served: served.to_vec() }
+    let h = libp2p.node.Host.new(key, [secret; 32], settings, c.s, config, 0)
+    key.wipe()
+    h.gossip.digests = [c.digest()]
+    for topic in [libp2p.gossip.Topic.Block, .Aggregate] {
+        let _ = h.gossip.subscribe(c.digest(), topic, topic.config(libp2p.gossip.Pace {}, 1.0), 0)
+    }
+    h
+}
+
+/// The first dials the second, which answers only some requests.
+priv fn pair_of(chains: Vec<Chain>, served: [libp2p.reqresp.Protocol]) -> Pair needs { secp256k1.Native } fails { std.NotFound } {
+    let hosts: Vec<libp2p.node.Host> = [host_of(chains[0], 1, SERVED)?, host_of(chains[1], 2, served)?]
+    let address = libp2p.Multiaddr.from_tcp(std.sys.SocketAddr.localhost(1))
+    let id = hosts[1].id
+    let conns: Vec<libp2p.node.Conn> = [hosts[0].dial(address, .Some(id), [3; 32], 0), hosts[1].accept(address, [4; 32], 0)]
+    let talks: Vec<Talk> = [Talk.new(conns[0], "a", 0), Talk.new(conns[1], "b", 0)]
+    Pair { hosts, conns, talks, chains: chains.clone(), now: 0 }
+}
+
+/// Carries bytes and events until nothing happens any more.
+priv fn carry(mut p: Pair) needs { secp256k1.Native } {
+    let is_quiet = false
+    while !is_quiet {
+        is_quiet = true
+        for i in 0..2 {
+            for event in p.hosts[i].take_events() {
+                is_quiet = false
+                p.talks[i].hear(mut p.hosts[i], p.chains[i], event, p.now, NOW + p.now)
+            }
+            p.hosts[i].fill(p.conns[i], p.now)
+            let bytes = p.hosts[i].output(p.conns[i]).to_vec()
+            if bytes.len() == 0 { continue }
+            is_quiet = false
+            p.hosts[i].sent(p.conns[i], bytes.len())
+            p.hosts[1 - i].receive(p.conns[1 - i], bytes, p.now)
+        }
+    }
+}
+
+priv fn pass_time(mut p: Pair, milliseconds: u64) needs { secp256k1.Native } {
+    for _ in 0..milliseconds / 700 {
+        p.now += 700
+        for i in 0..2 { p.hosts[i].tick(p.now) }
+        carry(mut p)
+    }
+}
+
+test "two programs answer each other" {
+    provide { secp256k1.Native } {
+        let long = chain_of(40)?
+        long.finalize(146_499)?
+        let p = pair_of([chain_of(18)?, long], SERVED)?
+        carry(mut p)
+        for i in 0..2 {
+            assert p.talks[i].faults == [] && p.talks[i].is_connected
+            assert p.talks[i].worked.len() == 6
+        }
+        // Slots 74 to 78 of the longer chain have blocks in 74, 76 and 78.
+        assert p.talks[0].agent == "node 2" && p.talks[0].range == (FIRST + 74, 5)
+        assert p.talks[0].blocks.len() == 3 && p.talks[0].blocks[0] == p.chains[1].blocks[37].block
+        assert p.talks[1].blocks.len() == 3
+        // Pings go on, and each has answered them.
+        pass_time(mut p, 40_000)
+        let other = p.hosts[0].gossip.followers(p.chains[0].digest(), .Block)[0]
+        let score = p.hosts[0].gossip.score(other, p.now)
+        // A block from gossip that follows on the last one, and one that nobody can read.
+        let (bytes, root) = block_after(p.chains[1], 146_501 * 32, p.chains[1].head.1)
+        let digest = p.chains[1].digest()
+        assert p.hosts[1].gossip.publish(digest, .Block, bytes, p.now).is_some()
+        carry(mut p)
+        assert p.talks[0].heard_blocks.count == 1 && p.talks[0].heard_blocks.delays[0] == p.now
+        let (bytes, _) = block_after(p.chains[1], 146_501 * 32 + 1, root)
+        assert p.hosts[1].gossip.publish(digest, .Block, bytes, p.now).is_some()
+        carry(mut p)
+        assert p.talks[0].heard_blocks.count == 2 && p.talks[0].links == 1 && p.talks[0].faults == []
+        // This one follows on a block that nobody has seen.
+        let (bytes, _) = block_after(p.chains[1], 146_501 * 32 + 1, [9; 32])
+        assert p.hosts[1].gossip.publish(digest, .Block, bytes, p.now).is_some()
+        carry(mut p)
+        assert p.talks[0].heard_blocks.count == 3 && p.talks[0].links == 1 && p.talks[0].faults == []
+        // Nobody has checked them, so nobody is praised for them either.
+        assert score.is_some() && p.hosts[0].gossip.score(other, p.now) == score
+        assert p.hosts[1].gossip.publish(digest, .Block, b"no block", p.now).is_some()
+        let vote = ssz.Ssz.zero<types.SignedAggregateAndProof>(p.chains[1].s)
+        vote.message.aggregate.data.slot = 146_501 * 32 + 9
+        assert p.hosts[1].gossip.publish(digest, .Aggregate, ssz.encode(vote, p.chains[1].s), p.now).is_some()
+        carry(mut p)
+        assert p.talks[0].faults.len() == 2 && p.talks[0].heard_votes.count == 1
+        // The goodbye is read before the end.
+        p.talks[0].leave(mut p.hosts[0], p.chains[0], p.now)
+        carry(mut p)
+        assert p.talks[0].worked.contains("ping") && p.talks[1].asked.contains("code 1")
+        assert p.talks[0].ending.is_none()
+        p.now += GOODBYE_TIME - 1
+        p.talks[0].close_in_time(mut p.hosts[0], p.now)
+        carry(mut p)
+        assert p.talks[0].ending.is_none()
+        p.now += 1
+        p.talks[0].close_in_time(mut p.hosts[0], p.now)
+        carry(mut p)
+        assert p.talks[0].ending == .Some(.Ended) && p.talks[0].faults.len() == 2 && p.talks[1].ending.is_some()
+        assert p.talks[0].report()[0] == "== a: node 2, over TCP with /yamux/1.0.0"
+    }
+}
+
+test "a peer that starts late is asked for no more than it has" {
+    provide { secp256k1.Native } {
+        let short = chain_of(2)?
+        let p = pair_of([chain_of(18)?, short], SERVED)?
+        carry(mut p)
+        assert p.talks[0].range == (FIRST, 3) && p.talks[0].blocks.len() == 2 && p.talks[0].faults == []
+    }
+}
+
+test "a peer that has nothing says so, and a refusal is noticed once" {
+    provide { secp256k1.Native } {
+        let p = pair_of([chain_of(1)?, Chain.new(hoodi()?, NOW)?], [.StatusV2, .Ping, .Goodbye])?
+        carry(mut p)
+        // It offers neither metadata nor blocks.
+        assert p.talks[0].worked.len() == 4 && !p.talks[0].worked.contains("metadata")
+        assert std.text.join(p.talks[0].faults, "; ") == "blocks by range: Failure.Unknown; metadata: Failure.Unknown"
+    }
+}
+
+test "what a peer calls itself does nothing to a terminal" {
+    assert words(b"a\x1b[2Jb\n") == "a?[2Jb?"
+}
+
+test "blocks that a peer refuses are one fault" {
+    provide { secp256k1.Native } {
+        let short = chain_of(2)?
+        let p = pair_of([chain_of(1)?, short], SERVED)?
+        // The peer has forgotten its last block, but still names it.
+        let _ = p.chains[1].blocks.pop()?
+        carry(mut p)
+        assert p.talks[0].blocks.len() == 1 && p.talks[0].faults == ["the head that the peer has named is missing"]
+        assert !p.talks[0].worked.any({ what => what.starts_with("blocks") })
+        p.talks[0].faults.clear()
+        let error = libp2p.reqresp.Chunk.Error { code: .ResourceUnavailable, message: b"not \x07here".to_vec() }
+        p.talks[0].hear(mut p.hosts[0], p.chains[0], .Chunk { conn: p.conns[0], request: BLOCKS, chunk: error }, 0, NOW)
+        p.talks[0].hear(mut p.hosts[0], p.chains[0], .Answered { conn: p.conns[0], request: BLOCKS }, 0, NOW)
+        assert p.talks[0].faults == ["blocks by range: it refuses with Code.ResourceUnavailable, \"not ?here\""]
+        // A good block, but with the digest of other rules.
+        p.talks[0].faults.clear()
+        let other = libp2p.reqresp.Chunk.Data { digest: [1; 4], ssz: p.chains[1].blocks[0].ssz.clone() }
+        p.talks[0].hear(mut p.hosts[0], p.chains[0], .Chunk { conn: p.conns[0], request: BLOCKS, chunk: other }, 0, NOW)
+        assert p.talks[0].faults == ["the block of slot $FIRST has the digest 0x01010101"]
+    }
+}
+
+test "a full node is no fault" {
+    provide { secp256k1.Native } {
+        for (code, count) in [(129u64, 0u64), (1, 0), (3, 1), (250, 1)] {
+            let p = pair_of([chain_of(1)?, chain_of(1)?], SERVED)?
+            carry(mut p)
+            p.hosts[1].ask(p.conns[1], GOODBYE, [ask_of(p.chains[1], .Goodbye, number(code))], 0)
+            carry(mut p)
+            assert p.talks[0].goodbye == .Some(code)
+            // What the peer doesn't answer any more isn't a fault then.
+            p.talks[0].hear(mut p.hosts[0], p.chains[0], .Failed { conn: p.conns[0], request: PING, failure: .Cut }, 0, NOW)
+            let count = 2 * count
+            p.hosts[1].disconnect(p.conns[1], 0)
+            carry(mut p)
+            p.hosts[0].closed(p.conns[0], 0)
+            carry(mut p)
+            assert p.talks[0].ending.is_some() && p.talks[0].faults.len() == count
+        }
+    }
+}
+
+test "a knock shows how far a connection gets" {
+    provide { secp256k1.Native } {
+        let .Some(key) = move secp256k1.SecretKey.read([5; 32]) else { assert false }
+        defer key.wipe()
+        let .Some(other) = move secp256k1.SecretKey.read([6; 32]) else { assert false }
+        defer other.wipe()
+        let keys = libp2p.NoiseKeys.new(other, [7; 32])
+        let k = Knock.new(key, .Some(keys.peer.peer_id()), [8; 32], [9; 32], 0)
+        let there = libp2p.Connection.listen(keys, [10; 32], [libp2p.IDENTIFY_PROTOCOL], libp2p.Limits {}, 0)
+        let steps: Vec<str> = []
+        let goes_on = true
+        let rounds: u64 = 0
+        while goes_on && rounds < 20 {
+            rounds += 1
+            k.connection.fill()
+            let bytes = k.connection.output.view_of().to_vec()
+            k.connection.output.drop(bytes.len())
+            let events: Vec<libp2p.Event> = []
+            there.receive(keys, bytes, mut events)?
+            for event in events {
+                if event is .Agreed { stream, .. } {
+                    let _ = there.send(stream, libp2p.Info { key: .Some(keys.peer), agent: b"some \nclient".to_vec() }.write())
+                    there.finish(stream)
+                }
+            }
+            there.fill()
+            let bytes = there.output.view_of().to_vec()
+            there.output.drop(bytes.len())
+            if bytes.len() > 0 { goes_on = k.take(bytes, mut steps) }
+        }
+        assert !goes_on && k.agent == .Some("some ?client")
+        assert steps.len() == 4 && steps[0].contains("?/multistream/1.0.0??/noise?")
+        assert steps[1] == "the handshake was done" && steps[2] == "both sides had agreed on /yamux/1.0.0" && steps[3] == "it is some ?client"
+        // Somebody who doesn't speak any of this.
+        let k = Knock.new(key, .None, [8; 32], [9; 32], 0)
+        steps.clear()
+        assert !k.take(b"\x05spdy\n", mut steps)
+        assert steps.len() == 2 && steps[1].starts_with("WRONG: ConnectionError.Protocol after 6 bytes, when the socket was open")
+    }
+}
+
+test "only the blocks of a range are served, and not too many" {
+    provide { secp256k1.Native } {
+        let p = pair_of([chain_of(1)?, chain_with(70, 1)?], SERVED)?
+        carry(mut p)
+        for (start, count, served) in [(FIRST + 1, 4u64, 4u64), (FIRST + 69, 9, 1), (FIRST + 70, 9, 0), (FIRST, 128, 64), (FIRST + 6, 128, 64), (FIRST + 7, 128, 63)] {
+            p.talks[0].blocks.clear()
+            p.talks[0].faults.clear()
+            let range = libp2p.reqresp.BlocksByRange { start_slot: start, count, step: 1 }
+            p.hosts[0].ask(p.conns[0], BLOCKS, [ask_of(p.chains[0], .BlocksByRange, ssz.encode(range, p.chains[0].s))], 0)
+            carry(mut p)
+            let blocks = p.talks[0].blocks.view_of()
+            assert blocks.len() == served && blocks.all({ block => block.slot >= start && block.slot < start + count })
+            // More than was asked for would end the request.
+            assert p.talks[0].faults.all({ fault => !fault.contains("Failure") })
+        }
+    }
+}
+
+test "where a peer can be dialed" {
+    provide { secp256k1.Native } {
+        let .Some(key) = move secp256k1.SecretKey.read([5; 32]) else { assert false }
+        defer key.wipe()
+        let id = libp2p.PublicKey.from_secret(key).peer_id()
+        let tcp = std.sys.SocketAddr.localhost(9000)
+        let quic = std.sys.SocketAddr.localhost(9001)
+        let entries = discv5.Entries.new()
+        entries.set_address("tcp", tcp)
+        entries.set_address("quic", quic)
+        let .Some(record) = entries.sign(key, 1) else { assert false }
+        let text = record.text()
+        for (text, has_tcp, has_quic) in [
+            (text.clone(), true, true), ("tcp:$text", true, false), ("quic:$text", false, true),
+            ("/ip4/127.0.0.1/tcp/9000/p2p/${id.text()}", true, false), ("/ip4/127.0.0.1/udp/9001/quic-v1/p2p/${id.text()}", false, true),
+        ] {
+            let .Some(place) = read_place(text) else { assert false }
+            assert place.id == .Some(id) && place.tcp == (if has_tcp { .Some(tcp) } else { .None })
+            assert place.quic == (if has_quic { .Some(quic) } else { .None })
+            assert own_socket([place]) == std.sys.SocketAddr.localhost(0)
+        }
+        entries = discv5.Entries.new()
+        entries.set_address("udp", tcp)
+        let .Some(record) = entries.sign(key, 1) else { assert false }
+        for bad in [record.text(), "tcp:/ip4/127.0.0.1/tcp/9000", "enr:", "/ip4/127.0.0.1/udp/9001", "quic:"] { assert read_place(bad).is_none() }
+        let far = Place { quic: .Some(std.sys.SocketAddr.parse("192.0.2.1:9001")?), id: .None }
+        assert own_socket([far]) == std.sys.SocketAddr.unspecified(0)
+        assert own_socket([Place { tcp: .Some(tcp), id: .None }]) == std.sys.SocketAddr.localhost(0)
+    }
+}

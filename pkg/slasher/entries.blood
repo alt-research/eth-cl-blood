@@ -1,0 +1,166 @@
+/// Votes, headers and findings as bytes. The same form serves files, logs and memory. All numbers
+/// are little-endian.
+///
+///     vote      1 | data 128 | signature 96 | validators 4 | bytes of the list 4 | list
+///     header    2 | slot 8 | proposer 8 | parent, state and body 96 | signature 96
+///     finding   3 | way 1 | bytes 4 | two votes or two headers
+namespace slasher
+
+priv const VOTE: u8 = 1
+priv const HEADER: u8 = 2
+priv const FINDING: u8 = 3
+/// Only in pages, whose own functions read and write it.
+priv const LIKE: u8 = 4
+
+/// A vote without its list, which is somewhere in bytes that belong to it.
+@derive(Copy)
+priv struct Vote {
+    data: types.AttestationData
+    signature: [u8; 96]
+    count: u64
+    /// Whether the log has it already. Only for votes that wait.
+    is_logged: bool
+    /// Where the list starts and ends.
+    from: u64
+    to: u64
+}
+
+/// How much memory a vote takes beside its list.
+priv const VOTE_SIZE: u64 = 272
+
+@derive(Copy)
+priv struct Header {
+    message: types.BeaconBlockHeader
+    is_logged: bool
+    signature: [u8; 96]
+}
+
+/// How two messages of a validator exclude each other.
+@derive(Copy, Eq, Show)
+pub enum Way {
+    /// Two votes for one target.
+    Double
+    /// The newer vote surrounds an older one.
+    Surrounding
+    /// An older vote surrounds the newer one.
+    Surrounded
+    /// Two blocks for one slot.
+    Blocks
+}
+
+priv fn way_code(way: Way) -> u8 { match way { .Double => 0, .Surrounding => 1, .Surrounded => 2, .Blocks => 3 } }
+
+priv fn way_from(code: u8) -> Way { match code { 0 => .Double, 1 => .Surrounding, 2 => .Surrounded, _ => .Blocks } }
+
+priv fn copy_root(bytes: [u8], at: u64) -> [u8; 32] {
+    let root: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut root, bytes[at..at + 32])
+    root
+}
+
+priv fn copy_signature(bytes: [u8], at: u64) -> [u8; 96] {
+    let signature: [u8; 96] = [0; 96]
+    let _ = std.slice.copy_bytes(mut signature, bytes[at..at + 96])
+    signature
+}
+
+/// The data of a vote as its SSZ encoding, which is also what tells it from others.
+priv fn data_bytes(data: types.AttestationData) -> [u8; 128] {
+    let out: [u8; 128] = [0; 128]
+    std.bytes.store_u64_le_slice(mut out, 0, data.slot)
+    std.bytes.store_u64_le_slice(mut out, 8, data.index)
+    let _ = std.slice.copy_bytes(mut out[16..48], data.beacon_block_root)
+    std.bytes.store_u64_le_slice(mut out, 48, data.source.epoch)
+    let _ = std.slice.copy_bytes(mut out[56..88], data.source.root)
+    std.bytes.store_u64_le_slice(mut out, 88, data.target.epoch)
+    let _ = std.slice.copy_bytes(mut out[96..128], data.target.root)
+    out
+}
+
+priv fn read_data(bytes: [u8], at: u64) -> types.AttestationData {
+    types.AttestationData {
+        slot: std.bytes.load_u64_le(bytes, at)
+        index: std.bytes.load_u64_le(bytes, at + 8)
+        beacon_block_root: copy_root(bytes, at + 16)
+        source: types.Checkpoint { epoch: std.bytes.load_u64_le(bytes, at + 48), root: copy_root(bytes, at + 56) }
+        target: types.Checkpoint { epoch: std.bytes.load_u64_le(bytes, at + 88), root: copy_root(bytes, at + 96) }
+    }
+}
+
+priv fn push_vote(mut out: Vec<u8>, vote: Vote, list: [u8]) {
+    out.push(VOTE)
+    out.push_bytes(data_bytes(vote.data))
+    out.push_bytes(vote.signature)
+    out.push_u32_le(vote.count.to_u32())
+    out.push_u32_le(list.len.to_u32())
+    out.push_bytes(list)
+}
+
+/// The vote that starts at `at`, which then stands behind it. Its list is in the same bytes.
+priv fn read_vote(bytes: [u8], mut at: u64) -> Option<Vote> {
+    if bytes.len < 233 || at > bytes.len - 233 || bytes[at] != VOTE { return .None }
+    let count = std.bytes.load_u32_le(bytes, at + 225).to_u64()
+    let from = at + 233
+    let to = from + std.bytes.load_u32_le(bytes, at + 229).to_u64()
+    if to > bytes.len || count == 0 { return .None }
+    let vote = Vote { data: read_data(bytes, at + 1), signature: copy_signature(bytes, at + 129), count, is_logged: false, from, to }
+    at = to
+    .Some(vote)
+}
+
+priv fn push_header(mut out: Vec<u8>, header: Header) {
+    out.push(HEADER)
+    out.push_u64_le(header.message.slot)
+    out.push_u64_le(header.message.proposer_index)
+    out.push_bytes(header.message.parent_root)
+    out.push_bytes(header.message.state_root)
+    out.push_bytes(header.message.body_root)
+    out.push_bytes(header.signature)
+}
+
+priv fn read_header(bytes: [u8], mut at: u64) -> Option<Header> {
+    if bytes.len < 209 || at > bytes.len - 209 || bytes[at] != HEADER { return .None }
+    let message = types.BeaconBlockHeader {
+        slot: std.bytes.load_u64_le(bytes, at + 1)
+        proposer_index: std.bytes.load_u64_le(bytes, at + 9)
+        parent_root: copy_root(bytes, at + 17)
+        state_root: copy_root(bytes, at + 49)
+        body_root: copy_root(bytes, at + 81)
+    }
+    let header = Header { message, is_logged: false, signature: copy_signature(bytes, at + 113) }
+    at += 209
+    .Some(header)
+}
+
+priv fn push_finding(mut out: Vec<u8>, way: Way, pair: [u8]) {
+    out.push(FINDING)
+    out.push(way_code(way))
+    out.push_u32_le(pair.len.to_u32())
+    out.push_bytes(pair)
+}
+
+/// The way and the two messages of a finding.
+priv fn read_finding(bytes: [u8], mut at: u64) -> Option<(Way, Vec<u8>)> {
+    if bytes.len < 6 || at > bytes.len - 6 || bytes[at] != FINDING { return .None }
+    let from = at + 6
+    let to = from + std.bytes.load_u32_le(bytes, at + 2).to_u64()
+    if to > bytes.len { return .None }
+    let way = way_from(bytes[at + 1])
+    at = to
+    .Some((way, bytes[from..to].to_vec()))
+}
+
+/// Two votes and what they are about, read from a finding.
+priv fn read_votes(pair: [u8]) -> Option<(Vote, Vote)> {
+    let at: u64 = 0
+    let .Some(first) = read_vote(pair, mut at) else { return .None }
+    let .Some(second) = read_vote(pair, mut at) else { return .None }
+    .Some((first, second))
+}
+
+priv fn read_headers(pair: [u8]) -> Option<(Header, Header)> {
+    let at: u64 = 0
+    let .Some(first) = read_header(pair, mut at) else { return .None }
+    let .Some(second) = read_header(pair, mut at) else { return .None }
+    .Some((first, second))
+}

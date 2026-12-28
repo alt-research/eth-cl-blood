@@ -1,0 +1,462 @@
+/// Tests with small builders on this machine, which are good, slow, silent, wrong or hostile.
+namespace builder_link
+
+/// What a builder does with one connection.
+priv enum Manner {
+    /// Answers with this after some milliseconds, and closes.
+    Say { after_ms: u64, answer: Vec<u8> }
+    /// Sends some bytes of it at once, and then one every few milliseconds.
+    Drip { quick: u64, answer: Vec<u8> }
+    /// Sends it, and then nothing more, without closing.
+    Stop { answer: Vec<u8> }
+    /// Sends spaces without an end.
+    Flood
+    /// Closes the connection before the request is read.
+    Close
+}
+
+priv fn bytes_of(text: str) -> Vec<u8> { std.bytes.of_str(text).view_of().to_vec() }
+
+/// A whole answer in HTTP.
+priv fn full(status: str, fields: str, body: [u8]) -> Vec<u8> {
+    let all = bytes_of("HTTP/1.1 $status\r\nConnection: close\r\n${fields}Content-Length: ${body.len}\r\n\r\n")
+    all.push_bytes(body)
+    all
+}
+
+/// The answer that `answer_with` gives, as a builder sends it.
+priv fn sent(answer: Answer) -> Vec<u8> {
+    let kind = if answer.form == .Ssz { "application/octet-stream" } else { "application/json; charset=utf-8" }
+    let version = if answer.version is .Some(name) { "Eth-Consensus-Version: $name\r\n" } else { "" }
+    full("200 OK", "Content-Type: $kind\r\n$version", answer.body)
+}
+
+priv fn send_bytes(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(fd, bytes)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn rest(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: ms.to_i64() * 1_000_000 }) }
+
+/// Reads a request with its body.
+priv fn hear(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    while true {
+        // Bytes that are no text are dots.
+        let text = std.text.Builder.new()
+        for b in got.view_of() { text.push_byte(if b < 128 { b } else { '.' }) }
+        let heard = text.to_str()
+        if (try heard.find("\r\n\r\n")) is .Ok(at) {
+            let head: str = heard[..at].lower()
+            let length: u64 = 0
+            for line in head.split("\r\n") { if line.starts_with("content-length: ") { length = std.num.parse_u64(line[16..].clone()) ?? 0 } }
+            if got.len() >= at + 4 + length { return heard }
+        }
+        if (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) == 0 { return heard }
+    }
+    ""
+}
+
+/// Takes one connection after the other, and gives the requests that came.
+priv fn serve(listener: std.os.Fd, manners: Vec<Manner>) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let all: Vec<str> = []
+    for manner in manners {
+        let fd = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => return all }
+        defer std.sys.Net.close_quiet(move fd)
+        if manner is .Close { all.push(""); continue }
+        all.push(hear(fd))
+        match manner {
+            .Say { after_ms, answer } => { rest(after_ms); let _ = send_bytes(fd, answer) }
+            .Stop { answer } => {
+                let _ = send_bytes(fd, answer)
+                // Waits until the other side gives up.
+                let none = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv_upto(fd, mut none, 1) ?? 0
+            }
+            .Drip { quick, answer } => {
+                let _ = send_bytes(fd, answer.view_of()[..quick])
+                for i in quick..answer.len() {
+                    if !send_bytes(fd, answer.view_of()[i..i + 1]) { break }
+                    rest(10)
+                }
+            }
+            .Flood => {
+                let spaces: Vec<u8> = [32u8 for _ in 0..65_536u64]
+                let _ = send_bytes(fd, bytes_of("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"))
+                while send_bytes(fd, spaces) {}
+            }
+            .Close => {}
+        }
+    }
+    all
+}
+
+/// A state with what its block needs of a builder, and a good bid in it.
+priv struct Scene {
+    s: spec.Spec
+    slot: u64
+    wanted: Wanted
+    payload: types.ExecutionPayload
+    signed: types.SignedBuilderBid
+}
+
+priv fn scene_of(fork: spec.Fork) -> Scene needs { bls.Blst } fails { transition.Invalid } {
+    let s = started_with(fork)
+    let c = test_context()
+    let state = waiting_state(s, mut c)?
+    defer ssz.Live.release(move state)
+    let .Some(wanted) = Wanted.of(state, s, PROPOSER, .Some(key_of(BUILDER)), Wei.of_gwei(1000))? else { fail transition.Invalid { why: "no builder can bid" } }
+    let (payload, signed) = offer_for(s, wanted)
+    Scene { s, slot: state.slot, wanted, payload, signed }
+}
+
+/// Asks a builder with this manner for a header: what came of it, the request, and how long it took.
+priv fn meet(scene: Scene, manner: Manner, patience_ms: u64) -> (str, str, u64)
+    needs { http.Client, std.sys.Net, std.sys.Clock, std.tasks.Tasks, bls.Blst } fails { std.sys.IoError, BadAddress } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let relay = Address.of_relay("http://127.0.0.1:${std.sys.Net.local_port(listener)?}")?
+    let manners: Vec<Manner> = [manner.clone()]
+    let start = std.sys.Clock.now()
+    scope {
+        let server = fork { serve(listener, manners) }
+        let said = match try find_bid(relay, scene.s, scene.slot, scene.wanted, now_ms() + patience_ms) {
+            .Ok(good) => "${good.form} ${good.value == Wei.of_gwei(50_000_000)}",
+            .Err(why) => "$why",
+        }
+        let took = (std.sys.Clock.now() - start) / 1_000_000
+        let heard = std.tasks.Task.join_ok(move server)
+        (said, heard[0].clone(), took)
+    }
+}
+
+test "a good bid, in both forms" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config(true)), bls.Blst } {
+        for fork in [spec.Fork.Bellatrix, .Fulu] {
+            let scene = scene_of(fork)?
+            for form in [Form.Json, .Ssz] {
+                let (said, heard, _) = meet(scene, .Say { after_ms: 0, answer: sent(answer_with(scene.signed, scene.s, form)) }, 5000)?
+                assert said == "$form true"
+                assert heard.starts_with("GET /eth/v1/builder/header/${scene.slot}/0x${std.text.repeat("07", 32)}/0x${std.text.repeat("09", 48)} HTTP/1.1\r\n")
+                let head = heard.lower()
+                assert head.contains("\r\naccept: application/octet-stream;q=1.0,application/json;q=0.9\r\n")
+                assert head.contains("\r\ndate-milliseconds: 1") && head.contains("\r\nx-timeout-ms: 950\r\n") && head.contains("\r\nhost: 127.0.0.1")
+            }
+        }
+    }
+}
+
+test "builders that are slow or silent take no more time than they get" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config(true)), bls.Blst } {
+        let scene = scene_of(.Electra)?
+        let good = sent(answer_with(scene.signed, scene.s, .Json))
+        let half = good.view_of()[..good.len() - 5].to_vec()
+        for manner in [
+            Manner.Stop { answer: [] }, .Stop { answer: bytes_of("HTTP/1.1 200 OK\r\nContent-Le") }, .Stop { answer: half }, .Drip { quick: 0, answer: good.clone() }, .Drip { quick: 400, answer: good.clone() },
+            .Say { after_ms: 700, answer: good.clone() },
+        ] {
+            let (said, _, took) = meet(scene, manner, 300)?
+            assert said == "NoBid.Trouble { trouble: Trouble.TooLate }"
+            std.test.assert_eq("it took $took ms", took >= 250 && took < 1500, true)
+        }
+        // Without any time left, nobody is asked.
+        let relay = Address.of_relay("http://127.0.0.1:1")?
+        assert (try find_bid(relay, scene.s, scene.slot, scene.wanted, now_ms() - 1)) is .Err(.TooLate)
+    }
+}
+
+test "builders that break off, flood, or say something else" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config(true)), bls.Blst } {
+        let scene = scene_of(.Electra)?
+        let good = sent(answer_with(scene.signed, scene.s, .Json))
+        let poor = scene.signed.clone()
+        poor.message.value = [1; 32]
+        let cases: Vec<(Manner, str)> = [
+            (.Close, "Trouble.Away { why: the connection broke }"),
+            (.Say { after_ms: 0, answer: [] }, "Trouble.Away { why: the connection broke }"),
+            (.Say { after_ms: 0, answer: good.view_of()[..good.len() - 5].to_vec() }, "Trouble.Strange { why: the answer isn't proper HTTP }"),
+            (.Say { after_ms: 0, answer: bytes_of("SSH-2.0-OpenSSH_9.9\r\n\r\n") }, "Trouble.Strange { why: the answer isn't proper HTTP }"),
+            (.Say { after_ms: 0, answer: full("307 Moved", "Location: http://127.0.0.1:1/\r\n", []) }, "Trouble.Refused { status: 307, words:  }"),
+            (.Say { after_ms: 0, answer: full("500 Oh", "", bytes_of("{\"message\":\"no\"}")) }, "Trouble.Refused { status: 500, words: no }"),
+            (.Say { after_ms: 0, answer: bytes_of("HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n{}") }, "Trouble.Strange { why: the answer isn't proper HTTP }"),
+            (.Flood, "Trouble.TooLong { limit: 8388608 }"),
+        ]
+        let wrong: Vec<str> = []
+        let number: u64 = 0
+        for (manner, expected) in cases {
+            let (said, _, took) = meet(scene, manner, 20_000)?
+            number += 1
+            if said != "NoBid.Trouble { trouble: $expected }" { wrong.push("$number: $said") }
+            assert took < 5000
+        }
+        std.test.assert_eq(std.text.join(wrong, "; "), wrong.is_empty(), true)
+        let (said, _, _) = meet(scene, .Say { after_ms: 0, answer: full("204 No Content", "", []) }, 5000)?
+        assert said == "NoBid.Nothing"
+        let (said, _, _) = meet(scene, .Say { after_ms: 0, answer: sent(answer_with(poor, scene.s, .Ssz)) }, 5000)?
+        assert said == "NoBid.Unfit { why: its signature is wrong }"
+    }
+}
+
+test "nobody listens, and addresses that aren't allowed" {
+    let scene = provide { bls.Blst } { scene_of(.Fulu)? }
+    let port = provide { std.sys.Host } {
+        // A port that was free a moment ago.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        let port = std.sys.Net.local_port(listener) ?? 1
+        std.sys.Net.close_quiet(move listener)
+        port
+    }
+    for (is_allowed, why) in [(true, "no connection"), (false, "the address isn't allowed")] {
+        for host in ["127.0.0.1", "[::1]"] {
+            let relay = Address.of_relay("http://$host:$port")?
+            let said = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config(is_allowed)), bls.Blst } {
+                match try find_bid(relay, scene.s, scene.slot, scene.wanted, now_ms() + 5000) { .Ok(_) => "a bid", .Err(why) => "$why" }
+            }
+            std.test.assert_eq("$host $is_allowed: $said", said == "NoBid.Trouble { trouble: Trouble.Away { why: $why } }", true)
+        }
+    }
+}
+
+/// Hands a signed block to a builder with these manners, one for each connection.
+priv fn hand_over(scene: Scene, promise: types.SignedBlindedBeaconBlock, manners: Vec<Manner>, patience_ms: u64) -> (str, Vec<str>, u64)
+    needs { http.Client, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, BadAddress } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let relay = Address.of_relay("http://127.0.0.1:${std.sys.Net.local_port(listener)?}")?
+    let start = std.sys.Clock.now()
+    scope {
+        let server = fork { serve(listener, manners) }
+        let said = match try reveal(relay, scene.s, promise, .Ssz, now_ms() + patience_ms) {
+            .Ok(.Published) => "published",
+            .Ok(.Payload(revealed)) => "payload ${revealed.block.message.body.execution_payload.gas_used}",
+            .Err(trouble) => "$trouble",
+        }
+        let took = (std.sys.Clock.now() - start) / 1_000_000
+        (said, std.tasks.Task.join_ok(move server), took)
+    }
+}
+
+/// A signed blinded block with the payload of a scene.
+priv fn promise_for(scene: Scene) -> types.SignedBlindedBeaconBlock {
+    let promise = ssz.Ssz.zero<types.SignedBlindedBeaconBlock>(scene.s)
+    promise.message.slot = scene.slot
+    promise.message.body.execution_payload_header = scene.signed.message.header.clone()
+    promise
+}
+
+/// The bodies of requests.
+priv fn bodies_of(heard: Vec<str>) -> Vec<str> {
+    let bodies: Vec<str> = []
+    for request in heard { if (try request.find("\r\n\r\n")) is .Ok(at) { bodies.push(request[at + 4..].clone()) } }
+    bodies
+}
+
+test "a signed block is sent until the builder takes it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config(true)), bls.Blst } {
+        let scene = scene_of(.Fulu)?
+        let promise = promise_for(scene)
+        let accepted = Manner.Say { after_ms: 0, answer: full("202 Accepted", "", []) }
+        let (said, heard, _) = hand_over(scene, promise, [accepted.clone()], 5000)?
+        assert said == "published" && heard[0].starts_with("POST /eth/v2/builder/blinded_blocks HTTP/1.1\r\n")
+        assert heard[0].lower().contains("\r\ncontent-type: application/octet-stream\r\n") && heard[0].lower().contains("\r\neth-consensus-version: fulu\r\n")
+        // Errors of the builder and broken connections: the same block again.
+        let error = Manner.Say { after_ms: 0, answer: full("503 Busy", "", []) }
+        let (said, heard, _) = hand_over(scene, promise, [error.clone(), error, accepted.clone()], 10_000)?
+        let bodies = bodies_of(heard)
+        assert said == "published" && bodies.len() == 3 && bodies[0] == bodies[1] && bodies[1] == bodies[2] && !bodies[0].is_empty()
+        for status in ["408 Slow", "429 Later"] {
+            let later = Manner.Say { after_ms: 0, answer: full(status, "", []) }
+            let (said, heard, _) = hand_over(scene, promise, [later.clone(), later.clone(), later, accepted.clone()], 10_000)?
+            assert said == "published" && heard.len() == 4 && heard[3].lower().contains("\r\ncontent-type: application/octet-stream\r\n")
+        }
+        // One that doesn't take SSZ gets JSON.
+        let refusing = Manner.Say { after_ms: 0, answer: full("415 No", "", []) }
+        let (said, heard, _) = hand_over(scene, promise, [refusing.clone(), accepted], 10_000)?
+        assert said == "published" && heard[1].lower().contains("\r\ncontent-type: application/json\r\n")
+        // One that refuses both isn't asked a third time.
+        let (said, heard, took) = hand_over(scene, promise, [refusing.clone(), refusing], 10_000)?
+        assert said == "Trouble.Refused { status: 415, words:  }" && heard.len() == 2 && took < 3000
+        // One that never says anything costs the time that there is, and no more.
+        let (said, _, took) = hand_over(scene, promise, [.Stop { answer: [] }], 400)?
+        std.test.assert_eq("$said after $took ms", said == "Trouble.TooLate" && took < 1500, true)
+    }
+}
+
+test "the payload of a signed block" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config(true)), bls.Blst } {
+        let scene = scene_of(.Capella)?
+        let promise = promise_for(scene)
+        for form in [Form.Json, .Ssz] {
+            let (said, heard, _) = hand_over(scene, promise, [.Say { after_ms: 0, answer: sent(answer_with(scene.payload, scene.s, form)) }], 5000)?
+            assert said == "payload 21000" && heard[0].starts_with("POST /eth/v1/builder/blinded_blocks HTTP/1.1\r\n")
+        }
+        let other = scene.payload.clone()
+        other.gas_used = 5
+        let (said, _, _) = hand_over(scene, promise, [.Say { after_ms: 0, answer: sent(answer_with(other, scene.s, .Json)) }], 5000)?
+        assert said == "Trouble.Strange { why: it is another payload than the one that was signed }"
+        // Until Electra, a yes without the payload isn't enough.
+        let later = scene_of(.Electra)?
+        let (said, _, _) = hand_over(later, promise_for(later), [.Say { after_ms: 0, answer: full("202 Accepted", "", []) }], 5000)?
+        std.test.assert_eq(said, said, "Trouble.Refused { status: 202, words:  }")
+    }
+}
+
+/// Builders side by side, one for each listener from a place on.
+priv fn serve_from(listeners: Vec<std.os.Fd>, manners: Vec<Manner>, at: u64) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    if at == manners.len() { return }
+    let some: Vec<Manner> = [manners[at].clone()]
+    scope {
+        let server = fork { serve(listeners[at], some) }
+        serve_from(listeners, manners, at + 1)
+        let _ = std.tasks.Task.join_ok(move server)
+    }
+}
+
+test "many builders at once, some of which are hostile" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config(true)), bls.Blst } {
+        let s = started_with(.Gloas)
+        let state = state_with_builder(s)
+        defer ssz.Live.release(move state)
+        let question = question_for(state, s)?
+        let best = direct_bid(state, s, question)
+        best.message.value = 5000
+        let best = sign_direct(state, s, best)
+        let good = sent(answer_with(direct_bid(state, s, question), s, .Json))
+        let wrong = direct_bid(state, s, question)
+        wrong.message.value = 1_000_000
+        let manners: Vec<Manner> = [
+            .Say { after_ms: 0, answer: good.clone() }, .Stop { answer: [] }, .Say { after_ms: 150, answer: sent(answer_with(best, s, .Ssz)) }, .Drip { quick: 400, answer: good.clone() },
+            .Say { after_ms: 0, answer: sent(answer_with(wrong, s, .Ssz)) }, .Close, .Flood, .Say { after_ms: 0, answer: full("204 No Content", "", []) },
+        ]
+        let listeners: Vec<std.os.Fd> = []
+        defer for fd in move listeners { std.sys.Net.close_quiet(move fd) }
+        // One without a chance, which nobody asks, stands before all others.
+        let extra = entry_for(s)
+        extra.url.text = "http://127.0.0.1:1"
+        extra.builder_boost_factor = 0
+        let entries: Vec<types.BuilderEntry> = [extra.clone()]
+        for _ in manners {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            let entry = entry_for(s)
+            entry.url.text = "http://127.0.0.1:${std.sys.Net.local_port(listener) ?? 1}"
+            entries.push(entry)
+            listeners.push(move listener)
+        }
+        // One with a wrong address, and one that kept a payload.
+        extra.builder_boost_factor = 100
+        extra.url.text = "http://user@127.0.0.1:1"
+        entries.push(extra.clone())
+        extra.url.text = "http://127.0.0.1:2"
+        entries.push(extra.clone())
+        let grudges = Grudges.new(32)
+        grudges.note("http://127.0.0.1:2", state.slot - 3)
+        let c = test_context()
+        let start = std.sys.Clock.now()
+        let (found, took) = scope {
+            let servers = fork { serve_from(listeners, manners, 0) }
+            let found = find_direct_bids(state, s, mut c, [6; 32], question, entries, grudges, now_ms() + 5000)
+            let took = (std.sys.Clock.now() - start) / 1_000_000
+            std.tasks.Task.join_ok(move servers)
+            (found, took)
+        }
+        assert [bid.offer.total for bid in found.good] == [1100, 5200]
+        assert found.good[1].address == entries[3].url.text
+        assert choose(.Some(Own { value: Wei.of_gwei(1500), is_advised: false }), [bid.offer for bid in found.good]) == .Some(1)
+        let others = ["${place_of(entries, text)} $why" for (text, why) in found.others]
+        std.slice.sort(mut others)
+        let expected = [
+            "2 NoBid.Trouble { trouble: Trouble.TooLate }", "4 NoBid.Trouble { trouble: Trouble.TooLate }", "5 NoBid.Unfit { why: a signature is wrong }",
+            "6 NoBid.Trouble { trouble: Trouble.Away { why: the connection broke } }", "7 NoBid.Trouble { trouble: Trouble.TooLong { limit: ${MOST_DIRECT_BID + 128 * s.max_blobs(5)} } }",
+            "8 NoBid.Nothing", "10 NoBid.Unfit { why: it kept the payload of an earlier block }", "9 NoBid.Unfit { why: the address names a user }",
+        ]
+        std.slice.sort(mut expected)
+        std.test.assert_eq(std.text.join(others, "\n"), others == expected, true)
+        // All together take as long as the slowest may.
+        std.test.assert_eq("it took $took ms", took >= 450 && took < 1500, true)
+    }
+}
+
+/// Where the builder with an address stands in a list.
+priv fn place_of(entries: Vec<types.BuilderEntry>, address: str) -> u64 {
+    for i in 0..entries.len() { if entries[i].url.text == address { return i } }
+    99
+}
+
+/// A name server that knows one name and takes its time for all.
+priv layer SlowNames(ms: u64): http.HostLookup needs { std.sys.Clock } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        rest(ms)
+        if host != "builder.test" { fail http.FetchError.NoAddress { host: host.clone() } }
+        ["127.0.0.1"]
+    }
+}
+
+test "a slow name server holds up no block" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, bls.Blst } {
+        let scene = scene_of(.Fulu)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let known = Address.of_relay("http://Builder.test:$port")?
+        let unknown = Address.of_relay("http://other.test:$port")?
+        let names = http.HostCache.new(names_config())?
+        defer names.release()
+        // This is where the time goes.
+        let start = std.sys.Clock.now()
+        let missing = provide { SlowNames(400) } { look_up(names, [known.clone(), unknown.clone(), known.clone(), unknown.clone()]) }
+        assert missing == ["other.test"] && std.sys.Clock.now() - start >= 800_000_000
+        provide { http.LiteralLookup } {
+            provide { http.HostLookup.FromCache(names), http.Client.Reactor(client_config(true)) } {
+                let start = std.sys.Clock.now()
+                let answers: Vec<Manner> = [.Say { after_ms: 0, answer: sent(answer_with(scene.signed, scene.s, .Ssz)) }]
+                let good = scope {
+                    let server = fork { serve(listener, answers) }
+                    let good = (try find_bid(known, scene.s, scene.slot, scene.wanted, now_ms() + 5000)) is .Ok(_)
+                    let _ = std.tasks.Task.join_ok(move server)
+                    good
+                }
+                assert good
+                let said = match try find_bid(unknown, scene.s, scene.slot, scene.wanted, now_ms() + 5000) { .Ok(_) => "a bid", .Err(why) => "$why" }
+                assert said == "NoBid.Trouble { trouble: Trouble.Away { why: no such host } }"
+                let took = (std.sys.Clock.now() - start) / 1_000_000
+                std.test.assert_eq("it took $took ms", took < 300, true)
+            }
+        }
+    }
+}
+
+test "a silent builder doesn't use up the time of the others" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config(true)), bls.Blst } {
+        let s = started_with(.Gloas)
+        let state = state_with_builder(s)
+        defer ssz.Live.release(move state)
+        let question = question_for(state, s)?
+        let listeners: Vec<std.os.Fd> = []
+        defer for fd in move listeners { std.sys.Net.close_quiet(move fd) }
+        let entries: Vec<types.BuilderEntry> = []
+        for _ in 0..2u64 {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            let entry = entry_for(s)
+            entry.url.text = "http://127.0.0.1:${std.sys.Net.local_port(listener) ?? 1}"
+            entries.push(entry)
+            listeners.push(move listener)
+        }
+        let manners: Vec<Manner> = [.Stop { answer: [] }, .Say { after_ms: 0, answer: sent(answer_with(direct_bid(state, s, question), s, .Ssz)) }]
+        let c = test_context()
+        let start = std.sys.Clock.now()
+        let (found, took) = scope {
+            let servers = fork { serve_from(listeners, manners, 0) }
+            let found = find_direct_bids(state, s, mut c, [6; 32], question, entries, Grudges.new(32), now_ms() + 400)
+            let took = (std.sys.Clock.now() - start) / 1_000_000
+            std.tasks.Task.join_ok(move servers)
+            (found, took)
+        }
+        assert [bid.offer.total for bid in found.good] == [1100] && found.others.len() == 1
+        std.test.assert_eq("it took $took ms", took >= 250 && took < 1000, true)
+        // With no more time than the checks need, nobody is asked.
+        let found = find_direct_bids(state, s, mut c, [6; 32], question, entries, Grudges.new(32), now_ms() + 90)
+        assert found.good.is_empty() && found.others.len() == 2 && found.others[1].1 == .TooLate
+    }
+}

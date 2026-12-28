@@ -1,0 +1,158 @@
+/// What a slasher knows beside the votes of each epoch, and how that is written.
+namespace slasher
+
+/// A validator's newest vote: its target plus one above, and its source below. Zero if none is
+/// known. As long as a validator did nothing wrong, the vote with the highest target also has the
+/// highest source. So a vote for a later target can only surround something if its source is lower
+/// than that, and no other vote has to be looked at.
+priv fn head_of(source: u64, target: u64) -> u64 { (target + 1) << 32 | source }
+
+priv fn head_source(head: u64) -> u64 { head & 0xffff_ffff }
+
+/// Only for a head that isn't zero.
+priv fn head_target(head: u64) -> u64 { (head >> 32) - 1 }
+
+/// A vote that came after votes for later targets, or one that surrounds something. Its validator's
+/// next vote in one direction has to be found: the one before it must not have a higher source,
+/// and the one after it no lower one. If a validator did nothing wrong before, no other can matter.
+@derive(Copy, Eq)
+priv struct Search {
+    validator: u32
+    source: u32
+    target: u32
+    /// The next epoch to look at.
+    at: u32
+    is_up: bool
+}
+
+priv const SEARCH_SIZE: u64 = 20
+
+/// Something that was found, with both messages.
+priv struct Found {
+    way: Way
+    pair: Vec<u8>
+    is_given: bool
+}
+
+/// A bit for each validator.
+priv fn has_mark(marks: Vec<u64>, index: u64) -> bool {
+    index / 64 < marks.len() && marks[index / 64] >> (index % 64) & 1 == 1
+}
+
+priv fn set_mark(mut marks: Vec<u64>, index: u64) {
+    while marks.len() <= index / 64 { marks.push(0) }
+    marks[index / 64] |= 1u64 << (index % 64)
+}
+
+priv fn push_marks(mut out: Vec<u8>, marks: Vec<u64>) {
+    out.push_u64_le(marks.len())
+    for word in marks { out.push_u64_le(word) }
+}
+
+/// A number of eight bytes at `at`, which then stands behind it.
+priv fn take_u64(bytes: [u8], mut at: u64) -> Option<u64> {
+    if bytes.len < 8 || at > bytes.len - 8 { return .None }
+    let number = std.bytes.load_u64_le(bytes, at)
+    at += 8
+    .Some(number)
+}
+
+priv fn read_marks(bytes: [u8], mut at: u64) -> Option<Vec<u64>> {
+    let .Some(count) = take_u64(bytes, mut at) else { return .None }
+    if count > (bytes.len - at) / 8 { return .None }
+    let marks: Vec<u64> = Vec.with_capacity(count)
+    for _ in 0..count { marks.push(take_u64(bytes, mut at) ?? 0) }
+    .Some(marks)
+}
+
+/// What the file `state` holds.
+priv struct Memory {
+    epoch: u64
+    /// Epochs before this one are gone.
+    first: u64
+    heads: Vec<u64>
+    /// Validators that signed votes that exclude each other, and that signed two blocks.
+    attesters: Vec<u64>
+    proposers: Vec<u64>
+    searches: Vec<Search>
+    found: Vec<Found>
+}
+
+priv fn no_memory() -> Memory {
+    Memory { epoch: 0, first: 0, heads: [], attesters: [], proposers: [], searches: [], found: [] }
+}
+
+/// Appends the newest votes, two bytes for a validator that votes in each epoch: how long ago its
+/// target was, and how far its source is before that.
+priv fn push_heads(mut out: Vec<u8>, heads: Vec<u64>, epoch: u64) {
+    out.push_u64_le(heads.len())
+    for head in heads {
+        if head == 0 {
+            out.push(0)
+        } else {
+            // No target is more than one epoch ahead.
+            push_number(mut out, epoch + 2 - head_target(head))
+            push_number(mut out, head_target(head) - head_source(head))
+        }
+    }
+}
+
+priv fn read_heads(bytes: [u8], mut at: u64, epoch: u64) -> Option<Vec<u64>> {
+    let .Some(count) = take_u64(bytes, mut at) else { return .None }
+    if count > bytes.len - at { return .None }
+    let heads: Vec<u64> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let .Some(age) = read_number(bytes, mut at) else { return .None }
+        if age == 0 { heads.push(0); continue }
+        let .Some(span) = read_number(bytes, mut at) else { return .None }
+        if age > epoch + 2 || span > epoch + 2 - age { return .None }
+        let target = epoch + 2 - age
+        heads.push(head_of(target - span, target))
+    }
+    .Some(heads)
+}
+
+priv fn push_memory(mut out: Vec<u8>, memory: Memory) {
+    out.push_u64_le(memory.epoch)
+    out.push_u64_le(memory.first)
+    push_heads(mut out, memory.heads, memory.epoch)
+    push_marks(mut out, memory.attesters)
+    push_marks(mut out, memory.proposers)
+    out.push_u64_le(memory.searches.len())
+    for search in memory.searches {
+        out.push_u32_le(search.validator)
+        out.push_u32_le(search.source)
+        out.push_u32_le(search.target)
+        out.push_u32_le(search.at)
+        out.push_u32_le(if search.is_up { 1 } else { 0 })
+    }
+    for found in memory.found { push_finding(mut out, found.way, found.pair) }
+}
+
+priv fn read_memory(bytes: [u8], from: u64) -> Option<Memory> {
+    let at = from
+    let .Some(epoch) = take_u64(bytes, mut at) else { return .None }
+    let .Some(first) = take_u64(bytes, mut at) else { return .None }
+    let .Some(heads) = read_heads(bytes, mut at, epoch) else { return .None }
+    let .Some(attesters) = read_marks(bytes, mut at) else { return .None }
+    let .Some(proposers) = read_marks(bytes, mut at) else { return .None }
+    let .Some(count) = take_u64(bytes, mut at) else { return .None }
+    if count > (bytes.len - at) / SEARCH_SIZE { return .None }
+    let searches: Vec<Search> = Vec.with_capacity(count)
+    for _ in 0..count {
+        searches.push(Search {
+            validator: std.bytes.load_u32_le(bytes, at)
+            source: std.bytes.load_u32_le(bytes, at + 4)
+            target: std.bytes.load_u32_le(bytes, at + 8)
+            at: std.bytes.load_u32_le(bytes, at + 12)
+            is_up: std.bytes.load_u32_le(bytes, at + 16) == 1
+        })
+        at += SEARCH_SIZE
+    }
+    let found: Vec<Found> = []
+    while at < bytes.len {
+        let .Some((way, pair)) = read_finding(bytes, mut at) else { return .None }
+        found.push(Found { way, pair, is_given: false })
+    }
+    .Some(Memory { epoch, first, heads, attesters, proposers, searches, found })
+}
