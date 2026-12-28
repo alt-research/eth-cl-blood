@@ -1,0 +1,127 @@
+/// Times of votes from the gossip network, from their arrival until they are noted, on one thread.
+/// 16,384 validators have real keys, so a slot has 512 votes, all of them for the same block.
+namespace speed
+
+priv const SIGNERS: u64 = 16384
+
+priv fn secret_of(index: u64) -> [u8; 32] {
+    let bytes: [u8; 32] = [0; 32]
+    bytes[30] = ((index + 1) >> 8).to_u8()
+    bytes[31] = ((index + 1) & 255).to_u8()
+    bytes
+}
+
+/// The key of a validator, and its signature of a message.
+priv fn sign_as(index: u64, message: [u8; 32]) -> (bls.PublicKey, bls.Signature) needs { bls.Blst } fails { std.NotFound } {
+    match move bls.SecretKey.read(secret_of(index)) {
+        .Some(secret) => {
+            let both = (secret.public_key(), secret.sign(message))
+            secret.wipe()
+            both
+        }
+        .None => fail std.NotFound {},
+    }
+}
+
+priv fn start_with_keys(s: spec.Spec) -> fork_choice.Store needs { bls.Blst } fails { transition.Invalid, std.NotFound } {
+    let validators: Vec<types.Validator> = Vec.with_capacity(SIGNERS)
+    let v = ssz.Ssz.zero<types.Validator>(s)
+    v.exit_epoch = spec.FAR_FUTURE
+    v.withdrawable_epoch = spec.FAR_FUTURE
+    v.effective_balance = 32_000_000_000
+    for i in 0..SIGNERS {
+        v.pubkey = sign_as(i, ssz.ZERO_ROOT)?.0.write()
+        validators.push(v)
+    }
+    let version = s.version_of(.Fulu)
+    let state = ssz.Live.zero<types.BeaconState>(s)
+    state.validators.replace(validators)
+    state.balances.replace(Vec.filled(SIGNERS, 32_000_000_000u64))
+    state.inactivity_scores.replace(Vec.filled(SIGNERS, 0u64))
+    state.previous_epoch_participation.replace(Vec.filled(SIGNERS, 0u8))
+    state.current_epoch_participation.replace(Vec.filled(SIGNERS, 0u8))
+    state.fork.previous_version = version
+    state.fork.current_version = version
+    let block = ssz.Ssz.zero<types.BeaconBlock>(s)
+    block.state_root = ssz.Live.root(mut state, s)
+    fork_choice.Store.new(s, move state, block, [5; 32])?
+}
+
+/// The votes of all members of a slot's committees, and the subnet of each.
+priv fn votes_of_slot(mut store: fork_choice.Store, slot: u64) -> Vec<(types.SingleAttestation, u64)> needs { bls.Blst } fails { transition.Invalid, std.NotFound } {
+    let root = store.blocks[0].root
+    let source = types.Checkpoint { epoch: 0, root: ssz.ZERO_ROOT }
+    let data = types.AttestationData { slot, index: 0, beacon_block_root: root, source, target: types.Checkpoint { epoch: 0, root } }
+    let (members, message) = store.at_epoch(0, 0) { state, s, mut c =>
+        let all: Vec<(u64, u64)> = []
+        let committees = c.find_committees(state, s, 0)?
+        for index in 0..c.committees_per_slot(committees) {
+            let some: Vec<u64> = []
+            c.add_committee(committees, slot, index, s, mut some)
+            for member in some { all.push((index, member)) }
+        }
+        (all, transition.compute_signing_root(data, transition.get_domain(state, s, transition.DOMAIN_BEACON_ATTESTER, 0), s))
+    }?
+    let votes: Vec<(types.SingleAttestation, u64)> = []
+    for (index, member) in members {
+        let vote = ssz.Ssz.zero<types.SingleAttestation>(store.rules_of(.Fulu))
+        vote.committee_index = index
+        vote.attester_index = member
+        vote.data = data
+        vote.signature = sign_as(member, message)?.1.write()
+        votes.push((vote, (slot * 4 + index) % 64))
+    }
+    votes
+}
+
+pub fn time_gossip() needs { std.sys.Stdio, bls.Blst } fails { std.sys.IoError } {
+    let s = spec.Spec.mainnet(.Fulu)
+    for fork in spec.FORKS { if s.has(fork) { s.epochs[fork.index()] = 0 } }
+    let times: Vec<(str, u64)> = []
+    let why = try {
+        let store = start_with_keys(s)?
+        let why: str = try { run_gossip(mut store, s, mut times)? } catch {
+            transition.Invalid { why } => why,
+            std.NotFound { .. } => "a key isn't one",
+        }
+        store.release()
+        why
+    } catch {
+        transition.Invalid { why } => why,
+        std.NotFound { .. } => "a key isn't one",
+    }
+    for time in times { say(time.0, time.1)? }
+    if why != "" { std.sys.Stdio.write_out("refused: $why\n")? }
+}
+
+/// Gives what went wrong.
+priv fn run_gossip(mut store: fork_choice.Store, s: spec.Spec, mut times: Vec<(str, u64)>) -> str needs { bls.Blst } fails { transition.Invalid, std.NotFound } {
+    for slot in 1..5 {
+        store.on_tick(slot * s.slot_duration_ms + 4000)
+        let votes = votes_of_slot(mut store, slot)?
+        let gate = gossip_rules.Gate.new(s, [slot.to_u8(); 32])
+        gate.start(store.time_ms)
+        for count in [64u64, 512] {
+            let left: Vec<gossip_rules.Unsettled> = Vec.with_capacity(count)
+            let start = std.perf.now_ns()
+            for i in 0..count {
+                match (try gate.single_attestation(mut store, votes[i].0, votes[i].1)) {
+                    .Ok(one) => left.push(move one),
+                    .Err(refusal) => return "${refusal}",
+                }
+            }
+            note(mut times, "$count votes, all but their signatures", start)
+            let start_2 = std.perf.now_ns()
+            let are_right = gossip_rules.which_are_signed(left, [slot.to_u8(); 32])
+            note(mut times, "the $count signatures", start_2)
+            if !are_right.all({ is_right => is_right }) { return "a signature is wrong" }
+            // Another gate notes the first ones, since they come again.
+            let other = gossip_rules.Gate.new(s, [slot.to_u8(); 32])
+            other.start(store.time_ms)
+            let start_3 = std.perf.now_ns()
+            for one in move left { if (try other.settle(move one, true)) is .Err(_) { return "a vote isn't settled" } }
+            note(mut times, "noting $count votes", start_3)
+        }
+    }
+    ""
+}

@@ -1,0 +1,110 @@
+/// Columns that are right in all of their parts, and then wrong in one.
+namespace sidecars
+
+/// The commitment to a blob of zeros, and the proof of each of its cells: the point at infinity.
+priv fn infinity() -> [u8; 48] {
+    let point: [u8; 48] = [0; 48]
+    point[0] = 0xc0
+    point
+}
+
+/// A column of a block with so many blobs of zeros, and the root of that block.
+priv fn column_of_zeros(s: spec.Spec, blobs: u64) -> (types.DataColumnSidecar, [u8; 32]) {
+    let column = ssz.Ssz.zero<types.DataColumnSidecar>(s)
+    column.index = 5
+    column.signed_block_header.message.slot = 9
+    for _ in 0..blobs {
+        column.column.items.push(ssz.Ssz.zero<ssz.Seq<u8, types.shape.Cell>>(s))
+        column.kzg_commitments.items.push(infinity())
+        column.kzg_proofs.items.push(infinity())
+    }
+    // Any siblings will do, as long as the header has the root that follows from them.
+    let branch: Vec<[u8; 32]> = [[1; 32], [2; 32], [3; 32], [4; 32]]
+    let root = ssz.root_from_branch(ssz.Ssz.root(column.kzg_commitments, s), branch, COMMITMENTS_INDEX)
+    column.kzg_commitments_inclusion_proof.items = branch
+    column.signed_block_header.message.body_root = root ?? ssz.ZERO_ROOT
+    (column, ssz.Ssz.root(column.signed_block_header.message, s))
+}
+
+test "columns are only available if they are whole, proved, and of the block" {
+    let s = spec.Spec.minimal(.Fulu)
+    let (last, _) = column_of_zeros(s, 1)
+    last.index = 127
+    assert is_column_whole(s, last, last.kzg_commitments.items)
+    last.index = 128
+    assert !is_column_whole(s, last, last.kzg_commitments.items)
+    provide { kzg.Ckzg } {
+        let setup = kzg.Setup.load(0)?
+        let (right, root) = column_of_zeros(s, 2)
+        let second = right.clone()
+        second.index = 127
+        let answers: Vec<bool> = [are_columns_available(s, setup, root, [right.clone(), second])]
+        answers.push(are_columns_available(s, setup, root, []))
+        answers.push(are_columns_available(s, setup, [7; 32], [right.clone()]))
+        let wrong = right.clone()
+        wrong.index = 128
+        answers.push(are_columns_available(s, setup, root, [wrong]))
+        wrong = right.clone()
+        wrong.kzg_commitments_inclusion_proof.items[0][0] = 9
+        answers.push(are_columns_available(s, setup, root, [wrong]))
+        wrong = right.clone()
+        wrong.kzg_proofs.items.truncate(1)
+        answers.push(are_columns_available(s, setup, root, [wrong]))
+        wrong = right.clone()
+        wrong.column.items[1].items[31] = 1
+        answers.push(are_columns_available(s, setup, root, [wrong]))
+        let (_, most) = s.blob_parameters(1)
+        let (full, full_root) = column_of_zeros(s, most)
+        answers.push(are_columns_available(s, setup, full_root, [full]))
+        let (over, over_root) = column_of_zeros(s, most + 1)
+        answers.push(are_columns_available(s, setup, over_root, [over]))
+        setup.free()
+        assert answers == [true, false, false, false, false, false, false, true, false]
+    }
+}
+
+test "a blob's commitment is only looked for among the items of the list" {
+    let s = spec.Spec.minimal(.Deneb)
+    let blob = ssz.Ssz.zero<types.BlobSidecar>(s)
+    let depth = blob.kzg_commitment_inclusion_proof.items.len()
+    for i in 0..depth { blob.kzg_commitment_inclusion_proof.items[i] = [i.to_u8() + 1; 32] }
+    let most = s.max_blob_commitments_per_block
+    for (index, is_right) in [(0u64, true), (3, true), (most - 1, true), (most, false)] {
+        blob.index = index
+        // The header has the root that follows from the siblings at this place.
+        let place = (COMMITMENTS_INDEX << (depth - COMMITMENTS_DEPTH)) + index
+        let root = ssz.root_from_branch(ssz.Ssz.root(blob.kzg_commitment, s), blob.kzg_commitment_inclusion_proof.items, place)
+        assert root != .None
+        blob.signed_block_header.message.body_root = root ?? ssz.ZERO_ROOT
+        assert is_blob_included(s, blob) == is_right
+        blob.signed_block_header.message.body_root = [9; 32]
+        assert !is_blob_included(s, blob)
+    }
+}
+
+test "the cells of a part belong to the blobs whose bits are set" {
+    provide { kzg.Ckzg } {
+        let setup = kzg.Setup.load(0)?
+        // All numbers of the second blob are one, so its polynomial is constant like that of zeros,
+        // and the proofs of its cells are infinity as well.
+        let ones: Vec<u8> = Vec.filled(131_072, 0u8)
+        for i in 0..4096 { ones[32 * i + 31] = 1 }
+        let commitment = try { kzg.blob_to_kzg_commitment(setup, ones)? } catch { kzg.Error.BadInput | kzg.Error.Broken => infinity() }
+        let part = ssz.Ssz.zero<types.PartialDataColumnSidecar>(spec.Spec.minimal(.Fulu))
+        part.cells_present_bitmap.len = 3
+        part.cells_present_bitmap.bytes = [0b010]
+        part.partial_column.items.push(ssz.Seq { items: ones[..2048].to_vec() })
+        part.kzg_proofs.items.push(infinity())
+        let commitments = [infinity(), commitment, infinity()]
+        let answers: Vec<bool> = [commitment != infinity(), is_partial_column_proved(setup, 5, part, commitments)]
+        part.cells_present_bitmap.bytes = [0b001]
+        answers.push(is_partial_column_proved(setup, 5, part, commitments))
+        part.cells_present_bitmap.bytes = [0b011]
+        answers.push(is_partial_column_proved(setup, 5, part, commitments))
+        // Each cell needs a commitment, and each commitment a cell.
+        let (column, _) = column_of_zeros(spec.Spec.minimal(.Fulu), 2)
+        for count in [1u64, 2, 3] { answers.push(is_column_proved(setup, column, Vec.filled(count, infinity()))) }
+        setup.free()
+        assert answers == [true, true, false, false, false, true, false]
+    }
+}
