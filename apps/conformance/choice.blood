@@ -1,0 +1,317 @@
+/// Fork choice and optimistic sync: steps that tell a store something, and checks of what it thinks
+/// then.
+namespace conformance
+
+/// Something in a case that this program doesn't know.
+pub struct Unknown { pub what: str }
+
+/// A case while it runs.
+priv struct Chain {
+    s: spec.Spec
+    place: str
+    /// What the execution layer thinks of payloads, by their hash. The last one counts.
+    verdicts: Vec<([u8; 32], fork_choice.Verdict)>
+    /// All blocks that were accepted. After pruning, the store may have forgotten some, and would
+    /// refuse them if they came again.
+    accepted: Vec<[u8; 32]>
+}
+
+priv const CHAIN_SECRET: [u8; 32] = [7; 32]
+
+/// The execution layer says what the case wants, and else that all is fine.
+priv fn verdict_of(chain: Chain, hash: [u8; 32]) -> fork_choice.Verdict {
+    let verdict: fork_choice.Verdict = .Valid
+    for told in chain.verdicts { if told.0 == hash { verdict = told.1 } }
+    verdict
+}
+
+/// The names in a list.
+priv fn names_in(doc: yaml.Doc, list: yaml.NodeId) -> Vec<str> fails { BadInput } {
+    let names: Vec<str> = []
+    for i in 0..doc.child_count(list) {
+        let .Some(id) = doc.at(list, i) else { fail BadInput { what: "name in a list" } }
+        let .Some(name) = doc.as_str(id) else { fail BadInput { what: "name in a list" } }
+        names.push(name)
+    }
+    names
+}
+
+priv fn read_columns(chain: Chain, doc: yaml.Doc, list: yaml.NodeId) -> Vec<types.DataColumnSidecar>
+    needs { std.sys.Fs } fails { std.sys.IoError, snappy.Error, ssz.Fault, BadInput } {
+    let columns: Vec<types.DataColumnSidecar> = []
+    for name in names_in(doc, list)? { columns.push(read_value<types.DataColumnSidecar>(chain.s, chain.place, name)?) }
+    columns
+}
+
+/// Whether the blobs that come with a step are those of the block.
+priv fn has_blobs(chain: Chain, setup: kzg.Setup, doc: yaml.Doc, step: yaml.NodeId, block: types.BeaconBlock, root: [u8; 32]) -> bool
+    needs { std.sys.Fs, kzg.Ckzg } fails { std.sys.IoError, snappy.Error, ssz.Fault, BadInput } {
+    let commitments = block.body.blob_kzg_commitments.items
+    if doc.get(step, "columns") is .Some(list) {
+        return sidecars.are_columns_available(chain.s, setup, root, read_columns(chain, doc, list)?)
+    }
+    if text_at(doc, step, "blobs") is .Some(name) {
+        let blobs = read_value<ssz.Seq<ssz.Seq<u8, types.shape.Blob>, types.shape.BlobCommitments>>(chain.s, chain.place, name)?
+        let proofs: Vec<[u8; 48]> = []
+        for text in names_in(doc, node_at(doc, step, "proofs")?)? {
+            let .Some(proof) = array_48(hex(text) ?? []) else { fail BadInput { what: "proof of 48 bytes" } }
+            proofs.push(proof)
+        }
+        return sidecars.are_blobs_proved(setup, commitments, blobs.items, proofs)
+    }
+    // Without blobs, only a block without commitments can be complete.
+    !chain.s.has(.Deneb) || chain.s.has(.Fulu) || commitments.is_empty()
+}
+
+/// Runs a step. The result says why the store refused it, and an error what is wrong with the case.
+priv fn run_step(mut chain: Chain, mut store: fork_choice.Store, setup: kzg.Setup, doc: yaml.Doc, step: yaml.NodeId, prunes: bool) -> Option<str>
+    needs { std.sys.Fs, bls.Blst, kzg.Ckzg }
+    fails { std.sys.IoError, snappy.Error, ssz.Fault, BadInput, Unknown } {
+    if text_at(doc, step, "tick") is .Some(_) {
+        store.on_tick(number_at(doc, step, "tick")?.saturating_mul(1000))
+        return .None
+    }
+    if text_at(doc, step, "block") is .Some(name) {
+        let signed = read_value<types.SignedBeaconBlock>(chain.s, chain.place, name)?
+        let root = ssz.Ssz.root(signed.message, chain.s)
+        if store.find(root) is .None && chain.accepted.contains(root) { return .None }
+        let is_available = has_blobs(chain, setup, doc, step, signed.message, root)?
+        return try {
+            let begun = store.begin_block(signed, is_available)?
+            match move begun {
+                .Some(own) => {
+                    let verdict: fork_choice.Verdict = if own.request is .Some(request) { verdict_of(chain, request.execution_payload.block_hash) } else { .Valid }
+                    store.finish_block(signed, move own, verdict)?
+                    chain.accepted.push(root)
+                    if prunes { store.prune() }
+                }
+                .None => (),
+            }
+            .None
+        } catch {
+            transition.Invalid { why } => .Some(why),
+        }
+    }
+    if text_at(doc, step, "attestation") is .Some(name) {
+        let attestation = read_value<types.Attestation>(chain.s, chain.place, name)?
+        return try {
+            store.on_attestation(attestation)?
+            .None
+        } catch { transition.Invalid { why } => .Some(why) }
+    }
+    if text_at(doc, step, "attester_slashing") is .Some(name) {
+        let slashing = read_value<types.AttesterSlashing>(chain.s, chain.place, name)?
+        return try {
+            store.on_attester_slashing(slashing)?
+            .None
+        } catch { transition.Invalid { why } => .Some(why) }
+    }
+    if text_at(doc, step, "execution_payload") is .Some(name) {
+        let signed = read_value<types.SignedExecutionPayloadEnvelope>(chain.s, chain.place, name)?
+        let columns: Option<Vec<types.DataColumnSidecar>> = if doc.get(step, "columns") is .Some(list) { .Some(read_columns(chain, doc, list)?) } else { .None }
+        return try {
+            let begun = store.begin_payload(signed)?
+            if columns is .Some(all) && store.find(signed.message.beacon_block_root) is .Some(at) {
+                let bid = store.state(at).latest_execution_payload_bid
+                if !sidecars.are_payload_columns_available(chain.s, setup, bid, all) { return .Some("its columns aren't available") }
+            }
+            store.finish_payload(begun, verdict_of(chain, begun.request.execution_payload.block_hash))?
+            .None
+        } catch { transition.Invalid { why } => .Some(why) }
+    }
+    if text_at(doc, step, "payload_attestation_message") is .Some(name) {
+        let message = read_value<types.PayloadAttestationMessage>(chain.s, chain.place, name)?
+        return try {
+            store.on_payload_attestation_message(message)?
+            .None
+        } catch { transition.Invalid { why } => .Some(why) }
+    }
+    if text_at(doc, step, "pow_block") is .Some(name) {
+        store.learn_pow_block(read_value<types.PowBlock>(chain.s, chain.place, name)?)
+        return .None
+    }
+    if doc.get(step, "payload_status") is .Some(status) {
+        let last = node_at(doc, status, "latest_valid_hash")?
+        let last_valid: Option<[u8; 32]> = if doc.is_null(last) { .None } else { .Some(root_at(doc, status, "latest_valid_hash")?) }
+        let name = name_at(doc, status, "status")?
+        let verdict: fork_choice.Verdict = match name {
+            "VALID" => .Valid,
+            "SYNCING" | "ACCEPTED" => .Unknown,
+            "INVALID" | "INVALID_BLOCK_HASH" => .Invalid(last_valid),
+            _ => fail Unknown { what: "status $name" },
+        }
+        chain.verdicts.push((root_at(doc, step, "block_hash")?, verdict))
+        return .None
+    }
+    let .Some(key) = doc.at(step, 0) else { fail BadInput { what: "content in a step" } }
+    fail Unknown { what: "step ${doc.as_str(key) ?? ""}" }
+}
+
+priv fn checkpoint_at(doc: yaml.Doc, checks: yaml.NodeId, name: str) -> types.Checkpoint fails { BadInput } {
+    let map = node_at(doc, checks, name)?
+    types.Checkpoint { epoch: number_at(doc, map, "epoch")?, root: root_at(doc, map, "root")? }
+}
+
+/// A root in hexadecimal digits, as far as one needs to find it.
+priv fn short(root: [u8; 32]) -> str {
+    let text: str = ""
+    for i in 0..4 { text.push(std.text.fmt_hex_u64(root[i].to_u64(), 2)) }
+    text
+}
+
+/// What is wrong with one thing that the store thinks.
+priv fn check_one(mut store: fork_choice.Store, doc: yaml.Doc, checks: yaml.NodeId, name: str) -> Option<str>
+    needs { bls.Blst } fails { BadInput, Unknown, transition.Invalid } {
+    match name {
+        "head" => {
+            let map = node_at(doc, checks, name)?
+            let head = store.head()?
+            let block = store.blocks[head.place]
+            if block.root != root_at(doc, map, "root")? { return .Some("the head is ${short(block.root)} at ${block.slot}") }
+            if block.slot != number_at(doc, map, "slot")? { return .Some("the head's slot is ${block.slot}") }
+            if doc.get(map, "payload_status") is .Some(_) && head.status.index() != number_at(doc, map, "payload_status")? {
+                return .Some("the head's status is ${head.status.index()}")
+            }
+        }
+        "time" => { if store.time_ms / 1000 != number_at(doc, checks, name)? { return .Some("the time is ${store.time_ms}") } }
+        "genesis_time" => { if store.genesis_time_ms / 1000 != number_at(doc, checks, name)? { return .Some("another start") } }
+        "justified_checkpoint" => {
+            if store.justified != checkpoint_at(doc, checks, name)? { return .Some("epoch ${store.justified.epoch} is justified") }
+        }
+        "finalized_checkpoint" => {
+            if store.finalized != checkpoint_at(doc, checks, name)? { return .Some("epoch ${store.finalized.epoch} is final") }
+        }
+        "proposer_boost_root" => {
+            let ours = store.proposer_boost_root()
+            if ours != root_at(doc, checks, name)? { return .Some("the block that counts for more is ${short(ours)}") }
+        }
+        "get_proposer_head" => {
+            let head = store.head()?
+            let slot = store.current_slot()
+            let ours = store.blocks[store.proposer_head(head, slot)?.place].root
+            if ours != root_at(doc, checks, name)? { return .Some("proposers build on ${short(ours)}") }
+        }
+        "viable_for_head_roots_and_weights" => return check_leaves(mut store, doc, node_at(doc, checks, name)?)?,
+        "payload_timeliness_vote" => return check_payload_votes(store, doc, node_at(doc, checks, name)?, true)?,
+        "payload_data_availability_vote" => return check_payload_votes(store, doc, node_at(doc, checks, name)?, false)?,
+        _ => fail Unknown { what: "check $name" },
+    }
+    .None
+}
+
+priv fn check_leaves(mut store: fork_choice.Store, doc: yaml.Doc, list: yaml.NodeId) -> Option<str>
+    needs { bls.Blst } fails { BadInput, transition.Invalid } {
+    let ours = store.leaves()?
+    if ours.len() != doc.child_count(list) { return .Some("${ours.len()} blocks could become the head") }
+    for i in 0..doc.child_count(list) {
+        let .Some(entry) = doc.at(list, i) else { fail BadInput { what: "block that could become the head" } }
+        let root = root_at(doc, entry, "root")?
+        let status: u64 = if doc.get(entry, "payload_status") is .Some(_) { number_at(doc, entry, "payload_status")? } else { 2 }
+        let weight = number_at(doc, entry, "weight")?
+        let is_there = false
+        for leaf in ours {
+            if store.blocks[leaf.node.place].root != root || leaf.node.status.index() != status { continue }
+            is_there = true
+            if leaf.weight != weight { return .Some("${short(root)} has ${leaf.weight} votes, not $weight") }
+        }
+        if !is_there { return .Some("${short(root)} can't become the head") }
+    }
+    .None
+}
+
+priv fn check_payload_votes(store: fork_choice.Store, doc: yaml.Doc, map: yaml.NodeId, is_about_presence: bool) -> Option<str> fails { BadInput } {
+    let .Some(at) = store.find(root_at(doc, map, "block_root")?) else { return .Some("the block with the votes isn't known") }
+    let ours = store.payload_votes(at)
+    let list = node_at(doc, map, "votes")?
+    if ours.len() != doc.child_count(list) { return .Some("${ours.len()} have a vote on the payload") }
+    for i in 0..ours.len() {
+        let .Some(id) = doc.at(list, i) else { fail BadInput { what: "vote $i" } }
+        let wanted: Option<bool> = if doc.is_null(id) { .None } else { .Some(doc.as_str(id) == .Some("true")) }
+        let own: Option<bool> = if ours[i] is .Some(vote) { .Some(if is_about_presence { vote.0 } else { vote.1 }) } else { .None }
+        if own != wanted { return .Some("another vote from member $i of the payload committee") }
+    }
+    .None
+}
+
+/// Runs all steps, and stops at the first that goes wrong.
+priv fn run_steps(mut chain: Chain, mut store: fork_choice.Store, setup: kzg.Setup, doc: yaml.Doc, top: yaml.NodeId, prunes: bool) -> Option<str>
+    needs { std.sys.Fs, bls.Blst, kzg.Ckzg }
+    fails { std.sys.IoError, snappy.Error, ssz.Fault, BadInput, Unknown } {
+    for i in 0..doc.child_count(top) {
+        let .Some(step) = doc.at(top, i) else { fail BadInput { what: "step $i" } }
+        if doc.get(step, "checks") is .Some(checks) {
+            for k in 0..doc.pair_count(checks) {
+                let .Some(key) = doc.at(checks, 2 * k) else { fail BadInput { what: "check $k" } }
+                let name = doc.as_str(key) ?? ""
+                let wrong = try { check_one(mut store, doc, checks, name)? } catch {
+                    transition.Invalid { why } => .Some("$name: $why"),
+                    _ => ?
+                }
+                if wrong is .Some(why) { return .Some("step $i: $why") }
+            }
+            continue
+        }
+        let is_valid = (text_at(doc, step, "valid") ?? "true") == "true"
+        let refusal = run_step(mut chain, mut store, setup, doc, step, prunes)?
+        if refusal is .Some(why) && is_valid { return .Some("step $i: refused: $why") }
+        if refusal is .None && !is_valid { return .Some("step $i: accepted, but it's invalid") }
+    }
+    .None
+}
+
+/// Runs a case. If `prunes`, forgets what is final after each block, which must not change any
+/// answer. `None` if there is something in the case that this program doesn't know.
+priv fn run_chain(s: spec.Spec, place: str, setup: kzg.Setup, prunes: bool) -> Option<Option<str>>
+    needs { std.sys.Fs, bls.Blst, kzg.Ckzg }
+    fails { std.sys.IoError, snappy.Error, yaml.Error, ssz.Fault, BadInput } {
+    let own = read_network(s, place)?
+    let Yaml { doc, top } = read_yaml(place, "steps.yaml")?
+    let block = read_value<types.BeaconBlock>(own, place, "anchor_block")?
+    let state = ssz.Live.read<types.BeaconState>(own, read_packed(place, "anchor_state")?)?
+    match (try fork_choice.Store.new(own, move state, block, CHAIN_SECRET)) {
+        .Err(transition.Invalid { why }) => .Some(.Some("can't start: $why")),
+        .Ok(store) => {
+            let chain = Chain { s: own, place: place.clone(), verdicts: [], accepted: [] }
+            let outcome: Option<Option<str>> = try {
+                .Some(run_steps(mut chain, mut store, setup, doc, top, prunes)?)
+            } catch {
+                Unknown { .. } => .None,
+                std.sys.IoError { .. } => .Some(.Some("a file of a step doesn't read")),
+                ssz.Fault { at } => .Some(.Some("a step doesn't read at $at")),
+                BadInput { what } => .Some(.Some("a step has no $what")),
+                e => .Some(.Some("a file of a step doesn't unpack: $e")),
+            }
+            store.release()
+            outcome
+        }
+    }
+}
+
+/// Runs a case in both ways.
+priv fn check_chain(s: spec.Spec, place: str, setup: kzg.Setup) -> Option<Option<str>> needs { std.sys.Fs, bls.Blst, kzg.Ckzg } {
+    try {
+        let first = run_chain(s, place, setup, false)?
+        if first != .Some(.None) { return first }
+        let again = run_chain(s, place, setup, true)?
+        if again is .Some(.Some(why)) { .Some(.Some("with pruning: $why")) } else { again }
+    } catch {
+        std.sys.IoError { .. } => .Some(.Some("one of its files doesn't read")),
+        ssz.Fault { at } => .Some(.Some("doesn't read at $at")),
+        BadInput { what } => .Some(.Some("the test has no $what")),
+        yaml.Error { .. } => .Some(.Some("one of its files isn't YAML")),
+        e => .Some(.Some("one of its files doesn't unpack: $e")),
+    }
+}
+
+/// The cases of fork choice. Those with something that this program doesn't know count as not run.
+pub fn check_chains(s: spec.Spec, folder: str, mut tally: Tally)
+    needs { std.sys.Fs, std.sys.Stdio, bls.Blst, kzg.Ckzg } fails { std.sys.IoError, kzg.Error } {
+    let cases = std.sys.Fs.list(folder)?
+    let outcomes: Vec<Option<Option<str>>> = []
+    let setup = kzg.Setup.load(0)?
+    for case in cases { outcomes.push(check_chain(s, "$folder/${case.name}", setup)) }
+    setup.free()
+    for i in 0..cases.len() {
+        if outcomes[i] is .Some(wrong) { tally.note("$folder/${cases[i].name}", wrong)? } else { tally.not_run += 1 }
+    }
+}

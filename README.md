@@ -16,6 +16,7 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | BLS signatures, on top of [blst](https://github.com/supranational/blst) | 139 of 139 cases |
 | KZG commitments and proofs for blobs and cells, on top of [c-kzg-4844](https://github.com/ethereum/c-kzg-4844) | 344 of 344 cases |
 | Signatures and key agreement on secp256k1, on top of [libsecp256k1](https://github.com/bitcoin-core/secp256k1) | 959 of 1,215 cases of [Project Wycheproof](https://github.com/C2SP/wycheproof), 256 not run |
+| Fork choice of all forks, with late payloads and optimistic sync | 980 of 980 cases of `fork_choice`, 10 of 10 of `sync`, and 10,304 of 10,304 of the specs' compliance tests (minimal, Altair to Gloas) |
 | Everything else | Not there yet |
 
 ## Try it
@@ -49,6 +50,8 @@ The program names each case that fails, and counts those that it can't run yet.
 | `pkg/bls` | Keys, signatures and their checks |
 | `pkg/kzg` | Commitments and proofs for blobs and cells, and the trusted setup |
 | `pkg/secp256k1` | Signatures, recovery and key agreement for the network layer |
+| `pkg/fork_choice` | Blocks, votes and payloads as a node learns of them, and the head that follows |
+| `pkg/sidecars` | Which columns a node keeps, and whether blobs and columns are those of their block |
 | `apps/conformance` | Runs the official tests |
 | `apps/speed` | Times the parts that take most of the time |
 
