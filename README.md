@@ -20,7 +20,10 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | Which columns of blobs a node keeps | 128 of 128 of these cases in `networking` |
 | BLS signatures, on top of [blst](https://github.com/supranational/blst) | 139 of 139 cases |
 | KZG commitments and proofs for blobs and cells, on top of [c-kzg-4844](https://github.com/ethereum/c-kzg-4844) | 344 of 344 cases |
+| Block hashes of execution payloads, Bellatrix to Izar | 55,403 of 55,403 payloads that have their real hash |
 | Signatures and key agreement on secp256k1, on top of [libsecp256k1](https://github.com/bitcoin-core/secp256k1) | 959 of 1,215 cases of [Project Wycheproof](https://github.com/C2SP/wycheproof), 256 not run |
+| Node records and discovery v5.1 | 8 of 8 vectors on [its page](https://github.com/ethereum/devp2p/blob/master/discovery/discv5/discv5-wire-test-vectors.md) |
+| Fork choice of all forks, with late payloads and optimistic sync | 980 of 980 cases of `fork_choice`, 10 of 10 of `sync`, and 10,304 of 10,304 of the specs' compliance tests (minimal, Altair to Gloas) |
 | What a validator must not sign (EIP-3076), with a record on disk | 38 of 38 cases |
 | Keystores and keys from seeds (EIP-2333, 2334, 2335 and BIP-39) | the examples in these EIPs |
 | Everything else | Not there yet |
@@ -40,8 +43,11 @@ blood build conformance.main -o conformance
 ./conformance consensus PATH/TO/TESTS minimal fulu ssz_static
 ./conformance bls PATH/TO/BLS-TESTS
 ./conformance kzg PATH/TO/KZG-TESTS
+./conformance payloads PATH/TO/TESTS
 ./conformance secp256k1 .native/secp256k1/src/wycheproof
 ./conformance ssz PATH/TO/SSZ-SPECS/FIXTURES
+tools/get_discv5_vectors.sh
+./conformance discv5 .native/discv5/discv5-wire-test-vectors.md
 ./conformance slashing PATH/TO/SLASHING-PROTECTION-TESTS
 ```
 
@@ -56,17 +62,24 @@ The program names each case that fails, and counts those that it can't run yet.
 | `pkg/types` | All containers |
 | `pkg/transition` | Slots, blocks, operations, the end of an epoch, and upgrades between forks |
 | `pkg/light` | Light clients |
-| `pkg/sidecars` | Columns of blobs: which ones a node keeps |
 | `pkg/bls` | Keys, signatures and their checks |
 | `pkg/kzg` | Commitments and proofs for blobs and cells, and the trusted setup |
+| `pkg/payload_hash` | The block hash of an execution payload, and the blobs that it names |
+| `pkg/engine` | Calls to an execution client as bytes, and the reading of its answers |
+| `pkg/engine_link` | Sends these calls over HTTP |
 | `pkg/secp256k1` | Signatures, recovery and key agreement for the network layer |
+| `pkg/discv5` | Node records and node discovery v5.1, without a socket |
+| `pkg/discv5_udp` | The socket and the clock for it |
+| `pkg/fork_choice` | Blocks, votes and payloads as a node learns of them, and the head that follows |
+| `pkg/sidecars` | Which columns a node keeps, and whether blobs and columns are those of their block |
 | `pkg/slashing_protection` | What a validator has signed, on disk before it signs again |
 | `pkg/keystore` | Files with secret keys, and keys from seeds and mnemonics |
 | `apps/conformance` | Runs the official tests |
 | `apps/speed` | Times the parts that take most of the time |
+| `apps/discover` | Finds nodes and prints their records |
 
 [docs/DESIGN.md](docs/DESIGN.md) says why it is built like this, with measurements. [docs/CLIENTS.md](docs/CLIENTS.md) says what was learned from which client.
 
 ## Licenses
 
-GPL-3.0-only, see [LICENSE](LICENSE). The folder `.claude/skills/blood` holds the instructions for coding agents from the [Blood repository](https://github.com/anomalyco/blood) at v0.0.25, under its MIT license. The text in `pkg/kzg/trusted_setup.blood` is the file `src/trusted_setup.txt` of c-kzg-4844 v2.1.8, under the Apache License 2.0.
+GPL-3.0-only, see [LICENSE](LICENSE). The folder `.claude/skills/blood` holds the instructions for coding agents from the [Blood repository](https://github.com/anomalyco/blood) at v0.0.25, under its MIT license. The text in `pkg/kzg/trusted_setup.blood` is the file `src/trusted_setup.txt` of c-kzg-4844 v2.1.8, under the Apache License 2.0. `pkg/engine/examples.jsonl` has the examples of the [Engine API](https://github.com/ethereum/execution-apis), and `pkg/engine/calls.jsonl` has calls from the tests of the [execution specs](https://github.com/ethereum/execution-specs), both CC0.

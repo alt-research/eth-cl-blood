@@ -1,0 +1,354 @@
+/// What a flood can and can't do, and how much a node keeps.
+namespace discv5
+
+priv const HASHES: [u8; 16] = [7; 16]
+
+priv fn known_at(number: u64, at: std.sys.SocketAddr) -> Known needs { secp256k1.Native } fails { std.NotFound } {
+    Known { record: record_at(number, at, 1)?, at, answers: 0, next: 0, pause: 0 }
+}
+
+test "each address has its own limit" {
+    let limits = Limits.new(50, 100, std.crypto.SipKey.from_bytes(HASHES))
+    for _ in 0..100 { assert limits.takes(1000, home(0).ip()) }
+    assert !limits.takes(1000, home(0).ip()) && limits.takes(1000, home(1).ip())
+    // One more each 20 ms.
+    assert !limits.takes(1019, home(0).ip()) && limits.takes(1020, home(0).ip()) && !limits.takes(1020, home(0).ip())
+    // After two quiet seconds, all of the burst is back, and no more than that.
+    let count: u64 = 0
+    while limits.takes(90000, home(0).ip()) { count += 1 }
+    assert count == 100
+    // Whoever has one IPv6 address has 2^64 of them.
+    let first = std.sys.SocketAddr.parse("[2606:4700::1]:9000")?
+    let same = std.sys.SocketAddr.parse("[2606:4700::ffff:0:0:2]:9000")?
+    let other = std.sys.SocketAddr.parse("[2606:4700:0:1::1]:9000")?
+    for _ in 0..100 { assert limits.takes(1000, first.ip()) }
+    assert !limits.takes(1000, same.ip()) && limits.takes(1000, other.ip())
+}
+
+priv fn flood_ip(i: u64) -> std.sys.IpAddr {
+    .V4(std.sys.Ipv4Addr.from_octets([12, (i >> 16).to_u8(), (i >> 8 & 255).to_u8(), (i & 255).to_u8()]))
+}
+
+test "a flood from many addresses" {
+    let limits = Limits.new(50, 100, std.crypto.SipKey.from_bytes(HASHES))
+    for i in 0..MAX_SOURCES { assert limits.takes(1000, flood_ip(i)) }
+    assert limits.sources.len() == MAX_SOURCES
+    // All others share what is left for them, and those that are known have their own.
+    let count: u64 = 0
+    for i in 0..5000 { if limits.takes(1001, flood_ip(MAX_SOURCES + i)) { count += 1 } }
+    assert count == 500 && limits.sources.len() == MAX_SOURCES
+    assert limits.takes(1001, flood_ip(3))
+    // Later, the quiet ones are forgotten.
+    assert limits.takes(3000, flood_ip(MAX_SOURCES)) && limits.sources.len() < 10
+}
+
+test "a flood of packets that can't be read" {
+    provide { secp256k1.Native } {
+        let a = move node_at_home(0, [])?
+        defer a.close()
+        let b = move node_at_home(1, [])?
+        defer b.close()
+        let sent: u64 = 0
+        let answered: u64 = 0
+        for i in 0..1000 {
+            let id = NodeId { bytes: seed_for(i) }
+            let packet = write_random(b.mask, START, id, [1; 32])
+            sent += packet.len()
+            b.receive(1000, home(7), packet)
+            for answer in b.take_packets() { answered += answer.bytes.len() }
+        }
+        assert answered == 100 * 63 && answered < sent && b.challenges.len() == 100
+        // Another node isn't held up by that.
+        let _ = a.ping(1000, b.record())
+        assert carry(mut a, mut b, 1000, home(0), home(1)) == 4
+        // Nor is one that is asked something, even if there are too many packets from its address.
+        for _ in 0..200 { a.receive(1000, home(1), [0; 100]) }
+        let _ = a.take_events()
+        let _ = a.ping(1000, b.record())
+        assert carry(mut a, mut b, 1000, home(0), home(1)) == 2 && a.take_events().len() == 1
+    }
+}
+
+priv fn peer_at(i: u64) -> Peer { Peer { id: NodeId { bytes: seed_for(i) }, at: home(i) } }
+
+test "challenges have a limit" {
+    let challenges = Challenges.new(100, std.crypto.SipKey.from_bytes(HASHES))
+    let draws = Draws.new([1; 32])
+    for i in 0..1000 {
+        let _ = challenges.ask(i, peer_at(i), [0; 12], .None, mut draws)
+        assert challenges.len() <= 100 && challenges.order.len() <= 100
+    }
+    // The newest ones are there.
+    assert open_challenge(challenges, 1000, peer_at(999)).is_some()
+    assert open_challenge(challenges, 1000, peer_at(901)).is_some()
+    assert open_challenge(challenges, 1000, peer_at(899)).is_none()
+    // One that has ended and is asked again counts from its second time.
+    challenges.end(peer_at(950))
+    let _ = challenges.ask(2000, peer_at(950), [0; 12], .None, mut draws)
+    challenges.tick(4500)
+    assert open_challenge(challenges, 4500, peer_at(950)).is_some() && challenges.len() == 1
+    challenges.tick(5000)
+    assert challenges.len() == 0 && challenges.order.len() == 0
+}
+
+test "sessions have a limit" {
+    provide { secp256k1.Native } {
+        let sessions = Sessions.new(10, std.crypto.SipKey.from_bytes(HASHES))
+        let draws = Draws.new([1; 32])
+        let record = record_at(1, home(1), 1)?
+        for i in 0..10 { sessions.start(i, peer_at(i), record, [i.to_u8(); 16], [1; 16])? }
+        // Number 0 is used again.
+        assert sessions.write(100, peer_at(0).id, peer_at(0), [1], mut draws).is_some()
+        // Number 1 is read from, which counts as well, so number 2 is the oldest.
+        let read_key = std.crypto.AesGcmKey.new([1u8; 16])?
+        let incoming = write_message(mask_for(peer_at(5).id), START, peer_at(1).id, read_key, [7])
+        assert sessions.open(100, peer_at(1), Packet.read(mask_for(peer_at(5).id), incoming)?).is_some()
+        sessions.start(101, peer_at(10), record, [10; 16], [1; 16])?
+        assert sessions.len() == 10 && sessions.has(peer_at(0)) && sessions.has(peer_at(1)) && !sessions.has(peer_at(2)) && sessions.has(peer_at(10))
+        // Each one is still found where it is, with its own key.
+        for i in 0..11 {
+            let written = sessions.write(200, peer_at(0).id, peer_at(i), [9, 9], mut draws)
+            if i == 2 {
+                assert written.is_none()
+                continue
+            }
+            let .Some(Written { packet, .. }) = written else { assert false }
+            let key = std.crypto.AesGcmKey.new([i.to_u8(); 16])?
+            assert Packet.read(mask_for(peer_at(i).id), packet)?.open(key)?.view_of() == [9u8, 9][..]
+        }
+        // The number of the packet is in its nonce, so no two are the same.
+        for i in 1..5 {
+            let .Some(Written { nonce, .. }) = sessions.write(300, peer_at(0).id, peer_at(5), [1], mut draws) else { assert false }
+            assert nonce[..4] == [0u8, 0, 0, i.to_u8()][..]
+        }
+        sessions.wipe()
+        assert sessions.len() == 0 && !sessions.has(peer_at(0))
+    }
+}
+
+test "calls have a limit" {
+    provide { secp256k1.Native } {
+        let a = move node_at_home(0, [])?
+        defer a.close()
+        let one = record_at(1, home(1), 1)?
+        let open: u64 = 0
+        for _ in 0..20 { if a.ping(100, one).is_some() { open += 1 } }
+        // Only the first one goes out before there is a session.
+        assert open == CALLS_TO_NODE && a.take_packets().len() == 1
+        // Many nodes that all say that they live at one address, which may be that of a victim.
+        let victim = address("9.9.9.9:9000")?
+        open = 0
+        for i in 100..150 { if a.ping(100, record_at(i, victim, 1)?).is_some() { open += 1 } }
+        assert open == CALLS_TO_ADDRESS && a.take_packets().len() == 16
+        for i in 200..600 { let _ = a.ping(100, record_at(i, home(i), 1)?) }
+        assert a.calls.len() == MAX_CALLS
+        // The own record is no node to talk to.
+        a.calls = []
+        assert a.ping(100, a.record()) == .None
+        for i in 0..20 { assert a.lookup(100, NodeId { bytes: seed_for(i) }).is_some() }
+        for i in 0..8 { a.add(100, record_at(700 + i, home(700 + i), 1)?) }
+        let started: u64 = 0
+        for i in 0..20 { if a.lookup(100, NodeId { bytes: seed_for(i) }).is_some() { started += 1 } }
+        assert started == MAX_LOOKUPS
+    }
+}
+
+test "the table" {
+    provide { secp256k1.Native } {
+        let own = NodeId.of(record_at(0, home(0), 1)?.key())
+        let table = Table.new(own)
+        // Nodes at distance 256, so all of them want into the same bucket.
+        let far: Vec<Known> = []
+        let i: u64 = 1
+        while far.len() < 30 {
+            let node = known_at(i, home(i))?
+            if own.distance(node.record.id()) == 256 { far.push(node) }
+            i += 1
+        }
+        for i in 0..30 { assert table.add(100, far[i].record, far[i].at) == (i < 16) }
+        assert table.closest(own, 100).len() == 16 && table.live() == 0
+        // All of them are due once, four at a time.
+        let due: Vec<Known> = []
+        for _ in 0..4 { for node in table.due(100, 4) { due.push(node.clone()) } }
+        assert due.len() == 16 && table.due(100, 4).len() == 0 && table.due(10099, 100).len() == 0
+        for node in due { table.answered(200, Peer { id: node.record.id(), at: node.at }) }
+        assert table.live() == 16 && table.live_at(256).len() == 16 && table.live_at(255).len() == 0
+        assert table.live_at(0).len() == 0 && table.live_at(257).len() == 0
+        // The pause doubles with each answer, up to five minutes.
+        let first = Peer { id: far[0].record.id(), at: far[0].at }
+        let now: u64 = 200
+        for j in 1..16 { table.buckets[255].nodes[j].next = MAX_U64 }
+        for pause in [20000u64, 40000, 80000, 160000, 300000, 300000] {
+            now += 1000000
+            table.answered(now, first)
+            assert table.due(now + pause - 1, 100).len() == 0 && table.due(now + pause, 100).len() == 1
+        }
+        // It has answered seven times: two failures leave it there, and the third one doesn't.
+        table.failed(now, first)
+        table.failed(now, Peer { id: first.id, at: home(999) })
+        table.answered(now, Peer { id: first.id, at: home(999) })
+        assert table.get(first.id) is .Some(node) && node.answers == 2 && node.pause == FIRST_CHECK
+        table.failed(now, first)
+        assert table.get(first.id).is_none()
+        // The newest spare node has its place now, and has to answer first.
+        let .Some(spare) = table.get(far[29].record.id()) else { assert false }
+        assert spare.answers == 0 && table.buckets[255].spares.len() == 9 && table.live() == 15
+        assert table.due(now, 100).len() == 1
+        // Spare nodes that came first are gone, since there is only room for ten.
+        assert place_of(table.buckets[255].spares, far[16].record.id()).is_none()
+        assert place_of(table.buckets[255].spares, far[20].record.id()).is_some()
+        // This node itself and addresses that nobody has aren't taken.
+        assert !table.add(100, record_at(0, home(0), 1)?, home(0))
+        let nowhere = address("0.0.0.0:9000")?
+        assert !table.add(100, record_at(1000, nowhere, 1)?, nowhere)
+    }
+}
+
+test "a newer record in the table" {
+    provide { secp256k1.Native } {
+        let table = Table.new(NodeId { bytes: [0; 32] })
+        let id = record_at(1, home(1), 1)?.id()
+        assert table.add(100, record_at(1, home(1), 5)?, home(1))
+        table.answered(100, Peer { id, at: home(1) })
+        let _ = table.add(200, record_at(1, home(2), 4)?, home(2))
+        let _ = table.add(200, record_at(1, home(2), 5)?, home(2))
+        assert table.get(id) is .Some(node) && node.record.sequence() == 5 && node.at == home(1) && node.answers == 1
+        let _ = table.add(200, record_at(1, home(1), 6)?, home(1))
+        assert table.get(id) is .Some(node) && node.record.sequence() == 6 && node.answers == 1
+        // At a new address, it has to answer again.
+        let _ = table.add(200, record_at(1, home(2), 7)?, home(2))
+        assert table.get(id) is .Some(node) && node.record.sequence() == 7 && node.at == home(2) && node.answers == 0
+        assert table.closest(id, 10).len() == 1
+    }
+}
+
+test "one network can't fill the table" {
+    provide { secp256k1.Native } {
+        let own = NodeId { bytes: [0; 32] }
+        for (text, in_bucket, in_all) in [("66.1.1.", 2u64, 10u64), ("10.1.1.", 16, 500)] {
+            let table = Table.new(own)
+            for i in 0..200 {
+                let at = std.sys.SocketAddr.parse("$text$i:9000")?
+                let _ = table.add(100, record_at(i, at, 1)?, at)
+            }
+            let all: u64 = 0
+            for bucket in table.buckets {
+                assert bucket.nodes.len() <= in_bucket
+                all += bucket.nodes.len()
+            }
+            assert all <= in_all && all >= if in_all == 10 { 6 } else { 30 }
+            if in_all == 10 {
+                // The next network has room, also in the same bucket.
+                let before = table.closest(own, 500).len()
+                let at = std.sys.SocketAddr.parse("66.1.2.1:9000")?
+                assert table.add(100, record_at(300, at, 1)?, at) && table.closest(own, 500).len() == before + 1
+            }
+        }
+    }
+}
+
+test "votes for the own address" {
+    let seen = std.sys.SocketAddr.parse("5.6.7.8:9001")?
+    let wrong = std.sys.SocketAddr.parse("5.6.7.9:9001")?
+    let votes = Votes.new()
+    for i in 0..9 { assert votes.add(100, home(i).ip(), seen) == .None }
+    // Nobody votes twice.
+    for _ in 0..20 { assert votes.add(100, home(3).ip(), seen) == .None }
+    assert votes.add(100, home(9).ip(), seen) == .Some(seen)
+    // More than half have to agree.
+    for i in 20..29 { assert votes.add(100, home(i).ip(), wrong) == .None }
+    assert votes.add(100, home(0).ip(), seen) == .Some(seen)
+    assert votes.add(100, home(29).ip(), wrong) == .None && votes.add(100, home(0).ip(), seen) == .None
+    // Old votes don't count any more.
+    for i in 40..49 { assert votes.add(300100, home(i).ip(), wrong) == .None }
+    assert votes.add(300100, home(49).ip(), wrong) == .Some(wrong)
+    // Nobody out there knows an address in this network.
+    let local = std.sys.SocketAddr.parse("192.168.0.1:9000")?
+    let count = votes.all.len()
+    assert votes.add(300100, home(60).ip(), local) == .None && votes.all.len() == count
+    let v6 = std.sys.SocketAddr.parse("[2606:4700::1]:9000")?
+    for i in 60..69 { assert votes.add(300100, home(i).ip(), v6) == .None }
+    assert votes.add(300100, home(69).ip(), v6) == .Some(v6)
+    for i in 100..500 { let _ = votes.add(300100, home(i).ip(), seen) }
+    assert votes.all.len() == MAX_VOTES
+}
+
+test "the own record follows the votes" {
+    provide { secp256k1.Native } {
+        for follows in [true, false] {
+            let a = move node_with(0, Config { follows_votes: follows }, .None)?
+            defer a.close()
+            let changes: u64 = 0
+            for i in 1..13 {
+                let b = move node_at_home(i, [])?
+                defer b.close()
+                let _ = a.ping(100, b.record())
+                let _ = carry(mut a, mut b, 100, home(0), home(i))
+                for event in a.take_events() { if event is .RecordChanged { changes += 1 } }
+            }
+            assert changes == if follows { 1 } else { 0 }
+            assert a.record().address_v4("udp") == if follows { .Some(home(0)) } else { .None }
+            assert a.record().sequence() == if follows { 2 } else { 1 }
+        }
+    }
+}
+
+test "noise doesn't stop a node" {
+    provide { secp256k1.Native } {
+        let a = move node_at_home(0, [])?
+        defer a.close()
+        let b = move node_at_home(1, [])?
+        defer b.close()
+        let draws = Draws.new([3; 32])
+        let known: Vec<Vec<u8>> = []
+        for round in 0..3000 {
+            let now = round * 50
+            if round % 10 == 0 { let _ = a.ping(now, b.record()) }
+            if round % 10 == 3 { let _ = a.lookup(now, NodeId { bytes: draws.bytes() }) }
+            a.tick(now)
+            b.tick(now)
+            let packets = a.take_packets()
+            for packet in packets {
+                known.push(packet.bytes.clone())
+                if draws.below(4) != 0 { b.receive(now, home(0), packet.bytes) }
+            }
+            for packet in b.take_packets() {
+                known.push(packet.bytes.clone())
+                if draws.below(4) != 0 { a.receive(now, home(1), packet.bytes) }
+            }
+            // Something old, cut, changed or made up, for either of them.
+            let noise: Vec<u8> = if known.len() == 0 || draws.below(4) == 0 {
+                Vec.filled(draws.below(1300), draws.below(256).to_u8())
+            } else {
+                known[draws.below(known.len())].clone()
+            }
+            if noise.len() > 0 && draws.below(2) == 0 {
+                let at = draws.below(noise.len())
+                noise[at] = noise[at] ^ 1u8 << draws.below(8).to_u8()
+            }
+            if draws.below(3) == 0 { noise.truncate(draws.below(noise.len() + 1)) }
+            b.receive(now, home(0), noise)
+            a.receive(now, home(1), noise)
+            let _ = b.take_events()
+        }
+        let _ = a.take_events()
+        // They still talk to each other.
+        let .Some(number) = a.ping(200000, b.record()) else { assert false }
+        let _ = live(mut a, mut b, 200000, 206000, MAX_U64)
+        assert has_pong(mut a, number)
+    }
+}
+
+test "random bytes from a seed" {
+    let draws = Draws.new([5; 32])
+    let first = draws.bytes()
+    let second = draws.bytes()
+    let same = Draws.new([5; 32])
+    assert same.bytes() == first && same.bytes() == second && first != second
+    // What was given out says nothing about what comes next.
+    let guess = Draws.new(first)
+    assert guess.bytes() != second
+    for _ in 0..200 { assert draws.below(3) < 3 }
+    draws.wipe()
+    assert draws.seed == [0u8; 32]
+}
