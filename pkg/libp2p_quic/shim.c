@@ -114,6 +114,8 @@ typedef struct {
     uint32_t is_libp2p; /* Both sides named the protocol libp2p. */
     uint32_t is_application; /* The code is one of libp2p's, not of QUIC's. */
     uint32_t segment; /* The size of the packets that lq_write wrote, but for the last. */
+    lq_place remote;  /* Where the other side is now. */
+    uint32_t unused;
 } lq_facts;
 
 typedef struct {
@@ -125,7 +127,7 @@ typedef struct {
 } lq_packet;
 
 _Static_assert(sizeof(size_t) == 8 && sizeof(lq_place) == 20 && sizeof(lq_settings) == 80, "layout");
-_Static_assert(sizeof(lq_event) == 32 && sizeof(lq_facts) == 48 && sizeof(lq_packet) == 40, "layout");
+_Static_assert(sizeof(lq_event) == 32 && sizeof(lq_facts) == 72 && sizeof(lq_packet) == 40, "layout");
 
 enum { OPENED = 1, DATA, ENDED, RESET, STOPPED, GONE };
 
@@ -238,6 +240,22 @@ SSL_CTX *lq_tls_new(EVP_PKEY *key, const uint8_t *certificate, size_t size, uint
 }
 
 void lq_tls_free(SSL_CTX *tls) { SSL_CTX_free(tls); }
+
+static int show_nothing(SSL *ssl, void *unused) {
+    (void)unused;
+    SSL_certs_clear(ssl);
+    return 1;
+}
+
+/* Only for tests: makes this side break a rule of libp2p. For 1 it shows no certificate, for 2 it
+ * shows it twice, and for 3 it speaks something else. */
+int32_t lq_tls_spoil(SSL_CTX *tls, uint32_t how) {
+    static const uint8_t other[3] = {2, 'h', '3'};
+    if (how == 1) SSL_CTX_set_cert_cb(tls, show_nothing, NULL);
+    if (how == 2) return SSL_CTX_add1_chain_cert(tls, SSL_CTX_get0_certificate(tls)) == 1;
+    if (how == 3) SSL_CTX_set_alpn_select_cb(tls, NULL, NULL);
+    return how != 3 || SSL_CTX_set_alpn_protos(tls, other, sizeof(other)) == 0;
+}
 
 /* ------------------------------------------------------------------------------- Addresses */
 
@@ -846,6 +864,7 @@ void lq_look(connection *c, lq_facts *out) {
     out->is_done = c->is_done;
     out->is_application = c->why.type == NGTCP2_CCERR_TYPE_APPLICATION;
     out->segment = c->segment;
+    read_address(&out->remote, ngtcp2_conn_get_path2(c->quic)->remote.addr);
     SSL_get0_alpn_selected(c->ssl, &protocol, &size);
     out->is_libp2p = size == sizeof(PROTOCOL) - 1 && memcmp(protocol, PROTOCOL + 1, size) == 0;
 }
@@ -1006,7 +1025,8 @@ int32_t lq_token(const uint8_t *secret, const lq_place *from, const uint8_t *pac
     address remote;
     socklen_t remote_size = write_address(&remote, from);
     if (ngtcp2_accept(&head, packet, size) != 0) return -1;
-    if (head.tokenlen == 0) return 0;
+    /* Another server may have given a token for later, which says nothing here. */
+    if (head.tokenlen == 0 || head.token[0] != NGTCP2_CRYPTO_TOKEN_MAGIC_RETRY2) return 0;
     if (ngtcp2_crypto_verify_retry_token2(&first, head.token, head.tokenlen, secret, 32, head.version, &remote.any,
                                           remote_size, &head.dcid, life, now) != 0) {
         return -1;
