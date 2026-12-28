@@ -265,7 +265,8 @@ class Watch:
             count = counts.setdefault(version, [0, 0])
             count[0] += is_sold
             count[1] += is_good
-            if is_sold and not is_good:
+            # Nobody can know before it is sold what is wrong with a phantom.
+            if is_sold and not is_good and tricks[slot % len(tricks)] != "phantom":
                 wrong.append(slot)
         print("blocks with a payload of the stall, of those for which it had a good one: "
               + ", ".join(f"{version} {sold} of {due}" for version, (sold, due) in counts.items()))

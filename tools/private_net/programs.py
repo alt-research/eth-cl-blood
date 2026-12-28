@@ -62,7 +62,7 @@ def blood_beacon(net, node, files, friends):
 def stall(net, node, files):
     tricks, _, deeds = net.stall.partition("/")
     with open(node.file("builders.json"), "w") as file:
-        json.dump({"builders": [{"url": f"http://{HOST}:{node.shop}"}]}, file)
+        json.dump({"builders": [{"url": f"http://{HOST}:{node.shop}", "max_execution_payment": 0}]}, file)
     return [files["stall"], net.folder, "--beacon", f"http://{HOST}:{node.api}", "--engine", f"http://{HOST}:{node.engine}", "--rpc", f"http://{HOST}:{node.rpc}",
             "--jwt", node.jwt, "--port", str(node.shop), "--engine-port", str(node.proxy), "--tricks", tricks, "--deeds", deeds or "honest"]
 
