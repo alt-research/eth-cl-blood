@@ -1,0 +1,383 @@
+/// A conversation with one peer. It asks for a few things, follows two topics, answers what it is
+/// asked itself, and notes what worked and what didn't.
+namespace peer_probe
+
+priv const STATUS: u64 = 1
+priv const METADATA: u64 = 2
+priv const PING: u64 = 3
+priv const BLOCKS: u64 = 4
+priv const GOODBYE: u64 = 5
+
+/// How many slots before a peer's head it is asked for.
+priv const RANGE: u64 = 5
+
+/// The most blocks that one request gets.
+priv const MOST_SERVED: u64 = 64
+
+/// How long a peer may take to read a goodbye, in milliseconds.
+priv const GOODBYE_TIME: u64 = 1000
+
+/// A peer that is there for so long has answered a ping of libp2p, or doesn't offer any.
+priv const PINGED_AFTER: u64 = 36_000
+
+/// This program's metadata never changes.
+priv const SEQUENCE: u64 = 1
+
+/// The requests that this program answers.
+const SERVED: [libp2p.reqresp.Protocol; 9] = [
+    .StatusV1, .StatusV2, .Goodbye, .Ping, .MetaDataV2, .MetaDataV3, .MetaDataV4, .BlocksByRange, .BlocksByRoot,
+]
+
+/// The messages of one topic.
+struct Heard {
+    count: u64 = 0
+    /// How long after the start of their slot they came, in milliseconds.
+    delays: Vec<u64> = []
+}
+
+struct Talk {
+    conn: libp2p.node.Conn
+    name: str
+    since: u64
+    /// What the peer says that it is.
+    agent: str = "unknown"
+    offers_ping: bool = false
+    status: Option<libp2p.reqresp.StatusV2> = .None
+    /// The first slot and the number of slots that were asked for, and what came.
+    range: (u64, u64)
+    blocks: Vec<Summary> = []
+    /// The last block that came as gossip.
+    last: Option<Summary> = .None
+    links: u64 = 0
+    heard_blocks: Heard = Heard {}
+    heard_votes: Heard = Heard {}
+    /// What the peer has asked for.
+    asked: Vec<str> = []
+    /// The requests that it has answered with an error.
+    refused: Vec<u64> = []
+    /// The code of its goodbye.
+    goodbye: Option<u64> = .None
+    /// The way to have streams on this connection.
+    mux: str = ""
+    is_connected: bool = false
+    leaving: Option<u64> = .None
+    ending: Option<libp2p.node.Why> = .None
+    /// What is to be shown, and all that worked and that went wrong.
+    lines: Vec<str> = []
+    worked: Vec<str> = []
+    faults: Vec<str> = []
+}
+
+fn Talk.new(conn: libp2p.node.Conn, name: str, now: u64) -> Talk { Talk { conn, name: name.clone(), since: now, range: (0, 0) } }
+
+priv fn Talk.say(mut t: Talk, text: str) { t.lines.push("${t.name}: $text") }
+
+priv fn Talk.praise(mut t: Talk, text: str) { if !t.worked.any({ other => other == text }) { t.worked.push(text.clone()) } }
+
+priv fn Talk.blame(mut t: Talk, text: str) {
+    t.say("WRONG: $text")
+    t.faults.push(text.clone())
+}
+
+/// What a peer has written, without anything that a terminal would act on.
+fn words(bytes: [u8]) -> str {
+    let out: Vec<u8> = []
+    for byte in bytes { out.push(if byte >= 32 && byte < 127 { byte } else { '?' }) }
+    std.text.from_utf8_slice(out) ?? ""
+}
+
+fn conn_of(event: libp2p.node.Event) -> libp2p.node.Conn {
+    match event {
+        .Dialing { conn, .. } => conn,
+        .Connected { conn, .. } => conn,
+        .Disconnected { conn, .. } => conn,
+        .Identified { conn, .. } => conn,
+        .Message { conn, .. } => conn,
+        .Subscribed { conn, .. } => conn,
+        .Unsubscribed { conn, .. } => conn,
+        .Asked { conn, .. } => conn,
+        .Taken { conn, .. } => conn,
+        .Dropped { conn, .. } => conn,
+        .AskedBadly { conn, .. } => conn,
+        .Chunk { conn, .. } => conn,
+        .Answered { conn, .. } => conn,
+        .Failed { conn, .. } => conn,
+    }
+}
+
+/// A request in the form of one protocol.
+priv fn ask_of(c: Chain, protocol: libp2p.reqresp.Protocol, bytes: Vec<u8>) -> libp2p.node.Ask {
+    let most = (try libp2p.reqresp.most_chunks(c.s, protocol, bytes)).ok() ?? 1
+    libp2p.node.Ask { protocol, most, rules: libp2p.reqresp.response_rules(c.s, protocol, c.digests), ssz: bytes.clone() }
+}
+
+priv fn as_v1(status: libp2p.reqresp.StatusV2) -> libp2p.reqresp.StatusV1 {
+    libp2p.reqresp.StatusV1 {
+        fork_digest: status.fork_digest, finalized_root: status.finalized_root, finalized_epoch: status.finalized_epoch,
+        head_root: status.head_root, head_slot: status.head_slot,
+    }
+}
+
+/// A status of either version. The old one doesn't say since when there are blocks.
+priv fn read_status(bytes: [u8], s: spec.Spec) -> Option<libp2p.reqresp.StatusV2> {
+    let new: Result<libp2p.reqresp.StatusV2, ssz.Fault> = try ssz.Ssz.read(s, bytes)
+    if new is .Ok(status) { return .Some(status) }
+    let old: Result<libp2p.reqresp.StatusV1, ssz.Fault> = try ssz.Ssz.read(s, bytes)
+    let .Ok(status) = old else { return .None }
+    .Some(libp2p.reqresp.StatusV2 {
+        fork_digest: status.fork_digest, finalized_root: status.finalized_root, finalized_epoch: status.finalized_epoch,
+        head_root: status.head_root, head_slot: status.head_slot, earliest_available_slot: 0,
+    })
+}
+
+/// This program's metadata: it follows no subnets, and has no more columns than everybody has to.
+priv fn metadata(protocol: libp2p.reqresp.Protocol, s: spec.Spec) -> Vec<u8> {
+    let bits: [u8; 8] = [0; 8]
+    let out: Vec<u8> = []
+    out.push_bytes(number(SEQUENCE))
+    out.push_bytes(bits)
+    if protocol != .MetaDataV4 { out.push(0) }
+    if protocol != .MetaDataV2 { out.push_bytes(number(s.custody_requirement)) }
+    out
+}
+
+priv fn Talk.start(mut t: Talk, mut h: libp2p.node.Host, c: Chain, now: u64) {
+    let status = c.status()
+    let asks: Vec<libp2p.node.Ask> = [ask_of(c, .StatusV2, ssz.encode(status, c.s)), ask_of(c, .StatusV1, ssz.encode(as_v1(status), c.s))]
+    h.ask(t.conn, STATUS, asks, now)
+}
+
+/// Asks for what doesn't depend on the peer's status, and if that is known, for its last blocks.
+priv fn Talk.go_on(mut t: Talk, mut h: libp2p.node.Host, c: Chain, now: u64) {
+    h.ask(t.conn, METADATA, [ask_of(c, .MetaDataV4, []), ask_of(c, .MetaDataV3, []), ask_of(c, .MetaDataV2, [])], now)
+    h.ask(t.conn, PING, [ask_of(c, .Ping, number(SEQUENCE))], now)
+    let .Some(status) = t.status else { return }
+    // Nobody has to answer for slots before the first that they name.
+    let least = std.num.min<u64>(status.earliest_available_slot, status.head_slot)
+    let start = std.num.max<u64>(least, if status.head_slot < RANGE { 0 } else { status.head_slot - RANGE + 1 })
+    let count = status.head_slot - start + 1
+    t.range = (start, count)
+    h.ask(t.conn, BLOCKS, [ask_of(c, .BlocksByRange, ssz.encode(libp2p.reqresp.BlocksByRange { start_slot: start, count, step: 1 }, c.s))], now)
+}
+
+/// Notes the peer's status, whoever has asked first.
+priv fn Talk.learn(mut t: Talk, bytes: [u8], c: Chain, time: u64) {
+    let .Some(status) = read_status(bytes, c.s) else { return t.blame("its status can't be read") }
+    let slot = c.slot(time)
+    if t.status.is_none() {
+        let behind = if status.head_slot > slot { 0 } else { slot - status.head_slot }
+        t.say("its head is $behind slots old, epoch ${status.finalized_epoch} is final, and it has blocks since slot ${status.earliest_available_slot}")
+        for doubt in c.doubts(status, slot) { t.blame(doubt) }
+    }
+    t.status = .Some(status)
+}
+
+priv fn Talk.take_chunk(mut t: Talk, request: u64, digest: [u8; 4], bytes: [u8], c: Chain, time: u64) {
+    match request {
+        STATUS => t.learn(bytes, c, time),
+        METADATA => t.say("its metadata has ${bytes.len()} bytes: ${hex(bytes)}"),
+        PING => if bytes.len() != 8 { t.blame("its ping has ${bytes.len()} bytes") },
+        BLOCKS => {
+            let slot = t.range.0 + t.range.1 - 1
+            let .Some(block) = summary_of(bytes, c.rules_at(slot)) else { return t.blame("a block of ${bytes.len()} bytes can't be read") }
+            if digest != c.digest_at(block.slot) { t.blame("the block of slot ${block.slot} has the digest ${hex(digest)}") }
+            t.say("block of slot ${block.slot}, ${bytes.len()} bytes, root ${hex(block.root)}")
+            t.blocks.push(block)
+        }
+        _ => {}
+    }
+}
+
+priv fn name_of(request: u64) -> str {
+    match request {
+        STATUS => "status",
+        METADATA => "metadata",
+        PING => "consensus ping",
+        BLOCKS => "blocks by range",
+        _ => "goodbye",
+    }
+}
+
+priv fn Talk.end_answer(mut t: Talk, request: u64) {
+    if request == GOODBYE || t.refused.contains(request) { return }
+    if request == STATUS && t.status.is_none() { return t.blame("it has answered nothing when asked for its status") }
+    if request == BLOCKS {
+        let .Some(status) = t.status else { return }
+        let faults = check_range(t.blocks, t.range.0, t.range.1, (status.head_slot, status.head_root))
+        for fault in faults { t.blame(fault) }
+        if faults.len() > 0 { return }
+        return t.praise("${name_of(request)} (${t.blocks.len()})")
+    }
+    t.praise(name_of(request))
+}
+
+/// Takes a message of gossip. It isn't passed on, since nobody has checked its signatures.
+priv fn Talk.take_message(mut t: Talk, topic: libp2p.gossip.Topic, bytes: [u8], c: Chain, time: u64) {
+    let now = c.slot(time)
+    let slot = match topic {
+        .Block => {
+            let .Some(block) = summary_of(bytes, c.s) else { return t.blame("a block of ${bytes.len()} bytes from gossip can't be read") }
+            if t.last is .Some(last) { if last.root == block.parent { t.links += 1 } }
+            t.last = .Some(block)
+            block.slot
+        }
+        _ => {
+            let read: Result<types.SignedAggregateAndProof, ssz.Fault> = try ssz.Ssz.read(c.s, bytes)
+            let .Ok(vote) = read else { return t.blame("an aggregate of ${bytes.len()} bytes can't be read") }
+            vote.message.aggregate.data.slot
+        }
+    }
+    // Votes are passed on for up to two epochs, and blocks as soon as they are there.
+    if slot > now + 1 { t.blame("a ${topic.word()} is of slot $slot, but now it's slot $now") }
+    let start = (c.genesis.time * 1000) + slot * c.s.slot_duration_ms
+    let delay = if time < start { 0 } else { time - start }
+    if topic == .Block {
+        t.say("block of slot $slot, ${bytes.len()} bytes, $delay ms after the slot began")
+        t.heard_blocks.count += 1
+        t.heard_blocks.delays.push(delay)
+    } else {
+        t.heard_votes.count += 1
+        t.heard_votes.delays.push(delay)
+    }
+}
+
+/// Answers a request.
+priv fn Talk.answer(mut t: Talk, mut h: libp2p.node.Host, c: Chain, stream: u32, protocol: libp2p.reqresp.Protocol, bytes: [u8], time: u64) {
+    t.asked.push("$protocol")
+    match protocol {
+        .StatusV1 | .StatusV2 => {
+            t.learn(bytes, c, time)
+            let status = c.status()
+            let own = if protocol == .StatusV1 { ssz.encode(as_v1(status), c.s) } else { ssz.encode(status, c.s) }
+            let _ = h.respond(t.conn, stream, c.digest(), own)
+        }
+        .MetaDataV2 | .MetaDataV3 | .MetaDataV4 => { let _ = h.respond(t.conn, stream, c.digest(), metadata(protocol, c.s)) }
+        .Ping => { let _ = h.respond(t.conn, stream, c.digest(), number(SEQUENCE)) }
+        .Goodbye => {
+            let code = if bytes.len() == 8 { std.bytes.load_u64_le(bytes, 0) } else { 0 }
+            t.say("it says goodbye with the code $code")
+            t.asked.push("code $code")
+            t.goodbye = .Some(code)
+        }
+        .BlocksByRange => {
+            let read: Result<libp2p.reqresp.BlocksByRange, ssz.Fault> = try ssz.Ssz.read(c.s, bytes)
+            let .Ok(range) = read else { return h.refuse(t.conn, stream, .InvalidRequest, []) }
+            t.say("it wants ${range.count} blocks from slot ${range.start_slot} on")
+            let count: u64 = 0
+            for held in c.blocks {
+                let slot = held.block.slot
+                if slot < range.start_slot || slot - range.start_slot >= range.count || count == MOST_SERVED { continue }
+                if !h.respond(t.conn, stream, c.digest_at(slot), held.ssz) { return h.cut_response(t.conn, stream) }
+                count += 1
+            }
+        }
+        .BlocksByRoot => {
+            t.say("it wants ${bytes.len() / 32} blocks by their roots")
+            let count = std.num.min<u64>(bytes.len() / 32, MOST_SERVED)
+            for i in 0..count {
+                let root = bytes[i * 32..i * 32 + 32]
+                let .Some(place) = c.blocks.find_index({ held => held.block.root.eq(root) }) else { continue }
+                let held = c.blocks[place]
+                if !h.respond(t.conn, stream, c.digest_at(held.block.slot), held.ssz) { return h.cut_response(t.conn, stream) }
+            }
+        }
+        _ => return h.refuse(t.conn, stream, .ResourceUnavailable, []),
+    }
+    h.end_response(t.conn, stream)
+}
+
+/// Does what follows from an event of this connection. `now` is the host's clock, and `time` the
+/// one since 1970, both in milliseconds.
+fn Talk.hear(mut t: Talk, mut h: libp2p.node.Host, c: Chain, event: libp2p.node.Event, now: u64, time: u64) {
+    match event {
+        .Connected { .. } => {
+            t.is_connected = true
+            t.mux = h.mux_name(t.conn) ?? t.mux
+            t.say("connected after ${now - t.since} ms, ${t.way()}")
+            t.praise("handshake")
+            t.start(mut h, c, now)
+        }
+        .Disconnected { why, .. } => {
+            t.ending = .Some(why)
+            let text = "the connection is over after ${now - t.since} ms: $why"
+            if t.leaving.is_none() && !t.is_fair() { t.blame(text) } else { t.say(text) }
+        }
+        .Identified { info, .. } => {
+            t.agent = words(info.agent)
+            t.say("it is ${t.agent} and offers ${info.protocols.len()} protocols")
+            for name in info.protocols {
+                t.say("  ${words(name)}")
+                if name.view_of().eq(libp2p.PING_PROTOCOL) { t.offers_ping = true }
+            }
+            t.praise("identify")
+        }
+        .Subscribed { digest, topic, .. } => {
+            if digest != c.digest() { t.say("it follows $topic under the digest ${hex(digest)}") }
+        }
+        .Message { id, topic, ssz, .. } => {
+            t.take_message(topic, ssz, c, time)
+            h.gossip.report(id, .Ignore, now)
+        }
+        .Asked { stream, protocol, ssz, .. } => t.answer(mut h, c, stream, protocol, ssz, time),
+        .AskedBadly { protocol, .. } => t.blame("its request for $protocol breaks the rules"),
+        .Chunk { request, chunk, .. } => match chunk {
+            .Data { digest, ssz } => t.take_chunk(request, digest, ssz, c, time),
+            .Error { code, message } => {
+                t.refused.push(request)
+                t.blame("${name_of(request)}: it refuses with $code, \"${words(message)}\"")
+            }
+        },
+        .Answered { request, .. } => {
+            t.end_answer(request)
+            if request == STATUS { t.go_on(mut h, c, now) }
+        }
+        .Failed { request, failure, .. } => {
+            if t.ending.is_some() || t.leaving.is_some() || t.is_fair() { return }
+            t.blame("${name_of(request)}: $failure")
+            if request == STATUS { t.go_on(mut h, c, now) }
+        }
+        _ => {}
+    }
+}
+
+/// The transport and what carries the streams on it.
+priv fn Talk.way(t: Talk) -> str {
+    if t.mux == "" { "never connected" } else if t.mux == "QUIC" { "over QUIC" } else { "over TCP with ${t.mux}" }
+}
+
+/// Whether the peer has said that it is full or stops, which is no fault of anybody.
+priv fn Talk.is_fair(t: Talk) -> bool {
+    t.goodbye == .Some(libp2p.reqresp.TOO_MANY_PEERS) || t.goodbye == .Some(libp2p.reqresp.SHUTDOWN)
+}
+
+/// Says goodbye.
+fn Talk.leave(mut t: Talk, mut h: libp2p.node.Host, c: Chain, now: u64) {
+    if t.leaving.is_some() || t.ending.is_some() { return }
+    t.leaving = .Some(now)
+    if !t.is_connected { return t.blame("it wasn't ready after ${now - t.since} ms") }
+    if t.offers_ping && now - t.since > PINGED_AFTER { t.praise("ping") }
+    h.ask(t.conn, GOODBYE, [ask_of(c, .Goodbye, number(libp2p.reqresp.SHUTDOWN))], now)
+}
+
+/// Ends the connection when the peer has had the time to read the goodbye.
+fn Talk.close_in_time(mut t: Talk, mut h: libp2p.node.Host, now: u64) {
+    let .Some(since) = t.leaving else { return }
+    if t.ending.is_none() && now - since >= GOODBYE_TIME { h.disconnect(t.conn, now) }
+}
+
+priv fn Heard.text(h: Heard) -> str {
+    if h.count == 0 { return "none" }
+    let sorted = h.delays.clone()
+    sorted.sort_by { a, b => a.cmp(b) }
+    "${h.count}, half of them within ${sorted[sorted.len() / 2]} ms after their slot began"
+}
+
+/// All of it in a few lines.
+fn Talk.report(t: Talk) -> Vec<str> {
+    let report = ["== ${t.name}: ${t.agent}, ${t.way()}", "   worked: ${std.text.join(t.worked, ", ")}"]
+    report.push("   blocks from gossip: ${t.heard_blocks.text()}; ${t.links} are children of the one before")
+    report.push("   aggregates from gossip: ${t.heard_votes.text()}")
+    report.push("   it asked for: ${std.text.join(t.asked, ", ")}")
+    for fault in t.faults { report.push("   wrong: $fault") }
+    report
+}

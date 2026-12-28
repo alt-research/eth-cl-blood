@@ -817,7 +817,7 @@ Not written: the topics that the specification sketches, whose messages are igno
 
 | Package | What it does | What it may do |
 |---|---|---|
-| `pkg/libp2p` | Addresses, names of peers, multistream-select, Noise, yamux, identify and ping: `Connection` is one whole connection | Nothing |
+| `pkg/libp2p` | Addresses, names of peers, multistream-select, Noise, yamux, mplex, identify and ping: `Connection` is one whole connection | Nothing |
 | `pkg/libp2p_gossip` | Gossipsub 1.0 to 1.2: `Gossip` is the router of all topics and peers | Nothing |
 | `pkg/libp2p_reqresp` | The consensus layer's requests and responses as bytes, with a limit for each kind and fork | Nothing |
 | `pkg/libp2p_node` | `Host` brings these together for all connections. `Node` has the sockets for TCP and QUIC, and `Service` runs a `Node` in a task of its own. | Network, clock, random numbers, tasks |
@@ -828,9 +828,11 @@ All but `Node` and `Service` are values that get bytes and the time and give byt
 
 **Encryption.** The library's X25519 and ChaCha20-Poly1305 say of themselves that secrets don't change how long they take. We haven't checked that. The key of the node signs the key for Noise once, at the start.
 
+**Two ways to have streams.** Over TCP this node names yamux first and mplex second. The specification wants every node to have mplex there, and Teku (as it is set up by default), Nimbus and Lodestar have nothing else. With mplex nobody can tell the other side to wait. So a stream gets the same window as with yamux and one message of 1 MiB more, and one that brings more than that is cut off, but the connection stays. Only a peer that goes beyond the limit for all its streams loses it. What comes for a stream that has gone is passed over, since the other side can't have known.
+
 **One slow or hostile peer can't hold up the others.** Everything that waits has a limit in bytes:
 
-- A stream has a window of 256 KiB, or 1 MiB for a response, and all streams of a connection may hold 32 MiB. A window grows again only when the caller has used the bytes. A peer that sends more than its window loses the connection.
+- A stream has a window of 256 KiB, or 1 MiB for a response, and all streams of a connection may hold 32 MiB. A window grows again only when the caller has used the bytes. With yamux, a peer that sends more than its window loses the connection.
 - 128 KiB are encrypted ahead for each connection. The rest waits as it is, so a small message can pass a large response, because the streams take turns.
 - A peer may have two requests of a kind open, and as many of ours. After ten seconds without progress a request has failed.
 - At most 32 MiB of responses wait for a slow reader, however many it has asked for, and 512 MiB for all peers together. Then a caller hears that there is no room, and later that some of it was taken. A stream on which the peer takes nothing for ten seconds is given up.
@@ -859,7 +861,9 @@ With a load of 21 the response between two nodes came with 228 to 331 MB/s.
 
 The times for gossip leave out encryption and the checks of the consensus layer. A long copy costs so much because its name is the hash of what is packed in it. IDONTWANT keeps most such copies away.
 
-Not written: mplex, and exchange of peers through gossipsub, which the consensus layer doesn't use. No other libp2p program was at hand for a test together with ours.
+Not written: exchange of peers through gossipsub, which the consensus layer doesn't use.
+
+**With others.** `apps/peer_probe` talked with eth-cl-rattle, Lighthouse, Prysm, Teku and Nimbus; [the table](../README.md#with-other-clients) says what worked. Two things came out of it: nodes without yamux, which had no way to speak with this one, and peers that name the first slot of which they have blocks. A request for blocks before that slot is refused, so the probe asks for none. Before a peer lets another one stay, it looks at the status: the digest has to be the same, the head may be at most a slot ahead of the clock, and what is final has to be on the same chain. The probe's status is true: its head is the last block that it has been given, however old. All peers took it. It passes no gossip on, because it can't check any signature, and says goodbye before it goes.
 
 ## Connections over QUIC
 

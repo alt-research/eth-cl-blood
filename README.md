@@ -27,7 +27,7 @@ All 97,952 published cases that eth-cl-rattle is tested with pass here too.
 | Block hashes of execution payloads, Bellatrix to Izar | 55,403 of 55,403 payloads that have their real hash |
 | Signatures and key agreement on secp256k1, on top of [libsecp256k1](https://github.com/bitcoin-core/secp256k1) | 959 of 1,215 cases of [Project Wycheproof](https://github.com/C2SP/wycheproof), 256 not run |
 | Node records and discovery v5.1 | 8 of 8 vectors on [its page](https://github.com/ethereum/devp2p/blob/master/discovery/discv5/discv5-wire-test-vectors.md) |
-| Connections (Noise, yamux), gossipsub and the requests between nodes | the vectors of cacophony and snow for Noise, those of RFC 7748 and RFC 8439 for its ciphers, and messages from the tests of Lodestar and Lighthouse. Not tested with another libp2p yet |
+| Connections (Noise, yamux, mplex), gossipsub and the requests between nodes | the vectors of cacophony and snow for Noise, those of RFC 7748 and RFC 8439 for its ciphers, and messages from the tests of Lodestar and Lighthouse. [With other clients](#with-other-clients): eth-cl-rattle, Lighthouse, Prysm, Teku and Nimbus |
 | The same connections over QUIC, on top of [ngtcp2](https://github.com/ngtcp2/ngtcp2) and [OpenSSL](https://github.com/openssl/openssl) | 4 of 4 certificates in [libp2p's specs](https://github.com/libp2p/specs/blob/master/tls/tls.md) and 15 of 15 in the tests of rust-libp2p, and handshakes in both directions with eth-cl-rattle v0.5.1 |
 | Port mapping with UPnP and NAT-PMP, for nodes in a home network | There are none for this. The tests use a made-up router, and no real one was asked yet |
 | Fork choice of all forks, with late payloads and optimistic sync | 980 of 980 cases of `fork_choice`, 10 of 10 of `sync`, and 10,304 of 10,304 of the specs' compliance tests (minimal, Altair to Gloas) |
@@ -45,6 +45,23 @@ All 97,952 published cases that eth-cl-rattle is tested with pass here too.
 | Izar's keys that sign, and their secrets for RANDAO | 630 of 636 values that the specs' code gave: keys and signatures, secrets and their tree, signing roots. The other six are bids, which only builders sign. The validator client doesn't use them yet |
 | The Beacon API for validators, explorers and light clients, on an HTTP server of its own. No node stands behind it yet | 751 of 751 chains of `sanity`, `finality` and `random` (minimal) are answered as the files say, and the JSON of all containers agrees with the values of 63,482 of 63,482 cases of `ssz_static` (minimal) |
 | Everything else | Not there yet |
+
+## With other clients
+
+`apps/peer_probe` dials a node, or waits for one, and says who it is, what it answers and what went wrong. It asks for the status, the metadata, a ping and the last five blocks, follows `beacon_block` and `beacon_aggregate_and_proof`, and checks the root, the slot and the parent of each block. eth-cl-rattle ran on the same machine with real blocks of Hoodi, in both directions. The others are nodes of the public test network Hoodi that `apps/discover` had found on December 28, 2026, and we dialed them.
+
+| Client | Transport | Streams | What worked |
+|---|---|---|---|
+| eth-cl-rattle v0.5.1 | QUIC | QUIC | Everything but gossip, both ways: nobody made new blocks there |
+| eth-cl-rattle v0.5.1 | TCP | yamux | The same |
+| eth-cl-rattle v0.5.1 | TCP | mplex | The same, when we dial and name nothing but mplex |
+| Lighthouse v8.4.0-rc.2, two nodes | TCP | yamux | Everything. One was full and left after 7 seconds, the other one after a minute with 5 new blocks and 460 votes |
+| Prysm v7.4.0 | TCP | yamux | Everything, with 6 new blocks and 610 votes in 70 seconds |
+| Teku v26.11.1 and v26.12.0, three nodes | TCP | mplex, noted only with the third | The handshake, identify and the status. All three were full and left within half a second |
+| Nimbus | TCP | mplex | The handshake, identify, the status, the metadata and the ping, for 70 seconds. This node knew no blocks and followed no topics |
+| Lodestar, Grandine | | | None of the nodes that answered was one of them |
+
+We dialed twelve nodes on Hoodi. Of the five that aren't in the table, two never answered, one closed the connection at once, one address belonged to somebody else than its record said, and one knew only mplex, which this client didn't have yet. QUIC was only tried with eth-cl-rattle.
 
 ## Try it
 
@@ -103,7 +120,7 @@ The program names each case that fails, and counts those that it can't run yet. 
 | `pkg/secp256k1` | Signatures, recovery and key agreement for the network layer |
 | `pkg/discv5` | Node records and node discovery v5.1, without a socket |
 | `pkg/discv5_udp` | The socket and the clock for it |
-| `pkg/libp2p` | One connection of libp2p, without a socket: Noise, yamux, identify, ping |
+| `pkg/libp2p` | One connection of libp2p, without a socket: Noise, yamux, mplex, identify, ping |
 | `pkg/libp2p_gossip` | Gossipsub 1.2, without a socket |
 | `pkg/libp2p_reqresp` | Requests and responses between nodes as bytes, and their limits |
 | `pkg/libp2p_node` | All connections of a node with their sockets, over TCP and QUIC |
@@ -132,6 +149,7 @@ The program names each case that fails, and counts those that it can't run yet. 
 | `apps/speed` | Times the parts that take most of the time |
 | `apps/discover` | Finds nodes and prints their records |
 | `apps/quic_probe` | Connects to a peer over QUIC, waits for one, or times it |
+| `apps/peer_probe` | Talks with a node of any client, and says what worked |
 
 [docs/DESIGN.md](docs/DESIGN.md) says why it is built like this, with measurements. [docs/CLIENTS.md](docs/CLIENTS.md) says what was learned from which client.
 
