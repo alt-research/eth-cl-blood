@@ -174,9 +174,11 @@ priv fn register_all(w: World, chain: Chain, api: u64, slot: u64, book: Shared<M
     set_clock(w, chain, slot, 100)
     let second = ask_raw(api, "POST", "/eth/v1/validator/register_validator", is_json, std.bytes.of_str(list_text(mixed)))
     need(second.0 == 400, "registrations that aren't signed, or from the future: ${words_in(second)}")?
-    set_clock(w, chain, slot, 100)
-    let future = ask_raw(api, "POST", "/eth/v1/validator/register_validator", is_json, std.bytes.of_str(list_text([registration(w, s, 6, 6, std.u64.MAX, 0x99)])))
-    need(future.0 == 400 && words_in(future).contains("future"), "a registration from the future: ${words_in(future)}")?
+    for (alone, word) in [(registration(w, s, 1, 2, time + 1, 0x88), "signed"), (registration(w, s, 6, 6, std.u64.MAX, 0x99), "future")] {
+        set_clock(w, chain, slot, 100)
+        let said = ask_raw(api, "POST", "/eth/v1/validator/register_validator", is_json, std.bytes.of_str(list_text([alone.clone()])))
+        need(said.0 == 400 && words_in(said).contains(word), "one bad registration: ${words_in(said)}")?
+    }
     need(wait_until({ => told_of(book).len() >= 2 }), "the relay doesn't hear of a new registration")?
     let told = told_of(book)
     need(told[0].split("0x5555555555555555555555555555555555555555").len() == VALIDATORS + 1, "the relay hears of others than all known validators")?
@@ -184,12 +186,24 @@ priv fn register_all(w: World, chain: Chain, api: u64, slot: u64, book: Shared<M
     need(told[1].contains("0x3333") && told[1].split("fee_recipient").len() == 2, "the relay hears of more than the new registration: ${told[1]}")?
 }
 
+/// Asks for a block until the node makes it alone and without a question to the relay. It hears of a relay's state a little later.
+priv fn make_alone(w: World, chain: Chain, api: u64, slot: u64, proposer: u64, book: Shared<Mutex<stall.Book>>) -> Option<types.BlockContents>
+    needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { Trouble } {
+    for _ in 0..100 {
+        let before = questions_of(book)
+        let offer = ask_offer(w, chain, api, slot, proposer, 100, 0, [])
+        if offer.status == 200 && !offer.is_blinded && questions_of(book) == before { return .Some(read_as<types.BlockContents>(w.rules_at(slot), offer.bytes)?) }
+        nap(20)
+    }
+    .None
+}
+
 /// Sells blocks to a relay that is bad in all ways.
 priv fn trade_blindly(mut w: World, chain: Chain, last: u64, api: u64, baker: Shared<Mutex<BakerBook>>, book: Shared<Mutex<stall.Book>>)
     needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { Trouble, transition.Invalid } {
     let first = w.made[last].slot + 1
     let s = w.rules_at(first)
-    let turns = [first, first + 1, first + 2, first + 3]
+    let turns = [first, first + 1, first + 2, first + 3, first + 4]
     let proposers = proposers_of(mut w, last, turns.to_vec())?
     // The clock says that the node is in the first slot, so it soon asks the relay how it is. But nobody has registered yet.
     let early = ask_offer(w, chain, api, first, proposers[0], 100, 0, [])
@@ -259,6 +273,10 @@ priv fn trade_blindly(mut w: World, chain: Chain, last: u64, api: u64, baker: Sh
             need(said.0 == 400, "a blinded block with $number at $at: ${words_in(said)}")?
         }
     }
+    let impostor = block.clone()
+    impostor.proposer_index = proposers[0] ^ 1
+    let another = hand_in_blinded(w, chain, api, first, proposers[0] ^ 1, impostor)
+    need(another.0 == 400 && words_in(another).contains("proposer"), "a blinded block of somebody whose turn it isn't: ${words_in(another)}")?
     let forged = hand_in_blinded(w, chain, api, first, proposers[0] + 1, block)
     need(forged.0 == 400 && !has_seen(book, root), "a blinded block that somebody else has signed: ${words_in(forged)}")?
     let done = hand_in_blinded(w, chain, api, first, proposers[0], block)
@@ -281,33 +299,32 @@ priv fn trade_blindly(mut w: World, chain: Chain, last: u64, api: u64, baker: Sh
     need(taken.0 == 200 || taken.0 == 202, "the own block, though a blinded one was made too: ${words_in(taken)}")?
     need(wait_for_head(chain, ssz.Ssz.root(own.block, s)), "the own block isn't the head")?
 
-    // ── A relay that keeps the payload ──
+    // ── A relay that says that it can't bid ──
+    Shared.with_mutex(book) { mut all => all.is_closed = true }
     go_to(w, chain, turns[2])?
+    let .Some(alone) = make_alone(w, chain, api, turns[2], proposers[2], book)? else { fail Trouble { text: "a relay that can't bid is asked" } }
+    let quiet = hand_in_whole(w, chain, api, turns[2], proposers[2], alone)
+    need(quiet.0 == 200 || quiet.0 == 202, "the own block while the relay can't bid: ${words_in(quiet)}")?
+    need(wait_for_head(chain, ssz.Ssz.root(alone.block, s)), "the own block isn't the head while the relay can't bid")?
+    Shared.with_mutex(book) { mut all => all.is_closed = false }
+
+    // ── A relay that keeps the payload ──
+    go_to(w, chain, turns[3])?
     // The node has looked at the slot before by now, and the relay owes nothing for it.
     nap(4 * LOOK_AGAIN_MS)
-    let kept = sell_blindly(w, chain, api, turns[2], proposers[2], 100)?
+    let kept = sell_blindly(w, chain, api, turns[3], proposers[3], 100)?
     // The node only hears that it was taken, or that it wasn't.
     let is_silent = s.has(.Fulu)
     Shared.with_mutex(book) { mut all => all.deeds = [if is_silent { .Keeps } else { .Refuses }] }
-    let lost = hand_in_blinded(w, chain, api, turns[2], proposers[2], kept)
+    let lost = hand_in_blinded(w, chain, api, turns[3], proposers[3], kept)
     need(lost.0 == if is_silent { 202 } else { 500 }, "a block whose payload is kept: ${words_in(lost)}")?
     need(has_seen(book, ssz.Ssz.root(kept, s)), "the relay hasn't got the block")?
-    let instead = ask_offer(w, chain, api, turns[2], proposers[2], 0, 0, [])
+    let instead = ask_offer(w, chain, api, turns[3], proposers[3], 0, 0, [])
     need(instead.status == 400, "another block for the slot whose payload is kept: ${words_of_offer(instead)}")?
-    go_to(w, chain, turns[3])?
+    go_to(w, chain, turns[4])?
     // The node notes at the end of the slot that nothing came.
-    let last_one: Option<types.BlockContents> = .None
-    for _ in 0..100 {
-        let before = questions_of(book)
-        let offer = ask_offer(w, chain, api, turns[3], proposers[3], 100, 0, [])
-        if offer.status == 200 && !offer.is_blinded && questions_of(book) == before {
-            last_one = .Some(read_as<types.BlockContents>(s, offer.bytes)?)
-            break
-        }
-        nap(20)
-    }
-    let .Some(final) = last_one else { fail Trouble { text: "a relay that has kept a payload is asked again" } }
-    let ended = hand_in_whole(w, chain, api, turns[3], proposers[3], final)
+    let .Some(final) = make_alone(w, chain, api, turns[4], proposers[4], book)? else { fail Trouble { text: "a relay that has kept a payload is asked again" } }
+    let ended = hand_in_whole(w, chain, api, turns[4], proposers[4], final)
     need(ended.0 == 200 || ended.0 == 202, "the last block: ${words_in(ended)}")?
     need(wait_for_head(chain, ssz.Ssz.root(final.block, s)), "the last block isn't the head")?
     need(told_of(book).len() == 2, "the relay hears of the same registrations ${told_of(book).len()} times")?
@@ -469,7 +486,7 @@ priv fn trade_openly(mut w: World, chain: Chain, last: u64, api: u64, baker: Sha
 
     // ── A bid that comes through the network ──
     go_to(w, chain, turns[1])?
-    set_stall(book, .Good, GOOD_VALUE)
+    set_stall(book, .Good, GOOD_VALUE - 1)
     // The question makes the node order its own payload, so that the stall knows what to build.
     let (direct, _) = sell_openly(w, chain, api, turns[1], proposers[1], [entry_of(s, url, turns[1], 100, 0)])?
     let .Some(baked) = stall_payload(s, baker, w.time_of(turns[1], 0) / 1_000, bid_in(direct).parent_block_hash) else { fail Trouble { text: "the stall has no payload" } }
@@ -507,7 +524,23 @@ priv fn trade_openly(mut w: World, chain: Chain, last: u64, api: u64, baker: Sha
         if offer.status == 200 && questions_of(book) == before {
             let next = read_as<types.BeaconBlock>(s, offer.bytes)?
             need(bid_in(next).builder_index == transition.BUILDER_INDEX_SELF_BUILD && next.parent_root == third, "a bid is taken from nobody")?
-            return
+            // The network's bid of the same builder isn't taken either.
+            let .Some(baked) = stall_payload(s, baker, w.time_of(turns[3], 0) / 1_000, bid_in(next).parent_block_hash) else { fail Trouble { text: "the stall has no payload after a kept one" } }
+            set_clock(w, chain, turns[3], 100)
+            let heard = ask_raw(api, "POST", "/eth/v1/beacon/execution_payload_bids", stall_fields(s), ssz.encode(stall.offer(book, turns[3], third, baked, GOOD_VALUE), s))
+            need(heard.0 == 200, "a bid for everybody after a kept payload: ${words_in(heard)}")?
+            let without = ask_offer(w, chain, api, turns[3], proposers[3], 100, 0, [])
+            need(bid_in(read_as<types.BeaconBlock>(s, without.bytes)?).builder_index == transition.BUILDER_INDEX_SELF_BUILD, "a builder that has kept a payload sells through the network")?
+            // Another name for its host doesn't help: its number in the chain is the same.
+            let elsewhere = url.replace("127.0.0.1", "localhost")
+            for _ in 0..100u64 {
+                let again = ask_offer(w, chain, api, turns[3], proposers[3], 100, 0, [entry_of(s, elsewhere, turns[3], 100, 0)])
+                need(bid_in(read_as<types.BeaconBlock>(s, again.bytes)?).builder_index == transition.BUILDER_INDEX_SELF_BUILD, "a builder that has kept a payload sells under another name")?
+                if questions_of(book) > before { return }
+                // The host's name is looked up while the node goes on.
+                nap(20)
+            }
+            fail Trouble { text: "the builder isn't asked at its other name" }
         }
         nap(20)
     }
@@ -587,9 +620,12 @@ priv fn trade_in_node(mut w: World, last: u64, place: str, has_gap: bool, baker:
 
 /// What makes the stall a builder in the state.
 priv fn builder_requests(s: spec.Spec) -> types.ExecutionRequests needs { bls.Blst } {
-    let types.DepositData { pubkey, withdrawal_credentials, amount, signature } = stall.builder_deposit(s, transition.DOMAIN_BUILDER_DEPOSIT)
+    let message = types.DepositMessage { pubkey: key_with(stall.BUILDER), withdrawal_credentials: [0x44; 32], amount: 100_000_000_000 }
+    message.withdrawal_credentials[0] = transition.BUILDER_WITHDRAWAL_PREFIX
+    let domain = transition.compute_domain(transition.DOMAIN_BUILDER_DEPOSIT, s.version_of(.Phase0), ssz.ZERO_ROOT, s)
+    let signature = signed_with(stall.BUILDER, transition.compute_signing_root(message, domain, s))
     let requests = ssz.Ssz.zero<types.ExecutionRequests>(s)
-    requests.builder_deposits.items.push(types.BuilderDepositRequest { pubkey, withdrawal_credentials, amount, signature })
+    requests.builder_deposits.items.push(types.BuilderDepositRequest { pubkey: message.pubkey, withdrawal_credentials: message.withdrawal_credentials, amount: message.amount, signature })
     requests
 }
 
