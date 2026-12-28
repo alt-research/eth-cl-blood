@@ -1,0 +1,110 @@
+/// The servers for programs that belong to the node's user: the Beacon API, and numbers for Prometheus.
+namespace beacon
+
+/// Where a server listens.
+pub struct Door {
+    pub address: std.sys.IpAddr
+    /// With 0, the system picks one.
+    pub port: u16
+    /// The names by which it may be called. An empty list allows all.
+    pub hosts: Vec<str> = []
+}
+
+/// How long clients have to take their last answers when the node ends, in milliseconds.
+priv const LAST_ANSWERS_MS: u64 = 2_000
+/// The most that a request may bring, in bytes. Nobody has anything for the metrics.
+priv const NOTHING: u64 = 0
+
+/// Servers that listen, and don't answer yet. Tasks take them from here, since they can't be given what they own.
+priv struct Doors {
+    api: std.sync.Channel<web.Server>
+    metrics: std.sync.Channel<web.Server>
+    /// The handle of the API, if there is one, and then that of the metrics.
+    remotes: Vec<web.Remote>
+    has_api: bool
+}
+
+pub fn Doors.open(setup: Setup, signs: Signs) -> Doors needs { std.sys.Net, std.sys.Poll } fails { Trouble } {
+    let doors = Doors { api: std.sync.Channel.new<web.Server>(1), metrics: std.sync.Channel.new<web.Server>(1), remotes: Vec.new_linear(), has_api: false }
+    errdefer Doors.close(move doors)
+    if setup.api is .Some(door) {
+        let server = move open_door(door, "the Beacon API", 8)?
+        signs.api_port.store(server.port().to_u64(), .Release)
+        doors.remotes.push_linear(server.remote())
+        doors.has_api = true
+        give<web.Server>(doors.api, move server) { move back => back.close() }
+    }
+    if setup.metrics is .Some(door) {
+        let server = move open_door(door, "the metrics", 1)?
+        signs.metrics_port.store(server.port().to_u64(), .Release)
+        doors.remotes.push_linear(server.remote())
+        give<web.Server>(doors.metrics, move server) { move back => back.close() }
+    }
+    move doors
+}
+
+priv fn open_door(door: Door, what: str, workers: u64) -> web.Server needs { std.sys.Net, std.sys.Poll } fails { Trouble } {
+    let settings = web.Settings { address: .Some(door.address), hosts: door.hosts.clone(), workers, farewell: LAST_ANSWERS_MS }
+    let opened: Result<web.Server, std.sys.IoError> = move try web.Server.open(door.port, settings)
+    match move opened {
+        .Ok(server) => move server,
+        .Err(why) => fail Trouble { text: "can't listen on port ${door.port} of ${door.address.text()} for $what: ${why.kind.message()}" },
+    }
+}
+
+/// Lets the servers give the answers that they are making, and end.
+pub fn Doors.finish(doors: Doors) { for i in 0..doors.remotes.len_linear() { doors.remotes[i].stop() } }
+
+pub fn Doors.close(move doors: Doors) needs { std.sys.Net, std.sys.Poll } {
+    let Doors { api, metrics, remotes, .. } = move doors
+    std.sync.Channel.close_drain<web.Server>(move api) { move one => one.close() }
+    std.sync.Channel.close_drain<web.Server>(move metrics) { move one => one.close() }
+    std.Vec.drain_with(move remotes) { move one => web.Remote.release(move one) }
+}
+
+/// The task that answers the Beacon API.
+priv fn run_api(doors: Doors, chain: Chain, hall: Hall)
+    needs { bls.Blst, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let .Ok(server) = move doors.api.try_recv() else { return }
+    let memory = move beacon_api.Memory.new()
+    provide { web.Out.Socket, NodeChain(chain, hall), beacon_api.Work.None, beacon_api.Records.None, beacon_api.Api(memory) } { web.Server.run(move server) }
+    Shared.release_mutex(move memory)
+}
+
+/// The task that tells the metrics.
+priv fn run_metrics(doors: Doors, chain: Chain, hall: Hall) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let .Ok(server) = move doors.metrics.try_recv() else { return }
+    provide { Metrics(chain, hall) } { web.Server.run(move server) }
+}
+
+/// Text for Prometheus, with the names that all clients have agreed on.
+priv layer Metrics(chain: Chain, hall: Hall): web.Handler needs { std.sys.Clock } {
+    fn allow(_head: web.Head) -> u64 fails { web.Refusal } { NOTHING }
+
+    fn answer(move request: web.Request, mut answer: web.Answer) {
+        if request.head.path != "/metrics" {
+            answer.status = 404
+            return
+        }
+        answer.kind("text/plain; version=0.0.4")
+        answer.body.push_str(metrics_text(chain.board.view(), Shared.with_mutex(hall.peers) { mut all => all.clone() }, hall.station.slot_at(chain.now_ms())))
+    }
+}
+
+pub fn metrics_text(view: View, peers: Vec<beacon_api.Peer>, slot: u64) -> str {
+    let text = ""
+    let numbers: Vec<(str, u64)> = [
+        ("beacon_slot", slot), ("beacon_head_slot", view.head_slot), ("beacon_finalized_epoch", view.finalized.epoch)
+        ("beacon_current_justified_epoch", view.justified.epoch), ("beacon_fork_choice_blocks", view.places.len()), ("libp2p_peers", peers.len())
+    ]
+    for (name, value) in numbers { text.push("# TYPE $name gauge\n$name $value\n") }
+    // By direction and transport, with the name and the labels of Lighthouse and Grandine.
+    text.push("# TYPE libp2p_peers_multi gauge\n")
+    for transport in ["tcp", "quic"] {
+        for (direction, is_inbound) in [("inbound", true), ("outbound", false)] {
+            let count = peers.count { peer => peer.is_inbound == is_inbound && peer.address.contains("/quic-v1") == (transport == "quic") }
+            text.push("libp2p_peers_multi{direction=\"$direction\",transport=\"$transport\"} $count\n")
+        }
+    }
+    text
+}

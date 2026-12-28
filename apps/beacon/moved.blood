@@ -1,0 +1,112 @@
+/// States of the chain that were moved on through empty slots. The Beacon API needs them for duties and
+/// votes, and new blocks start from them.
+///
+/// The chain's own states stay as they are. The last few that were made are kept, since most questions
+/// are about the same ones, and the start of an epoch takes long.
+namespace beacon
+
+/// How many moved states are kept. They share most of their memory with the chain's.
+priv const MOST_MOVED: u64 = 6
+
+priv linear struct MovedState {
+    block: [u8; 32]
+    slot: u64
+    root: [u8; 32]
+    state: types.BeaconState
+    /// When it was used last, on a clock that counts uses.
+    used: u64
+}
+
+pub linear struct Moved {
+    c: transition.Context
+    uses: u64
+    states: Vec<MovedState>
+}
+
+/// A state of one's own, and its root.
+pub linear struct StateOf {
+    pub root: [u8; 32]
+    pub state: types.BeaconState
+}
+
+pub fn StateOf.release(move one: StateOf) {
+    let StateOf { state, .. } = move one
+    ssz.Live.release(move state)
+}
+
+/// `key` is random.
+pub fn Moved.new(key: [u8; 16]) -> Moved { Moved { c: transition.Context.new(std.crypto.SipKey.from_bytes(key)), uses: 0, states: Vec.new_linear() } }
+
+pub fn Moved.release(move moved: Moved) {
+    let Moved { states, .. } = move moved
+    std.Vec.drain_with(move states) { move one => drop_moved(move one) }
+}
+
+priv fn drop_moved(move one: MovedState) {
+    let MovedState { state, .. } = move one
+    ssz.Live.release(move state)
+}
+
+/// The state after a block, moved on to a slot. Nothing if the chain doesn't have the block any more, or
+/// if its state is later than that. Whoever else wants such a state waits meanwhile, mostly for the same
+/// one. `slot` may not be further in the future than anybody needs, since this goes through all epochs.
+pub fn Moved.find(moved: Shared<Mutex<Moved>>, board: Board, network: spec.Spec, block: [u8; 32], slot: u64) -> Option<StateOf> needs { bls.Blst, std.tasks.Tasks } {
+    Shared.with_mutex(moved) { mut all => all.make(board, network, block, slot) }
+}
+
+priv fn Moved.make(mut m: Moved, board: Board, network: spec.Spec, block: [u8; 32], slot: u64) -> Option<StateOf> needs { bls.Blst, std.tasks.Tasks } {
+    m.uses += 1
+    let best: Option<u64> = .None
+    for i in 0..m.states.len_linear() {
+        if m.states[i].block != block || m.states[i].slot > slot { continue }
+        if best is .Some(other) && m.states[other].slot >= m.states[i].slot { continue }
+        best = .Some(i)
+    }
+    if best is .Some(i) {
+        m.states[i].used = m.uses
+        if m.states[i].slot == slot { return .Some(StateOf { root: m.states[i].root, state: share_state(m.states[i].state) }) }
+    }
+    let found: Option<types.BeaconState> = if best is .Some(i) { .Some(share_state(m.states[i].state)) } else { board.state(block) }
+    let .Some(state) = move found else { return .None }
+    let s = network.at(network.fork_at(state.slot / network.slots_per_epoch))
+    if state.slot >= slot {
+        if state.slot > slot {
+            ssz.Live.release(move state)
+            return .None
+        }
+        let root = ssz.Live.root(mut state, s)
+        return .Some(StateOf { root, state: move state })
+    }
+    m.c.start()
+    if (try transition.process_slots_parallel(mut state, mut s, mut m.c, slot)) is .Err(_) {
+        ssz.Live.release(move state)
+        return .None
+    }
+    let root = transition.state_root_parallel(mut state, s)
+    m.keep(MovedState { block, slot, root, state: share_state(state), used: m.uses })
+    .Some(StateOf { root, state: move state })
+}
+
+/// Keeps a state in place of the one that nobody has used for the longest time.
+priv fn Moved.keep(mut m: Moved, move one: MovedState) {
+    if m.states.len_linear() < MOST_MOVED { return m.states.push_linear(move one) }
+    let oldest: u64 = 0
+    for i in 0..m.states.len_linear() { if m.states[i].used < m.states[oldest].used { oldest = i } }
+    drop_moved(move std.mem.replace(mut m.states[oldest], move one))
+}
+
+/// A kept state with this root.
+pub fn Moved.with_root(moved: Shared<Mutex<Moved>>, root: [u8; 32]) -> Option<types.BeaconState> {
+    Shared.with_mutex(moved) { mut all =>
+        for i in 0..all.states.len_linear() { if all.states[i].root == root { return .Some(share_state(all.states[i].state)) } }
+        .None
+    }
+}
+
+/// The slot of a kept state with this root.
+pub fn Moved.slot_of(moved: Shared<Mutex<Moved>>, root: [u8; 32]) -> Option<(u64, [u8; 32])> {
+    Shared.with_mutex(moved) { mut all =>
+        for i in 0..all.states.len_linear() { if all.states[i].root == root { return .Some((all.states[i].slot, all.states[i].block)) } }
+        .None
+    }
+}

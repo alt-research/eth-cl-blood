@@ -50,6 +50,9 @@ pub struct Setup {
     pub trusted: Vec<discv5.Record> = []
     pub target: u64 = 80
     pub groups: u64 = 0
+    pub has_execution: bool = false
+    pub api: Option<Door> = .None
+    pub metrics: Option<Door> = .None
 }
 
 /// What a running node shows to others, and what they can ask of it.
@@ -62,9 +65,14 @@ pub struct Signs {
     pub record: Shared<Mutex<str>>
     /// How many peers it has.
     pub peers: Atomic<u64>
+    /// Where the servers listen, once they do.
+    pub api_port: Atomic<u64>
+    pub metrics_port: Atomic<u64>
 }
 
-pub fn Signs.new() -> Signs { Signs { is_running: Atomic.new(false), stop: Atomic.new(false), record: Shared.new_mutex(""), peers: Atomic.new(0) } }
+pub fn Signs.new() -> Signs {
+    Signs { is_running: Atomic.new(false), stop: Atomic.new(false), record: Shared.new_mutex(""), peers: Atomic.new(0), api_port: Atomic.new(0), metrics_port: Atomic.new(0) }
+}
 
 pub fn Signs.release(move signs: Signs) {
     let Signs { record, .. } = move signs
@@ -103,7 +111,7 @@ priv fn open_service(setup: Setup, station: Station, epoch: u64) -> (libp2p.node
     let served: Vec<libp2p.reqresp.Protocol> = []
     let era = station.era(epoch)
     for protocol in libp2p.reqresp.PROTOCOLS { if is_answered(protocol) && protocol.is_served(era.fork) { served.push(protocol) } }
-    let settings = libp2p.node.Settings { agent: "eth-cl-blood", served, most: setup.target + setup.target / 2 + 32 }
+    let settings = libp2p.node.Settings { agent: OWN_NAME.clone(), served, most: setup.target + setup.target / 2 + 32 }
     let seed = try { libp2p.node.entropy()? } catch { _ => fail Trouble { text: "there is no randomness" } }
     let host = libp2p.node.Host.new(secret, seed, settings, station.rules_of(era.fork), gossip_config(station.network), libp2p.node.clock())
     let digests: Vec<[u8; 4]> = []
@@ -182,6 +190,10 @@ pub fn run_node(chain: Chain, setup: Setup, signs: Signs) -> Option<str>
     let station = Station.new(setup.network, view.genesis_time_ms, view.genesis_validators_root, setup.name, setup.groups)
     let epoch = station.epoch_of(station.slot_at(chain.now_ms()))
     let secret = try { libp2p.node.entropy()? } catch { _ => fail Trouble { text: "there is no randomness" } }
+    let doors = move Doors.open(setup, signs)?
+    defer Doors.close(move doors)
+    let hall = Hall.new(station, setup.has_execution, chain, secret)
+    defer Hall.release(move hall)
     let (service, own, tcp, quic) = open_service(setup, station, epoch)?
     defer libp2p.node.Service.release(move service)
     let finder = move open_finder(setup, station, epoch, tcp, quic)?
@@ -190,6 +202,8 @@ pub fn run_node(chain: Chain, setup: Setup, signs: Signs) -> Option<str>
     let ways = if quic is .Some(port) { "TCP port $tcp and QUIC port $port" } else { "TCP port $tcp" }
     say("this node is ${own.text()}, at $ways")
     say("its record is ${record.text()}")
+    if setup.api is .Some(door) { say("answers the Beacon API at ${door.address.text()}, port ${signs.api_port.load(.Acquire)}") }
+    if setup.metrics is .Some(door) { say("tells metrics at ${door.address.text()}, port ${signs.metrics_port.load(.Acquire)}") }
     let queues = Queues {
         posts: std.sync.Channel.new<Post>(MOST_POSTS), hunts: std.sync.Channel.new<Hunt>(16), errands: std.sync.Channel.new<Errand>(MOST_ERRANDS)
         finder: std.sync.Channel.new<discv5_udp.Node>(1), pulse: Atomic.new(0)
@@ -207,7 +221,14 @@ pub fn run_node(chain: Chain, setup: Setup, signs: Signs) -> Option<str>
         let server = fork { run_server(station, first_slot, queues.errands, chain.reader, chain.board, service, queues.pulse) }
         let from_network = fork { bring_network(service, queues.posts) }
         let from_chain = fork { bring_chain(chain, queues.posts) }
-        trouble = front.run(chain, service, queues, signs)
+        let api = fork { run_api(doors, chain, hall) }
+        let numbers = fork { run_metrics(doors, chain, hall) }
+        trouble = front.run(chain, service, queues, signs, hall)
+        // The last answers still need the chain.
+        hall.is_over.store(true, .Release)
+        Doors.finish(doors)
+        std.tasks.Task.join_ok(move api)
+        std.tasks.Task.join_ok(move numbers)
         // Whoever fills the queue goes on emptying its own source, so that all others can end.
         queues.posts.close()
         queues.hunts.close()
@@ -267,7 +288,7 @@ priv fn bring_chain(chain: Chain, posts: std.sync.Channel<Post>) {
 // ── The front's task ──
 
 /// Does what the front has to do until the node is to end. If something else ended before that, this says why.
-priv fn Front.run(mut f: Front, chain: Chain, service: libp2p.node.Service, queues: Queues, signs: Signs) -> Option<str>
+priv fn Front.run(mut f: Front, chain: Chain, service: libp2p.node.Service, queues: Queues, signs: Signs, hall: Hall) -> Option<str>
     needs { std.sys.Clock, std.sys.Stdio, secp256k1.Native } {
     let shown: Option<u64> = .None
     let trouble: Option<str> = .None
@@ -284,6 +305,7 @@ priv fn Front.run(mut f: Front, chain: Chain, service: libp2p.node.Service, queu
         f.give_out(chain, service, queues)
         let _ = queues.pulse.fetch_add(1, .Release)
         signs.peers.store(f.peer_count(), .Release)
+        f.show(hall, signs)
         if shown != .Some(f.slot) {
             shown = .Some(f.slot)
             say(f.state_line(chain))
