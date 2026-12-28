@@ -1,0 +1,93 @@
+# A private network of two nodes
+
+`tools/private_net/private_net.py` makes a small network on one Linux machine, watches it for some epochs, says what it saw and stops it. Each of the two nodes is a beacon node, a validator client and an execution client, and each of these programs can be another one. So a program of this repository can be tried with finished ones beside it.
+
+It is for tests only. Its keys come from words that everybody knows, its passwords are the same for all, and it isn't for real ETH. All programs listen on 127.0.0.1 only, and call nobody but each other.
+
+## Run it
+
+It needs Python 3 on Linux, `apps/genesis`, and the programs of the nodes: [eth-cl-rattle](https://github.com/alt-research/eth-cl-rattle/releases) v0.5.2 with its `beacon`, `validator` and `trusted_setup_4096.json` in one folder, and the execution client [eth-rattle](https://github.com/alt-research/eth-rattle).
+
+```sh
+blood build genesis.main -o genesis
+blood build validator.main -o validator
+export GENESIS=$PWD/genesis BLOOD_VALIDATOR=$PWD/validator
+export RATTLE_BEACON=PATH/beacon RATTLE_VALIDATOR=PATH/validator ETH_RATTLE=PATH/client
+tools/private_net/private_net.py run NEW-FOLDER
+```
+
+This takes about four minutes with slots of 2 s and epochs of 8 slots: 20 s until the chain starts, one epoch that isn't counted, six that are, and one more for the last votes. `run` ends with 0 only if all was well, and with 1 if not. The folder keeps the settings, the logs of all programs (`node1/beacon.log` and so on) and their data.
+
+| Command | |
+|---|---|
+| `run FOLDER` | Makes a network, watches it, checks and stops it |
+| `start FOLDER` | Makes one and leaves it running, or starts what doesn't run of one that is there |
+| `check FOLDER --epochs N` | Watches a running one for so many epochs, from the next one on |
+| `status FOLDER` | What runs, on which ports, and the head and finality of each node |
+| `pause FOLDER 2`, `resume FOLDER 2` | Stops the programs of a node, and starts them again |
+| `stop FOLDER` | Stops all |
+
+| Option | |
+|---|---|
+| `--nodes B/V/E,B/V/E` | The beacon node, validator client and execution client of each node. `rattle/rattle/eth-rattle` twice if nothing is said. There are `rattle` for the beacon node, `rattle` and `blood` for the validators, and `eth-rattle` and `eth-blood` for the execution client |
+| `--program NAME=FILE` | Where a program is, instead of the environment: `--program eth-blood=FILE` or `ETH_BLOOD=FILE` |
+| `--electra`, `--fulu`, `--gloas`, `--heze EPOCH` | When the forks come, or `never`. Electra and Fulu are there from the start, and the others don't come, if nothing is said |
+| `--validators 32,32` | How many each node has |
+| `--slot-ms 2000`, `--preset minimal` | The length of a slot, at least 1000, and `minimal` or `mainnet` |
+| `--port 21000` | The first of 20 ports. Each node has six: JSON-RPC, Engine API, Beacon API, TCP, discovery, QUIC |
+| `--epochs 6` | How many epochs are counted |
+| `--away 3-4` | Node 2 is stopped in these epochs and then comes back |
+
+A few that were run with two nodes of eth-cl-rattle v0.5.2, all with 100 % of the blocks and votes:
+
+```sh
+private_net.py run NEW-FOLDER --epochs 9 --fulu 2 --gloas 4 --heze 7                 # all forks from Electra on
+private_net.py run NEW-FOLDER --epochs 10 --away 3-4                                 # finality stops meanwhile
+private_net.py run NEW-FOLDER --epochs 9 --validators 48,16 --gloas 4 --away 3-4     # and here it goes on
+private_net.py run NEW-FOLDER --nodes rattle/rattle/eth-rattle,rattle/blood/eth-rattle
+```
+
+## What it checks
+
+Near the end of each slot it asks both beacon nodes for their head, their finality, the committees and the duties. At the end it reads the blocks of the counted epochs from both, and says for each node:
+
+- in how many of its turns there was a block,
+- how many of its votes got into blocks, how many of them had the right target and head, and how many slots that took,
+- how many messages of its validators in the sync committee are in blocks, and from Gloas on how many of their votes that a payload was there.
+
+All is well if 95 % of the blocks, votes and right targets are there, and 90 % of the right heads, sync messages and payload votes; if both nodes had the same head in 90 % of the looks, the same blocks in all slots, and everything final but the last two epochs; and if both execution clients have about as many blocks as the chain. After `--away`, the epochs in which the node was away and the one after don't count, and the node should have the same head again within two epochs.
+
+## Add a program
+
+`tools/private_net/programs.py` has one function per program, which gives its command line, and a table for each kind. A beacon node in Blood needs a function like `rattle_beacon` and an entry `"blood"` in `BEACON`. It gets
+
+- `net.folder` with `config.yaml`, `genesis.ssz`, `genesis.json` and `deposit_data.json`,
+- the ports `node.api`, `node.tcp`, `node.udp` and `node.quic`, and the execution client on `node.engine` with the secret in `node.jwt`,
+- `friends`, the records (`enr:…`) of the nodes that were started before,
+
+and has to answer `/eth/v1/node/identity` with its own record. Then:
+
+```sh
+private_net.py run NEW-FOLDER --nodes rattle/rattle/eth-rattle,blood/blood/eth-rattle --program blood-beacon=FILE
+```
+
+## The first state
+
+`apps/genesis` makes everything that the programs start from, and can be used alone:
+
+```sh
+genesis network FOLDER --validators 32,32 --gloas 2      # config.yaml, genesis.json, deposit_data.json, keys
+genesis state FOLDER BLOCK.json                          # genesis.ssz
+```
+
+In between, an execution client has to start with `genesis.json`, and `BLOCK.json` is its answer to `eth_getBlockByNumber("0x0", false)`. The state names this block, so both sides agree on how the chain begins. The program checks that the hash of the block fits its fields. The state comes from signed deposits as the specs say, is upgraded to the fork of epoch 0, and has to pass `is_valid_genesis_state`.
+
+## Limits
+
+- A slot has whole seconds in the execution client, so it can't be shorter than one.
+- eth-cl-rattle gives an execution client half a second for a payload that wasn't ordered before the slot, and gives up after a sixth of the slot. So with slots below 4 s such a block is always missed. It orders all blocks early whose validators it knows.
+- eth-cl-rattle v0.5.2 forgets validators of `apps/validator` some epochs after Gloas, and then orders nothing early. With slots of 2 s, blocks are missed and the check says so.
+- Both nodes are on one machine, with no delay between them.
+- The chain has no transactions and no blobs, and nobody deposits, exits or is slashed.
+- With 32 validators each, finality needs both nodes.
+- There is no Izar.
