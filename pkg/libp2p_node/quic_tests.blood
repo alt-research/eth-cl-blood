@@ -98,6 +98,7 @@ test "a peer that has TCP only" {
         let a = make_both(1, same)
         let b = make_node(2, same)
         let (silent, port) = silent_port()
+        let start = clock()
         let conn = dial_here(mut a, b.port(), .Some(port), .Some(b.host.id))
         for _ in 0..5 {
             turn(mut a, 1)
@@ -105,7 +106,11 @@ test "a peer that has TCP only" {
         }
         // TCP has to wait until it's clear that nobody answers.
         assert a.host.len() == 1 && b.host.len() == 0 && a.quic[0].endpoint.len() == 1 && a.host.take_events().len() == 0
-        a.tick_quic(clock() + QUIC_PATIENCE + 1)
+        let at = a.attempts[0].until
+        assert at >= start + QUIC_PATIENCE && at <= clock() + QUIC_PATIENCE
+        a.tick_quic(at - 1)
+        assert a.quic[0].endpoint.len() == 1 && a.attempts.len() == 1
+        a.tick_quic(at)
         assert a.quic[0].endpoint.len() == 0 && a.attempts.len() == 0
         until(mut a, mut b, have_met)
         assert count(a) == (0, 1)
@@ -333,6 +338,8 @@ test "a node wakes when a connection has to" {
         let (silent, port) = silent_port()
         be_quick(silent)
         let _ = dial_here(mut a, .None, .Some(port), .None)
+        // What has to be sent isn't kept waiting.
+        assert a.quic[0].rest(std.sys.Clock.now()) == 0
         turn(mut a, 1_000_000)
         assert drain(silent) >= 1200
         // After the tick nothing has to be done for 700 ms, but the packet goes out again before that.
@@ -383,12 +390,14 @@ test "room for connections over both" {
         for _ in 0..3 { sockets.push(connect(tcp ?? 0)) }
         until(mut a, mut b, { _, b => b.host.len() == 3 })
         assert b.host.room_for_quic() == (3, 0)
+        assert b.quic[0].endpoint.limits.most_from_one == 8
         let conn = dial_here(mut a, .None, quic, .Some(b.host.id))
         for _ in 0..30 {
             turn(mut a, 1)
             turn(mut b, 1)
         }
         assert b.host.len() == 3 && b.quic[0].endpoint.len() == 0 && !a.host.is_over(conn)
+        assert b.quic[0].endpoint.limits.most_from_one == 4
         // One less, and it gets in when it asks again.
         close_socket(sockets[0])
         until(mut a, mut b, { a, b => count(a) == (1, 0) && count(b) == (1, 0) })
@@ -507,6 +516,13 @@ test "a full socket for packets" {
         turn(mut a, 0)
         assert a.quic[0].is_full && a.quic[0].endpoint.packets_waiting() >= left
         // The other side reads it all, and once the poller says so the packets go.
+        let ready: Vec<std.sys.PollEvent> = []
+        let end = clock() + 60_000
+        while !ready.any({ event => event.token == token && event.writable }) {
+            assert clock() < end
+            turn(mut b, 1)
+            assert (try std.sys.Poll.wait(mut a.poller, mut ready, .Some(0))).is_ok()
+        }
         until(mut a, mut b, { a, _ => !a.quic[0].is_full })
         assert a.quic[0].endpoint.packets_waiting() == 0 && !a.host.is_over(conn)
         a.quic[0].port.fd = own
@@ -547,5 +563,92 @@ test "what an ending over QUIC means" {
         assert why_of(.Refused(0)) == .Left && why_of(.Refused(12)) == .Left && why_of(.Refused(10)) == .Broken(.Protocol)
         assert why_of(.Broken(0)) == .Broken(.Protocol) && why_of(.TooSlow) == .Broken(.TooSlow)
         assert why_of(.Stranger) == .Broken(.Noise(.Stranger))
+    }
+}
+
+test "somebody else over TCP" {
+    provide { std.sys.Host, Ends, libp2p.ngtcp2.Live, secp256k1.Native } {
+        let a = make_both(1, same)
+        let b = make_node(2, same)
+        let (silent, port) = silent_port()
+        // The peer that is dialed again has to be the same one.
+        let conn = dial_here(mut a, b.port(), .Some(port), .Some(a.host.id))
+        turn(mut a, 1)
+        a.tick_quic(a.attempts[0].until)
+        until(mut a, mut b, are_alone)
+        let stranger = Why.Broken(.Noise(.Stranger))
+        assert a.host.take_events() == [.Disconnected { conn, why: stranger }]
+        close_socket(silent)
+        a.close()
+        b.close()
+    }
+}
+
+test "a connection over QUIC that was there" {
+    provide { std.sys.Host, Ends, libp2p.ngtcp2.Live, secp256k1.Native } {
+        let a = make_both(1, same)
+        let b = make_both(2, same)
+        let conn = dial_here(mut a, b.port(), b.quic_port(), .Some(b.host.id))
+        until(mut a, mut b, have_met)
+        let .Some(number) = a.number_of(conn) else { assert false }
+        assert a.conn_of(number) == .Some(conn)
+        // Nothing is dialed again when it ends, not even if the time to do so hasn't come yet.
+        if a.attempts.len() == 0 {
+            a.attempts.push(Attempt { conn, tcp: here(b.port() ?? 0), id: .None, until: std.u64.MAX })
+        }
+        let .Some(there) = b.host.links.find_index({ link => link.is_here }) else { assert false }
+        b.host.disconnect(b.host.conn(there), clock())
+        until(mut a, mut b, are_alone)
+        let events = a.host.take_events()
+        assert events[events.len() - 1] == .Disconnected { conn, why: .Left } && a.conn_of(number) == .None
+        // Bytes of a socket are nothing for one over QUIC.
+        let conn = dial_here(mut a, .None, b.quic_port(), .Some(b.host.id))
+        a.host.receive(conn, [1, 2, 3], clock())
+        a.host.sent(conn, 3)
+        assert a.host.output(conn).len() == 0
+        until(mut a, mut b, have_met)
+        // Peers from one address count as one group in gossip, whatever their transport.
+        until(mut a, mut b, { a, b => is_known(a) && is_known(b) })
+        let .Some(place) = a.host.find(conn) else { assert false }
+        until(mut a, mut b, { a, _ => a.host.links[place].peer.is_some() })
+        let .Some(peer) = a.host.links[place].peer else { assert false }
+        let now = clock()
+        assert a.host.gossip.score(peer, now) == .Some(0.0)
+        for i in 0u32..100 {
+            let key: [u8; 37] = [7; 37]
+            std.bytes.store_u32_le_slice(mut key, 0, i)
+            let _ = a.host.gossip.connect(libp2p.PeerId.from_key(key), .V12, false, libp2p.gossip.group_of(here(1)), now)
+        }
+        assert (a.host.gossip.score(peer, now) ?? 0.0) < 0.0
+        a.close()
+        b.close()
+    }
+}
+
+test "limits that hold for one connection" {
+    provide { std.sys.Host, Ends, libp2p.ngtcp2.Live, secp256k1.Native } {
+        let a = make_both(1, { mut s => s.limits = libp2p.Limits { most_streams: 5, most_held: 300_000 } })
+        assert a.quic[0].endpoint.limits.streams == 5 && a.quic[0].endpoint.limits.most_held == 300_000
+        let b = make_both(2, same)
+        assert b.quic[0].endpoint.limits.streams == 128 && b.quic[0].endpoint.limits.most_held == 8_388_608
+        a.close()
+        b.close()
+    }
+}
+
+test "as many connections as there may be" {
+    provide { std.sys.Host, Ends, libp2p.ngtcp2.Live, secp256k1.Native } {
+        let b = make_both(2, { mut s => s.most = 2 })
+        let a = make_both(1, same)
+        for _ in 0..2 { let _ = b.host.dial(libp2p.Multiaddr.from_tcp(here(1)), .None, [9; 32], clock()) }
+        let conn = dial_here(mut a, .None, b.quic_port(), .Some(b.host.id))
+        for _ in 0..30 {
+            turn(mut a, 1)
+            turn(mut b, 1)
+        }
+        // It isn't worth an answer.
+        assert b.host.len() == 2 && b.quic[0].endpoint.len() == 0 && !a.host.is_over(conn)
+        a.close()
+        b.close()
     }
 }
