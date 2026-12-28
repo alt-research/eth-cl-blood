@@ -306,7 +306,7 @@ After each change of the head, the chain puts a new `View` on the board: the blo
 
 When nothing else is to do, the chain works for blocks that are still to come. It adds up the keys of the committees that vote in this slot, since the next block has their votes. In the last quarter of an epoch's last slot, it makes the state of the next epoch. If the head is more than four epochs behind the clock, it does neither, since going through many epochs would hold up everything else for minutes.
 
-All public keys become points before the chain starts (`Context.learn_keys_parallel`), so no block waits for them.
+All public keys become points before the chain starts (`Context.learn_saved_keys_parallel`), so no block waits for them. Those that an earlier start has left on disk take almost no time.
 
 ### The execution client
 
@@ -324,6 +324,50 @@ A node that starts again takes the newest final state on disk, applies the final
 
 The state on disk is the one of the checkpoint: that at the first slot of its epoch, also if the checkpoint's block is older. With the block's own state, fork choice would call the epoch before final, and refuse the blocks after it. If the two are of different forks, the next checkpoint's state is taken.
 
+### The network, and a node that follows a chain
+
+`beacon follow` is a whole node without an API of its own. Three more tasks stand between the network and the chain:
+
+    libp2p.node (sockets) ──> Front ──> Inbox of the chain
+              ▲                 │ ▲
+              │                 │ └── Outbox of the chain
+              │                 ├──> Server: what peers ask for that is on disk
+              └── commands ─────┴──> Finder: discv5, which other nodes there are
+
+The `Front` has the peers, `sync.Sync` and the topics. It touches neither a socket nor a clock, so tests can be the network, the peers and the chain. It says hello with a status, asks for metadata, and leaves those who don't say theirs in 15 seconds, are on another network or have made too many mistakes. How long a node is left alone after that depends on the reason: a minute if it went without a word, five if it was full, ten if it was stopped, two hours if it was wrong, and a day if it is elsewhere.
+
+| What | Most |
+|---|---|
+| Peers | the target and a quarter more |
+| Connections that are being made | 16 |
+| Nodes that are remembered | 4,096: the one goes that was away most often |
+| Messages that wait for the chain's word | 32,768 |
+| Pings, statuses and metadata for one peer | four times what one needs, then a refusal, and a goodbye if it goes on |
+| Answers from the disk at the same time | 128 |
+| Bytes of one answer that are on their way | 256 KiB, or one chunk |
+| Lines about wrong messages | 3 in a slot |
+
+The `Server` sends the next chunks of an answer when the network says that the peer has taken the last ones. In a test, a peer that takes 150 KB in a second gets 128 blocks of 100 KB, and the server adds no time to that. How much a peer may ask for in a time follows the quotas of `libp2p.reqresp`. Each request counts, also one that finds nothing, and whoever is ahead by more than ten seconds is refused.
+
+A first start needs the state of a node that the user trusts (`--checkpoint-sync-url`). `sync.check_start` looks whether the state, its block, the network and the age fit. A block that the user names with `--wss-checkpoint` has to be in the state's past: one that is later can't be checked yet, so the node doesn't start. After that, the folder is enough. Its search begins at the last final block, not at the oldest one on disk: peers would seem to be on another chain otherwise, and the node had no peers at all until that was put right.
+
+A signal to stop ends the node in order. The program takes signals before it starts any thread, since the system may give a signal to any thread that hasn't put it off. A thread without that ends the program at once, which this one survives, but peers hear no goodbye.
+
+On Hoodi, with TCP and QUIC, a target of 40 peers and no execution client, on an EPYC 7B12 with six threads at the lowest priority beside other programs, at a load of 15 to 30:
+
+| | |
+|---|---|
+| First start: the state of 236 MiB comes / the node runs | 51 s / 94 s |
+| From 96 slots behind to the head | 7 slots |
+| Heads that were those of a public node at the end of the slot | 56 of 56, and 56 of 56 after a restart |
+| From the arrival of a block to the event that names it as the new head, 63 slots | 59 ms, at most 187 |
+| Start from the disk, with the keys kept there and 256 blocks to go through | 20.5 s |
+| Peers a slot after that | 31 |
+| From the signal to the end | 2 s |
+| Most memory | 2.4 GB |
+
+Payloads are unchecked in these runs, since there was no execution client. Nobody has measured yet how it does beside other clients on the same machine at the same time.
+
 ### Saved blocks through the queues
 
 `beacon replay` gives saved blocks of a network to the same chain, with its tasks and its disk. `live` moves the clock, so that each block comes in its own slot and the chain has had the time before that. `fast` gives them in parts of 16, like a search. Files of blocks don't have the payloads that come apart from them, so it takes those for there (`Settings.believes_payloads`, which nothing else sets), and asks no execution client.
@@ -338,7 +382,7 @@ One run each on an EPYC 7B12 with 32 threads on 16 cores, at the lowest priority
 
 After the last block, the program had 1.4 GB for Hoodi. The start is that from a state in memory: it is written to disk, read again, and all keys become points. Votes from the network, columns and payloads are missing in these files, so this doesn't say what a node does under its usual load.
 
-`beacon apply` takes 41 ms for a block of Hoodi on one thread and 21 on six, so the way through the chain adds 13 and 19. Which part of it takes them hasn't been measured. It isn't only that `fork_choice.begin_block` checks signatures on one thread: with all threads there, one run gave 44 ms, at a load of 18. If the state of the next epoch were hashed when it is made ahead of time, the first block of an epoch would take 115 ms instead of 159.
+`beacon apply` takes 41 ms for a block of Hoodi on one thread and 21 on six, so the way through the chain adds 13 and 19. Which part of it takes them hasn't been measured. It isn't only that `fork_choice.begin_block` checks signatures on one thread: with all threads there, one run gave 44 ms, at a load of 18. These runs are from before the state of the next epoch was hashed ahead of time.
 
 ## Upgrades
 
