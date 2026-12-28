@@ -1,0 +1,313 @@
+/// A small chain whose messages are judged: right ones, wrong ones, and those that wait.
+namespace peer_probe
+
+priv const VALIDATORS: u64 = 64
+
+/// A network with all forks until Gloas from the start, so that votes have signatures that are quick to make.
+priv fn small_network() -> spec.Spec {
+    let s = spec.Spec.minimal(.Gloas)
+    for known in spec.FORKS { if s.has(known) { s.epochs[known.index()] = 0 } }
+    s
+}
+
+/// The secrets of the validators are the numbers from one on.
+priv fn with_key<T>(index: u64, use_it: |bls.SecretKey| -> T) -> Option<T> needs { bls.Blst } {
+    let bytes: [u8; 32] = [0; 32]
+    bytes[31] = (index + 1).to_u8()
+    let .Some(secret) = move bls.SecretKey.read(bytes) else { return .None }
+    let made = use_it(secret)
+    secret.wipe()
+    .Some(made)
+}
+
+priv struct Start { state: Vec<u8>, block: Vec<u8>, root: [u8; 32], committee: Vec<u64>, next: Vec<u64> }
+
+/// The first state of a chain, its block, and who votes in the first slot and the next one.
+priv fn small_start(s: spec.Spec) -> Start needs { bls.Blst } fails { transition.Invalid } { start_at(s, 0)? }
+
+priv fn start_at(s: spec.Spec, slot: u64) -> Start needs { bls.Blst } fails { transition.Invalid } {
+    let state = ssz.Live.zero<types.BeaconState>(s)
+    state.fork.current_version = s.version_of(s.fork)
+    state.slot = slot
+    let v = ssz.Ssz.zero<types.Validator>(s)
+    v.effective_balance = 32_000_000_000
+    v.exit_epoch = spec.FAR_FUTURE
+    v.withdrawable_epoch = spec.FAR_FUTURE
+    for i in 0..VALIDATORS {
+        v.pubkey = with_key(i, { key => key.public_key().write() }) ?? [0; 48]
+        state.validators.push(v)
+        state.balances.push(v.effective_balance)
+        state.previous_epoch_participation.push(0)
+        state.current_epoch_participation.push(0)
+        state.inactivity_scores.push(0)
+    }
+    let signed = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+    signed.message.slot = slot
+    signed.message.state_root = ssz.Live.root(mut state, s)
+    let bytes: Vec<u8> = []
+    ssz.Live.write(state, s, mut bytes)
+    let committee = try transition.get_beacon_committee(state, s, 0, 0)
+    let next = try transition.get_beacon_committee(state, s, 1, 0)
+    ssz.Live.release(move state)
+    Start { state: bytes, block: ssz.encode(signed, s), root: ssz.Ssz.root(signed.message, s), committee: committee?, next: next? }
+}
+
+priv fn vote_by(s: spec.Spec, voter: u64, signer: u64, block: [u8; 32], root: [u8; 32]) -> types.SingleAttestation needs { bls.Blst } {
+    vote_in(s, 0, 0, voter, signer, block, root)
+}
+
+/// A vote for a slot. From Gloas on, `index` says whether the payload is there.
+priv fn vote_in(s: spec.Spec, slot: u64, index: u64, voter: u64, signer: u64, block: [u8; 32], root: [u8; 32]) -> types.SingleAttestation needs { bls.Blst } {
+    let vote = ssz.Ssz.zero<types.SingleAttestation>(s)
+    vote.attester_index = voter
+    vote.data.slot = slot
+    vote.data.index = index
+    vote.data.beacon_block_root = block
+    vote.data.target = types.Checkpoint { epoch: 0, root }
+    let domain = transition.compute_domain(transition.DOMAIN_BEACON_ATTESTER, s.version_of(s.fork), [0; 32], s)
+    let message = transition.compute_signing_root(vote.data, domain, s)
+    vote.signature = with_key(signer, { key => key.sign(message).write() }) ?? [0; 96]
+    vote
+}
+
+priv fn gossip(time: u64, topic: libp2p.gossip.Topic, bytes: Vec<u8>) -> Entry { Entry { time, way: .Gossip([0; 4], topic), ssz: bytes.clone() } }
+
+/// Judges some messages of the small chain, and gives the report, all lines and how much was wrong.
+priv fn judge_all(s: spec.Spec, start: Start, entries: Vec<Entry>) -> (Vec<str>, Vec<str>, u64) needs { bls.Blst, kzg.Ckzg } fails { kzg.Error, Trouble } {
+    let c = Court.open(s, start.state, start.block, [3; 32], move kzg.Setup.load(0)?)?
+    for entry in entries { c.hear(entry.clone(), "somebody") }
+    let report = c.report()
+    let lines = c.lines.clone()
+    let faults = c.faults
+    c.close()
+    (report, lines, faults)
+}
+
+test "votes are right, wrong, known, or wait" {
+    provide { bls.Blst, kzg.Ckzg } {
+        let s = small_network()
+        let start = small_start(s)?
+        let voter = start.committee[0]
+        let other = start.committee[1]
+        let right = ssz.encode(vote_by(s, voter, voter, start.root, start.root), s)
+        // Another one of the same member, that nobody looks at any more.
+        let changed = right.clone()
+        changed[200] = changed[200] ^ 1
+        let forged = ssz.encode(vote_by(s, other, voter, start.root, start.root), s)
+        let lost = ssz.encode(vote_by(s, other, other, [7; 32], start.root), s)
+        let time = 1000
+        let entries: Vec<Entry> = [
+            gossip(time, .Vote(0), right), gossip(time, .Vote(0), right.clone()), gossip(time, .Vote(0), forged),
+            gossip(time, .Vote(0), lost), gossip(time, .Vote(0), right[1..].to_vec()), gossip(time, .Vote(0), changed),
+        ]
+        let (report, lines, faults) = judge_all(s, start, entries)?
+        assert report[1] == "votes: 6, and 1 times one again; right 1, of which 0 had to wait; known 2; wrong 2"
+        // The one that can't be read isn't counted for a slot.
+        assert report[2..] == ["   ignored 1: a message's block isn't known", "votes for slot 0: 4, of which 4 came before the next; a block has 0"]
+        assert faults == 2 && lines.len() == 3
+        assert lines[0].starts_with("WRONG: Topic.Vote { 0: 0 } of slot 0, ${forged.len()} bytes, hash ") && lines[0].ends_with("came 1000 ms into slot 0, somebody: a signature is wrong")
+        assert lines[1].starts_with("WRONG: Topic.Vote { 0: 0 }, ${forged.len() - 1} bytes") && lines[1].ends_with(": it can't be read")
+        assert lines[2].starts_with("ignored: Topic.Vote { 0: 0 } of slot 0")
+        // On another subnet it is refused.
+        let (_, lines, faults) = judge_all(s, start, [gossip(time, .Vote(1), right)])?
+        assert faults == 1 && lines[0].ends_with("an attestation is on the wrong subnet")
+    }
+}
+
+test "blocks and payloads that were asked for" {
+    provide { bls.Blst, kzg.Ckzg } {
+        let s = small_network()
+        let start = small_start(s)?
+        let next = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+        next.message.slot = 1
+        next.message.parent_root = [5; 32]
+        let time = s.slot_duration_ms
+        // The first block again, one whose parent is missing, bytes that are none, and a payload for a block
+        // from before the first.
+        let old = ssz.Ssz.zero<types.SignedExecutionPayloadEnvelope>(s)
+        let entries: Vec<Entry> = [
+            Entry { time, way: .AskedBlock, ssz: start.block.clone() }, Entry { time, way: .AskedBlock, ssz: ssz.encode(next, s) },
+            Entry { time, way: .AskedBlock, ssz: [1, 2, 3] }, Entry { time, way: .AskedPayload, ssz: ssz.encode(old, s) },
+        ]
+        let (report, lines, faults) = judge_all(s, start, entries)?
+        assert report == ["0 blocks were added up to slot 0; 0 of them and 0 payloads were asked for"] && faults == 2
+        assert lines[0].contains("somebody: ") && lines[1] == "WRONG: a block of 3 bytes that was asked for, somebody: it can't be read"
+    }
+}
+
+test "a vote that comes early waits for its time" {
+    provide { bls.Blst, kzg.Ckzg } {
+        let s = small_network()
+        let start = small_start(s)?
+        let voter = start.committee[0]
+        let early = vote_by(s, voter, voter, start.root, start.root)
+        // It's of the next slot, whose committee has other members, so it is wrong once that has begun.
+        early.data.slot = 1
+        let bytes = ssz.encode(early, s)
+        let later = Entry { time: s.slot_duration_ms + 1, way: .AskedBlock, ssz: start.block.clone() }
+        let (report, _, faults) = judge_all(s, start, [gossip(0, .Vote(0), bytes)])?
+        assert faults == 0 && report[1].contains("wrong 0") && report[2] == "   ignored 1: an attestation comes at the wrong time"
+        let (report, lines, faults) = judge_all(s, start, [gossip(0, .Vote(2), bytes), later])?
+        assert faults == 1 && report[1].contains("right 0") && report[1].contains("wrong 1") && lines[0].contains(", waited: ")
+    }
+}
+
+test "a judge doesn't start with another block's state" {
+    provide { bls.Blst, kzg.Ckzg } {
+        let s = small_network()
+        let start = small_start(s)?
+        let other = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+        for (state, block) in [
+            (start.state.clone(), ssz.encode(other, s)), (start.state[1..].to_vec(), start.block.clone()), (start.state.clone(), start.block[1..].to_vec()),
+            ([], start.block.clone()), (start.state.clone(), []),
+        ] {
+            let opened = move try Court.open(s, state, block, [3; 32], move kzg.Setup.load(0)?)
+            match move opened {
+                .Ok(c) => {
+                    c.close()
+                    assert false
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+}
+
+test "a tape gives back what was put on it" {
+    let tape: Vec<u8> = []
+    let digest: [u8; 4] = [1, 2, 3, 4]
+    let ways: Vec<Way> = [.Gossip(digest, .Block), .AskedBlock, .Gossip(digest, .Column(127)), .AskedPayload, .Gossip(digest, .Vote(0))]
+    for i in 0..ways.len() { record(mut tape, 1_798_474_938_705 + i, ways[i], Vec.filled(i * 100, i.to_u8())) }
+    let entries = read_tape(tape)?
+    assert entries.len() == ways.len()
+    for i in 0..ways.len() { assert entries[i].time == 1_798_474_938_705 + i && entries[i].way == ways[i] && entries[i].ssz == Vec.filled(i * 100, i.to_u8()) }
+    assert read_tape([])?.len() == 0
+    // One that ends early, or has something else on it.
+    for cut in [1u64, 399, 401, 410, 450] { assert (try read_tape(tape[..tape.len() - cut])) is .Err(_) }
+    tape[13] = 'x'
+    assert (try read_tape(tape)) is .Err(_)
+}
+
+test "the topics of each fork" {
+    let s = spec.Spec.mainnet(.Izar)
+    let words: fn(spec.Fork) -> str = { fork => std.text.join(topics_of(spec.Spec.mainnet(fork), [3, 90]).map({ topic => topic.word() }), " ") }
+    let start = "beacon_block proposer_slashing attester_slashing"
+    let later = "execution_payload payload_attestation_message execution_payload_bid proposer_preferences"
+    let columns = "data_column_sidecar_ data_column_sidecar_"
+    assert words(.Fulu) == "$start beacon_aggregate_and_proof $columns"
+    assert words(.Gloas) == "$start beacon_aggregate_and_proof $later $columns"
+    assert words(.Izar) == "$start beacon_attestation_ $later $columns"
+    // There is one subnet for votes from Izar on, and everybody follows it.
+    assert topics_of(s, []).contains(.Vote(0)) && !topics_of(s, []).contains(.Vote(1))
+    assert vote_bits(s) == [1, 0, 0, 0, 0, 0, 0, 0] && vote_bits(s.at(.Heze)) == [0; 8]
+    let wide = s.clone()
+    wide.attestation_subnet_count_izar = 11
+    assert vote_bits(wide) == [255, 7, 0, 0, 0, 0, 0, 0]
+}
+
+test "the columns that a node looks at" {
+    let s = spec.Spec.mainnet(.Izar)
+    let columns = columns_of(s, [9; 32])
+    assert columns.len() == 8 && columns.all({ column => column < 128 }) && columns != columns_of(s, [10; 32])
+    // It keeps the first of them, and looks at the rest.
+    assert sidecars.custody_groups(s, [9; 32], 4)?.all({ column => columns.contains(column) })
+    assert columns_of(s.at(.Electra), [9; 32]) == []
+}
+
+test "a message has one encoding and one slot" {
+    let s = spec.Spec.mainnet(.Izar)
+    let column = ssz.Ssz.zero<types.DataColumnSidecar>(s)
+    column.slot = 77
+    let bytes = ssz.encode(column, s)
+    assert (try slot_of(.Column(0), bytes, s)) is .Ok(.Some(77))
+    let vote = ssz.Ssz.zero<types.SingleAttestation>(s)
+    vote.data.slot = 78
+    assert slot_of(.Vote(0), ssz.encode(vote, s), s)? == .Some(78)
+    let seen = ssz.Ssz.zero<types.PayloadAttestationMessage>(s)
+    seen.data.slot = 79
+    assert slot_of(.PayloadVote, ssz.encode(seen, s), s)? == .Some(79)
+    let bid = ssz.Ssz.zero<types.SignedExecutionPayloadBid>(s)
+    bid.message.slot = 80
+    assert slot_of(.Bid, ssz.encode(bid, s), s)? == .Some(80)
+    let wanted = ssz.Ssz.zero<types.SignedProposerPreferences>(s)
+    wanted.message.proposal_slot = 81
+    assert slot_of(.Preferences, ssz.encode(wanted, s), s)? == .Some(81)
+    let payload = ssz.Ssz.zero<types.SignedExecutionPayloadEnvelope>(s)
+    payload.message.payload.slot_number = 82
+    assert slot_of(.Payload, ssz.encode(payload, s), s)? == .Some(82)
+    let block = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+    block.message.slot = 83
+    assert slot_of(.Block, ssz.encode(block, s), s)? == .Some(83)
+    let slashing = ssz.Ssz.zero<types.AttesterSlashing>(s)
+    assert slot_of(.AttesterSlashing, ssz.encode(slashing, s), s)? == .None
+    // The same bytes are no message of another topic.
+    assert (try slot_of(.PayloadVote, bytes, s)) is .Err(_) && (try slot_of(.Bid, ssz.encode(seen, s), s)) is .Err(_)
+}
+
+test "votes for each slot, in time and in blocks" {
+    provide { bls.Blst, kzg.Ckzg } {
+        let s = small_network()
+        let start = small_start(s)?
+        let entries: Vec<Entry> = []
+        // The last one comes in the last moment of the slot, and another after it.
+        for (i, time) in [(0u64, 0u64), (1, s.slot_duration_ms - 1), (2, s.slot_duration_ms)] {
+            let vote = vote_by(s, start.committee[0], start.committee[0], start.root, start.root)
+            vote.committee_index = i
+            entries.push(gossip(time, .Vote(0), ssz.encode(vote, s)))
+        }
+        let (report, _, _) = judge_all(s, start, entries)?
+        assert report[report.len() - 1] == "votes for slot 0: 3, of which 2 came before the next; a block has 0"
+        let signed = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+        for (slot, bits) in [(4u64, [255u8, 1]), (5, [3, 0]), (4, [0, 128])] {
+            let vote = ssz.Ssz.zero<types.Attestation>(s)
+            vote.data.slot = slot
+            vote.aggregation_bits = ssz.Bits { bytes: bits[..].to_vec(), len: 16 }
+            signed.message.body.attestations.items.push(vote)
+        }
+        assert block_votes(signed, 4) == 10 && block_votes(signed, 5) == 2 && block_votes(signed, 6) == 0
+    }
+}
+
+test "the payload of the first block counts as there" {
+    provide { bls.Blst, kzg.Ckzg } {
+        let s = small_network()
+        let start = small_start(s)?
+        for index in 0..2 {
+            let vote = vote_in(s, 1, index, start.next[0], start.next[0], start.root, start.root)
+            let (report, _, faults) = judge_all(s, start, [gossip(s.slot_duration_ms + 5, .Vote(2), ssz.encode(vote, s))])?
+            assert faults == 0 && report[1] == "votes: 1, and 0 times one again; right 1, of which 0 had to wait; known 0; wrong 0"
+        }
+    }
+}
+
+test "a message waits for its block for two slots" {
+    provide { bls.Blst, kzg.Ckzg } {
+        let s = small_network()
+        let start = small_start(s)?
+        let vote = vote_by(s, start.committee[0], start.committee[0], [7; 32], start.root)
+        let c = Court.open(s, start.state, start.block, [3; 32], move kzg.Setup.load(0)?)?
+        defer c.close()
+        c.hear(gossip(0, .Vote(0), ssz.encode(vote, s)), "somebody")
+        // Whenever something comes that can help others, all that wait are tried again.
+        for (slot, waiting) in [(2u64, 1u64), (3, 0)] {
+            c.hear(Entry { time: slot * s.slot_duration_ms, way: .AskedBlock, ssz: start.block.clone() }, "somebody")
+            assert c.waiting.len() == waiting
+        }
+        assert c.tallies[0].ignored == [("a message's block isn't known", 1)] && c.report().len() == 4
+    }
+}
+
+test "blocks from before the first one aren't needed" {
+    provide { bls.Blst, kzg.Ckzg } {
+        let s = small_network()
+        let start = start_at(s, 3)?
+        for (slot, faults) in [(2u64, 0u64), (3, 1)] {
+            let other = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+            other.message.slot = slot + 1
+            other.message.parent_root = [5; 32]
+            let entry = Entry { time: 4 * s.slot_duration_ms, way: .AskedBlock, ssz: ssz.encode(other, s) }
+            let (_, _, found) = judge_all(s, start, [entry])?
+            assert found == faults
+        }
+    }
+}

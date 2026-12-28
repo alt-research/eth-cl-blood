@@ -1,0 +1,477 @@
+/// Whole networks of nodes, over IPv4 and IPv6. The test carries the packets and is the clock.
+namespace discv5
+
+/// Where node `number` lives in IPv6: each one in a network of its own.
+priv fn home_v6(number: u64) -> std.sys.SocketAddr {
+    let bytes: [u8; 16] = [0; 16]
+    bytes[0] = 0x26
+    bytes[1] = 0x06
+    bytes[6] = (number >> 8).to_u8()
+    bytes[7] = (number & 255).to_u8()
+    bytes[15] = 1
+    std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(bytes), 9000)
+}
+
+/// A node with both kinds of addresses in its record.
+priv fn node_with_both(number: u64, boot: Vec<Record>) -> Discovery
+    needs { secp256k1.Native } fails { std.NotFound } {
+    let node = move node_with(number, Config { uses_v6: true, boot: boot.clone() }, .Some(home(number)))?
+    let entries = node.entries()
+    entries.set_address("udp", home_v6(number))
+    assert node.set_entries(entries)
+    move node
+}
+
+/// The address of node `number` from which it sends to `to`.
+priv fn home_like(number: u64, to: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    if to is .V4 { .. } { home(number) } else { home_v6(number) }
+}
+
+/// Lets all nodes live for one moment. Packets from and to the addresses in `silent` are lost. Says
+/// how many checks the nodes have sent.
+priv fn step(mut nodes: Vec<Discovery>, now: u64, silent: Vec<std.sys.SocketAddr>) -> u64 needs { secp256k1.Native } {
+    let checks: u64 = 0
+    for i in 0..nodes.len() {
+        let before = nodes[i].last_number
+        nodes[i].tick(now)
+        for call in nodes[i].calls { if call.goal == .Check && call.number > before { checks += 1 } }
+    }
+    for i in 0..nodes.len() {
+        for packet in nodes[i].take_packets() {
+            let from = home_like(i, packet.to)
+            if contains(silent, from) || contains(silent, packet.to) { continue }
+            for j in 0..nodes.len() {
+                if home_like(j, packet.to) == packet.to { nodes[j].receive(now, from, packet.bytes) }
+            }
+        }
+        let _ = nodes[i].take_events()
+    }
+    checks
+}
+
+/// A network in which each node knows the first one, after this time.
+priv fn network(count: u64, has_both: bool, silent: Vec<std.sys.SocketAddr>, time: u64) -> Vec<Discovery>
+    needs { secp256k1.Native } fails { std.NotFound } {
+    let nodes: Vec<Discovery> = Vec.new_linear()
+    errdefer { for node in move nodes { node.close() } }
+    let boot: Vec<Record> = []
+    for i in 0..count {
+        nodes.push(if has_both { move node_with_both(i, boot)? } else { move node_at_home(i, boot)? })
+        if i == 0 { boot.push(nodes[0].record()) }
+    }
+    let now: u64 = 0
+    while now < time {
+        now += 100
+        let _ = step(mut nodes, now, silent)
+    }
+    move nodes
+}
+
+/// How many of the others have this record of node `number`.
+priv fn have_newest(nodes: Vec<Discovery>, number: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0..nodes.len() {
+        if i != number && nodes[i].table.get(nodes[number].id()) is .Some(node) && node.record == nodes[number].record() {
+            count += 1
+        }
+    }
+    count
+}
+
+test "everybody hears of a new record soon" {
+    provide { secp256k1.Native } {
+        for count in [2u64, 5, 12, 24] {
+            let nodes = move network(count, false, [], 120000)?
+            defer { for node in move nodes { node.close() } }
+            let now: u64 = 120000
+            // The first node, which all others ask, and the last one, which asks others.
+            for number in [0u64, count - 1] {
+                let known = have_newest(nodes, number)
+                // All of them, as far as a bucket has room.
+                assert known + 1 == count || count == 24 && known >= 20
+                let entries = nodes[number].entries()
+                entries.set("eth2", [1])
+                assert nodes[number].set_entries(entries) && have_newest(nodes, number) == 0
+                let start = now
+                while have_newest(nodes, number) < known {
+                    now += 100
+                    let _ = step(mut nodes, now, [])
+                    // Ten seconds between two checks, and the time for four packets.
+                    assert now <= start + 11000
+                }
+            }
+        }
+    }
+}
+
+test "a node isn't checked more often than needed" {
+    provide { secp256k1.Native } {
+        for count in [2u64, 5] {
+            let nodes = move network(count, false, [], 700000)?
+            defer { for node in move nodes { node.close() } }
+            let pairs = count * (count - 1)
+            let now: u64 = 700000
+            let checks: u64 = 0
+            while now < 700000 + 1200000 {
+                now += 100
+                checks += step(mut nodes, now, [])
+            }
+            // One in five minutes, each way.
+            assert checks == 4 * pairs
+            // A record that changes all the time brings one in ten seconds, from this node only.
+            checks = 0
+            while now < 700000 + 1200000 + 60000 {
+                now += 100
+                if now % 1000 == 0 {
+                    let entries = nodes[0].entries()
+                    entries.set_number("n", now)
+                    assert nodes[0].set_entries(entries)
+                }
+                checks += step(mut nodes, now, [])
+            }
+            assert checks >= 5 * (count - 1) && checks <= 7 * (count - 1) + pairs
+        }
+    }
+}
+
+test "a node that calls from either of its addresses" {
+    provide { secp256k1.Native } {
+        for (from, to, is_known) in [
+            (home(0), home(1), true), (home_v6(0), home_v6(1), true),
+            // Another address than its own ones, or the right one with another port.
+            (home(5), home(1), false), (home_v6(5), home_v6(1), false),
+            (std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([11, 0, 0, 1]), 9001), home(1), false),
+        ] {
+            let a = move node_with_both(0, [])?
+            defer a.close()
+            let b = move node_with_both(1, [])?
+            defer b.close()
+            assert ping(mut a, 100, b.record(), to, .Ping).is_some()
+            let _ = carry(mut a, mut b, 100, from, to)
+            assert b.sessions.record(Peer { id: a.id(), at: from }) == .Some(a.record())
+            let known = b.table.get(a.id())
+            assert known.is_some() == is_known
+            if known is .Some(node) { assert node.at == from }
+        }
+        // A node that can't send over IPv6 has no use for that address.
+        let a = move node_with_both(0, [])?
+        defer a.close()
+        let b = move node_at_home(1, [])?
+        defer b.close()
+        assert ping(mut a, 100, b.record(), home_v6(1), .Ping).is_some()
+        let _ = carry(mut a, mut b, 100, home_v6(0), home_v6(1))
+        assert b.sessions.len() == 1 && b.table.get(a.id()).is_none()
+    }
+}
+
+/// Lets two nodes live until `end`. Gives the numbers of the pongs and of the failures at node 0.
+priv fn live_with(mut nodes: Vec<Discovery>, start: u64, end: u64, silent: Vec<std.sys.SocketAddr>) -> (Vec<u64>, Vec<u64>)
+    needs { secp256k1.Native } {
+    let pongs: Vec<u64> = []
+    let failures: Vec<u64> = []
+    let now = start
+    while now < end {
+        for i in 0..nodes.len() { nodes[i].tick(now) }
+        for i in 0..nodes.len() {
+            for packet in nodes[i].take_packets() {
+                let from = home_like(i, packet.to)
+                if contains(silent, from) || contains(silent, packet.to) { continue }
+                for j in 0..nodes.len() {
+                    if home_like(j, packet.to) == packet.to { nodes[j].receive(now, from, packet.bytes) }
+                }
+            }
+        }
+        for event in nodes[0].take_events() {
+            if event is .Pong { number, .. } { pongs.push(number) }
+            if event is .Failed { number } { failures.push(number) }
+        }
+        now += 100
+    }
+    (pongs, failures)
+}
+
+test "a node of which one address is silent" {
+    provide { secp256k1.Native } {
+        for (first, second) in [(home(1), home_v6(1)), (home_v6(1), home(1))] {
+            let nodes: Vec<Discovery> = Vec.new_linear()
+            defer { for node in move nodes { node.close() } }
+            nodes.push(move node_with_both(0, [])?)
+            nodes.push(move node_with_both(1, [])?)
+            nodes[0].next_refresh = MAX_U64
+            nodes[1].next_refresh = MAX_U64
+            let record = nodes[1].record()
+            let id = record.id()
+            nodes[0].add(0, record)
+            // The call goes on at the other address, and the caller sees one answer.
+            let .Some(number) = nodes[0].ping(0, record) else { assert false }
+            let (pongs, failures) = live_with(mut nodes, 0, 5000, [first])
+            assert pongs == [number] && failures.len() == 0
+            assert nodes[0].table.get(id) is .Some(node) && node.at == second && node.answers > 0
+            // Now it is asked there at once.
+            let .Some(next) = nodes[0].ping(5000, record) else { assert false }
+            let (soon, _none) = live_with(mut nodes, 5000, 5100, [first])
+            assert soon == [next]
+            // It has moved: a check finds it at the other address, and it stays in the table.
+            let _ = live_with(mut nodes, 5100, 60000, [second])
+            assert nodes[0].table.get(id) is .Some(node) && node.at == first && node.answers > 2
+            // It is gone: one failure for one question, and it leaves the table.
+            let .Some(last) = nodes[0].talk(60000, record, b"x", [1]) else { assert false }
+            let (after, failed) = live_with(mut nodes, 60000, 63000, [first, second])
+            assert after.len() == 0 && failed.len() == 0
+            let (_after, failed_now) = live_with(mut nodes, 63000, 64100, [first, second])
+            assert failed_now == [last]
+            let _ = live_with(mut nodes, 64100, 200000, [first, second])
+            assert nodes[0].table.get(id).is_none() && nodes[0].calls.len() == 0
+        }
+    }
+}
+
+test "a network in which some addresses are silent" {
+    provide { secp256k1.Native } {
+        // Nodes 1, 4 and 7 are only there over IPv6, and nodes 2, 5 and 8 only over IPv4.
+        let count: u64 = 9
+        let silent: Vec<std.sys.SocketAddr> = []
+        for i in 0..count {
+            if i % 3 == 1 { silent.push(home(i)) }
+            if i % 3 == 2 { silent.push(home_v6(i)) }
+        }
+        let nodes = move network(count, true, silent, 120000)?
+        defer { for node in move nodes { node.close() } }
+        for i in 0..count {
+            for j in 0..count {
+                let can_meet = i != j && (i % 3 == 0 || j % 3 == 0 || i % 3 == j % 3)
+                let known = nodes[i].table.get(nodes[j].id())
+                let is_live = known is .Some(node) && node.answers > 0
+                assert is_live == can_meet
+                if is_live && known is .Some(node) { assert !contains(silent, node.at) }
+            }
+        }
+    }
+}
+
+test "a new record keeps the address that works" {
+    provide { secp256k1.Native } {
+        let nodes: Vec<Discovery> = Vec.new_linear()
+        defer { for node in move nodes { node.close() } }
+        nodes.push(move node_with_both(0, [])?)
+        nodes.push(move node_with_both(1, [])?)
+        nodes[0].add(0, nodes[1].record())
+        let _ = live_with(mut nodes, 0, 30000, [home(1)])
+        let .Some(before) = nodes[0].table.get(nodes[1].id()) else { assert false }
+        assert before.at == home_v6(1) && before.answers > 0
+        let entries = nodes[1].entries()
+        entries.set("eth2", [1])
+        assert nodes[1].set_entries(entries)
+        let _ = live_with(mut nodes, 30000, 42000, [home(1)])
+        let .Some(after) = nodes[0].table.get(nodes[1].id()) else { assert false }
+        assert after.record == nodes[1].record() && after.at == home_v6(1) && after.answers >= before.answers
+        // Without that address, it is asked at the other one, and has to answer there first.
+        entries.set_address("udp", home_v6(7))
+        assert nodes[1].set_entries(entries)
+        nodes[0].table.add(42000, nodes[1].record(), home(1))
+        let .Some(moved) = nodes[0].table.get(nodes[1].id()) else { assert false }
+        assert moved.at == home(1) && moved.answers == 0
+    }
+}
+
+test "a node that calls from its other address keeps its place" {
+    provide { secp256k1.Native } {
+        let a = move node_with_both(0, [])?
+        defer a.close()
+        let b = move node_with_both(1, [])?
+        defer b.close()
+        b.add(100, a.record())
+        let _ = b.ping(100, a.record())
+        let _ = carry(mut a, mut b, 100, home(0), home(1))
+        assert b.table.get(a.id()) is .Some(node) && node.at == home(0) && node.answers == 1
+        // It has a newer record too, which the handshake over IPv6 brings.
+        let entries = a.entries()
+        entries.set("eth2", [1])
+        assert a.set_entries(entries)
+        assert ping(mut a, 200, b.record(), home_v6(1), .Ping).is_some()
+        let _ = carry(mut a, mut b, 200, home_v6(0), home_v6(1))
+        let .Some(known) = b.table.get(a.id()) else { assert false }
+        assert known.record == a.record() && known.at == home(0) && known.answers == 1
+    }
+}
+
+test "a call that finds no room at the other address is over" {
+    provide { secp256k1.Native } {
+        let a = move node_with_both(0, [])?
+        defer a.close()
+        a.next_refresh = MAX_U64
+        let .Some(number) = a.ping(0, record_with("11.0.1.1:9000", "[2606:4700::1]:9000")?) else { assert false }
+        a.tick(1000)
+        // As many calls as may be open to one network go to that of the second address.
+        for i in 0..CALLS_TO_ADDRESS {
+            assert a.ping(1000, record_at(10 + i, address("[2606:4700::$i:7]:9000")?, 1)?).is_some()
+        }
+        assert a.ping(1000, record_at(9, address("[2606:4700::9]:9000")?, 1)?) == .None
+        a.tick(1999)
+        assert a.take_events().len() == 0
+        a.tick(2000)
+        let events = a.take_events()
+        assert events.len() == 1
+        assert events[0] is .Failed { number: failed } && failed == number
+        assert a.calls.len() == CALLS_TO_ADDRESS
+    }
+}
+
+test "a handshake that is refused at one address is tried at the other" {
+    provide { secp256k1.Native } {
+        let a = move node_with_both(0, [])?
+        defer a.close()
+        let b = move node_with_both(1, [])?
+        defer b.close()
+        let .Some(number) = a.ping(100, b.record()) else { assert false }
+        // Whoever is at the first address now asks who this is again and again.
+        for _ in 0..2 {
+            let packet = only_packet(mut a)?
+            assert packet.to == home(1)
+            let nonce = Packet.read(b.mask, packet.bytes)?.nonce
+            a.receive(110, home(1), write_challenge(a.mask, Start { iv: [1; 16], nonce }, [2; 16], 0).packet)
+        }
+        let next = only_packet(mut a)?
+        assert next.to == home_v6(1) && a.take_events().len() == 0
+        b.receive(120, home_v6(0), next.bytes)
+        let _ = carry(mut a, mut b, 120, home_v6(0), home_v6(1))
+        assert has_pong(mut a, number)
+    }
+}
+
+test "a ping of the caller is as good as a check, and goes where the record says" {
+    provide { secp256k1.Native } {
+        let a = move node_at_home(0, [])?
+        defer a.close()
+        let b = move node_at_home(1, [])?
+        defer b.close()
+        a.next_refresh = MAX_U64
+        a.add(0, b.record())
+        a.tick(0)
+        let _ = carry(mut a, mut b, 0, home(0), home(1))
+        assert a.calls.len() == 0
+        let _ = a.ping(9000, b.record())
+        assert carry(mut a, mut b, 9000, home(0), home(1)) == 2
+        a.tick(28999)
+        assert a.calls.len() == 0
+        a.tick(29000)
+        assert a.calls.len() == 1
+        let _ = a.take_packets()
+        // The caller knows of a newer record than the table, with another address.
+        assert a.ping(30000, record_at(1, home(7), 2)?).is_some()
+        assert only_packet(mut a)?.to == home(7)
+    }
+}
+
+/// The record of a node with these two addresses.
+priv fn record_with(v4: str, v6: str) -> Record needs { secp256k1.Native } fails { std.NotFound, std.Malformed } {
+    let entries = Entries.new()
+    entries.set_address("udp", address(v4)?)
+    entries.set_address("udp", address(v6)?)
+    let key = move secret_for(1)
+    defer key.wipe()
+    let .Some(record) = entries.sign(key, 1) else { fail std.NotFound {} }
+    record
+}
+
+test "which address of a node is asked" {
+    provide { secp256k1.Native } {
+        let v4 = Config {}
+        let both = Config { uses_v6: true }
+        let only_v6 = Config { uses_v4: false, uses_v6: true }
+        let near = address("10.0.0.7:9000")?
+        // The two addresses of a node, who names it, and where it is asked first and then.
+        for (at_v4, at_v6, from, first, second) in [
+            ("8.8.8.8:9000", "[2606:4700::1]:9000", home(3), "8.8.8.8:9000", "[2606:4700::1]:9000"),
+            // Nobody outside may name an address of the own network, not even the node itself.
+            ("10.0.0.1:9000", "[2606:4700::1]:9000", home(3), "[2606:4700::1]:9000", ""),
+            ("8.8.8.8:9000", "[fc00::1]:9000", home(3), "8.8.8.8:9000", ""),
+            ("10.0.0.1:9000", "[2606:4700::1]:9000", near, "10.0.0.1:9000", "[2606:4700::1]:9000"),
+            ("8.8.8.8:9000", "[fc00::1]:9000", near, "8.8.8.8:9000", ""),
+            ("127.0.0.1:9000", "[fc00::1]:9000", near, "[fc00::1]:9000", ""),
+            // A port of another protocol, and an address that nobody has.
+            ("8.8.8.8:53", "[2606:4700::1]:9000", home(3), "[2606:4700::1]:9000", ""),
+            ("8.8.8.8:9000", "[2606:4700::1]:53", home(3), "8.8.8.8:9000", ""),
+            ("0.0.0.0:9000", "[2606:4700::1]:9000", home(3), "[2606:4700::1]:9000", ""),
+            ("8.8.8.8:9000", "[ff02::1]:9000", home(3), "8.8.8.8:9000", ""),
+            ("10.0.0.1:9000", "[fc00::1]:9000", home(3), "", ""),
+        ] {
+            let record = record_with(at_v4, at_v6)?
+            let named = named_endpoint(both, record, from)
+            if first == "" {
+                assert named == .None
+                continue
+            }
+            assert named == .Some(address(first)?)
+            assert other_endpoint(both, record, address(first)?) == if second == "" { .None } else { .Some(address(second)?) }
+            // Who has only one kind of address sends only to that kind.
+            if named_endpoint(v4, record, from) is .Some(at) { assert at == address(at_v4)? }
+            if named_endpoint(only_v6, record, from) is .Some(at) { assert at == address(at_v6)? }
+            assert other_endpoint(v4, record, address(at_v4)?) == .None
+            assert other_endpoint(only_v6, record, address(at_v6)?) == .None
+        }
+    }
+}
+
+test "a node can't get past the limit for its network with a second address" {
+    provide { secp256k1.Native } {
+        let own = NodeId { bytes: [0; 32] }
+        for moves in [false, true] {
+            let table = Table.new(own)
+            // Each node names an address in a network of its own, and all of them one in the same.
+            for i in 1..200 {
+                let record = record_with("11.0.$i.1:9000", "[2606:4700::$i]:9000")?
+                let key = move secret_for(i)
+                defer key.wipe()
+                let .Some(signed) = record.entries().sign(key, 1) else { assert false }
+                let _ = table.add(100, signed, address("11.0.$i.1:9000")?)
+                let peer = Peer { id: signed.id(), at: address("[2606:4700::$i]:9000")? }
+                if moves {
+                    // It answers at the second one.
+                    table.answered(100, peer, true)
+                } else {
+                    // It has a newer record with only that one.
+                    let entries = Entries.new()
+                    entries.set_address("udp", peer.at)
+                    let .Some(newer) = entries.sign(key, 2) else { assert false }
+                    let _ = table.add(100, newer, peer.at)
+                }
+            }
+            let all: u64 = 0
+            for bucket in table.buckets {
+                let here: u64 = 0
+                for node in bucket.nodes { if node.at is .V6 { .. } { here += 1 } }
+                assert here <= SAME_NETWORK_IN_BUCKET
+                all += here
+            }
+            assert all >= 4 && all <= SAME_NETWORK
+        }
+    }
+}
+
+test "only a pong puts the next check off" {
+    provide { secp256k1.Native } {
+        let own = NodeId { bytes: [0; 32] }
+        let table = Table.new(own)
+        let peer = Peer { id: record_at(1, home(1), 1)?.id(), at: home(1) }
+        assert table.add(0, record_at(1, home(1), 1)?, home(1))
+        assert table.due(0, 4, 1).len() == 1
+        table.answered(100, peer, true)
+        // Other answers count, but the check comes when it was due before them.
+        for now in 101..200 { table.answered(now * 100, peer, false) }
+        assert table.get(peer.id) is .Some(node) && node.answers == 100
+        assert table.due(10099, 4, 1).len() == 0 && table.due(10100, 4, 1).len() == 1
+        table.answered(10200, peer, true)
+        assert table.due(30199, 4, 1).len() == 0 && table.due(30200, 4, 1).len() == 1
+        // The own record changes while that check is on its way, so the pong doesn't mean that the node
+        // has heard of it.
+        table.answered(30300, peer, true)
+        assert table.due(40199, 4, 2).len() == 0 && table.due(40200, 4, 2).len() == 1
+        table.answered(40300, peer, true)
+        assert table.due(120299, 4, 2).len() == 0 && table.due(120300, 4, 2).len() == 1
+        // A failure brings the next one forward.
+        table.answered(120400, peer, true)
+        table.failed(121000, peer)
+        assert table.due(130999, 4, 2).len() == 0 && table.due(131000, 4, 2).len() == 1
+    }
+}

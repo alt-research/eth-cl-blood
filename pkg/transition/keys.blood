@@ -95,16 +95,46 @@ priv fn settle_keys(mut c: Context, state: types.BeaconState, at: u64) -> bool n
     true
 }
 
-/// Reads the keys of some validators that the table doesn't have.
-priv fn read_keys(mut c: Context, state: types.BeaconState, indices: Vec<u32>) needs { bls.Blst, std.tasks.Tasks } {
-    let entries = std.tasks.par_map_dynamic(indices, READ_AT_ONCE) { index =>
-        let pubkey = state.validators.with(index.to_u64()) { validator => validator.pubkey }
-        match bls.PublicKey.read(pubkey) {
-            .Some(key) => bls.Entry.Key { key },
-            .None => bls.Entry.Invalid,
+/// Reads the keys of some validators that the table doesn't have. For those whose half in `saved` fits,
+/// that takes little time. Returns how many of the others are valid.
+priv fn read_keys(mut c: Context, state: types.BeaconState, indices: Vec<u32>, saved: [u8]) -> u64 needs { bls.Blst, std.tasks.Tasks } {
+    let anew: u64 = 0
+    // Not all at once, since the entries lie in memory twice until they are in the table.
+    let from: u64 = 0
+    while from < indices.len() {
+        let some = indices[from..std.num.min<u64>(from + ENTERED_AT_ONCE, indices.len())].to_vec()
+        let found = std.tasks.par_map_dynamic(some, READ_AT_ONCE) { index =>
+            let pubkey = state.validators.with(index.to_u64()) { validator => validator.pubkey }
+            let half = half_at(saved, index.to_u64())
+            let known = if half == NO_HALF { Option<bls.PublicKey>.None } else { bls.PublicKey.read_with_half(pubkey, half) }
+            if known is .Some(key) { (bls.Entry.Key { key }, 0u64) } else {
+                match bls.PublicKey.read(pubkey) {
+                    .Some(key) => (bls.Entry.Key { key }, 1u64),
+                    .None => (bls.Entry.Invalid, 0u64),
+                }
+            }
         }
+        for i in 0..some.len() {
+            let (entry, is_new) = found[i]
+            enter_key(mut c, state, some[i].to_u64(), entry)
+            anew += is_new
+        }
+        from += ENTERED_AT_ONCE
     }
-    for i in 0..indices.len() { enter_key(mut c, state, indices[i].to_u64(), entries[i]) }
+    anew
+}
+
+/// How many entries are read before they are put into the table.
+priv const ENTERED_AT_ONCE: u64 = 262_144
+
+/// What `saved_keys` has for a validator without a key. It is no half of any.
+priv const NO_HALF: [u8; 48] = [0; 48]
+
+/// The half that was saved for a validator, or `NO_HALF`.
+priv fn half_at(saved: [u8], index: u64) -> [u8; 48] {
+    let half: [u8; 48] = [0; 48]
+    if index < saved.len() / 48 { for i in 0..48 { half[i] = saved[index * 48 + i] } }
+    half
 }
 
 /// The sums of some groups of validators, or `None` if someone's key isn't valid. What the table has
@@ -124,7 +154,7 @@ priv fn sum_groups(mut c: Context, state: types.BeaconState, groups: bls.Groups)
     if missing.is_empty() { return .None }
     missing.sort_unstable()
     missing.dedup()
-    read_keys(mut c, state, missing)
+    let _ = read_keys(mut c, state, missing, [])
     c.keys.sums_parallel(groups)
 }
 
@@ -156,6 +186,18 @@ pub fn Context.point_of(mut c: Context, state: types.BeaconState, index: u64) ->
 /// this, each is read when it is first needed, which takes much longer than adding it up. A client
 /// calls this once at its start, with a state of its chain.
 pub fn Context.learn_keys_parallel(mut c: Context, state: types.BeaconState, s: spec.Spec) needs { bls.Blst, std.tasks.Tasks } {
+    let _ = c.learn_saved_keys_parallel(state, s, [])
+}
+
+/// The same with what `saved_keys_parallel` gave at some time, which makes it much faster. Returns how
+/// many valid keys weren't in there, or didn't fit. If there are any, a client saves the keys again.
+///
+/// `saved` needs no trust. The state says which key a validator has, and what was saved for them only
+/// counts if it belongs to that key. So a damaged file, one of another network or one that someone
+/// changed costs time and nothing else. Only that a key is a point of the right group is taken from the
+/// state, which has no others: a deposit without a valid signature makes no validator.
+pub fn Context.learn_saved_keys_parallel(mut c: Context, state: types.BeaconState, s: spec.Spec, saved: [u8]) -> u64
+    needs { bls.Blst, std.tasks.Tasks } {
     let epoch = get_current_epoch(state, s)
     let settled = settled_count(c, state)
     let are_all_right = true
@@ -170,9 +212,32 @@ pub fn Context.learn_keys_parallel(mut c: Context, state: types.BeaconState, s: 
             missing.push(i.to_u32())
         }
     }
-    read_keys(mut c, state, missing)
+    let anew = read_keys(mut c, state, missing, saved)
     if are_all_right && root_before(state, s, epoch) is .Some(root) { note_settled(mut c, Settled { mark: Mark { slot: slot_before(s, epoch), root }, count }) }
+    anew
 }
+
+/// What `learn_saved_keys_parallel` can use at another start: 48 bytes for each validator, by their index.
+/// They are half of the point that a key stands for, or zeros where there is none.
+pub fn Context.saved_keys_parallel(c: Context) -> Vec<u8> needs { bls.Blst, std.tasks.Tasks } {
+    let count = c.keys.len()
+    let starts: Vec<u64> = Vec.from_fn((count + SAVED_AT_ONCE - 1) / SAVED_AT_ONCE) { i => i * SAVED_AT_ONCE }
+    let keys = c.keys
+    let pieces = std.tasks.par_map_dynamic(starts, READ_AT_ONCE) { start =>
+        let to = std.num.min<u64>(start + SAVED_AT_ONCE, count)
+        let piece: Vec<u8> = Vec.filled((to - start) * 48, 0u8)
+        for i in start..to {
+            if keys.get(i) is .Key { key } { piece.copy_from_slice((i - start) * 48, key.other_half(), 0, 48) }
+        }
+        piece
+    }
+    let saved: Vec<u8> = Vec.with_capacity(count * 48)
+    for piece in pieces { saved.append_copy(piece) }
+    saved
+}
+
+/// How many halves one thread writes at a time.
+priv const SAVED_AT_ONCE: u64 = 64
 
 /// Remembers a block after which the table is right.
 priv fn note_settled(mut c: Context, known: Settled) {

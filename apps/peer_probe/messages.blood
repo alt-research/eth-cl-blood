@@ -1,0 +1,161 @@
+/// The messages of the gossip network: which topics there are under a fork's rules, what a message is
+/// about, and a tape of what a peer has sent.
+namespace peer_probe
+
+/// The bytes aren't what they should be.
+struct Unreadable {}
+
+/// The topics that a node without validators follows while the rules of `s` apply. `columns` are the
+/// columns that it keeps.
+fn topics_of(s: spec.Spec, columns: [u64]) -> Vec<libp2p.gossip.Topic> {
+    let topics: Vec<libp2p.gossip.Topic> = [.Block, .ProposerSlashing, .AttesterSlashing]
+    if s.has(.Izar) {
+        // Nobody puts votes together any more, so everybody follows all of these few subnets.
+        for subnet in 0..s.attestation_subnet_count_izar { topics.push(.Vote(subnet)) }
+    } else {
+        topics.push(.Aggregate)
+    }
+    if s.has(.Gloas) { for topic in [libp2p.gossip.Topic.Payload, .PayloadVote, .Bid, .Preferences] { topics.push(topic) } }
+    for column in columns { topics.push(.Column(column)) }
+    topics
+}
+
+/// The subnets for votes that this program follows, as records and metadata say it.
+fn vote_bits(s: spec.Spec) -> [u8; 8] {
+    let bits: [u8; 8] = [0; 8]
+    if s.has(.Izar) { for subnet in 0..s.attestation_subnet_count_izar { bits[subnet / 8] = bits[subnet / 8] | (1u8 << (subnet % 8).to_u8()) } }
+    bits
+}
+
+/// The columns that a node with this name looks at in each slot if it keeps no more than it has to.
+fn columns_of(s: spec.Spec, node: [u8; 32]) -> Vec<u64> {
+    let columns: Vec<u64> = []
+    if !s.has(.Fulu) { return columns }
+    let count = std.num.max<u64>(s.custody_requirement, s.samples_per_slot)
+    let groups = (try sidecars.custody_groups(s, node, count)).ok() ?? columns
+    for group in groups { for column in (try sidecars.columns_of_group(s, group)).ok() ?? [] { columns.push(column) } }
+    columns
+}
+
+/// What messages of a topic are, for people.
+fn kind_of(topic: libp2p.gossip.Topic) -> str {
+    match topic {
+        .Block => "blocks",
+        .Aggregate => "aggregates",
+        .Exit => "exits",
+        .ProposerSlashing => "proposer slashings",
+        .AttesterSlashing => "attester slashings",
+        .CredentialsChange => "changes of credentials",
+        .Contribution => "contributions of the sync committee",
+        .Payload => "payloads",
+        .PayloadVote => "votes on payloads",
+        .Bid => "bids",
+        .Preferences => "preferences of proposers",
+        .LightFinality => "final updates for light clients",
+        .LightOptimistic => "updates for light clients",
+        .Column(_) => "columns",
+        .Vote(_) => "votes",
+        .SyncMessage(_) => "votes of the sync committee",
+    }
+}
+
+/// Reads a value whose only encoding is these bytes.
+fn read_exactly<T: ssz.Ssz>(bytes: [u8], s: spec.Spec) -> T fails { Unreadable } {
+    let read: Result<T, ssz.Fault> = try ssz.Ssz.read(s, bytes)
+    let .Ok(value) = read else { fail Unreadable {} }
+    if !bytes.eq(ssz.encode(value, s)) { fail Unreadable {} }
+    value
+}
+
+/// The slot that a message is about, if it is about one.
+fn slot_of(topic: libp2p.gossip.Topic, bytes: [u8], s: spec.Spec) -> Option<u64> fails { Unreadable } {
+    match topic {
+        .Block => .Some(read_exactly<types.SignedBeaconBlock>(bytes, s)?.message.slot),
+        .Aggregate => .Some(read_exactly<types.SignedAggregateAndProof>(bytes, s)?.message.aggregate.data.slot),
+        .Vote(_) => if s.has(.Electra) {
+            .Some(read_exactly<types.SingleAttestation>(bytes, s)?.data.slot)
+        } else {
+            .Some(read_exactly<types.Attestation>(bytes, s)?.data.slot)
+        },
+        .Payload => .Some(read_exactly<types.SignedExecutionPayloadEnvelope>(bytes, s)?.message.payload.slot_number),
+        .PayloadVote => .Some(read_exactly<types.PayloadAttestationMessage>(bytes, s)?.data.slot),
+        .Bid => .Some(read_exactly<types.SignedExecutionPayloadBid>(bytes, s)?.message.slot),
+        .Preferences => .Some(read_exactly<types.SignedProposerPreferences>(bytes, s)?.message.proposal_slot),
+        .Column(_) => {
+            let column = read_exactly<types.DataColumnSidecar>(bytes, s)?
+            .Some(if s.has(.Gloas) { column.slot } else { column.signed_block_header.message.slot })
+        }
+        .ProposerSlashing => {
+            let _ = read_exactly<types.ProposerSlashing>(bytes, s)?
+            .None
+        }
+        .AttesterSlashing => {
+            let _ = read_exactly<types.AttesterSlashing>(bytes, s)?
+            .None
+        }
+        _ => .None,
+    }
+}
+
+// ── A tape ──
+
+/// How a message came: as gossip, or as the answer to a request.
+@derive(Copy, Eq, Show)
+enum Way {
+    Gossip([u8; 4], libp2p.gossip.Topic)
+    AskedBlock
+    AskedPayload
+}
+
+struct Entry {
+    /// In milliseconds since 1970.
+    time: u64
+    way: Way
+    ssz: Vec<u8>
+}
+
+/// No tape gets longer than that.
+const LONGEST_TAPE: u64 = 536_870_912
+
+/// The time, the length of the topic's name, that name, the length of the message, and the message.
+/// Those that were asked for have a name that is no topic's.
+fn record(mut tape: Vec<u8>, time: u64, way: Way, ssz: [u8]) {
+    let name = match way {
+        .Gossip(digest, topic) => topic.name(digest),
+        .AskedBlock => "block",
+        .AskedPayload => "payload",
+    }
+    if tape.len() + 16 + name.len() + ssz.len() > LONGEST_TAPE { return }
+    tape.push_bytes(number(time))
+    tape.push_bytes(number(name.len())[..4])
+    tape.push_bytes(std.bytes.of_str(name))
+    tape.push_bytes(number(ssz.len())[..4])
+    tape.push_bytes(ssz)
+}
+
+priv fn take(bytes: [u8], mut at: u64, count: u64) -> [u8] from { bytes } fails { Unreadable } {
+    if bytes.len() - at < count { fail Unreadable {} }
+    at += count
+    bytes[at - count..at]
+}
+
+fn read_tape(bytes: [u8]) -> Vec<Entry> fails { Unreadable } {
+    let entries: Vec<Entry> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let time = std.bytes.load_u64_le(take(bytes, mut at, 8)?, 0)
+        let length = std.bytes.load_u32_le(take(bytes, mut at, 4)?, 0).to_u64()
+        let name = take(bytes, mut at, length)?
+        let way: Way = if name.eq("block") {
+            .AskedBlock
+        } else if name.eq("payload") {
+            .AskedPayload
+        } else {
+            let .Some((digest, topic)) = libp2p.gossip.Topic.read(name) else { fail Unreadable {} }
+            .Gossip(digest, topic)
+        }
+        let length = std.bytes.load_u32_le(take(bytes, mut at, 4)?, 0).to_u64()
+        entries.push(Entry { time, way, ssz: take(bytes, mut at, length)?.to_vec() })
+    }
+    entries
+}

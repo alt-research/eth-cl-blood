@@ -2,11 +2,10 @@
 /// columns as the whole, so comparing those two can't find a mistake here.
 namespace transition
 
-/// What is wrong with the columns of a state, or nothing.
-priv fn wrong_column(state: types.BeaconState, s: spec.Spec) -> str fails { Invalid } {
+/// What is wrong with these columns of a state, or nothing.
+priv fn wrong_column(c: Columns, state: types.BeaconState, s: spec.Spec) -> str {
     let epoch = get_current_epoch(state, s)
     let previous = get_previous_epoch(state, s)
-    let c = Columns.of(state, s)?
     let has_flags = s.has(.Altair) && !s.has(.Izar)
     let active: u64 = 0
     let did: [u64; 3] = [0; 3]
@@ -60,55 +59,194 @@ priv fn wrong_column(state: types.BeaconState, s: spec.Spec) -> str fails { Inva
     if has_flags && (c.did != did || c.current_target != current_target) { return "the balances of the duties" }
     if c.unsettled != unsettled { return "whom the registry looks at" }
     if c.punished != punished { return "who pays for being slashed" }
+    let slashed: u64 = 0
+    for i in later { if state.validators.at(i).slashed { slashed += 1 } }
+    if c.later_slashed != slashed { return "how many of those who are active later are slashed" }
     if c.later.len() != later.len() { return "who is active later" }
     for i in 0..later.len() { if c.later[i].to_u64() != later[i] { return "who is active later" } }
     ""
 }
 
+/// The columns of a state, from the registry or from the rows that the context has for it.
+priv fn look(mut state: types.BeaconState, s: spec.Spec, mut c: Context, takes_rows: bool, keys: Vec<[u8; 48]>) -> (Columns, bool, Vec<(u64, u64)>)
+    needs { std.tasks.Tasks } fails { Invalid } {
+    let search = search_for(keys)
+    let _ = ssz.Live.root(mut state, s)
+    let has_rows = takes_rows && follow_registry(mut c, state, s)
+    let columns = look_at_all(state, s, if has_rows { c.rows } else { no_rows() }, mut search)?
+    (columns, has_rows, search.found)
+}
+
 test "the columns say what the specifications ask" {
-    let d = Dice { last: 77 }
-    let keys = plain_keys(420)
-    let all = ""
-    for fork in spec.FORKS {
-        let s = spec.Spec.minimal(fork)
-        for epoch in [0u64, 1, 2, 9, 40] {
-            for _ in 0..4 {
-                let state = some_state(mut d, s, keys, epoch)?
-                let wrong = try { wrong_column(state, s)? } catch { Invalid { why } => why }
-                ssz.Live.release(move state)
-                if wrong != "" { all = "$all\n$fork, epoch $epoch: $wrong" }
+    provide { std.tasks.PoolTasks } {
+        let d = Dice { last: 77 }
+        let keys = plain_keys(420)
+        // One context for all states, though none comes after another one.
+        let c = example_context()
+        let all = ""
+        for fork in spec.FORKS {
+            let s = spec.Spec.minimal(fork)
+            for epoch in [0u64, 1, 2, 9, 40] {
+                for _ in 0..4 {
+                    let state = some_state(mut d, s, keys, epoch)?
+                    let wrong = try {
+                        let (plain, _, _) = look(mut state, s, mut c, false, [])?
+                        let (from_rows, has_rows, _) = look(mut state, s, mut c, true, [])?
+                        let first = wrong_column(plain, state, s)
+                        if first != "" { first } else if has_rows != (fork < .Izar) { "whether there are rows" } else { wrong_column(from_rows, state, s) }
+                    } catch { Invalid { why } => why }
+                    ssz.Live.release(move state)
+                    if wrong != "" { all = "$all\n$fork, epoch $epoch: $wrong" }
+                }
             }
         }
+        assert all == ""
     }
-    assert all == ""
+}
+
+test "threads share out the validators, each once" {
+    provide { std.tasks.PoolTasks } {
+        let d = Dice { last: 4 }
+        let s = spec.Spec.minimal(.Gloas)
+        let count = 2 * SHARE + 77
+        let state = some_state(mut d, s, plain_keys(count + 20), 9)?
+        let c = example_context()
+        // The last one of a share, the first one of the next, and one that isn't there.
+        let wanted = [state.validators.at(SHARE - 1).pubkey, state.validators.at(SHARE).pubkey, state.validators.at(count - 1).pubkey, [5u8; 48]].to_vec()
+        for takes_rows in [false, true] {
+            let wrong = try {
+                let (columns, has_rows, found) = look(mut state, s, mut c, takes_rows, wanted)?
+                if has_rows != takes_rows { "whether there are rows" } else if found != [(0, SHARE - 1), (1, SHARE), (2, count - 1)] { "who was found" } else { wrong_column(columns, state, s) }
+            } catch { Invalid { why } => why }
+            assert wrong == ""
+        }
+        ssz.Live.release(move state)
+    }
+}
+
+/// Whether the rows are those of a state's validators.
+priv fn are_rows_of(rows: Rows, state: types.BeaconState, s: spec.Spec) -> bool {
+    let is_right = rows.each.len() == state.validators.len() && rows.tags.len() == state.validators.len()
+    let unit = divider_of(s.effective_balance_increment)
+    state.validators.each { i, v =>
+        if is_right { is_right = row_of(v, unit) == .Some(rows.each[i]) && rows.tags[i] == tag_of(v.pubkey) }
+    }
+    is_right
+}
+
+/// Changes something about a validator that a row has.
+priv fn change_row(mut state: types.BeaconState, mut d: Dice) {
+    let what = d.draw(8)
+    let x = d.draw(1000)
+    state.validators.edit(d.draw(state.validators.len())) { mut v =>
+        match what {
+            0 => { v.effective_balance = x * ETHER }
+            1 => { v.activation_epoch = x }
+            2 => { v.exit_epoch = if x < 500 { spec.FAR_FUTURE } else { x } }
+            3 => { v.withdrawable_epoch = x }
+            4 => { v.slashed = !v.slashed }
+            5 => { v.withdrawal_credentials[0] = (x % 3).to_u8() }
+            6 => { v.activation_eligibility_epoch = if x < 500 { spec.FAR_FUTURE } else { x } }
+            _ => { std.bytes.store_u64_le_slice(mut v.pubkey, 20, x) }
+        }
+    }
+}
+
+test "rows are those of the state that asks, on whatever branch" {
+    provide { std.tasks.PoolTasks } {
+        let d = Dice { last: 99 }
+        let s = spec.Spec.minimal(.Electra)
+
+        let first = some_state(mut d, s, plain_keys(420), 9)?
+        let states: Vec<types.BeaconState> = Vec.new_linear()
+        states.push_linear(ssz.Live.share(first))
+        states.push_linear(ssz.Live.share(first))
+        states.push_linear(move first)
+        let c = example_context()
+        let wrong = ""
+        for step in 0..300u64 {
+            let at = d.draw(3)
+            for _ in 0..d.draw(4) { change_row(mut states[at], mut d) }
+            if d.is_lucky(20) {
+                let v = states[at].validators.at(d.draw(400))
+                states[at].validators.push(v)
+            }
+            if d.is_lucky(10) { states[at].validators.truncate(states[at].validators.len() - d.draw(3)) }
+            // Without a root, nobody can say what changed.
+            let has_root = d.is_lucky(80) || states[at].validators.landmarks(s, ROWS_HEIGHT) is .Some(_)
+            if has_root { let _ = ssz.Live.root(mut states[at], s) }
+            if follow_registry(mut c, states[at], s) != has_root { wrong = "$wrong\nstep $step: whether there are rows" }
+            if has_root && !are_rows_of(c.rows, states[at], s) { wrong = "$wrong\nstep $step: other rows" }
+        }
+        Vec.drain_with(move states) { move state => ssz.Live.release(move state) }
+        assert wrong == ""
+    }
+}
+
+test "what doesn't fit into rows isn't taken from them" {
+    provide { std.tasks.PoolTasks } {
+        let d = Dice { last: 3 }
+        let s = spec.Spec.minimal(.Electra)
+        let state = some_state(mut d, s, plain_keys(320), 9)?
+        let c = example_context()
+        let old = state.validators.at(70)
+        let wrong = ""
+        for what in 0..5u64 {
+            state.validators.edit(70) { mut v =>
+                match what {
+                    0 => { v.effective_balance = 32 * ETHER + 1 }
+                    1 => { v.effective_balance = 70_000 * ETHER }
+                    2 => { v.activation_epoch = 0xffffffff }
+                    3 => { v.exit_epoch = 0xffffffff }
+                    _ => { v.withdrawable_epoch = 0x1_0000_0000 }
+                }
+            }
+            let _ = ssz.Live.root(mut state, s)
+            if follow_registry(mut c, state, s) { wrong = "$wrong\n$what fits" }
+            state.validators.set(70, old)
+            let _ = ssz.Live.root(mut state, s)
+            // Afterwards, all is read anew.
+            if !follow_registry(mut c, state, s) || !are_rows_of(c.rows, state, s) { wrong = "$wrong\n$what is still there" }
+        }
+        // The root is noted for one fork, since others can hash validators in another way.
+        let next = spec.Spec.minimal(.Fulu)
+        let _ = ssz.Live.root(mut state, next)
+        if follow_registry(mut c, state, s) { wrong = "$wrong\nthe root is of another fork" }
+        if !follow_registry(mut c, state, next) || !are_rows_of(c.rows, state, next) { wrong = "$wrong\nno rows in the next fork" }
+        ssz.Live.release(move state)
+        assert wrong == ""
+    }
 }
 
 test "the pass finds the keys of deposits" {
-    let d = Dice { last: 13 }
-    for fork in [spec.Fork.Electra, .Izar] {
-        let s = spec.Spec.minimal(fork)
-        let keys = plain_keys(320)
-        let state = some_state(mut d, s, keys, 9)?
-        // Two validators with one key can't be, but if they were, the first one would count.
-        let first = state.validators.at(70)
-        state.validators.edit(200) { mut v =>
-            v.pubkey = first.pubkey
-            v.pq_pubkey = first.pq_pubkey
+    provide { std.tasks.PoolTasks } {
+        let d = Dice { last: 13 }
+        for (fork, takes_rows) in [(spec.Fork.Electra, false), (.Electra, true), (.Izar, false)] {
+            let s = spec.Spec.minimal(fork)
+            let keys = plain_keys(320)
+            let state = some_state(mut d, s, keys, 9)?
+            // Two validators with one key can't be, but if they were, the first one would count.
+            let first = state.validators.at(70)
+            state.validators.edit(200) { mut v =>
+                v.pubkey = first.pubkey
+                v.pq_pubkey = first.pq_pubkey
+            }
+            // The keys share the byte that most validators are passed over by.
+            let nobody = name_of(first, s)
+            nobody[47] = 1
+            let wanted = [name_of(state.validators.at(299), s), name_of(first, s), nobody, name_of(state.validators.at(0), s)]
+            let c = example_context()
+            let found: Vec<(u64, u64)> = try { look(mut state, s, mut c, takes_rows, wanted.to_vec())?.2 } catch { Invalid { .. } => [] }
+            ssz.Live.release(move state)
+            let search = search_for(wanted.to_vec())
+            search.found = found
+            tell_found(search, mut c, 300)
+            assert c.places.get_cloned(Name { bytes: wanted[0] }) == .Some(299)
+            assert c.places.get_cloned(Name { bytes: wanted[1] }) == .Some(70)
+            assert c.places.get_cloned(Name { bytes: wanted[2] }) == .None
+            assert c.places.get_cloned(Name { bytes: wanted[3] }) == .Some(0)
+            assert c.absent.get_cloned(Name { bytes: wanted[2] }) == .Some(300)
+            assert c.absent.get_cloned(Name { bytes: wanted[0] }) == .None
         }
-        // The keys share the byte that most validators are passed over by.
-        let nobody = name_of(first, s)
-        nobody[47] = 1
-        let wanted = [name_of(state.validators.at(299), s), name_of(first, s), nobody, name_of(state.validators.at(0), s)]
-        let c = example_context()
-        let search = search_for(wanted.to_vec())
-        let _ = try { look_at_all(state, s, mut search)?.epoch } catch { Invalid { .. } => 0 }
-        ssz.Live.release(move state)
-        tell_found(search, mut c, 300)
-        assert c.places.get_cloned(Name { bytes: wanted[0] }) == .Some(299)
-        assert c.places.get_cloned(Name { bytes: wanted[1] }) == .Some(70)
-        assert c.places.get_cloned(Name { bytes: wanted[2] }) == .None
-        assert c.places.get_cloned(Name { bytes: wanted[3] }) == .Some(0)
-        assert c.absent.get_cloned(Name { bytes: wanted[2] }) == .Some(300)
-        assert c.absent.get_cloned(Name { bytes: wanted[0] }) == .None
     }
 }

@@ -55,13 +55,15 @@ priv fn turned(x: simd<u32, 8>) -> simd<u32, 8> {
     std.simd.u32x8.from_array([lanes[7], lanes[6], lanes[5], lanes[4], lanes[3], lanes[2], lanes[1], lanes[0]])
 }
 
-/// The `source_hash` of a round with each place in the list, except for up to seven at the end.
-priv fn hash_sources(seed: [u8; 32], round: u64, mut sources: Vec<[u8; 32]>) {
+/// The `source_hash` of a round for the places `from..to`, in the list's order, and for up to seven
+/// buckets of places before and after those. Few places need it: `sources` has room for these buckets.
+priv fn hash_sources(seed: [u8; 32], round: u64, from: u64, to: u64, mut sources: Vec<[u8; 32]>) {
+    if from >= to { return }
     let words: [simd<u32, 8>; 16] = [std.simd.u32x8.splat(0u32); 16]
     for k in 0..8 { words[k] = std.simd.u32x8.splat(std.bytes.load_u32_le(seed, 4 * k).swap_bytes()) }
     // The message ends in the middle of the tenth word. After it comes a one, and its length in bits.
     words[15] = std.simd.u32x8.splat(37u32 * 8)
-    for eight in 0..sources.len() / 8 {
+    for eight in from / 2048..(to - 1) / 2048 + 1 {
         let middle: [u32; 8] = [0u32; 8]
         let last: [u32; 8] = [0u32; 8]
         for lane in 0..8 {
@@ -81,10 +83,10 @@ priv fn hash_sources(seed: [u8; 32], round: u64, mut sources: Vec<[u8; 32]>) {
 
 test "the hashes of a round, eight at a time" {
     let seed = ssz.number_chunk(0x123456789abcdef)
-    let sources: Vec<[u8; 32]> = Vec.filled(4111, [0u8; 32])
+    let sources: Vec<[u8; 32]> = Vec.filled(4112, [0u8; 32])
     for round in [0u64, 1, 89] {
-        hash_sources(seed, round, mut sources)
-        for bucket in 0..4104 { assert sources[bucket] == source_hash(seed, round, bucket) }
+        hash_sources(seed, round, 0, 4111 * 256 + 1, mut sources)
+        for bucket in 0..4112 { assert sources[bucket] == source_hash(seed, round, bucket) }
     }
 }
 
@@ -96,3 +98,104 @@ pub fn bench_shuffle(mut b: std.perf.Bencher) -> u64 {
     items[5].to_u64()
 }
 
+
+/// The hashes of eight messages of a seed and up to eight more bytes, which `ninth` and `tenth` have as
+/// words, with the one that ends each. `bits` is the length of a message.
+priv fn hash_eight(seed: [u8; 32], ninth: [u32; 8], tenth: [u32; 8], eleventh: u32, bits: u32) -> [simd<u32, 8>; 8] {
+    let words: [simd<u32, 8>; 16] = [std.simd.u32x8.splat(0u32); 16]
+    for k in 0..8 { words[k] = std.simd.u32x8.splat(std.bytes.load_u32_le(seed, 4 * k).swap_bytes()) }
+    words[8] = std.simd.u32x8.from_array(ninth)
+    words[9] = std.simd.u32x8.from_array(tenth)
+    words[10] = std.simd.u32x8.splat(eleventh)
+    words[15] = std.simd.u32x8.splat(bits)
+    ssz.wide.hash_eight_blocks(words)
+}
+
+/// Where the things come from that the shuffle puts in eight places, like `at`.
+priv fn eight_of(order: Shuffle, places: [u64; 8]) -> [u64; 8] {
+    let count = order.count
+    let at = places
+    for round in 0..order.pivots.len() {
+        let flips: [u64; 8] = [0; 8]
+        let highers: [u64; 8] = [0; 8]
+        let ninth: [u32; 8] = [0u32; 8]
+        let tenth: [u32; 8] = [0u32; 8]
+        for lane in 0..8 {
+            // All of them are less than the count.
+            let sum = order.pivots[round] + count - at[lane]
+            flips[lane] = if sum >= count { sum - count } else { sum }
+            highers[lane] = std.num.max<u64>(at[lane], flips[lane])
+            let bucket = (highers[lane] / 256).to_u32().swap_bytes()
+            ninth[lane] = (round.to_u32() << 24) | (bucket >> 8)
+            tenth[lane] = ((bucket & 255) << 24) | 0x800000
+        }
+        let hashes = hash_eight(order.seed, ninth, tenth, 0, 37 * 8)
+        let words: [[u32; 8]; 8] = [[0u32; 8]; 8]
+        for k in 0..8 { words[k] = std.simd.u32x8.to_array(hashes[k]) }
+        for lane in 0..8 {
+            let bit = highers[lane] % 256
+            let word = words[bit / 32][lane].swap_bytes()
+            if (word >> (bit % 32).to_u32()) & 1 == 1 { at[lane] = flips[lane] }
+        }
+    }
+    at
+}
+
+/// Sixteen numbers of 16 bits for each of eight blocks of randomness from `first` on, as `Randomness`
+/// has them.
+priv fn eight_blocks_of_pairs(seed: [u8; 32], first: u64) -> [[u32; 16]; 8] {
+    let ninth: [u32; 8] = [0u32; 8]
+    let tenth: [u32; 8] = [0u32; 8]
+    for lane in 0..8 {
+        let number = first + lane
+        ninth[lane] = (number & 0xffffffff).to_u32().swap_bytes()
+        tenth[lane] = (number >> 32).to_u32().swap_bytes()
+    }
+    let hashes = hash_eight(seed, ninth, tenth, 0x80000000, 40 * 8)
+    let pairs: [[u32; 16]; 8] = [[0u32; 16]; 8]
+    for k in 0..8 {
+        let lanes = std.simd.u32x8.to_array(hashes[k])
+        for lane in 0..8 {
+            let word = lanes[lane].swap_bytes()
+            pairs[lane][2 * k] = word & 0xffff
+            pairs[lane][2 * k + 1] = word >> 16
+        }
+    }
+    pairs
+}
+
+test "eight places at once" {
+    for count in [1u64, 7, 9, 255, 256, 257, 100_000, 5_000_000] {
+        for rounds in [0u64, 10, 90] {
+            let order = Shuffle.new(ssz.number_chunk(count + rounds), count, rounds)
+            let places: [u64; 8] = [0; 8]
+            for lane in 0..8 { places[lane] = (lane * 1_234_567 + 3) % count }
+            let found = eight_of(order, places)
+            for lane in 0..8 { assert found[lane] == order.at(places[lane]) }
+        }
+    }
+}
+
+test "eight blocks of randomness at once" {
+    let seed = ssz.number_chunk(0x123456789abcdef)
+    let plain = Randomness.new(seed)
+    for first in [0u64, 8, 0xfffffff8, 0x123456789a] {
+        let pairs = eight_blocks_of_pairs(seed, first)
+        for block in 0..8 { for i in 0..16 { assert pairs[block][i].to_u64() == plain.pair((first + block) * 16 + i) } }
+    }
+}
+
+test "whoever has just enough balance is drawn" {
+    for n in 0..20 {
+        let seed = ssz.number_chunk(n)
+        let first = eight_blocks_of_pairs(seed, 0)[0][0]
+        if first < 2 { continue }
+        let order = Shuffle.new(seed, 8, 0)
+        let indices: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
+        for (weight, expected) in [(first, 0u64), (first - 1, 1)] {
+            // The next one is drawn whatever its number is.
+            let weights: [u16; 8] = [weight.to_u16(), 0xffff, 0, 0, 0, 0, 0, 0]
+            assert draw_by_weight(weights, 0xffff, indices, order, seed, 1).who == [expected]
+        }
+    }
+}

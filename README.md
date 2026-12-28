@@ -20,15 +20,15 @@ All 97,952 published cases that eth-cl-rattle is tested with pass here too.
 | Upgrades of the state between all forks | 434 of 434 cases of `fork`, and 506 of 506 of `transition` |
 | The first state from deposits | 10 of 10 cases of `genesis` |
 | Which columns of the blobs a node keeps | 128 of 128 cases of `networking/get_custody_groups` and `compute_columns_for_custody_group` |
-| Slots, blocks and all operations of all forks | 6,249 of 6,249 cases of `operations`, 1,620 of 1,620 of `sanity`, 100 of 100 of `finality`, 320 of 320 of `random`, 600 of 600 of `shuffling`. Real blocks: 403 of 403 of Hoodi and 423 of 423 of Sepolia. One of Hoodi, with 1.74 million validators, takes 31 to 34 ms on one thread of an EPYC 7B12 and about 20 ms on six ([more](docs/DESIGN.md#slots-and-blocks)) |
+| Slots, blocks and all operations of all forks | 6,249 of 6,249 cases of `operations`, 1,620 of 1,620 of `sanity`, 100 of 100 of `finality`, 320 of 320 of `random`, 600 of 600 of `shuffling`. Real blocks: 403 of 403 of Hoodi and 423 of 423 of Sepolia. One of Hoodi, with 1.74 million validators, takes 31 ms on one thread of an EPYC 7B12 and 14 ms on six. The first of an epoch takes 183 and 80 ms, or 13 ms if a client prepares it ([more](docs/DESIGN.md#slots-and-blocks)) |
 | The end of an epoch of all forks, and its rewards | 2,368 of 2,368 cases of `epoch_processing`, and 926 of 926 of `rewards` |
 | BLS signatures, on top of [blst](https://github.com/supranational/blst) | 139 of 139 cases |
 | KZG commitments and proofs for blobs and cells, on top of [c-kzg-4844](https://github.com/ethereum/c-kzg-4844) | 344 of 344 cases |
 | Block hashes of execution payloads, Bellatrix to Izar | 55,403 of 55,403 payloads that have their real hash |
 | Signatures and key agreement on secp256k1, on top of [libsecp256k1](https://github.com/bitcoin-core/secp256k1) | 959 of 1,215 cases of [Project Wycheproof](https://github.com/C2SP/wycheproof), 256 not run |
 | Node records and discovery v5.1 | 8 of 8 vectors on [its page](https://github.com/ethereum/devp2p/blob/master/discovery/discv5/discv5-wire-test-vectors.md) |
-| Connections (Noise, yamux, mplex), gossipsub and the requests between nodes | the vectors of cacophony and snow for Noise, those of RFC 7748 and RFC 8439 for its ciphers, and messages from the tests of Lodestar and Lighthouse. [With other clients](#with-other-clients): eth-cl-rattle, Lighthouse, Prysm, Teku and Nimbus |
-| The same connections over QUIC, on top of [ngtcp2](https://github.com/ngtcp2/ngtcp2) and [OpenSSL](https://github.com/openssl/openssl) | 4 of 4 certificates in [libp2p's specs](https://github.com/libp2p/specs/blob/master/tls/tls.md) and 15 of 15 in the tests of rust-libp2p, and handshakes in both directions with eth-cl-rattle v0.5.1 |
+| Connections (Noise, yamux, mplex), gossipsub and the requests between nodes | the vectors of cacophony and snow for Noise, those of RFC 7748 and RFC 8439 for its ciphers, and messages from the tests of Lodestar and Lighthouse. [With other clients](#with-other-clients): eth-cl-rattle, Lighthouse, Prysm, Teku, Nimbus, Lodestar, Grandine, Silver and ethlambda |
+| The same connections over QUIC, on top of [ngtcp2](https://github.com/ngtcp2/ngtcp2) and [OpenSSL](https://github.com/openssl/openssl) | 4 of 4 certificates in [libp2p's specs](https://github.com/libp2p/specs/blob/master/tls/tls.md) and 15 of 15 in the tests of rust-libp2p, handshakes in both directions with eth-cl-rattle v0.5.1, and requests and gossip with [eight other clients](#with-other-clients) |
 | Port mapping with UPnP and NAT-PMP, for nodes in a home network | There are none for this. The tests use a made-up router, and no real one was asked yet |
 | Fork choice of all forks, with late payloads and optimistic sync | 980 of 980 cases of `fork_choice`, 10 of 10 of `sync`, and 10,304 of 10,304 of the specs' compliance tests (minimal, Altair to Gloas) |
 | Fast confirmation of all forks: which block can no longer be replaced if the network is well | 1,686 of 1,686 cases of `fast_confirmation` (minimal, Altair to Izar) |
@@ -41,27 +41,34 @@ All 97,952 published cases that eth-cl-rattle is tested with pass here too.
 | The deposit contract's tree, with its snapshots (EIP-4881) | 512 of 512 cases |
 | Votes, operations and bids that wait for a block, and blocks of all forks made from them | None are published. In the tests, each block of a chain through all forks passes the whole transition with its signatures |
 | Networks' files: `config.yaml`, the first state, nodes to start from | The files of mainnet, Sepolia and Hoodi say the same as what is built in |
-| A validator client: duties, checks, slashing protection, several nodes, from Electra to Heze | 1,601 of 1,601 tests of blocks and gossip have messages that it would have signed the same way (minimal, all forks). It also ran with a made-up network, and all its questions went to our own Beacon API with made-up answers behind it. Not with a real node yet |
+| A private network: its settings, keys and first state, and a script that runs two nodes of finished programs in it | eth-cl-rattle v0.5.2 starts from it and gets final over the forks from Electra to Heze, with 100 % of blocks and votes. For 64 validators from the same words, ethereum-genesis-generator has the same proposers and payload committees ([more](docs/PRIVATE_NET.md)) |
+| A validator client: duties, checks, slashing protection, several nodes, from Electra to Heze | 1,601 of 1,601 tests of blocks and gossip have messages that it would have signed the same way (minimal, all forks). It also ran with a made-up network, and all its questions went to our own Beacon API with made-up answers behind it. With a node of eth-cl-rattle in a private network of Fulu, all its blocks and votes got into the chain; from some epochs after Gloas on, that node misses some of its blocks ([why](docs/PRIVATE_NET.md#limits)) |
 | Izar's keys that sign, and their secrets for RANDAO | 630 of 636 values that the specs' code gave: keys and signatures, secrets and their tree, signing roots. The other six are bids, which only builders sign. The validator client doesn't use them yet |
 | The Beacon API for validators, explorers and light clients, on an HTTP server of its own. No node stands behind it yet | 751 of 751 chains of `sanity`, `finality` and `random` (minimal) are answered as the files say, and the JSON of all containers agrees with the values of 63,482 of 63,482 cases of `ssz_static` (minimal) |
 | Everything else | Not there yet |
 
 ## With other clients
 
-`apps/peer_probe` dials a node, or waits for one, and says who it is, what it answers and what went wrong. It asks for the status, the metadata, a ping and the last five blocks, follows `beacon_block` and `beacon_aggregate_and_proof`, and checks the root, the slot and the parent of each block. eth-cl-rattle ran on the same machine with real blocks of Hoodi, in both directions. The others are nodes of the public test network Hoodi that `apps/discover` had found on December 28, 2026, and we dialed them.
+`apps/peer_probe` dials a node, or waits for one, and says who it is, what it answers and what went wrong. It asks for the status, the metadata and a ping, for the last five blocks and payloads, and then for one of them by its root, for the blocks up to one, and for a column. It follows the gossip of its fork and puts what comes onto a tape. `peer_probe judge` goes through such tapes afterwards with a state and its block: it applies the blocks, and asks the rules of gossip about each message.
 
-| Client | Transport | Streams | What worked |
+On December 28, 2026 it visited 13 nodes of the public test network orb-devnet-1, which has all forks up to Izar from the start. There were 26 visits of up to a minute, one at a time and none to a node more than twice, without validators.
+
+| Client | QUIC | TCP | Votes for a slot |
 |---|---|---|---|
-| eth-cl-rattle v0.5.1 | QUIC | QUIC | Everything but gossip, both ways: nobody made new blocks there |
-| eth-cl-rattle v0.5.1 | TCP | yamux | The same |
-| eth-cl-rattle v0.5.1 | TCP | mplex | The same, when we dial and name nothing but mplex |
-| Lighthouse v8.4.0-rc.2, two nodes | TCP | yamux | Everything. One was full and left after 7 seconds, the other one after a minute with 5 new blocks and 460 votes |
-| Prysm v7.4.0 | TCP | yamux | Everything, with 6 new blocks and 610 votes in 70 seconds |
-| Teku v26.11.1 and v26.12.0, three nodes | TCP | mplex, noted only with the third | The handshake, identify and the status. All three were full and left within half a second |
-| Nimbus | TCP | mplex | The handshake, identify, the status, the metadata and the ping, for 70 seconds. This node knew no blocks and followed no topics |
-| Lodestar, Grandine | | | None of the nodes that answered was one of them |
+| Lighthouse v8.4.0-rc.2, two nodes | Everything | Everything, with yamux | 254 of 255 |
+| Prysm v7.5.0-rc.2, two nodes | All but blocks by head | The same, with yamux | 220 of 255 |
+| Teku v26.12.1, two nodes | All but blocks by head from one. The other one didn't say who it is and cut the blocks off | All but blocks by head, with mplex | 81 of 253 |
+| Nimbus, one node | Everything, but it left after 30 seconds | Everything, with mplex | 255 of 255 |
+| Lodestar v2.0.0, two nodes | Everything | Everything, with mplex | 254 of 254 |
+| Grandine 3.0.0, one node | All but blocks by head | The same, with yamux | 255 of 255 |
+| Silver v0.1.0-alpha.27, two nodes | All but blocks by head. One left after 33 seconds | Both refused the connection | 248 of 256 |
+| ethlambda v2.0.1, one node | All but blocks by head | The same, with yamux | 254 of 254 |
 
-We dialed twelve nodes on Hoodi. Of the five that aren't in the table, two never answered, one closed the connection at once, one address belonged to somebody else than its record said, and one knew only mplex, which this client didn't have yet. QUIC was only tried with eth-cl-rattle.
+"Everything" is the handshake, identify, all requests above, and gossip with blocks, payloads, columns and both kinds of votes. Only peers that said early enough that they keep all columns were asked for one, and those gave it. The last column has the votes that one peer handed on for a slot, and how many a block had later: averages over all slots that we heard from start to end, for Teku from one of the nodes. By its source, Teku doesn't hand on votes that come before the block that they are for, and that may be why it has fewer. One node of Prysm left out nearly all votes of two slots, and we don't know why. In the other 13 slots it was 238 to 256. Of 17,568 votes, 16 came after the next slot had begun.
+
+The judge applied the 104 blocks of slots 737 to 844, with all signatures and the ends of three epochs: 28 were made by Teku, 20 by Prysm, 19 by Lodestar, 18 by Lighthouse, 17 by Silver and 2 by Nimbus. Their states are those that the blocks name. We asked the network's public Beacon API for two of them and for one payload, which no visit had brought. Of 26,125 messages from gossip the judge could check 23,870, and found none of them wrong. The rest came too late, or their block or payload did, or never. When one byte of a signature or proof is changed on a tape, it says so. A payload counts as valid here if its hash is right, since there was no execution client.
+
+Before, eth-cl-rattle v0.5.1 ran on the same machine with real blocks of Hoodi, and all requests worked both ways, over QUIC, yamux and mplex, except for blocks by head, which it offers and then refuses. There was no gossip, since the blocks were old. Of twelve nodes of Hoodi that we dialed over TCP that day, two nodes of Lighthouse and one of Prysm answered everything, three of Teku were full and left at once, and one of Nimbus had no blocks yet.
 
 ## Try it
 
@@ -97,6 +104,9 @@ tools/get_discv5_vectors.sh
 blood build beacon.main -o beacon
 ./beacon apply CONFIG.yaml STATE.ssz PATH/TO/BLOCKS
 ./beacon root CONFIG.yaml STATE.ssz
+blood build genesis.main -o genesis
+./genesis network NEW-FOLDER
+tools/private_net/private_net.py --help
 ./beacon replay live CONFIG.yaml STATE.ssz PATH/TO/BLOCKS NEW_FOLDER
 ```
 
@@ -142,6 +152,8 @@ The program names each case that fails, and counts those that it can't run yet. 
 | `pkg/vrf` | The secrets that a validator reveals in its blocks from Izar on |
 | `pkg/validator_core` | What validators do in a slot and what they may sign, without a network |
 | `apps/validator` | The validator client |
+| `apps/genesis` | Makes the files and keys that a private network starts from |
+| `tools/private_net` | Runs two nodes in a private network, and checks what they do |
 | `pkg/web` | A server and a small client for HTTP/1.1 |
 | `pkg/beacon_api` | What the Beacon API answers, whatever keeps the blocks and states |
 | `apps/beacon` | The program. So far it applies saved blocks of a network, by themselves or through the queues, tasks and files of a node, and gives the root of a state |
@@ -149,7 +161,7 @@ The program names each case that fails, and counts those that it can't run yet. 
 | `apps/speed` | Times the parts that take most of the time |
 | `apps/discover` | Finds nodes and prints their records |
 | `apps/quic_probe` | Connects to a peer over QUIC, waits for one, or times it |
-| `apps/peer_probe` | Talks with a node of any client, and says what worked |
+| `apps/peer_probe` | Talks with a node of any client, says what worked, and judges afterwards what came |
 
 [docs/DESIGN.md](docs/DESIGN.md) says why it is built like this, with measurements. [docs/CLIENTS.md](docs/CLIENTS.md) says what was learned from which client.
 
