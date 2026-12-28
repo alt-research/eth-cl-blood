@@ -19,7 +19,7 @@ const PATIENCE: u64 = 10_000
 const WIDE: u64 = 1_048_576
 const NARROW: u64 = 262_144
 
-/// After `Taken` there is room for so many bytes of further chunks: one block with its votes, or several small
+/// After `Asked` and `Taken` there is room for so many bytes of further chunks: one block with its votes, or several small
 /// ones.
 const NEXT_BYTES: u64 = 1_500_000
 
@@ -84,9 +84,10 @@ pub enum Event {
     Message { conn: Conn, id: libp2p.gossip.MessageId, digest: [u8; 4], topic: libp2p.gossip.Topic, ssz: Vec<u8> }
     Subscribed { conn: Conn, digest: [u8; 4], topic: libp2p.gossip.Topic }
     Unsubscribed { conn: Conn, digest: [u8; 4], topic: libp2p.gossip.Topic }
-    /// The peer wants something. It gets it with `respond`, and `end_response` in the end.
+    /// The peer wants something. It gets it with `respond`, and `end_response` in the end. There is room for the first
+    /// chunks as after `Taken`: until there is, the request waits.
     Asked { conn: Conn, stream: u32, protocol: libp2p.reqresp.Protocol, ssz: Vec<u8> }
-    /// Little of a response waits any more, and there is room for its next chunks, 1.5 MB together. Comes once
+    /// Little of a response waits any more, and there is room for its next chunks: 1.5 MB together, or one of any size. Comes once
     /// after each chunk, or after some that were sent at the same time.
     Taken { conn: Conn, stream: u32 }
     /// The peer wants nothing more of a response, or has stopped taking it. Also comes if it has all that
@@ -119,7 +120,9 @@ priv enum Role {
     Ping
     /// A request that is coming in.
     Coming(libp2p.reqresp.Protocol, libp2p.reqresp.RequestReader)
-    /// It is whole, and the response is on its way.
+    /// It is whole, and waits until there is room for a response.
+    Held(libp2p.reqresp.Protocol, Vec<u8>)
+    /// Its response is on its way.
     Answering(libp2p.reqresp.Protocol)
     /// A request of this side, until both agree on its version. The best comes first.
     Asking(u64, Vec<Ask>)
@@ -133,6 +136,8 @@ priv struct Stream {
     since: u64
     /// A response has got a chunk, or there was no room for one, and its caller has to hear when there is.
     is_behind: bool
+    /// So many bytes of chunks may still come, since the program has heard that there is room for them.
+    promised: u64 = 0
 }
 
 priv struct Link {
@@ -518,7 +523,8 @@ priv fn Host.handle(mut h: Host, place: u64, move event: libp2p.Event, now: u64)
         .Refused(stream) => h.lose(place, stream, .Unknown, now),
         .Reset(stream) => h.lose(place, stream, .Cut, now),
         .Data { stream, bytes } => {
-            if h.take(place, stream) is .Some(role) { h.read(place, stream, move role, bytes, now) }
+            // Nothing should come after a request, and nothing is done with it.
+            if h.is_answering(place, stream) { h.links[place].connection.consumed(stream, bytes.len()) } else if h.take(place, stream) is .Some(role) { h.read(place, stream, move role, bytes, now) }
         }
         .Finished(stream) => h.finished(place, stream, now),
         .GoAway(_) => h.fail(place, .Left, now),
@@ -652,6 +658,7 @@ priv fn Host.take_stream(mut h: Host, place: u64, stream: u32, name: u64, now: u
         // Those whose response is on its way count too.
         let same = h.links[place].streams.count({ other => match other.role {
             .Coming(kind, _) => kind == protocol,
+            .Held(kind, _) => kind == protocol,
             .Answering(kind) => kind == protocol,
             _ => false,
         } })
@@ -662,8 +669,7 @@ priv fn Host.take_stream(mut h: Host, place: u64, stream: u32, name: u64, now: u
         let limits = libp2p.reqresp.request_limits(h.spec, protocol)
         let reader = libp2p.reqresp.RequestReader.new(protocol, limits)
         if reader.is_complete() {
-            h.put(place, stream, .Answering(protocol), now)
-            h.events.push(.Asked { conn, stream, protocol, ssz: [] })
+            h.pass_on(place, stream, protocol, [], now)
         } else {
             h.put(place, stream, .Coming(protocol, reader), now)
         }
@@ -808,10 +814,7 @@ priv fn Host.take_request(
 ) {
     let conn = h.conn(place)
     match try reader.finish() {
-        .Ok(ssz) => {
-            h.put(place, stream, .Answering(protocol), now)
-            h.events.push(.Asked { conn, stream, protocol, ssz: ssz.clone() })
-        }
+        .Ok(ssz) => h.pass_on(place, stream, protocol, ssz, now),
         .Err(_) => {
             h.answer_badly(place, stream, .InvalidRequest, b"the request can't be read")
             h.events.push(.AskedBadly { conn, protocol })
@@ -819,9 +822,27 @@ priv fn Host.take_request(
     }
 }
 
+/// Tells the program of a request once there is room for a response.
+priv fn Host.pass_on(mut h: Host, place: u64, stream: u32, protocol: libp2p.reqresp.Protocol, ssz: [u8], now: u64) {
+    // Those that have nothing of a chain are short.
+    if protocol.has_context() && !h.has_room(place, stream, h.next_bytes()) {
+        h.put(place, stream, .Held(protocol, ssz.to_vec()), now)
+        return
+    }
+    h.put(place, stream, .Answering(protocol), now)
+    let last = h.links[place].streams.len() - 1
+    if protocol.has_context() { h.links[place].streams[last].promised = h.next_bytes() }
+    h.events.push(.Asked { conn: h.conn(place), stream, protocol, ssz: ssz.to_vec() })
+}
+
+/// Whether a stream has a whole request that has no whole response yet.
+priv fn Host.is_answering(h: Host, place: u64, stream: u32) -> bool { h.links[place].streams.any({ one => one.id == stream && one.role is .Answering(_) | .Held(_, _) }) }
+
 /// The other side sends nothing more on a stream.
 priv fn Host.finished(mut h: Host, place: u64, stream: u32, now: u64) {
     let conn = h.conn(place)
+    // The other side has only said that its request is whole.
+    if h.is_answering(place, stream) { return }
     let .Some(role) = h.take(place, stream) else { return }
     match move role {
         .Coming(protocol, reader) => h.take_request(place, stream, protocol, move reader, now),
@@ -837,7 +858,8 @@ priv fn Host.finished(mut h: Host, place: u64, stream: u32, now: u64) {
         .Asking(request, _) => h.events.push(.Failed { conn, request, failure: .Cut }),
         // The other side only writes on its own stream, so it may close this one.
         .GossipOut => h.put(place, stream, .GossipOut, now),
-        .Answering(protocol) => h.put(place, stream, .Answering(protocol), now),
+        // These are never taken out for that.
+        .Answering(_) | .Held(_, _) => {}
         .Echo(_) => h.links[place].connection.finish(stream),
         .GossipIn(_) => h.links[place].connection.finish(stream),
         .Identify(_) => h.links[place].connection.reset(stream),
@@ -943,39 +965,46 @@ priv fn Host.part_of_each(h: Host) -> u64 {
     h.settings.most_waiting.saturating_sub(h.settings.most_shared) / std.num.max<u64>(h.settings.most, 1)
 }
 
-/// Whether there is room for a chunk of some size that goes to a peer. Peers that don't take what they asked
-/// for can't use up all the room, however many they are.
-priv fn Host.has_room(h: Host, place: u64, size: u64) -> bool {
+/// For how much there has to be room before a peer's next request is passed on, or the next chunks are asked for.
+priv fn Host.next_bytes(h: Host) -> u64 { std.num.min<u64>(NEXT_BYTES, h.part_of_each() / 4 * 3) }
+
+/// Whether there is room for a chunk of some size that goes to a peer on one of its streams. Peers that don't
+/// take what they asked for can't use up all the room, however many they are. What was promised to the peer's
+/// other streams is as good as sent.
+priv fn Host.has_room(h: Host, place: u64, stream: u32, size: u64) -> bool {
     let mine = h.links[place].connection.waiting_in_all()
     // Gossip has a limit of its own.
-    if h.links[place].gossip is .Some(stream) { mine -= h.links[place].connection.waiting(stream) }
+    if h.links[place].gossip is .Some(other) { mine -= h.links[place].connection.waiting(other) }
+    // With a promise that nothing was taken of yet, one chunk of any size may come.
+    let is_whole = false
+    for one in h.links[place].streams { if one.id == stream { is_whole = one.promised > 0 && one.promised == h.next_bytes() } else { mine += one.promised } }
     if mine + size <= h.part_of_each() { return true }
     let all: u64 = 0
     for link in h.links { if link.is_here { all += link.connection.waiting_in_all() } }
     if mine <= MOST_WAITING && all + size <= std.num.min<u64>(h.settings.most_shared, h.settings.most_waiting) { return true }
     // One that is larger than such a part.
-    mine <= NARROW && all + size <= h.settings.most_waiting
+    (is_whole || mine <= NARROW) && all + size <= h.settings.most_waiting
 }
 
 /// Puts bytes of a response behind those that wait already, if there is room.
-priv fn Host.send_chunk(mut h: Host, place: u64, stream: u32, bytes: [u8]) -> bool {
+priv fn Host.send_chunk(mut h: Host, place: u64, stream: u32, protocol: libp2p.reqresp.Protocol, bytes: [u8]) -> bool {
     h.list(place)
-    for i in 0..h.links[place].streams.len() {
-        if h.links[place].streams[i].id == stream { h.links[place].streams[i].is_behind = true }
-    }
-    if !h.has_room(place, bytes.len()) { return false }
+    let .Some(i) = h.links[place].streams.find_index({ one => one.id == stream }) else { return false }
+    h.links[place].streams[i].is_behind = true
+    // A status or a pong is short, and there is one for each request.
+    if protocol.has_context() && !h.has_room(place, stream, bytes.len()) { return false }
+    h.links[place].streams[i].promised = h.links[place].streams[i].promised.saturating_sub(bytes.len())
     h.links[place].connection.send(stream, bytes)
 }
 
 /// Sends a chunk of a response, whose SSZ is of the fork with some digest. False if the peer has
 /// gone or doesn't want it any more, or if too much waits for it or for all peers. A caller with a long
-/// response has to wait for `Taken` before it sends the next chunks, or a slow peer loses the rest. If little waits
-/// on the peer's other streams, there is always room then.
+/// response has to wait for `Taken` before it sends the next chunks, or a slow peer loses the rest.
 pub fn Host.respond(mut h: Host, conn: Conn, stream: u32, digest: [u8; 4], ssz: [u8]) -> bool {
     let .Some((place, protocol)) = h.answering(conn, stream) else { return false }
     let out: Vec<u8> = []
     libp2p.reqresp.push_chunk(mut out, protocol, digest, ssz)
-    h.send_chunk(place, stream, out)
+    h.send_chunk(place, stream, protocol, out)
 }
 
 /// The same for SSZ of some length that is in Snappy's frames already.
@@ -983,7 +1012,7 @@ pub fn Host.respond_framed(mut h: Host, conn: Conn, stream: u32, digest: [u8; 4]
     let .Some((place, protocol)) = h.answering(conn, stream) else { return false }
     let out: Vec<u8> = []
     libp2p.reqresp.push_framed_chunk(mut out, protocol, digest, length, frames)
-    h.send_chunk(place, stream, out)
+    h.send_chunk(place, stream, protocol, out)
 }
 
 /// Cuts a response off, so that the peer doesn't take what it has for the whole of it.
@@ -1025,13 +1054,28 @@ pub fn Host.fill(mut h: Host, conn: Conn, now: u64) {
         }
     }
     h.links[place].connection.fill()
-    let next = std.num.min<u64>(NEXT_BYTES, h.part_of_each() / 4 * 3)
-    for i in 0..h.links[place].streams.len() {
+    let next = h.next_bytes()
+    // Who gets a turn goes to the end, so that no response has to wait for a whole other one.
+    let i: u64 = 0
+    for _ in 0..h.links[place].streams.len() {
         let stream = h.links[place].streams[i].id
-        if h.links[place].streams[i].is_behind && h.links[place].connection.waiting(stream) <= NARROW && h.has_room(place, next) {
-            h.links[place].streams[i].is_behind = false
-            h.events.push(.Taken { conn, stream })
+        let is_next = match h.links[place].streams[i].role {
+            .Answering(_) => h.links[place].streams[i].is_behind && h.links[place].connection.waiting(stream) <= NARROW,
+            .Held(_, _) => true,
+            _ => false,
         }
+        if !is_next || !h.has_room(place, stream, next) {
+            i += 1
+            continue
+        }
+        let .Some(one) = h.links[place].streams.try_remove(i) else { break }
+        one.is_behind = false
+        one.promised = next
+        if one.role is .Held(protocol, ssz) {
+            h.events.push(.Asked { conn, stream, protocol, ssz: ssz.clone() })
+            one.role = .Answering(protocol)
+        } else { h.events.push(.Taken { conn, stream }) }
+        h.links[place].streams.push(move one)
     }
 }
 

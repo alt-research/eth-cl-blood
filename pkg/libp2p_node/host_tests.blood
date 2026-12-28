@@ -697,6 +697,7 @@ test "slow peers leave room for others" {
 test "the next chunks of a response" {
     provide { secp256k1.Native } {
         let w = world(2)?
+        w.hosts[0].settings.served.push(.BlocksByRoot)
         for i in 0..2 { assert w.hosts[i].gossip.subscribe(DIGEST, .Block, block_config(), 0) }
         let _ = dial(mut w, 1, 0)
         carry(mut w)
@@ -730,17 +731,76 @@ test "the next chunks of a response" {
         carry(mut w)
         let events = w.hosts[1].take_events()
         assert events.count({ event => event is .Chunk { .. } }) == 50 && events.count({ event => event is .Message { .. } }) == 10
-        // As long as another response to the same peer leaves too little room, nobody is told.
+        // Other requests of the peer wait as long as there is room that the first response hasn't used.
         w.hosts[1].ask(w.wires[0].there, 2, [blocks(1000)], w.now)
+        w.hosts[1].ask(w.wires[0].there, 3, [ask(.BlocksByRoot, [7; 32], 1000, libp2p.reqresp.Limits { least: 1, most: 10_485_760 })], w.now)
         carry(mut w)
-        let (_, other, _) = asked(mut w, 0)?
-        assert w.hosts[0].respond(from, other, DIGEST, block)
-        assert w.hosts[0].respond(from, stream, DIGEST, block[..100])
-        let is_told = false
-        while !is_told {
+        assert w.hosts[0].take_events().is_empty()
+        // They take turns then.
+        assert w.hosts[0].respond(from, stream, DIGEST, block)
+        let turns: Vec<(u32, bool)> = []
+        while turns.len() < 9 {
             assert pass(mut w, 0, from, 1, w.wires[0].there) + pass(mut w, 1, w.wires[0].there, 0, from) > 0
-            is_told = w.hosts[0].take_events().contains(.Taken { conn: from, stream })
+            for event in w.hosts[0].take_events() {
+                let (id, is_new) = match event {
+                    .Asked { stream: id, .. } => (id, true),
+                    .Taken { stream: id, .. } => (id, false),
+                    _ => continue,
+                }
+                turns.push((id, is_new))
+                for size in [1_000_000u64, 490_000] { assert w.hosts[0].respond(from, id, DIGEST, block[..size]) }
+            }
         }
-        for size in [1_000_000u64, 490_000] { assert w.hosts[0].respond(from, stream, DIGEST, block[..size]) }
+        std.r#test.assert_msg(turns.count({ turn => turn.1 }) == 2, "$turns")
+        for turn in turns { std.r#test.assert_msg(turns.count({ other => other.0 == turn.0 }) == 3, "$turns") }
+    }
+}
+
+/// A peer asks for much on several streams at once, and others have taken all that is shared. Whoever answers
+/// when it is told to has room each time, also for a chunk that is larger than the peer's part.
+test "several responses to one peer" {
+    provide { secp256k1.Native } {
+        let w = world(2)?
+        w.hosts[0].settings.served.push(.BlocksByRoot)
+        let _ = dial(mut w, 1, 0)
+        carry(mut w)
+        let _ = w.hosts[0].take_events()
+        w.hosts[0].settings.most_shared = 0
+        w.hosts[0].settings.most_waiting = 400_000_000
+        let there = w.wires[0].there
+        let by_root = ask(.BlocksByRoot, [7; 32], 1000, libp2p.reqresp.Limits { least: 1, most: 10_485_760 })
+        for i in 0..4 { w.hosts[1].ask(there, i, [if i < 2 { blocks(1000) } else { by_root.clone() }], w.now) }
+        let block: Vec<u8> = []
+        for i in 0..156_250 { block.push_bytes(std.crypto.sha256("part $i")) }
+        let sizes: [u64; 5] = [1_400_000, 100, 5_000_000, 1_000_000, 300_000]
+        let sent: Vec<(u32, u64)> = []
+        let most: u64 = 0
+        let got: Vec<Event> = []
+        for _ in 0..100_000 {
+            let bytes = pass(mut w, 1, there, 0, w.wires[0].here) + pass(mut w, 0, w.wires[0].here, 1, there)
+            most = std.num.max<u64>(most, w.hosts[0].links[0].connection.waiting_in_all())
+            let events = w.hosts[0].take_events()
+            for event in events {
+                let stream: u32 = match event {
+                    .Asked { stream, .. } => {
+                        sent.push((stream, 0))
+                        stream
+                    }
+                    .Taken { stream, .. } => stream,
+                    _ => continue,
+                }
+                let .Some(k) = sent.find_index() { one => one.0 == stream } else { assert false }
+                if sent[k].1 == 5 { w.hosts[0].end_response(w.wires[0].here, stream) } else {
+                    std.r#test.assert_msg(w.hosts[0].respond(w.wires[0].here, stream, DIGEST, block[..sizes[sent[k].1]]), "no room for chunk ${sent[k].1} of stream $stream")
+                }
+                sent[k].1 += 1
+            }
+            got.append_move(w.hosts[1].take_events())
+            if bytes == 0 && events.is_empty() { break }
+        }
+        assert sent.len() == 4 && sent.all({ one => one.1 == 6 })
+        assert got.count({ event => event is .Chunk { .. } }) == 20 && got.count({ event => event is .Answered { .. } }) == 4
+        // A chunk that is larger than the part of 2 MB, and little else.
+        std.r#test.assert_msg(most < 5_600_000, "$most bytes waited")
     }
 }
