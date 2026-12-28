@@ -1,0 +1,534 @@
+/// Whole connections over the network in memory.
+namespace libp2p.quic
+
+test "from the first packet to a stream" {
+    provide { Native, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        let _ = join(mut w, 0, 1, .Some(key_of(1).peer_id()))
+        assert w.nodes[0].links[0].connection.open([ECHO], 0) == .None
+        run(mut w, SECOND)
+        assert is_up(w, 0, 1)
+        assert w.nodes[0].links[0].events.view_of()[..2].eq([.Secured(key_of(1)), .Ready])
+        assert w.nodes[1].links[0].events.view_of()[..2].eq([.Secured(key_of(0)), .Ready])
+
+        let .Some(stream) = w.nodes[0].links[0].connection.open([ECHO], 0) else { assert false }
+        // With a single name nothing has to be waited for.
+        assert w.nodes[0].links[0].connection.send(stream, b"hello")
+        flush(mut w, 0, 0)
+        run(mut w, SECOND)
+        assert w.nodes[1].links[0].events.view_of()[2..].eq([
+            .Agreed { stream, place: 0, is_ours: false }, .Data { stream, bytes: b"hello" },
+        ])
+        assert w.nodes[1].links[0].connection.send(stream, b"and back")
+        w.nodes[1].links[0].connection.finish(stream)
+        flush(mut w, 1, 0)
+        run(mut w, SECOND)
+        assert w.nodes[0].links[0].events.view_of()[2..].eq([
+            .Agreed { stream, place: 0, is_ours: true }, .Data { stream, bytes: b"and back" }, .Finished(stream),
+        ])
+        assert w.nodes[0].links[0].connection.send(stream, b"!")
+        w.nodes[0].links[0].connection.finish(stream)
+        assert !w.nodes[0].links[0].connection.send(stream, b"?")
+        flush(mut w, 0, 0)
+        run(mut w, SECOND)
+        assert w.nodes[1].links[0].events.view_of()[4..].eq([.Data { stream, bytes: b"!" }, .Finished(stream)])
+        // Both sides have ended it, so there is nothing left of it.
+        assert w.nodes[0].links[0].connection.ids.len() == 0 && w.nodes[1].links[0].connection.ids.len() == 0
+
+        w.nodes[0].endpoint.drop(mut w.nodes[0].links[0].connection, w.now)
+        run(mut w, SECOND)
+        assert w.nodes[1].links[0].ending == .Some(.Left(0))
+        assert w.nodes[0].endpoint.len() == 0 && w.nodes[1].endpoint.len() == 0
+        end(move w)
+    }
+}
+
+/// Connects the first two nodes, and forgets the events of that.
+priv fn connect(mut w: World) -> bool needs { Native, secp256k1.Native } {
+    let _ = join(mut w, 0, 1, .Some(key_of(1).peer_id()))
+    run(mut w, 5 * SECOND)
+    if !is_up(w, 0, 1) { return false }
+    w.nodes[0].links[0].events.clear()
+    w.nodes[1].links[0].events.clear()
+    true
+}
+
+test "somebody else than expected" {
+    provide { Native, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        let _ = join(mut w, 0, 1, .Some(key_of(7).peer_id()))
+        run(mut w, SECOND)
+        assert w.nodes[0].links[0].ending == .Some(.Stranger) && w.nodes[0].links[0].events.len() == 0
+        // The alert is `bad_certificate`. The other side hasn't seen anything of this one.
+        assert w.nodes[1].links[0].ending == .Some(.Refused(0x100 + 42)) && w.nodes[1].links[0].events.len() == 0
+        // In the other direction, and without knowing whom to expect.
+        let _ = join(mut w, 1, 0, .Some(key_of(1).peer_id()))
+        let _ = join(mut w, 1, 0, .None)
+        run(mut w, SECOND)
+        assert w.nodes[1].links[1].ending == .Some(.Stranger)
+        assert w.nodes[1].links[2].events.view_of().eq([.Secured(key_of(0)), .Ready])
+        assert w.nodes[0].endpoint.len() == 1 && w.nodes[1].endpoint.len() == 1
+        end(move w)
+    }
+}
+
+/// Opens streams on both sides, sends bytes on each and gets them back, and checks them all.
+priv fn exchange(mut w: World, streams: u64, size: u64, limit: u64) -> str needs { Native, secp256k1.Native } {
+    let bytes = noise(size + streams)
+    let opened: Vec<Vec<u32>> = [[], []]
+    for i in 0..2 {
+        w.nodes[i].echoes = false
+        for n in 0..streams {
+            let .Some(stream) = w.nodes[i].links[0].connection.open([OTHER, ECHO], 0) else { return "open" }
+            opened[i].push(stream)
+            let _ = n
+        }
+        flush(mut w, i, 0)
+    }
+    run(mut w, limit / 2)
+    for i in 0..2 {
+        for n in 0..streams {
+            let stream = opened[i][n]
+            // Each stream has other bytes, and another number of them.
+            if !w.nodes[i].links[0].connection.send(stream, bytes[n..size]) { return "send $n of $i" }
+            w.nodes[i].links[0].connection.finish(stream)
+        }
+        flush(mut w, i, 0)
+    }
+    // What came at the other side goes back once it's all there.
+    run(mut w, limit)
+    for i in 0..2 {
+        for n in 0..streams {
+            let stream = opened[i][n]
+            let there = data_of(w.nodes[1 - i].links[0].events, stream)
+            if !there.view_of().eq(bytes[n..size]) { return "there $n of $i" }
+            if !w.nodes[1 - i].links[0].connection.send(stream, there) { return "reply $n of $i" }
+            w.nodes[1 - i].links[0].connection.finish(stream)
+        }
+    }
+    for i in 0..2 { flush(mut w, i, 0) }
+    run(mut w, limit)
+    for i in 0..2 {
+        for n in 0..streams {
+            let stream = opened[i][n]
+            if !data_of(w.nodes[i].links[0].events, stream).view_of().eq(bytes[n..size]) { return "back $n of $i" }
+            if !w.nodes[i].links[0].events.contains(.Finished(stream)) { return "finished $n of $i" }
+        }
+        if w.nodes[i].links[0].connection.ids.len() != 0 || w.nodes[i].links[0].ending.is_some() { return "left $i" }
+    }
+    ""
+}
+
+test "many streams at once" {
+    provide { Native, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather { jitter: 2 * MS })
+        assert connect(mut w)
+        assert exchange(mut w, 128, 20_000, 20 * SECOND) == ""
+        w.nodes[0].links[0].events.clear()
+        w.nodes[1].links[0].events.clear()
+        // The places of the first ones are free again.
+        assert exchange(mut w, 128, 1000, 10 * SECOND) == ""
+        end(move w)
+    }
+}
+
+test "lost packets" {
+    provide { Native, secp256k1.Native } {
+        for seed in 1..5 {
+            let w = world(2, Limits {}, Weather { lost: 80, jitter: 3 * MS })
+            w.seed *= seed
+            assert connect(mut w)
+            assert exchange(mut w, 5, 100_000, 60 * SECOND) == ""
+            end(move w)
+        }
+    }
+}
+
+test "repeated, reordered, cut and spoiled packets" {
+    provide { Native, secp256k1.Native } {
+        for seed in 1..5 {
+            let w = world(2, Limits {}, Weather { jitter: 20 * MS, repeated: 200, cut: 30, changed: 30 })
+            w.seed *= seed
+            assert connect(mut w)
+            assert exchange(mut w, 5, 100_000, 60 * SECOND) == ""
+            end(move w)
+        }
+    }
+}
+
+test "a network that loses every fourth packet" {
+    provide { Native, secp256k1.Native } {
+        let up: u64 = 0
+        for seed in 1..21 {
+            let w = world(2, Limits {}, Weather { lost: 250 })
+            w.seed *= seed
+            if connect(mut w) { up += 1 }
+            end(move w)
+        }
+        assert up >= 18
+    }
+}
+
+test "one side has more to send than the other reads" {
+    provide { Native, secp256k1.Native } {
+        let w = world(2, Limits { most_held: 1_000_000 }, Weather {})
+        assert connect(mut w)
+        w.nodes[1].reads = false
+        let bytes = noise(3_000_000)
+        let streams: Vec<u32> = []
+        for _ in 0..5 {
+            let .Some(stream) = w.nodes[0].links[0].connection.open([ECHO], 0) else { assert false }
+            assert w.nodes[0].links[0].connection.send(stream, bytes)
+            streams.push(stream)
+        }
+        flush(mut w, 0, 0)
+        run(mut w, 10 * SECOND)
+        // What negotiates is used at once. Of the rest, each stream has what it may, and together
+        // they have no more than all may.
+        assert w.nodes[1].came <= 1_000_000 && w.nodes[1].came > 990_000
+        for stream in streams { assert data_of(w.nodes[1].links[0].events, stream).len() <= 262_144 }
+        assert w.nodes[0].links[0].connection.waiting(streams[0]) > 2_000_000
+
+        // It goes on once a quarter of what all may have was used, and only as far.
+        let first = data_of(w.nodes[1].links[0].events, streams[0]).len()
+        let second = data_of(w.nodes[1].links[0].events, streams[1]).len()
+        w.nodes[1].links[0].connection.consumed(streams[0], first)
+        w.nodes[1].links[0].connection.consumed(streams[1], second)
+        flush(mut w, 1, 0)
+        run(mut w, 10 * SECOND)
+        assert w.nodes[1].came <= 1_000_000 + first + second
+        assert w.nodes[1].came >= 990_000 + first + second
+        // A stream that is given up no longer counts, whether its bytes were used or not.
+        for stream in streams[1..] { w.nodes[1].links[0].connection.reset(stream) }
+        w.nodes[1].reads = true
+        let left = data_of(w.nodes[1].links[0].events, streams[0]).len() - first
+        w.nodes[1].links[0].connection.consumed(streams[0], left)
+        flush(mut w, 1, 0)
+        run(mut w, 20 * SECOND)
+        assert data_of(w.nodes[1].links[0].events, streams[0]).view_of().eq(bytes)
+        for stream in streams[1..] { assert w.nodes[0].links[0].events.contains(.Reset(stream)) }
+        assert w.nodes[0].links[0].connection.ids.len() == 1
+        end(move w)
+    }
+}
+
+test "a wider window" {
+    provide { Native, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        assert connect(mut w)
+        w.nodes[0].reads = false
+        w.nodes[1].reads = false
+        let bytes = noise(3_000_000)
+        let .Some(there) = w.nodes[0].links[0].connection.open([ECHO], 0) else { assert false }
+        let .Some(back) = w.nodes[0].links[0].connection.open([ECHO], 700_000) else { assert false }
+        assert w.nodes[0].links[0].connection.send(there, bytes)
+        flush(mut w, 0, 0)
+        run(mut w, SECOND)
+        assert data_of(w.nodes[1].links[0].events, there).len() <= 262_144
+        w.nodes[1].links[0].connection.widen(there, 1_048_576)
+        assert w.nodes[1].links[0].connection.send(back, bytes)
+        flush(mut w, 1, 0)
+        run(mut w, 5 * SECOND)
+        let came = data_of(w.nodes[1].links[0].events, there).len()
+        assert came <= 1_048_576 && came > 1_040_000
+        let came = data_of(w.nodes[0].links[0].events, back).len()
+        assert came <= 700_000 && came > 690_000
+        end(move w)
+    }
+}
+
+test "a stream that is stuck holds nobody else up" {
+    provide { Native, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        assert connect(mut w)
+        w.nodes[1].reads = false
+        let .Some(stuck) = w.nodes[0].links[0].connection.open([ECHO], 0) else { assert false }
+        assert w.nodes[0].links[0].connection.send(stuck, noise(2_000_000))
+        flush(mut w, 0, 0)
+        run(mut w, 2 * SECOND)
+        w.nodes[1].reads = true
+        let .Some(other) = w.nodes[0].links[0].connection.open([ECHO], 0) else { assert false }
+        assert w.nodes[0].links[0].connection.send(other, noise(1_000_000))
+        flush(mut w, 0, 0)
+        run(mut w, 5 * SECOND)
+        assert data_of(w.nodes[1].links[0].events, other).len() == 1_000_000
+        assert data_of(w.nodes[1].links[0].events, stuck).len() <= 262_144
+        end(move w)
+    }
+}
+
+test "more streams than allowed" {
+    provide { Native, secp256k1.Native } {
+        let w = world(2, Limits { streams: 3 }, Weather {})
+        assert connect(mut w)
+        let streams: Vec<u32> = []
+        while w.nodes[0].links[0].connection.open([ECHO], 0) is .Some(stream) { streams.push(stream) }
+        assert streams.view_of().eq([0, 2, 4])
+        // The endpoint doesn't know of them yet, and they count nevertheless.
+        let none: Vec<libp2p.Event> = []
+        assert (try w.nodes[0].endpoint.advance(mut w.nodes[0].links[0].connection, mut none)).is_ok() && none.len() == 0
+        assert w.nodes[0].links[0].connection.open([ECHO], 0) == .None
+        flush(mut w, 0, 0)
+        run(mut w, SECOND)
+        assert w.nodes[0].links[0].connection.open([ECHO], 0) == .None
+        // The other direction has its own number.
+        assert w.nodes[1].links[0].connection.open([ECHO], 0) == .Some(1)
+        w.nodes[0].links[0].connection.reset(2)
+        flush(mut w, 0, 0)
+        run(mut w, SECOND)
+        assert w.nodes[1].links[0].events.contains(.Reset(2))
+        flush(mut w, 1, 0)
+        run(mut w, SECOND)
+        assert w.nodes[0].links[0].connection.open([ECHO], 0) == .Some(6)
+        assert w.nodes[0].links[0].connection.open([ECHO], 0) == .None
+        // One that is given up before anybody else heard of it still counts as one.
+        w.nodes[0].links[0].connection.reset(6)
+        flush(mut w, 0, 0)
+        run(mut w, SECOND)
+        flush(mut w, 1, 0)
+        run(mut w, SECOND)
+        assert w.nodes[0].links[0].connection.open([ECHO], 0) == .Some(8)
+        end(move w)
+    }
+}
+
+test "protocols of streams" {
+    provide { Native, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        assert connect(mut w)
+        let .Some(first) = w.nodes[0].links[0].connection.open(["/no", OTHER], 0) else { assert false }
+        let .Some(second) = w.nodes[0].links[0].connection.open(["/no", "/never"], 0) else { assert false }
+        let .Some(third) = w.nodes[0].links[0].connection.open(["/no"], 0) else { assert false }
+        assert !w.nodes[0].links[0].connection.send(first, b"early")
+        assert w.nodes[0].links[0].connection.send(third, b"in vain")
+        flush(mut w, 0, 0)
+        run(mut w, SECOND)
+        let events = w.nodes[0].links[0].events.clone()
+        assert events.contains(.Agreed { stream: first, place: 1, is_ours: true })
+        assert events.contains(.Refused(second)) && events.contains(.Refused(third)) && events.len() == 3
+        assert w.nodes[1].links[0].events.view_of().eq([.Agreed { stream: first, place: 1, is_ours: false }])
+        assert w.nodes[0].links[0].connection.ids.view_of().eq([first])
+        assert w.nodes[1].links[0].connection.ids.view_of().eq([first])
+        end(move w)
+    }
+}
+
+test "a stream whose protocol nobody names" {
+    provide { Native, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        assert connect(mut w)
+        // The other side has the stream, but no more than the start of a name.
+        let events: Vec<libp2p.Event> = []
+        take_event(mut w.nodes[1].links[0].connection, OPENED, 0, [], mut events)
+        take_event(mut w.nodes[1].links[0].connection, DATA, 0, [19, 47], mut events)
+        assert !w.nodes[1].links[0].connection.send(0, b"early")
+        assert (try w.nodes[1].links[0].connection.tick(9000, mut events)).is_ok()
+        assert w.nodes[1].links[0].connection.ids.len() == 1
+        assert (try w.nodes[1].links[0].connection.tick(20_000, mut events)).is_ok()
+        assert w.nodes[1].links[0].connection.ids.len() == 0 && events.len() == 0
+        // This side has asked, and there is no answer.
+        let .Some(stream) = w.nodes[0].links[0].connection.open([ECHO], 0) else { assert false }
+        assert (try w.nodes[0].links[0].connection.tick(9000, mut events)).is_ok()
+        assert events.len() == 0
+        assert (try w.nodes[0].links[0].connection.tick(20_000, mut events)).is_ok()
+        assert events.view_of().eq([.Refused(stream)])
+        end(move w)
+    }
+}
+
+/// A connection without an endpoint, with one stream of each side on which both agreed.
+priv fn alone() -> Connection {
+    let c = new_connection(Number { place: 0, turn: 0 }, false, [ECHO], 0)
+    let events: Vec<libp2p.Event> = []
+    get_ready(mut c, libp2p.PublicKey { bytes: [2; 33] }, mut events)
+    c.may_open = 5
+    take_event(mut c, OPENED, 0, [], mut events)
+    take_event(mut c, DATA, 0, b"\x13/multistream/1.0.0\n\x06/echo\n".to_vec(), mut events)
+    if c.open([ECHO], 0) is .Some(stream) {
+        take_event(mut c, DATA, stream, b"\x13/multistream/1.0.0\n\x06/echo\n".to_vec(), mut events)
+    }
+    c
+}
+
+test "the other side doesn't read any more" {
+    // Whoever has read an answer to its end says that it wants no more, which go-libp2p does each
+    // time, and that may come before the rest of what it sent.
+    let c = alone()
+    let events: Vec<libp2p.Event> = []
+    let before = c.waiting(0)
+    assert c.send(0, b"what waits is dropped") && c.waiting(0) == before + 21
+    take_event(mut c, STOPPED, 0, [], mut events)
+    assert !c.send(0, b"more") && c.waiting(0) == 0 && events.len() == 0
+    take_event(mut c, DATA, 0, b"rest", mut events)
+    take_event(mut c, ENDED, 0, [], mut events)
+    assert events.view_of().eq([.Data { stream: 0, bytes: b"rest" }, .Finished(0)])
+    // This side hadn't ended it, so it has to know that it's gone.
+    take_event(mut c, GONE, 0, [], mut events)
+    assert events.len() == 3 && events[2] == .Reset(0) && c.gone == 1
+
+    // The same after this side has ended it.
+    let c = alone()
+    let events: Vec<libp2p.Event> = []
+    c.finish(0)
+    take_event(mut c, STOPPED, 0, [], mut events)
+    take_event(mut c, ENDED, 0, [], mut events)
+    take_event(mut c, GONE, 0, [], mut events)
+    assert events.view_of().eq([.Finished(0)]) && c.ids.view_of().eq([1]) && c.gone == 1
+
+    // The answer to a question may come together with it, also before both have agreed.
+    let c = alone()
+    let events: Vec<libp2p.Event> = []
+    let .Some(stream) = c.open([ECHO], 0) else { assert false }
+    assert c.send(stream, b"question")
+    c.finish(stream)
+    take_event(mut c, STOPPED, stream, [], mut events)
+    take_event(mut c, DATA, stream, b"\x13/multistream/1.0.0\n\x06/echo\nanswer".to_vec(), mut events)
+    take_event(mut c, ENDED, stream, [], mut events)
+    take_event(mut c, GONE, stream, [], mut events)
+    assert events.view_of().eq([
+        .Agreed { stream, place: 0, is_ours: true }, .Data { stream, bytes: b"answer" }, .Finished(stream),
+    ])
+    // It was this side's own, so the other side may not open one more for it.
+    assert c.gone == 0
+}
+
+test "the other side cuts a stream off" {
+    let c = alone()
+    let events: Vec<libp2p.Event> = []
+    take_event(mut c, DATA, 0, b"12345", mut events)
+    assert c.streams[0].held == 5
+    let used = c.used
+    take_event(mut c, RESET, 0, [], mut events)
+    assert events.view_of().eq([.Data { stream: 0, bytes: b"12345" }, .Reset(0)])
+    // Its bytes don't count any more, and this side ends its half too.
+    assert c.used == used + 5 && c.resets.view_of().eq([0]) && !c.send(0, b"more")
+    // What this side is told of it later has no events, but bytes still count.
+    take_event(mut c, DATA, 0, b"12345", mut events)
+    take_event(mut c, STOPPED, 0, [], mut events)
+    take_event(mut c, ENDED, 0, [], mut events)
+    take_event(mut c, GONE, 0, [], mut events)
+    assert events.len() == 2 && c.used == used + 10 && c.gone == 1
+
+    // Before they agreed on a protocol, only who has asked is told.
+    take_event(mut c, OPENED, 2, [], mut events)
+    take_event(mut c, RESET, 2, [], mut events)
+    assert events.len() == 2
+    let .Some(stream) = c.open([ECHO], 0) else { assert false }
+    take_event(mut c, RESET, stream, [], mut events)
+    assert events.len() == 3 && events[2] == .Refused(stream)
+}
+
+test "leaving" {
+    provide { Native, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        assert connect(mut w)
+        w.nodes[1].links[0].connection.go_away(3)
+        assert w.nodes[1].links[0].connection.open([ECHO], 0) == .None
+        let .Some(stream) = w.nodes[0].links[0].connection.open([ECHO], 0) else { assert false }
+        flush(mut w, 0, 0)
+        run(mut w, SECOND)
+        assert w.nodes[0].links[0].events.view_of().eq([.Refused(stream)])
+        assert w.nodes[1].links[0].events.len() == 0
+        w.nodes[1].endpoint.drop(mut w.nodes[1].links[0].connection, w.now)
+        run(mut w, SECOND)
+        assert w.nodes[0].links[0].ending == .Some(.Left(3))
+        end(move w)
+    }
+}
+
+test "numbers of streams" {
+    for (here, there) in [(0u32, 0i64), (1, 1), (2, 4), (3, 5), (100, 200), (101, 201), (std.u32.MAX, 8_589_934_589)] {
+        assert number_in_quic(here) == there && number_here(there.to_u64()) == here
+    }
+}
+
+test "a stream on which nobody reads" {
+    provide { Native, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        assert connect(mut w)
+        w.nodes[1].reads = false
+        let events: Vec<libp2p.Event> = []
+        // One is full with much behind it, one with little, and one has all that it had to say.
+        let sizes: Vec<u64> = [1_000_000, 270_000, 200_000]
+        let streams: Vec<u32> = []
+        for size in sizes {
+            let .Some(stream) = w.nodes[0].links[0].connection.open([ECHO], 0) else { assert false }
+            assert w.nodes[0].links[0].connection.send(stream, noise(size))
+            streams.push(stream)
+        }
+        flush(mut w, 0, 0)
+        run(mut w, 2 * SECOND)
+        let left: Vec<u64> = []
+        for i in 0..3 {
+            let came = data_of(w.nodes[1].links[0].events, streams[i]).len()
+            left.push(w.nodes[0].links[0].connection.waiting(streams[i]))
+            assert came + left[i] == sizes[i]
+        }
+        assert left[0] > 700_000 && left[1] > 7000 && left[1] < 8000 && left[2] == 0
+        assert w.nodes[0].links[0].connection.waiting_in_all() == left[0] + left[1]
+        assert w.nodes[1].links[0].connection.held() == 1_470_000 - left[0] - left[1]
+        w.nodes[0].links[0].events.clear()
+        assert (try w.nodes[0].links[0].connection.tick(50_000, mut events)).is_ok()
+        assert (try w.nodes[0].links[0].connection.tick(59_999, mut events)).is_ok() && events.len() == 0
+        // The second one goes on for a moment, and its time starts again.
+        w.nodes[1].links[0].connection.widen(streams[1], 300_000)
+        w.nodes[1].links[0].connection.consumed(streams[1], 200_000)
+        flush(mut w, 1, 0)
+        run(mut w, SECOND)
+        assert w.nodes[0].links[0].connection.waiting(streams[1]) == 0
+        assert (try w.nodes[0].links[0].connection.tick(60_000, mut events)).is_ok()
+        assert events.view_of().eq([.Reset(streams[0])])
+        flush(mut w, 0, 0)
+        run(mut w, SECOND)
+        assert w.nodes[1].links[0].events.contains(.Reset(streams[0]))
+        assert (try w.nodes[0].links[0].connection.tick(200_000, mut events)).is_ok() && events.len() == 1
+        assert w.nodes[0].links[0].connection.waiting_in_all() == 0 && w.nodes[0].links[0].ending.is_none()
+        end(move w)
+    }
+}
+
+test "a protocol in pieces" {
+    let c = alone()
+    let events: Vec<libp2p.Event> = []
+    take_event(mut c, OPENED, 2, [], mut events)
+    let used = c.used
+    let text = b"\x13/multistream/1.0.0\n\x06/echo\nand more".to_vec()
+    // What belongs to the negotiation is used at once.
+    for size in 1u64..28 {
+        take_event(mut c, DATA, 2, text[size - 1..size].to_vec(), mut events)
+        assert c.held() == 0 && c.used == used + size && (events.len() == 0) == (size < 27)
+    }
+    assert events.view_of().eq([.Agreed { stream: 2, place: 0, is_ours: false }])
+    take_event(mut c, DATA, 2, text[27..].to_vec(), mut events)
+    assert c.held() == 8 && c.used == used + 27
+    // Nobody can use more than there is.
+    c.consumed(2, 100)
+    assert c.held() == 0 && c.used == used + 35
+
+    // Whoever says nothing more before both agree has said everything.
+    take_event(mut c, OPENED, 4, [], mut events)
+    take_event(mut c, DATA, 4, text[..10].to_vec(), mut events)
+    take_event(mut c, ENDED, 4, [], mut events)
+    let .Some(stream) = c.open([ECHO, OTHER], 0) else { assert false }
+    take_event(mut c, ENDED, stream, [], mut events)
+    assert events.len() == 3 && events[2] == .Refused(stream)
+    assert c.resets.view_of().eq([4, stream]) && c.ids.view_of().eq([0, 1, 2])
+}
+
+test "noise instead of a protocol" {
+    let bytes = noise(4000)
+    for size in [1u64, 100, 4000] {
+        let c = alone()
+        let events: Vec<libp2p.Event> = []
+        take_event(mut c, OPENED, 2, [], mut events)
+        take_event(mut c, DATA, 2, bytes[..size].to_vec(), mut events)
+        take_event(mut c, DATA, 2, bytes[size..].to_vec(), mut events)
+        // It is given up without a word, and all bytes count as used.
+        assert events.len() == 0 && c.ids.view_of().eq([0, 1]) && c.resets.view_of().eq([2]) && c.held() == 0
+        let .Some(stream) = c.open([ECHO], 0) else { assert false }
+        take_event(mut c, DATA, stream, bytes.clone(), mut events)
+        assert events.view_of().eq([.Refused(stream)]) && c.resets.view_of().eq([2, stream])
+        // Two times 27 were used to agree on the streams before.
+        assert c.held() == 0 && c.used == 8054
+    }
+}
