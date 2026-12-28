@@ -1,0 +1,212 @@
+/// What the chain does if others are wrong, late or silent.
+namespace beacon
+
+/// A desk with all that is around it.
+pub linear struct Stage {
+    w: World
+    d: Desk
+    inbox: Inbox
+    crew: Crew
+}
+
+pub fn Stage.new(move w: World, seed: u64, slot: u64) -> Stage fails { transition.Invalid } {
+    errdefer World.release(move w)
+    let d = new_desk(w, test_settings(w))?
+    let crew = Crew.new(seed, w.time_of(slot, 100))
+    Stage { w: move w, d: move d, inbox: Inbox.new(), crew }
+}
+
+pub fn Stage.release(move stage: Stage) {
+    let Stage { w, d, inbox, .. } = move stage
+    World.release(move w)
+    Desk.release(move d)
+    Inbox.release(move inbox)
+}
+
+pub fn Stage.block(mut stage: Stage, i: u64, origin: Origin) -> u64 { stage.crew.send(origin, .Block(stage.w.made[i].signed.clone())) }
+
+/// Sends a payload that comes apart from its block. Nothing if there is none.
+pub fn Stage.payload(mut stage: Stage, i: u64, origin: Origin) -> u64 {
+    let .Some(envelope) = stage.w.made[i].envelope else { return 0 }
+    stage.crew.send(origin, .Envelope(envelope.clone()))
+}
+
+pub fn Stage.columns(mut stage: Stage, i: u64, origin: Origin) {
+    for column in stage.w.made[i].columns { let _ = stage.crew.send(origin, .Column { column: column.clone(), subnet: column.index % 128 }) }
+}
+
+/// Sends a block with all that belongs to it.
+pub fn Stage.all_of(mut stage: Stage, i: u64) {
+    let _ = stage.block(i, .Asked)
+    let _ = stage.payload(i, .Asked)
+    stage.columns(i, .Asked)
+}
+
+/// Lets everyone work until nothing is left to do.
+pub fn Stage.play(mut stage: Stage) -> str needs { bls.Blst } { stage.crew.play(stage.w, mut stage.d, stage.inbox) }
+
+/// Moves the clock on to a slot, and lets everyone work.
+pub fn Stage.go_to(mut stage: Stage, slot: u64) -> str needs { bls.Blst } {
+    stage.crew.now_ms = stage.w.time_of(slot, 100)
+    stage.play()
+}
+
+pub fn Stage.head(stage: Stage) -> str { "${stage.w.name_of(stage.d.head.root)} ${stage.d.head.status}${if stage.d.head.is_optimistic { ", optimistic" } else { "" }}" }
+
+pub fn Stage.is_known(stage: Stage, i: u64) -> bool { stage.d.store.find(stage.w.made[i].root) is .Some(_) }
+
+pub fn Stage.said_of(stage: Stage, ticket: u64) -> str { if stage.crew.judgement(ticket) is .Some(judgement) { "$judgement" } else { "nothing" } }
+
+/// Two chains from the same block: blocks 2 and 3 with all votes, and block 4 with none.
+priv fn forked_world(fork: spec.Fork) -> World needs { bls.Blst } fails { transition.Invalid } {
+    let w = World.new(fork)
+    errdefer World.release(move w)
+    let first = w.build(0, 8, plain_wish())?
+    let second = w.build(first, 9, Wish { mark: 1, ..plain_wish() })?
+    let votes = w.all_votes(second, 9, false)?
+    let _ = w.build(second, 10, Wish { mark: 1, votes, ..plain_wish() })?
+    let _ = w.build(first, 11, Wish { mark: 2, ..plain_wish() })?
+    move w
+}
+
+test "an invalid payload takes the branch that builds on it out" {
+    provide { bls.Blst } {
+        for fork in [spec.Fork.Capella, .Electra, .Gloas] {
+            for seed in 0..6 {
+                let stage = Stage.new(forked_world(fork)?, seed, 12)?
+                defer Stage.release(move stage)
+                stage.crew.invalid.push((stage.w.made[2].hash, .Some(stage.w.made[1].hash)))
+                stage.crew.invalid.push((stage.w.made[3].hash, .Some(stage.w.made[1].hash)))
+                for i in 1..5 { stage.all_of(i) }
+                assert stage.play() == ""
+                // From Gloas on, a block doesn't have to go because of its payload, but none can build on that.
+                let head = if fork < .Gloas { "block 4 (slot 11, on 1) Status.Pending" } else { "block 2 (slot 9, on 1) Status.Empty" }
+                std.r#test.assert_eq_str("the head in $fork, seed $seed", stage.head(), head)
+                // What builds on it later is refused, too.
+                let next = stage.w.build(3, 12, plain_wish())?
+                let ticket = stage.block(next, .Asked)
+                assert stage.play() == ""
+                assert !stage.is_known(next) || stage.d.store.blocks[stage.d.store.find(stage.w.made[next].root) ?? 0].is_invalid
+                std.r#test.assert_eq_str("the head in $fork, seed $seed", stage.head(), head)
+            }
+        }
+    }
+}
+
+test "without an answer from the execution client the chain goes on, and catches up later" {
+    provide { bls.Blst } {
+        for fork in [spec.Fork.Electra, .Gloas] {
+            for seed in 0..4 {
+                let stage = Stage.new(forked_world(fork)?, seed, 12)?
+                defer Stage.release(move stage)
+                stage.crew.is_there = false
+                for i in 1..5 { stage.all_of(i) }
+                assert stage.play() == ""
+                let head = if fork < .Gloas { "block 3 (slot 10, on 2) Status.Pending" } else { "block 3 (slot 10, on 2) Status.Full" }
+                std.r#test.assert_eq_str("the head in $fork, seed $seed", stage.head(), "$head, optimistic")
+                assert stage.crew.count_added() == 4
+                // It comes back, and everything on the way to the head is asked about once more.
+                stage.d.take_answer(.Execution { is_there: false, why: "it sleeps" })
+                stage.crew.is_there = true
+                stage.d.take_answer(.Execution { is_there: true, why: "" })
+                assert stage.play() == ""
+                std.r#test.assert_eq_str("the head in $fork, seed $seed", stage.head(), head)
+                assert !stage.d.store.blocks.any { block => block.payload == .Optimistic && block.root != stage.w.made[4].root }
+                assert stage.crew.lines == ["the execution client doesn't answer: it sleeps", "the execution client answers"]
+            }
+        }
+    }
+}
+
+test "wrong blocks are refused, with all that builds on them" {
+    provide { bls.Blst } {
+        for origin in [Origin.Asked, .Gossip] {
+            let stage = Stage.new(forked_world(.Electra)?, 5, 12)?
+            defer Stage.release(move stage)
+            // Someone else's signature says nothing about the block itself.
+            let unsigned = stage.w.made[1].signed.clone()
+            unsigned.signature = stage.w.made[2].signed.signature
+            let ticket = stage.crew.send(origin, .Block(unsigned))
+            assert stage.play() == ""
+            if origin == .Gossip { assert stage.said_of(ticket) == "Judgement.Reject" }
+            assert !stage.is_known(1) && !stage.d.is_refused(stage.w.made[1].root)
+            let right = stage.block(1, origin)
+            assert stage.play() == ""
+            assert stage.said_of(right) == "Judgement.Accept" && stage.is_known(1)
+            // One whose state is another than it says.
+            let wrong = stage.w.changed(2, [1; 32])
+            let root = ssz.Ssz.root(wrong.message, stage.w.rules_at(9))
+            let _ = stage.crew.send(origin, .Block(wrong.clone()))
+            assert stage.play() == ""
+            assert stage.d.store.find(root) is .None && stage.d.is_refused(root)
+            assert stage.crew.events.any { event => event is .Refused { root: said, why } && said == root && why == "a block has the wrong state root" }
+            let again = stage.crew.send(origin, .Block(wrong))
+            let child = stage.w.made[3].signed.clone()
+            child.message.parent_root = root
+            let below = stage.crew.send(origin, .Block(child))
+            assert stage.play() == ""
+            assert stage.said_of(again) == "Judgement.Reject" && stage.said_of(below) == "Judgement.Reject"
+            assert stage.d.store.blocks.len() == 2
+        }
+    }
+}
+
+test "a payload with another hash than it says is refused at once" {
+    provide { bls.Blst } {
+        let stage = Stage.new(forked_world(.Electra)?, 5, 12)?
+        defer Stage.release(move stage)
+        let wrong = stage.w.made[1].signed.clone()
+        wrong.message.body.execution_payload.gas_used = 1
+        wrong.signature = stage.w.signed_for(wrong.message.proposer_index, 8, wrong.message, transition.DOMAIN_BEACON_PROPOSER)
+        let _ = stage.crew.send(.Asked, .Block(wrong))
+        assert stage.play() == ""
+        assert stage.crew.events.any { event => event is .Refused { why, .. } && why == "its payload has another hash" }
+        assert stage.crew.questions.is_empty() && stage.d.store.blocks.len() == 1
+    }
+}
+
+test "early blocks wait for their slot, and old ones are of no use" {
+    provide { bls.Blst } {
+        let stage = Stage.new(forked_world(.Electra)?, 5, 9)?
+        defer Stage.release(move stage)
+        let _ = stage.block(1, .Asked)
+        let _ = stage.block(2, .Asked)
+        let next = stage.block(3, .Asked)
+        // Two slots early is too early.
+        let later = stage.block(4, .Asked)
+        assert stage.play() == ""
+        assert stage.said_of(next) == "Judgement.Accept" && stage.said_of(later) == "Judgement.Ignore"
+        assert stage.is_known(2) && !stage.is_known(3)
+        assert stage.go_to(10) == ""
+        assert stage.is_known(3)
+        std.r#test.assert_eq_str("the head", stage.head(), "block 3 (slot 10, on 2) Status.Pending")
+        assert stage.go_to(12) == ""
+        assert !stage.is_known(4)
+    }
+}
+
+test "a second block of a proposer only comes in if someone votes for it" {
+    provide { bls.Blst } {
+        let stage = Stage.new(World.new(.Fulu), 5, 9)?
+        defer Stage.release(move stage)
+        let first = stage.w.build(0, 8, plain_wish())?
+        let second = stage.w.build(first, 9, Wish { mark: 1, ..plain_wish() })?
+        let twin = stage.w.build(first, 9, Wish { mark: 2, ..plain_wish() })?
+        let _ = stage.block(first, .Asked)
+        assert stage.play() == ""
+        let one = stage.block(second, .Gossip)
+        assert stage.play() == ""
+        let other = stage.block(twin, .Gossip)
+        assert stage.play() == ""
+        assert stage.said_of(one) == "Judgement.Accept" && stage.said_of(other) == "Judgement.Ignore"
+        assert !stage.is_known(twin)
+        // Four of a committee vote for the other one. That moves the head to it in the next slot.
+        for vote in stage.w.votes(twin, 9, false)? {
+            for place in 0..vote.members.len() { let _ = stage.crew.send(.Gossip, stage.w.alone(vote, place)) }
+        }
+        assert stage.play() == ""
+        assert stage.crew.needs == [Need.Block(stage.w.made[twin].root)] && stage.is_known(twin)
+        assert stage.go_to(10) == ""
+        std.r#test.assert_eq_str("the head", stage.head(), "block 3 (slot 9, on 1) Status.Pending")
+    }
+}
