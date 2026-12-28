@@ -18,7 +18,7 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | Upgrades of the state between all forks | 434 of 434 cases of `fork`, and 506 of 506 of `transition` |
 | The first state from deposits | 10 of 10 cases of `genesis` |
 | Which columns of the blobs a node keeps | 128 of 128 cases of `networking/get_custody_groups` and `compute_columns_for_custody_group` |
-| Slots, blocks and all operations of all forks | 6,249 of 6,249 cases of `operations`, 1,620 of 1,620 of `sanity`, 100 of 100 of `finality`, 320 of 320 of `random` |
+| Slots, blocks and all operations of all forks | 6,249 of 6,249 cases of `operations`, 1,620 of 1,620 of `sanity`, 100 of 100 of `finality`, 320 of 320 of `random`, 600 of 600 of `shuffling`. Real blocks: 403 of 403 of Hoodi and 423 of 423 of Sepolia |
 | The end of an epoch of all forks, and its rewards | 2,368 of 2,368 cases of `epoch_processing`, and 926 of 926 of `rewards` |
 | BLS signatures, on top of [blst](https://github.com/supranational/blst) | 139 of 139 cases |
 | KZG commitments and proofs for blobs and cells, on top of [c-kzg-4844](https://github.com/ethereum/c-kzg-4844) | 344 of 344 cases |
@@ -48,6 +48,7 @@ blood build conformance.main -o conformance
 ./conformance payloads PATH/TO/TESTS
 ./conformance secp256k1 .native/secp256k1/src/wycheproof
 ./conformance ssz PATH/TO/SSZ-SPECS/FIXTURES
+./conformance replay PATH/TO/NETWORK STATE.ssz PATH/TO/BLOCKS
 tools/get_discv5_vectors.sh
 ./conformance discv5 .native/discv5/discv5-wire-test-vectors.md
 ./conformance slashing PATH/TO/SLASHING-PROTECTION-TESTS
