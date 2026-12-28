@@ -78,6 +78,8 @@ priv enum Goal {
 priv struct Call {
     number: u64
     peer: Peer
+    /// Where the node is asked next if it is silent at the first address.
+    other: Option<std.sys.SocketAddr>
     record: Record
     goal: Goal
     message: Vec<u8>
@@ -85,15 +87,15 @@ priv struct Call {
     distances: Vec<u64>
     /// The last packet that was sent for it, and that one's nonce. Nothing was sent yet if it is
     /// empty, since another call has started a handshake.
-    packet: Vec<u8>
-    nonce: [u8; 12]
-    tries: u64
+    packet: Vec<u8> = []
+    nonce: [u8; 12] = [0; 12]
+    tries: u64 = 0
     until: u64
     /// Whether the packet was a handshake.
-    is_handshake: bool
+    is_handshake: bool = false
     /// The messages with nodes that have come, and the nodes in them.
-    parts: u64
-    nodes: Vec<NodeId>
+    parts: u64 = 0
+    nodes: Vec<NodeId> = []
 }
 
 pub linear struct Discovery {
@@ -197,23 +199,45 @@ pub fn Discovery.take_packets(mut d: Discovery) -> Vec<Outgoing> { std.mem.repla
 /// What has happened. Take it after each call that has a time.
 pub fn Discovery.take_events(mut d: Discovery) -> Vec<Event> { std.mem.replace(mut d.events, []) }
 
-/// Where this node can reach another one.
+/// An address from a record, if this node can send to it. An IPv4 address inside IPv6 is nowhere.
+priv fn usable(config: Config, named: Option<std.sys.SocketAddr>) -> Option<std.sys.SocketAddr> {
+    let .Some(at) = named else { return .None }
+    let is_used = if at is .V4 { .. } { config.uses_v4 } else { config.uses_v6 }
+    if is_used && at.port() != 0 && reach(at.ip()) != .Nowhere { .Some(at) } else { .None }
+}
+
+/// Where this node asks another one first. If that one has both kinds of addresses, it is IPv4, since
+/// a socket for both says nothing about whether the network behind it has IPv6 too.
 priv fn endpoint(config: Config, record: Record) -> Option<std.sys.SocketAddr> {
-    if config.uses_v4 && record.address_v4("udp") is .Some(at) {
-        if at.port() != 0 && reach(at.ip()) != .Nowhere { return .Some(at) }
-    }
-    if config.uses_v6 && record.address_v6("udp") is .Some(at) {
-        // An IPv4 address inside IPv6 is nowhere.
-        if at.port() != 0 && reach(at.ip()) != .Nowhere { return .Some(at) }
-    }
+    if usable(config, record.address_v4("udp")) is .Some(at) { return .Some(at) }
+    usable(config, record.address_v6("udp"))
+}
+
+/// Whether a node at `from` may name this address. Ports up to 1024 belong to other protocols, so a
+/// record with one would only send packets to those.
+priv fn may_give(from: std.sys.SocketAddr, at: std.sys.SocketAddr) -> bool {
+    at.port() > 1024 && may_name(from.ip(), at.ip())
+}
+
+/// Where to ask a node first that another one at `from` has named: at an address that this one may
+/// name.
+priv fn named_endpoint(config: Config, record: Record, from: std.sys.SocketAddr) -> Option<std.sys.SocketAddr> {
+    if usable(config, record.address_v4("udp")) is .Some(at) && may_give(from, at) { return .Some(at) }
+    if usable(config, record.address_v6("udp")) is .Some(at) && may_give(from, at) { return .Some(at) }
     .None
 }
 
-/// The same for a node that another one at `from` has named. Ports up to 1024 belong to other
-/// protocols, so such a record would only send packets to those.
-priv fn named_endpoint(config: Config, record: Record, from: std.sys.SocketAddr) -> Option<std.sys.SocketAddr> {
-    let .Some(at) = endpoint(config, record) else { return .None }
-    if at.port() > 1024 && may_name(from.ip(), at.ip()) { .Some(at) } else { .None }
+/// Where to ask a node with both kinds of addresses when it is silent at `at`. It counts as named by
+/// the node itself, so nobody makes this node ask in its own network by a record.
+priv fn other_endpoint(config: Config, record: Record, at: std.sys.SocketAddr) -> Option<std.sys.SocketAddr> {
+    let other = if at is .V4 { .. } { record.address_v6("udp") } else { record.address_v4("udp") }
+    if usable(config, other) is .Some(found) && may_give(at, found) { .Some(found) } else { .None }
+}
+
+/// The address at which the table has the node, or else `first`.
+priv fn best_endpoint(d: Discovery, record: Record, first: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    let .Some(node) = d.table.get(record.id()) else { return first }
+    if record.is_at(node.at) { node.at } else { first }
 }
 
 /// Adds a node to the table, to be asked soon whether it is there.
@@ -235,20 +259,21 @@ pub fn Discovery.lookup(mut d: Discovery, now: u64, target: NodeId) -> Option<u6
 
 /// Asks a node whether it is there. Nothing if it has no address or too many calls are open.
 pub fn Discovery.ping(mut d: Discovery, now: u64, record: Record) -> Option<u64> {
-    let .Some(at) = endpoint(d.config, record) else { return .None }
-    ping(mut d, now, record, at, .Ping)
+    let .Some(first) = endpoint(d.config, record) else { return .None }
+    ping(mut d, now, record, best_endpoint(d, record, first), .Ping)
 }
 
 /// Asks a node something in another protocol. Nothing if the node has no address, if too many calls
 /// are open, or if it doesn't fit into a packet.
 pub fn Discovery.talk(mut d: Discovery, now: u64, record: Record, protocol: [u8], request: [u8]) -> Option<u64> {
-    let .Some(at) = endpoint(d.config, record) else { return .None }
+    let .Some(first) = endpoint(d.config, record) else { return .None }
     if protocol.len() + request.len() > MAX_PACKET { return .None }
     let number = next_number(mut d)
     let id = RequestId.of(number)
     let message = Message.TalkRequest { id, protocol: protocol.to_vec(), request: request.to_vec() }
     if message.write().len() > MAX_PACKET - 87 { return .None }
-    if start_call(mut d, now, number, Peer { id: record.id(), at }, record, .Talk, message, []) {
+    let peer = Peer { id: record.id(), at: best_endpoint(d, record, first) }
+    if start_call(mut d, now, number, peer, record, .Talk, message, []) {
         .Some(number)
     } else {
         .None
@@ -306,34 +331,34 @@ priv fn start_call(
     message: Message,
     distances: Vec<u64>,
 ) -> bool {
-    if peer.id == d.id || d.calls.len() >= MAX_CALLS { return false }
-    let to_node: u64 = 0
-    let to_address: u64 = 0
-    let has_sent = false
-    for call in d.calls {
-        if call.peer == peer {
-            to_node += 1
-            if call.packet.len() > 0 { has_sent = true }
-        }
-        if source_of(call.peer.at.ip()) == source_of(peer.at.ip()) { to_address += 1 }
-    }
-    if to_node >= CALLS_TO_NODE || to_address >= CALLS_TO_ADDRESS && reach(peer.at.ip()) == .World { return false }
     let call = Call {
         number,
         peer,
+        other: other_endpoint(d.config, record, peer.at),
         record: record.clone(),
         goal,
         message: message.write(),
         distances: distances.clone(),
-        packet: [],
-        nonce: [0; 12],
-        tries: 0,
         until: now + SESSION_TIME,
-        is_handshake: false,
-        parts: 0,
-        nodes: [],
     }
-    d.calls.push(call)
+    open_call(mut d, now, call)
+}
+
+priv fn open_call(mut d: Discovery, now: u64, call: Call) -> bool {
+    let peer = call.peer
+    if peer.id == d.id || d.calls.len() >= MAX_CALLS { return false }
+    let to_node: u64 = 0
+    let to_address: u64 = 0
+    let has_sent = false
+    for other in d.calls {
+        if other.peer == peer {
+            to_node += 1
+            if other.packet.len() > 0 { has_sent = true }
+        }
+        if source_of(other.peer.at.ip()) == source_of(peer.at.ip()) { to_address += 1 }
+    }
+    if to_node >= CALLS_TO_NODE || to_address >= CALLS_TO_ADDRESS && reach(peer.at.ip()) == .World { return false }
+    d.calls.push(call.clone())
     if d.sessions.has(peer) || !has_sent { send_call(mut d, now, d.calls.len() - 1) }
     true
 }
@@ -356,9 +381,38 @@ priv fn send_call(mut d: Discovery, now: u64, i: u64) {
     send(mut d, peer.at, d.calls[i].packet)
 }
 
+/// The node is silent. A node with another address is asked there, and else the call is over.
+priv fn give_up(mut d: Discovery, now: u64, i: u64) {
+    let old = d.calls[i].clone()
+    let .Some(at) = old.other else {
+        end_call(mut d, now, i, false)
+        return
+    }
+    let _ = try d.calls.swap_remove(i)
+    let next = Call {
+        number: old.number,
+        peer: Peer { id: old.peer.id, at },
+        other: .None,
+        record: old.record.clone(),
+        goal: old.goal,
+        message: old.message.clone(),
+        distances: old.distances.clone(),
+        until: now + SESSION_TIME,
+    }
+    if !open_call(mut d, now, next) { finish(mut d, now, old, false) }
+}
+
 priv fn end_call(mut d: Discovery, now: u64, i: u64, has_answered: bool) {
     let .Some(call) = (try d.calls.swap_remove(i)).ok() else { return }
-    if has_answered { d.table.answered(now, call.peer) } else { d.table.failed(now, call.peer) }
+    finish(mut d, now, call, has_answered)
+}
+
+priv fn finish(mut d: Discovery, now: u64, call: Call, has_answered: bool) {
+    if has_answered {
+        d.table.answered(now, call.peer, call.goal == .Check || call.goal == .Ping)
+    } else {
+        d.table.failed(now, call.peer)
+    }
     match call.goal {
         .Step { lookup } => {
             for j in 0..d.lookups.len() {
@@ -424,7 +478,7 @@ priv fn on_challenge(mut d: Discovery, now: u64, at: std.sys.SocketAddr, packet:
     let .Some(i) = place else { return }
     if d.calls[i].is_handshake {
         // The node doesn't take the handshake, and another one would be no better.
-        end_call(mut d, now, i, false)
+        give_up(mut d, now, i)
         return
     }
     let peer = d.calls[i].peer
@@ -533,7 +587,7 @@ priv fn on_handshake(mut d: Discovery, now: u64, peer: Peer, packet: Packet, sig
     d.challenges.end(peer)
     // Others are told about the node only when it has answered a ping, which a node behind a router
     // may not get.
-    if endpoint(d.config, record) == .Some(peer.at) { let _ = d.table.add(now, record, peer.at) }
+    if usable(d.config, .Some(peer.at)).is_some() && record.is_at(peer.at) { let _ = d.table.add(now, record, peer.at) }
     on_plain(mut d, now, peer, plain.view_of())
     for i in 0..d.calls.len() {
         if d.calls[i].peer == peer && !d.calls[i].is_handshake { send_call(mut d, now, i) }
@@ -646,7 +700,8 @@ priv fn on_nodes(mut d: Discovery, now: u64, peer: Peer, id: RequestId, total: u
         if !contains(d.calls[i].distances, peer.id.distance(node)) || contains(d.calls[i].nodes, node) { continue }
         d.calls[i].nodes.push(node)
         if goal == .Renew { d.sessions.set_record(peer, record) }
-        let .Some(at) = named_endpoint(d.config, record, peer.at) else { continue }
+        let .Some(named) = named_endpoint(d.config, record, peer.at) else { continue }
+        let at = best_endpoint(d, record, named)
         let _ = d.table.add(now, record, at)
         if goal is .Step { lookup } {
             for j in 0..d.lookups.len() {
@@ -699,7 +754,7 @@ pub fn Discovery.tick(mut d: Discovery, now: u64) {
             // Some of the messages with nodes are lost, but the node is there.
             end_call(mut d, now, i, true)
         } else if d.calls[i].tries == 0 || d.calls[i].tries >= TRIES {
-            end_call(mut d, now, i, false)
+            give_up(mut d, now, i)
         } else {
             // The same packet, so an answer to the first one still fits.
             d.calls[i].tries += 1
@@ -713,7 +768,7 @@ pub fn Discovery.tick(mut d: Discovery, now: u64) {
             }
         }
     }
-    for node in d.table.due(now, 4) { let _ = ping(mut d, now, node.record, node.at, .Check) }
+    for node in d.table.due(now, 4, d.record.sequence()) { let _ = ping(mut d, now, node.record, node.at, .Check) }
     if now >= d.next_refresh { refresh(mut d, now) }
     step_lookups(mut d, now)
 }
