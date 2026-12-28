@@ -1,12 +1,656 @@
-/// Single steps of the whole.
+/// Single steps of the whole, with a chain without empty slots and a few peers.
 namespace sync
 
-test "it starts" {
+/// When all of these tests begin: in slot 200.
+const TEST_MS: u64 = 200 * 12_000
+
+const ALL_COLUMNS: std.BitSet128 = std.BitSet128.from_bits(std.u64.MAX, std.u64.MAX)
+
+/// All that the node says at once.
+priv struct Said {
+    asks: Vec<Request>
+    stops: Vec<(u64, u64)>
+    parts: Vec<Part<u64>>
+    leaves: Vec<Leave>
+    lost: Vec<[u8; 32]>
+}
+
+priv fn listen(mut s: Sync<u64>, now: u64) -> Said {
+    let said = Said { asks: [], stops: [], parts: [], leaves: [], lost: [] }
+    loop {
+        let .Some(action) = s.next(now) else { return said }
+        match move action {
+            .Ask(request) => said.asks.push(move request),
+            .Stop { peer, request } => said.stops.push((peer, request)),
+            .Take(part) => said.parts.push(move part),
+            .Leave(leave) => said.leaves.push(leave),
+            .Lost { root } => said.lost.push(root),
+        }
+    }
+}
+
+/// A node that has the blocks up to one, keeps some columns, and wants no older blocks.
+priv fn node_at(slot: u64, columns: std.BitSet128) -> Sync<u64> {
     let config = Config { genesis_ms: 0, slot_ms: 12_000, slots_per_epoch: 32, secret: [5; 16] }
-    let start = plain_facts(100)
-    let s: Sync<u64> = Sync.new(config, Start { block: start, record: Record.start(start) }, std.BitSet128.from_bits(15, 0), Window { blocks: 0, columns: 0 }, 12_000 * 200)
-    assert s.next(12_000 * 200).is_none()
-    assert s.on_peer(1, plain_status(200), std.BitSet128.from_bits(15, 0), 12_000 * 200) == .Fine
-    let action = s.next(12_000 * 200)
-    assert action is .Some(.Ask(request)) && request.from == 101 && request.count == 32
+    let start = plain_facts(slot)
+    Sync.new(config, Start { block: start, record: Record.start(start) }, columns, Window { blocks: slot, columns: 0 }, TEST_MS)
+}
+
+/// The status of a peer that has the chain up to a slot.
+priv fn status_at(slot: u64) -> Status { Status { head_root: root_from(slot + 1), ..plain_status(slot) } }
+
+priv fn join_peers(mut s: Sync<u64>, count: u64, head: u64) {
+    for id in 1..count + 1 { let _ = s.on_peer(id, status_at(head), ALL_COLUMNS, TEST_MS) }
+}
+
+priv fn item_at(slot: u64) -> BlockItem<u64> { BlockItem { facts: plain_facts(slot), size: 1000, data: slot } }
+
+priv fn items(from: u64, to: u64) -> Vec<BlockItem<u64>> {
+    let all: Vec<BlockItem<u64>> = []
+    for slot in from..to { all.push(item_at(slot)) }
+    all
+}
+
+/// The blocks that a request asks for, from a peer that has all.
+priv fn blocks_of(request: Request) -> Vec<BlockItem<u64>> {
+    if request.kind == .Blocks { return items(request.from, request.from + request.count) }
+    let number = std.bytes.load_u64_le(request.wanted[0].root, 0)
+    if number > 1_000 { [] } else { [item_at(number - 1)] }
+}
+
+/// The columns of a block that a request asks for, as far as a peer has them.
+priv fn columns_of(request: Request, slot: u64, has: std.BitSet128) -> Vec<SideItem<u64>> {
+    let all: Vec<SideItem<u64>> = []
+    for index in 0..128u64 {
+        if request.columns.get(index) && has.get(index) { all.push(SideItem { root: root_from(slot + 1), slot, index, size: 2000, data: index }) }
+    }
+    all
+}
+
+priv fn points_of_peer(s: Sync<u64>, id: u64) -> u64 {
+    if place_of(s.d.peers, id) is .Some(place) { s.d.peers.list[place].points } else { 999 }
+}
+
+/// Lets the program apply everything that it was given.
+priv fn apply_all(mut s: Sync<u64>, move said: Said, now: u64) {
+    for part in said.parts { s.on_part(part.id, part.units.len(), .None, [], now) }
+}
+
+test "blocks are handed on in order, whatever comes first" {
+    let s = node_at(100, std.BitSet128.empty())
+    join_peers(mut s, 2, 164)
+    let said = listen(mut s, TEST_MS)
+    assert said.asks.len() == 2
+    assert said.asks[0].from == 101 && said.asks[0].count == 32
+    assert said.asks[1].from == 133 && said.asks[1].count == 32
+    assert said.asks[0].peer != said.asks[1].peer
+    s.on_blocks(said.asks[1].id, items(133, 165), .Done, TEST_MS + 50)
+    assert listen(mut s, TEST_MS + 50).parts.len() == 0
+    s.on_blocks(said.asks[0].id, items(101, 133), .Done, TEST_MS + 60)
+    let then = listen(mut s, TEST_MS + 60)
+    assert then.parts.len() == 2
+    assert then.parts[0].units[0].facts.slot == 101 && then.parts[0].units.len() == 32
+    assert then.parts[1].units[31].facts.slot == 164
+    assert then.asks.len() == 0
+    assert !s.report().is_synced
+    apply_all(mut s, move then, TEST_MS + 70)
+    let _ = listen(mut s, TEST_MS + 70)
+    assert s.report().is_synced && s.report().head_slot == 164
+    assert points_of_peer(s, 1) == 0 && points_of_peer(s, 2) == 0
+}
+
+test "the program has at most three parts at once" {
+    let s = node_at(10, std.BitSet128.empty())
+    join_peers(mut s, 8, 190)
+    let said = listen(mut s, TEST_MS)
+    assert said.asks.len() == 6
+    for request in said.asks { s.on_blocks(request.id, items(request.from, request.from + request.count), .Done, TEST_MS + 50) }
+    let then = listen(mut s, TEST_MS + 50)
+    assert then.parts.len() == MOST_OUT
+    s.on_part(then.parts[0].id, 32, .None, [], TEST_MS + 60)
+    assert listen(mut s, TEST_MS + 60).parts.len() == 1
+}
+
+test "an answer that ends early costs one more request, and nobody is blamed" {
+    let s = node_at(100, std.BitSet128.empty())
+    join_peers(mut s, 2, 164)
+    let said = listen(mut s, TEST_MS)
+    s.on_blocks(said.asks[0].id, items(101, 120), .Done, TEST_MS + 50)
+    s.on_blocks(said.asks[1].id, items(133, 165), .Done, TEST_MS + 50)
+    let then = listen(mut s, TEST_MS + 50)
+    // Whoever has the later blocks is asked for those before them.
+    assert then.parts.len() == 1 && then.parts[0].units.len() == 19
+    assert then.asks.len() == 1
+    assert then.asks[0].peer == said.asks[1].peer
+    assert then.asks[0].from == 120 && then.asks[0].count == 13
+    s.on_blocks(then.asks[0].id, items(120, 133), .Done, TEST_MS + 90)
+    apply_all(mut s, move then, TEST_MS + 90)
+    let last = listen(mut s, TEST_MS + 90)
+    assert last.parts.len() == 1 && last.parts[0].units.len() == 45
+    apply_all(mut s, move last, TEST_MS + 95)
+    let _ = listen(mut s, TEST_MS + 95)
+    assert s.report().head_slot == 164 && s.report().is_synced
+    assert points_of_peer(s, 1) == 0 && points_of_peer(s, 2) == 0
+}
+
+/// A branch that has nothing between slot 100 and slot 133.
+priv fn gap_facts(slot: u64) -> Facts { Facts { slot, root: root_from(6000 + slot), parent: if slot == 133 { root_from(101) } else { root_from(5999 + slot) } } }
+
+/// Lets one peer say that slots 101 to 132 are empty, while another one has blocks there. Gives the points
+/// of both.
+priv fn points_after_gap(is_liar: bool) -> (u64, u64) {
+    let s = node_at(100, std.BitSet128.empty())
+    let head = if is_liar { root_from(165) } else { gap_facts(164).root }
+    let _ = s.on_peer(1, Status { head_root: head, ..plain_status(164) }, ALL_COLUMNS, TEST_MS)
+    let said = listen(mut s, TEST_MS)
+    let _ = s.on_peer(2, status_at(164), ALL_COLUMNS, TEST_MS)
+    let now = TEST_MS
+    for _ in 0..400u64 {
+        for request in said.asks {
+            if request.peer == 2 {
+                s.on_blocks(request.id, blocks_of(request), .Done, now)
+                continue
+            }
+            let blocks: Vec<BlockItem<u64>> = []
+            for slot in 133..165 {
+                let facts = if is_liar { plain_facts(slot) } else { gap_facts(slot) }
+                let is_asked = if request.kind == .Blocks { slot >= request.from && slot < request.from + request.count } else { facts.root == request.wanted[0].root }
+                if is_asked { blocks.push(BlockItem { facts, size: 1000, data: slot }) }
+            }
+            s.on_blocks(request.id, move blocks, .Done, now)
+        }
+        apply_all(mut s, move said, now)
+        now += 200
+        said = listen(mut s, now)
+    }
+    assert s.d.chain.has(root_from(165))
+    assert is_liar || s.d.chain.has(gap_facts(164).root)
+    (points_of_peer(s, 1), points_of_peer(s, 2))
+}
+
+test "who says that slots with blocks are empty is blamed, but not if its branch has none there" {
+    assert points_after_gap(false) == (0, 0)
+    let (liar, other) = points_after_gap(true)
+    assert liar >= 5
+    assert other == 0
+}
+
+test "a late answer is asked for elsewhere, and the slower one is stopped" {
+    let s = node_at(100, std.BitSet128.empty())
+    join_peers(mut s, 2, 130)
+    let said = listen(mut s, TEST_MS)
+    assert said.asks.len() == 1
+    let late = TEST_MS + 2 * FIRST_GUESS_MS + LEEWAY_MS
+    assert listen(mut s, late - 1).asks.len() == 0
+    assert s.wake_at() == late
+    let then = listen(mut s, late)
+    assert then.asks.len() == 1 && then.asks[0].peer != said.asks[0].peer
+    assert then.stops.len() == 0
+    s.on_blocks(then.asks[0].id, items(101, 131), .Done, late + 100)
+    let last = listen(mut s, late + 100)
+    assert last.stops == [(said.asks[0].peer, said.asks[0].id)]
+    assert last.parts.len() == 1
+    // What it sends now is dropped.
+    s.on_blocks(said.asks[0].id, items(101, 131), .Done, late + 200)
+    assert listen(mut s, late + 200).parts.len() == 0
+    assert s.report().bytes == 30_000
+}
+
+test "an answer that keeps coming may take longer, but not for ever" {
+    let s = node_at(100, std.BitSet128.empty())
+    join_peers(mut s, 1, 130)
+    let id = listen(mut s, TEST_MS).asks[0].id
+    s.on_chunk(id, TEST_MS + 9_000)
+    assert listen(mut s, TEST_MS + 10_000).stops.len() == 0
+    s.on_chunk(id, TEST_MS + 18_000)
+    s.on_chunk(id, TEST_MS + 27_000)
+    assert listen(mut s, TEST_MS + 29_999).stops.len() == 0
+    assert listen(mut s, TEST_MS + 30_000).stops == [(1, id)]
+    assert points_of_peer(s, 1) == 1 + 5 + 1
+}
+
+test "without a word, an answer is over after ten seconds" {
+    let s = node_at(100, std.BitSet128.empty())
+    join_peers(mut s, 1, 130)
+    let id = listen(mut s, TEST_MS).asks[0].id
+    assert listen(mut s, TEST_MS + 9_999).stops.len() == 0
+    assert listen(mut s, TEST_MS + 10_000).stops == [(1, id)]
+}
+
+test "a peer with too much to do has a rest, and isn't blamed" {
+    let s = node_at(100, std.BitSet128.empty())
+    join_peers(mut s, 1, 130)
+    let id = listen(mut s, TEST_MS).asks[0].id
+    s.on_end(id, .Busy, TEST_MS + 100)
+    assert listen(mut s, TEST_MS + 100).asks.len() == 0
+    assert listen(mut s, TEST_MS + 100 + REST_MS - 1).asks.len() == 0
+    assert listen(mut s, TEST_MS + 100 + REST_MS).asks.len() == 1
+    assert points_of_peer(s, 1) == 0
+}
+
+test "an answer that is longer than it may be goes on from there" {
+    let s = node_at(100, std.BitSet128.empty())
+    join_peers(mut s, 1, 130)
+    let said = listen(mut s, TEST_MS)
+    assert said.asks[0].most_bytes == MOST_ANSWER
+    s.on_blocks(said.asks[0].id, items(101, 104), .Full, TEST_MS + 50)
+    let then = listen(mut s, TEST_MS + 50)
+    assert then.asks.len() == 1 && then.asks[0].from == 104 && then.asks[0].count == 27
+    assert then.parts.len() == 1 && then.parts[0].units.len() == 3
+    assert points_of_peer(s, 1) == 0
+    // But no block is that long.
+    s.on_blocks(then.asks[0].id, [], .Full, TEST_MS + 100)
+    assert points_of_peer(s, 1) == 10
+}
+
+test "large answers don't fill the memory" {
+    let s = node_at(10, std.BitSet128.empty())
+    join_peers(mut s, 20, 190)
+    let now = TEST_MS
+    let last: u64 = 10
+    for _ in 0..200u64 {
+        now += 100
+        let said = listen(mut s, now)
+        let report = s.report()
+        assert report.bytes + report.awaited_bytes <= MOST_BYTES + SPARE_BYTES
+        // Each block has 8 MiB, so that two of them make an answer.
+        for request in said.asks {
+            let blocks = items(request.from, request.from + std.num.min<u64>(request.count, 2))
+            for i in 0..blocks.len() { blocks[i].size = 8_388_608 }
+            s.on_blocks(request.id, move blocks, if request.count > 2 { .Full } else { .Done }, now)
+        }
+        for part in said.parts { last = part.units[part.units.len() - 1].facts.slot }
+        apply_all(mut s, move said, now)
+    }
+    assert last == 190
+    assert s.report().is_synced
+    assert s.peak().bytes > MOST_BYTES / 2
+}
+
+/// Lets a node have one block with blobs and asks what it wants then.
+priv fn with_blobs(columns: std.BitSet128, offers: [std.BitSet128]) -> Sync<u64> {
+    let s = node_at(100, columns)
+    for i in 0..offers.len() { let _ = s.on_peer(i + 1, status_at(101), offers[i], TEST_MS) }
+    let _ = s.on_peer(9, status_at(103), std.BitSet128.empty(), TEST_MS)
+    let said = listen(mut s, TEST_MS)
+    let blocks = items(101, 104)
+    blocks[0].facts.blobs = 2
+    s.on_blocks(said.asks[0].id, move blocks, .Done, TEST_MS)
+    s
+}
+
+test "columns are asked for from who has them" {
+    let own = std.BitSet128.from_bits(0b1111, 0)
+    let s = with_blobs(own, [std.BitSet128.from_bits(0b0011, 0), std.BitSet128.from_bits(0b1100, 1)])
+    let said = listen(mut s, TEST_MS)
+    assert said.asks.len() == 2
+    assert said.asks[0].kind == .ColumnRoots && said.asks[1].kind == .ColumnRoots
+    assert said.asks[0].wanted[0].columns.union(said.asks[1].wanted[0].columns) == own
+    assert said.asks[0].wanted[0].columns.intersection(said.asks[1].wanted[0].columns).is_empty()
+    assert said.asks[0].most_bytes == 2 * (COLUMN_BYTES + 2 * CELL_BYTES)
+    for request in said.asks { s.on_sides(request.id, columns_of(request, 101, ALL_COLUMNS), .Done, TEST_MS + 20) }
+    let then = listen(mut s, TEST_MS + 20)
+    assert then.parts.len() == 1
+    assert then.parts[0].units[0].here == own && then.parts[0].units[0].columns.len() == 4
+}
+
+test "if nobody has one of the node's columns, any half of them is enough after a while" {
+    let low = std.BitSet128.from_bits(std.u64.MAX, 0)
+    let s = with_blobs(std.BitSet128.from_bits(1, 1), [low, low])
+    // The one that somebody has is asked for at once.
+    let said = listen(mut s, TEST_MS)
+    assert said.asks.len() == 1 && said.asks[0].columns == std.BitSet128.from_bits(1, 0)
+    s.on_sides(said.asks[0].id, columns_of(said.asks[0], 101, low), .Done, TEST_MS)
+    assert listen(mut s, TEST_MS).asks.len() == 0
+    assert listen(mut s, TEST_MS + PATIENCE_MS - 1).asks.len() == 0
+    let then = listen(mut s, TEST_MS + PATIENCE_MS)
+    let sum = std.BitSet128.empty()
+    for request in then.asks {
+        assert request.columns.count_ones() <= MOST_COLUMNS
+        sum = sum.union(request.columns)
+        s.on_sides(request.id, columns_of(request, 101, low), .Done, TEST_MS + PATIENCE_MS + 10)
+    }
+    assert sum.count_ones() == HALF - 1 && !sum.get(0)
+    let last = listen(mut s, TEST_MS + PATIENCE_MS + 10)
+    assert last.parts.len() == 1 && last.parts[0].units[0].here == low
+}
+
+test "with half of the columns, nobody is asked for the rest again" {
+    let s = with_blobs(ALL_COLUMNS, [ALL_COLUMNS, ALL_COLUMNS, ALL_COLUMNS, ALL_COLUMNS])
+    let said = listen(mut s, TEST_MS)
+    assert said.asks.len() == 4
+    s.on_sides(said.asks[0].id, columns_of(said.asks[0], 101, ALL_COLUMNS), .Done, TEST_MS + 20)
+    s.on_sides(said.asks[1].id, columns_of(said.asks[1], 101, ALL_COLUMNS), .Done, TEST_MS + 20)
+    // The others may still come.
+    assert listen(mut s, TEST_MS + 20).parts.len() == 0
+    s.on_end(said.asks[2].id, .Cut, TEST_MS + 30)
+    s.on_end(said.asks[3].id, .Cut, TEST_MS + 30)
+    let then = listen(mut s, TEST_MS + 30)
+    assert then.asks.len() == 0
+    assert then.parts.len() == 1 && then.parts[0].units[0].here.count_ones() == 64
+}
+
+test "only what was wrong is asked for again, and from someone else" {
+    let own = std.BitSet128.from_bits(0b1111, 0)
+    let s = with_blobs(own, [own, own])
+    let said = listen(mut s, TEST_MS)
+    assert said.asks.len() == 1
+    let source = said.asks[0].peer
+    s.on_sides(said.asks[0].id, columns_of(said.asks[0], 101, ALL_COLUMNS), .Done, TEST_MS + 20)
+    let then = listen(mut s, TEST_MS + 20)
+    let .Some(part) = then.parts.try_pop() else { fail std.NotFound {} }
+    let Part { id, units, .. } = move part
+    s.on_part(id, 0, .Some(.Columns(std.BitSet128.from_bits(0b0100, 0))), move units, TEST_MS + 30)
+    assert points_of_peer(s, source) == 10
+    let again = listen(mut s, TEST_MS + 30)
+    assert again.asks.len() == 1 && again.asks[0].peer != source
+    assert again.asks[0].wanted == [Wanted { root: root_from(102), columns: std.BitSet128.from_bits(0b0100, 0) }]
+    s.on_sides(again.asks[0].id, columns_of(again.asks[0], 101, ALL_COLUMNS), .Done, TEST_MS + 40)
+    let last = listen(mut s, TEST_MS + 40)
+    assert last.parts.len() == 1 && last.parts[0].units[0].here == own && last.parts[0].units.len() == 3
+}
+
+test "a block with a wrong signature is asked for again alone" {
+    let s = node_at(100, std.BitSet128.empty())
+    join_peers(mut s, 2, 110)
+    let said = listen(mut s, TEST_MS)
+    let source = said.asks[0].peer
+    s.on_blocks(said.asks[0].id, items(101, 111), .Done, TEST_MS + 50)
+    let then = listen(mut s, TEST_MS + 50)
+    let .Some(part) = then.parts.try_pop() else { fail std.NotFound {} }
+    let Part { id, units, .. } = move part
+    units.drop_front(4)
+    s.on_part(id, 4, .Some(.Signature), move units, TEST_MS + 60)
+    assert s.report().head_slot == 104
+    assert points_of_peer(s, source) == 10
+    let again = listen(mut s, TEST_MS + 60)
+    assert again.asks.len() == 1 && again.asks[0].kind == .BlockRoots && again.asks[0].peer != source
+    assert again.asks[0].wanted[0].root == root_from(106)
+    s.on_blocks(again.asks[0].id, [item_at(105)], .Done, TEST_MS + 70)
+    let last = listen(mut s, TEST_MS + 70)
+    assert last.parts.len() == 1 && last.parts[0].units.len() == 6
+    assert last.parts[0].units[0].block_from == again.asks[0].peer
+}
+
+test "a block that breaks a rule costs its sender, and its chain isn't taken again" {
+    let s = node_at(100, std.BitSet128.empty())
+    join_peers(mut s, 2, 110)
+    let said = listen(mut s, TEST_MS)
+    let source = said.asks[0].peer
+    s.on_blocks(said.asks[0].id, items(101, 111), .Done, TEST_MS + 50)
+    let then = listen(mut s, TEST_MS + 50)
+    s.on_part(then.parts[0].id, 4, .Some(.Block), [], TEST_MS + 60)
+    assert points_of_peer(s, source) == 10
+    let again = listen(mut s, TEST_MS + 60)
+    assert again.asks.len() == 1 && again.asks[0].peer != source && again.asks[0].from == 105
+    s.on_blocks(again.asks[0].id, items(105, 111), .Done, TEST_MS + 70)
+    assert listen(mut s, TEST_MS + 70).parts.len() == 0
+    assert points_of_peer(s, again.asks[0].peer) == 5
+    assert !s.hold(item_at(105), 1, TEST_MS + 80)
+    assert !s.look_up(root_from(106), 1, TEST_MS + 80)
+}
+
+test "if the program can't go on, it gets the same again later" {
+    let s = node_at(100, std.BitSet128.empty())
+    join_peers(mut s, 1, 110)
+    let said = listen(mut s, TEST_MS)
+    s.on_blocks(said.asks[0].id, items(101, 111), .Done, TEST_MS + 50)
+    let then = listen(mut s, TEST_MS + 50)
+    let .Some(part) = then.parts.try_pop() else { fail std.NotFound {} }
+    let Part { id, units, .. } = move part
+    s.on_part(id, 0, .Some(.Unready), move units, TEST_MS + 60)
+    assert listen(mut s, TEST_MS + 60 + PAUSE_MS - 1).parts.len() == 0
+    let again = listen(mut s, TEST_MS + 60 + PAUSE_MS)
+    assert again.parts.len() == 1 && again.parts[0].units.len() == 10 && again.asks.len() == 0
+    assert points_of_peer(s, 1) == 0
+}
+
+test "a peer that goes is replaced at once" {
+    let s = node_at(100, std.BitSet128.empty())
+    join_peers(mut s, 2, 130)
+    let said = listen(mut s, TEST_MS)
+    s.on_gone(said.asks[0].peer, TEST_MS + 10)
+    let then = listen(mut s, TEST_MS + 10)
+    assert then.asks.len() == 1 && then.asks[0].peer != said.asks[0].peer
+    assert s.report().peers == 1 && s.report().requests == 1
+}
+
+test "a peer that has to go is left, and what it was asked for is asked elsewhere" {
+    let s = node_at(100, std.BitSet128.empty())
+    join_peers(mut s, 5, 130)
+    let said = listen(mut s, TEST_MS)
+    let bad = said.asks[0].peer
+    s.on_fault(bad, .Fatal, TEST_MS + 10)
+    let then = listen(mut s, TEST_MS + 10)
+    assert then.leaves == [Leave { peer: bad, ban_ms: BAN_MS }]
+    assert then.asks.len() == 1 && then.asks[0].peer != bad
+}
+
+test "a status shows who is on another network or chain" {
+    let s = node_at(96, std.BitSet128.empty())
+    s.set_fork_digest([1; 4])
+    let final_status = Status { finalized: types.Checkpoint { epoch: 3, root: root_from(97) }, ..status_at(150) }
+    assert s.on_peer(1, final_status, ALL_COLUMNS, TEST_MS) == .Fine
+    assert s.on_peer(2, Status { fork_digest: [2; 4], ..final_status }, ALL_COLUMNS, TEST_MS) == .OtherNetwork
+    // A clock may be a bit off.
+    assert s.on_peer(3, status_at(201), ALL_COLUMNS, TEST_MS) == .Fine
+    assert s.on_peer(4, status_at(202), ALL_COLUMNS, TEST_MS) == .OtherNetwork
+    assert s.on_peer(5, Status { head_slot: 95, ..final_status }, ALL_COLUMNS, TEST_MS) == .OtherNetwork
+    let other = Status { finalized: types.Checkpoint { epoch: 3, root: [8; 32] }, ..final_status }
+    // Nobody has told yet for which epoch the first block is final.
+    assert s.on_peer(6, other, ALL_COLUMNS, TEST_MS) == .Fine
+    s.on_block(plain_facts(97), TEST_MS)
+    s.on_final(3, 97, root_from(98), TEST_MS)
+    assert s.on_peer(6, other, ALL_COLUMNS, TEST_MS) == .OtherChain
+    assert s.report().peers == 2
+    // A known one that turns out to be elsewhere is forgotten.
+    assert s.on_peer(1, other, ALL_COLUMNS, TEST_MS) == .OtherChain
+    assert s.report().peers == 1
+}
+
+test "a named block is asked for from who named it, with its parents" {
+    let s = node_at(190, std.BitSet128.empty())
+    join_peers(mut s, 5, 190)
+    assert !s.look_up(root_from(191), 3, TEST_MS)
+    assert s.look_up(root_from(194), 3, TEST_MS)
+    assert !s.look_up(root_from(194), 4, TEST_MS)
+    let first = listen(mut s, TEST_MS)
+    assert first.asks.len() == 1 && (first.asks[0].peer == 3 || first.asks[0].peer == 4)
+    assert first.asks[0].kind == .BlockRoots && first.asks[0].most_bytes == SMALL_ANSWER
+    s.on_blocks(first.asks[0].id, [item_at(193)], .Done, TEST_MS + 10)
+    let second = listen(mut s, TEST_MS + 10)
+    assert second.asks[0].wanted[0].root == root_from(193)
+    // The next one comes by itself, while it is asked for.
+    assert s.hold(item_at(192), 1, TEST_MS + 15)
+    let third = listen(mut s, TEST_MS + 15)
+    assert third.stops == [(second.asks[0].peer, second.asks[0].id)]
+    assert third.asks[0].wanted[0].root == root_from(192)
+    s.on_blocks(third.asks[0].id, [item_at(191)], .Done, TEST_MS + 20)
+    let last = listen(mut s, TEST_MS + 20)
+    assert last.parts.len() == 1 && last.parts[0].goal == .Lookup
+    assert last.parts[0].units.len() == 3 && last.parts[0].units[0].facts.slot == 191
+    apply_all(mut s, move last, TEST_MS + 30)
+    let _ = listen(mut s, TEST_MS + 30)
+    assert s.report().lookups == 0 && s.report().head_slot == 193
+}
+
+test "made up names cost little, and who made them up is blamed" {
+    let s = node_at(190, std.BitSet128.empty())
+    join_peers(mut s, 10, 190)
+    // One peer can only begin a few searches, and all together not many.
+    for i in 0..MOST_NAMED { assert s.look_up(root_from(1000 + i), 1, TEST_MS) }
+    assert !s.look_up(root_from(1100), 1, TEST_MS)
+    for id in 2..9 { for i in 0..MOST_NAMED { assert s.look_up(root_from(id * 1000 + i), id, TEST_MS) } }
+    assert s.report().lookups == MOST_LOOKUPS
+    assert !s.look_up(root_from(9000), 9, TEST_MS)
+    assert !s.hold(item_at(195), 9, TEST_MS)
+    let now = TEST_MS
+    let lost: u64 = 0
+    let asked: u64 = 0
+    for _ in 0..200u64 {
+        now += 100
+        let said = listen(mut s, now)
+        lost += said.lost.len()
+        asked += said.asks.len()
+        for request in said.asks { s.on_blocks(request.id, [], .Done, now) }
+    }
+    assert lost == MOST_LOOKUPS && s.report().lookups == 0
+    assert asked <= MOST_LOOKUPS * MOST_TRIES
+    // Those who named them have gone by now. The others are still there.
+    assert s.report().peers == FEW_PEERS - 1
+    // For a while, nobody looks for such a root again.
+    assert !s.look_up(root_from(1000), 9, now)
+    assert s.look_up(root_from(1000), 9, now + LOST_MS)
+}
+
+/// The same chain up to slot 110, and another branch from there on.
+priv fn branch_facts(slot: u64) -> Facts {
+    if slot <= 110 { return plain_facts(slot) }
+    Facts { slot, root: root_from(5000 + slot), parent: if slot == 111 { root_from(111) } else { root_from(4999 + slot) } }
+}
+
+test "a branch that is too long is looked for from the last final block on" {
+    let s = node_at(100, std.BitSet128.empty())
+    for slot in 101..181 { s.on_block(plain_facts(slot), TEST_MS) }
+    // Another branch from 110 on.
+    let _ = s.on_peer(1, Status { head_root: root_from(5180), ..plain_status(180) }, ALL_COLUMNS, TEST_MS)
+    let now = TEST_MS
+    let singles: u64 = 0
+    let last: u64 = 0
+    for _ in 0..100u64 {
+        now += 100
+        let said = listen(mut s, now)
+        for request in said.asks {
+            let blocks: Vec<BlockItem<u64>> = []
+            for slot in 101..181 {
+                let facts = branch_facts(slot)
+                let is_asked = if request.kind == .Blocks { slot >= request.from && slot < request.from + request.count } else { request.wanted[0].root == facts.root }
+                if is_asked { blocks.push(BlockItem { facts, size: 1000, data: slot }) }
+            }
+            if request.kind == .BlockRoots { singles += 1 }
+            s.on_blocks(request.id, move blocks, .Done, now)
+        }
+        for part in said.parts { last = part.units[part.units.len() - 1].facts.slot }
+        apply_all(mut s, move said, now)
+    }
+    assert singles == MOST_DEPTH
+    assert last == 180 && s.d.chain.has(root_from(5180))
+}
+
+test "what comes by itself isn't asked for" {
+    let own = std.BitSet128.from_bits(0b111, 0)
+    let s = node_at(190, own)
+    join_peers(mut s, 3, 190)
+    let facts = Facts { blobs: 1, ..plain_facts(191) }
+    assert s.want(facts, false, own, TEST_MS)
+    assert !s.want(facts, false, own, TEST_MS)
+    s.on_column(facts.root, 0, TEST_MS + 100)
+    s.on_column(facts.root, 1, TEST_MS + 200)
+    assert listen(mut s, TEST_MS + GRACE_MS - 1).asks.len() == 0
+    let said = listen(mut s, TEST_MS + GRACE_MS)
+    assert said.asks.len() == 1 && said.asks[0].wanted[0].columns == std.BitSet128.from_bits(0b100, 0)
+    s.on_column(facts.root, 2, TEST_MS + GRACE_MS + 10)
+    let then = listen(mut s, TEST_MS + GRACE_MS + 10)
+    assert then.stops.len() == 1 && s.report().lookups == 0
+}
+
+/// A node with a checkpoint at a slot that wants older blocks down to another.
+priv fn node_from(slot: u64, floor: u64) -> Sync<u64> {
+    let s = node_at(slot, std.BitSet128.empty())
+    s.set_window(Window { blocks: floor, columns: 0 })
+    s
+}
+
+test "older blocks come from new to old, and the record goes with them" {
+    let s = node_from(190, 100)
+    join_peers(mut s, 4, 190)
+    let said = listen(mut s, TEST_MS)
+    assert said.asks.len() == 3
+    assert said.asks[0].from == 158 && said.asks[0].count == 32
+    assert said.asks[2].from == 100 && said.asks[2].count == 26
+    for request in said.asks { s.on_blocks(request.id, items(request.from, request.from + request.count), .Done, TEST_MS + 50) }
+    let then = listen(mut s, TEST_MS + 50)
+    assert then.parts.len() == 3
+    assert then.parts[0].goal == .Backward && then.parts[0].units[0].facts.slot == 189 && then.parts[0].units[31].facts.slot == 158
+    // The second one is ready first, but the record can't go on yet.
+    s.on_part(then.parts[1].id, 32, .None, [], TEST_MS + 60)
+    assert s.record().slot == 190
+    s.on_part(then.parts[0].id, 32, .None, [], TEST_MS + 60)
+    assert s.record().slot == 126 && s.record().root == root_from(127) && s.record().parent == root_from(126)
+    s.on_part(then.parts[2].id, 26, .None, [], TEST_MS + 60)
+    let _ = listen(mut s, TEST_MS + 60)
+    assert s.record().slot == 100 && s.record().is_done && s.report().is_backfilled
+}
+
+test "a node goes on from its record" {
+    let start = plain_facts(190)
+    let oldest = plain_facts(150)
+    let record = Record { from: 150, ..Record.start(oldest) }
+    let config = Config { genesis_ms: 0, slot_ms: 12_000, slots_per_epoch: 32, secret: [5; 16] }
+    let s: Sync<u64> = Sync.new(config, Start { block: start, record }, std.BitSet128.empty(), Window { blocks: 120, columns: 0 }, TEST_MS)
+    join_peers(mut s, 4, 190)
+    let said = listen(mut s, TEST_MS)
+    assert said.asks.len() == 1 && said.asks[0].from == 120 && said.asks[0].count == 30
+}
+
+test "older blocks of another chain aren't taken" {
+    let s = node_from(190, 158)
+    join_peers(mut s, 4, 190)
+    let said = listen(mut s, TEST_MS)
+    let wrong = items(158, 190)
+    let parent = root_from(158)
+    for i in 0..wrong.len() {
+        wrong[i].facts.root = root_from(7000 + i)
+        wrong[i].facts.parent = parent
+        parent = wrong[i].facts.root
+    }
+    s.on_blocks(said.asks[0].id, move wrong, .Done, TEST_MS + 50)
+    let then = listen(mut s, TEST_MS + 50)
+    assert then.parts.len() == 0 && then.asks.len() == 1 && then.asks[0].peer != said.asks[0].peer
+    assert points_of_peer(s, said.asks[0].peer) == 0
+    s.on_blocks(then.asks[0].id, items(158, 190), .Done, TEST_MS + 90)
+    assert listen(mut s, TEST_MS + 90).parts.len() == 1
+    // Now it is sure that the first ones were wrong.
+    assert points_of_peer(s, said.asks[0].peer) == 10
+}
+
+test "older blocks wait while something else matters more" {
+    let s = node_from(190, 100)
+    s.hold_back(TEST_MS + 3_000)
+    join_peers(mut s, 4, 190)
+    assert listen(mut s, TEST_MS).asks.len() == 0
+    assert listen(mut s, TEST_MS + 2_999).asks.len() == 0
+    assert listen(mut s, TEST_MS + 3_000).asks.len() == 3
+}
+
+test "a few peers have to agree that there is nothing older" {
+    let s = node_from(190, 100)
+    join_peers(mut s, 6, 190)
+    let now = TEST_MS
+    let asked: Vec<u64> = []
+    for _ in 0..40u64 {
+        now += 100
+        for request in listen(mut s, now).asks {
+            asked.push(request.peer)
+            s.on_blocks(request.id, [], .Done, now)
+        }
+        if s.report().is_backfilled { break }
+    }
+    assert s.report().is_backfilled
+    assert now < TEST_MS + LAST_LOOK_MS
+    assert s.backward.agree.len() == AGREED
+}
+
+test "a record is read as it was written, and nothing else is" {
+    let record = Record { from: 90, slot: 100, root: [1; 32], parent: [2; 32], parent_payload: [3; 32], is_done: true }
+    let bytes = record.write()
+    assert Record.read(bytes) == .Some(record)
+    assert Record.read(bytes[..bytes.len() - 1]) == .None
+    let wrong = bytes.clone()
+    wrong[112] = 2
+    assert Record.read(wrong) == .None
+    wrong[112] = 0
+    assert Record.read(wrong) == .Some(Record { is_done: false, ..record })
+    wrong[113] = 2
+    assert Record.read(wrong) == .None
 }
