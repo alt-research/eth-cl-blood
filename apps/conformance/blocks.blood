@@ -42,7 +42,7 @@ priv fn is_execution_valid(place: str) -> bool needs { std.sys.Fs } fails { std.
 
 /// Applies the only operation of a case. False if this program doesn't know it.
 priv fn apply_operation(name: str, place: str, mut state: types.BeaconState, s: spec.Spec, mut c: transition.Context) -> bool
-    needs { std.sys.Fs, bls.Blst, std.tasks.Tasks }
+    needs { std.sys.Fs, bls.Blst }
     fails { transition.Invalid, std.sys.IoError, snappy.Error, ssz.Fault, yaml.Error, BadInput } {
     match name {
         "attestation" => {
@@ -114,9 +114,9 @@ priv fn apply_case(
             let Yaml { doc, top } = read_yaml(place, "slots.yaml")?
             let .Some(count) = digits_of(doc.as_str(top) ?? "") else { fail BadInput { what: "number of slots" } }
             let slot = state.slot + count
-            transition.process_slots(mut state, mut s, mut c, slot)?
+            transition.process_slots_parallel(mut state, mut s, mut c, slot)?
         } else {
-            for block in read_blocks(s, place)? { transition.state_transition(mut state, mut s, mut c, block)? }
+            for block in read_blocks(s, place)? { transition.state_transition_parallel(mut state, mut s, mut c, block)? }
         }
         c.verify_claims_parallel(state, FIXED_SEED)?
         .Done
@@ -238,6 +238,8 @@ priv fn check_mapping(s: spec.Spec, place: str) -> Option<str>
 /// Where a block's time went, in nanoseconds.
 priv struct Times {
     begins_epoch: bool
+    /// Whether the work ahead of the next block has the end of an epoch.
+    changes_epoch: bool
     slots: u64
     block: u64
     root: u64
@@ -252,18 +254,19 @@ priv struct Times {
 
 priv fn total(t: Times) -> u64 { t.slots + t.block + t.root + t.keys + t.signatures }
 
-/// Applies a block with all checks, one kind after the other.
-priv fn time_block(mut state: types.BeaconState, mut s: spec.Spec, mut c: transition.Context, signed: types.SignedBeaconBlock, knows_ahead: bool) -> Times
+/// Applies a block with all checks, one kind after the other. `next` is the slot of the block after it,
+/// if a client is to do what it can before that one comes.
+priv fn time_block(mut state: types.BeaconState, mut s: spec.Spec, mut c: transition.Context, signed: types.SignedBeaconBlock, next: Option<u64>) -> Times
     needs { bls.Blst, std.tasks.Tasks } fails { transition.Invalid } {
     let slot = signed.message.slot
-    let begins_epoch = state.slot / s.slots_per_epoch != slot / s.slots_per_epoch
+    let begins_epoch = state.latest_block_header.slot / s.slots_per_epoch != slot / s.slots_per_epoch
     let a = std.perf.now_ns()
-    transition.process_slots(mut state, mut s, mut c, slot)?
+    if state.slot < slot { transition.process_slots_parallel(mut state, mut s, mut c, slot)? }
     let b = std.perf.now_ns()
     transition.verify_block_signature(state, s, mut c, signed)?
     transition.process_block(mut state, s, mut c, signed.message)?
     let d = std.perf.now_ns()
-    transition.check(ssz.Live.root(mut state, s) == signed.message.state_root, "a block has the wrong state root")?
+    transition.check(transition.state_root_parallel(mut state, s) == signed.message.state_root, "a block has the wrong state root")?
     let signers: u64 = 0
     for claim in c.claims { signers += claim.signers.count() }
     let e = std.perf.now_ns()
@@ -272,12 +275,59 @@ priv fn time_block(mut state: types.BeaconState, mut s: spec.Spec, mut c: transi
     transition.check(bls.verify_batch_parallel(sets, FIXED_SEED), "a signature is wrong")?
     c.verify_claims_parallel(state, FIXED_SEED)?
     let g = std.perf.now_ns()
-    // The next block has most votes of this slot.
-    if knows_ahead { c.learn_committees_parallel(state, s, slot)? }
-    Times { begins_epoch, slots: b - a, block: d - b, root: e - d, keys: f - e, signatures: g - f, signers, ahead: std.perf.now_ns() - g }
+    let changes_epoch = false
+    if next is .Some(later) {
+        // The next block has most votes of this slot.
+        c.learn_committees_parallel(state, s, slot)?
+        let start = (slot / s.slots_per_epoch + 1) * s.slots_per_epoch
+        if later >= start {
+            changes_epoch = true
+            transition.process_slots_parallel(mut state, mut s, mut c, start)?
+            let _ = transition.state_root_parallel(mut state, s)
+        }
+    }
+    Times { begins_epoch, changes_epoch, slots: b - a, block: d - b, root: e - d, keys: f - e, signatures: g - f, signers, ahead: std.perf.now_ns() - g }
+}
+
+/// How much memory this program takes now, in KiB, or 0 where the system doesn't say.
+priv fn resident_kib() -> u64 needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/self/statm")? } catch { std.sys.IoError { .. } => return 0, std.Malformed { .. } => return 0 }
+    let parts = text.split(" ")
+    if parts.len() > 1 { (digits_of(parts[1]) ?? 0) * 4 } else { 0 }
+}
+
+/// The slot of an encoded block. It comes first in the block, which starts after the place of it and the
+/// signature.
+priv fn slot_of_block(bytes: Vec<u8>) -> u64 fails { BadInput } {
+    if bytes.len() < 108 { fail BadInput { what: "block" } }
+    std.bytes.load_u64_le(bytes, 100)
 }
 
 priv fn millis(ns: u64) -> str { "${ns / 1_000_000}.${ns % 1_000_000 / 100_000}" }
+
+priv fn middle_of(sorted: [u64]) -> u64 { if sorted.is_empty() { 0 } else { sorted[sorted.len() / 2] } }
+
+/// What only this state has of its long lists, in KiB.
+priv fn own_parts(state: types.BeaconState) -> Vec<u64> {
+    let parts: Vec<u64> = []
+    for (items, nodes) in [state.validators.own_bytes(), state.balances.own_bytes(), state.inactivity_scores.own_bytes(), state.previous_epoch_participation.own_bytes(), state.current_epoch_participation.own_bytes()] {
+        parts.push(items / 1024)
+        parts.push(nodes / 1024)
+    }
+    parts
+}
+
+priv fn middles_of(rows: Vec<Vec<u64>>) -> str {
+    let text = ""
+    if rows.is_empty() { return text }
+    for k in 0..rows[0].len() {
+        let column: Vec<u64> = []
+        for row in rows { column.push(row[k]) }
+        column.sort_u64()
+        text = "$text ${middle_of(column)}"
+    }
+    text
+}
 
 /// The middle and the ends of one kind of times, in milliseconds.
 priv fn describe(times: [Times], part: Times -> u64) -> str {
@@ -302,10 +352,13 @@ priv fn print_times(name: str, times: [Times]) needs { std.sys.Stdio } fails { s
     if !signers.is_empty() { std.sys.Stdio.write_out("  signers of a block: ${signers[signers.len() / 2]} (${signers[0]} to ${signers[signers.len() - 1]})\n")? }
 }
 
-/// `replay FOLDER STATE BLOCKS [ahead]`: applies the blocks of a network, one after the other, to a state
+/// `replay FOLDER STATE BLOCKS [ahead] [keys=FILE] [keep]`: applies the blocks of a network, one after the other, to a state
 /// from before them. `FOLDER` has the network's `config.yaml`, and `BLOCKS` the blocks, each as
 /// `SLOT.ssz`. Each block is a case, which passes if all of it is right, its state root, too.
-/// With `ahead`, the committees of a block's slot are added up before the next one, as a client can.
+/// With `ahead`, what a client can do before the next block is done then: the sums of the committees of a
+/// block's slot, and after the last block of an epoch the state at the start of the next one, with its root.
+/// With `keys=FILE`, the halves of the public keys are taken from there, and written there if any is missing.
+/// With `keep`, a copy of the state after each block is kept, and the memory that this takes is printed.
 pub fn replay(args: Vec<str>) -> Tally needs { std.sys.Fs, std.sys.Stdio, bls.Blst, std.tasks.Tasks } fails { std.sys.IoError } {
     let tally = Tally {}
     let wrong: Option<str> = try {
@@ -326,6 +379,10 @@ priv fn replay_blocks(args: Vec<str>, mut tally: Tally)
     needs { std.sys.Fs, std.sys.Stdio, bls.Blst, std.tasks.Tasks }
     fails { std.sys.IoError, snappy.Error, ssz.Fault, yaml.Error, BadInput } {
     let network = read_network(spec.Spec.mainnet(.Phase0), args[1])?
+    let is_ahead = args.contains("ahead")
+    let keeps_all = args.contains("keep")
+    let keys_file = ""
+    for arg in args { if arg.starts_with("keys=") { keys_file = arg["keys=".len()..].clone() } }
     let start = std.sys.Fs.read(args[2])?
     if start.len() < 48 { fail BadInput { what: "state" } }
     // The slot comes after the time and the root of the genesis.
@@ -334,25 +391,40 @@ priv fn replay_blocks(args: Vec<str>, mut tally: Tally)
     for entry in std.sys.Fs.list(args[3])? { names.push(entry.name.clone()) }
     names.sort_by { a, b => a.cmp(b) }
     let files: Vec<Vec<u8>> = []
-    for name in names { files.push(std.sys.Fs.read("${args[3]}/$name")?) }
+    let slots: Vec<u64> = []
+    for name in names {
+        let bytes = std.sys.Fs.read("${args[3]}/$name")?
+        slots.push(slot_of_block(bytes)?)
+        files.push(move bytes)
+    }
 
+    let begin = std.perf.now_ns()
+    let saved = if keys_file != "" && std.sys.Fs.exists(keys_file)? { std.sys.Fs.read(keys_file)? } else { [] }
+    let loaded = std.perf.now_ns() - begin
     let state = ssz.Live.read<types.BeaconState>(s, start)?
     let c = transition.Context.new(std.crypto.SipKey.from_bytes(FIXED_KEY))
-    let begin = std.perf.now_ns()
-    let _ = ssz.Live.root(mut state, s)
-    let hashed = std.perf.now_ns() - begin
     begin = std.perf.now_ns()
-    c.learn_keys_parallel(state, s)
+    let _ = transition.state_root_parallel(mut state, s)
+    let hashed = std.perf.now_ns() - begin
+    let parts_first = own_parts(state)
+    begin = std.perf.now_ns()
+    let anew = c.learn_saved_keys_parallel(state, s, saved)
     let learned = std.perf.now_ns() - begin
     let count = state.validators.len()
+    let with_all = resident_kib()
+    // What each kept state adds, as fork choice keeps them.
+    let part_usual: Vec<Vec<u64>> = []
+    let part_epochs: Vec<Vec<u64>> = []
+    let kept: Vec<types.BeaconState> = Vec.new_linear()
+    let added: Vec<(bool, u64)> = []
     let times: Vec<Times> = []
     let first_wrong: Option<str> = .None
     for i in 0..files.len() {
-        // The slot comes first in the block, which starts after the place of it and the signature.
-        let rules = network.at(network.fork_at(std.bytes.load_u64_le(files[i], 100) / network.slots_per_epoch))
+        let rules = network.at(network.fork_at(slots[i] / network.slots_per_epoch))
         first_wrong = try {
             let signed = ssz.Ssz.read<types.SignedBeaconBlock>(rules, files[i])?
-            times.push(time_block(mut state, mut s, mut c, signed, args.len() == 5)?)
+            let next: Option<u64> = if is_ahead && i + 1 < files.len() { .Some(slots[i + 1]) } else { .None }
+            times.push(time_block(mut state, mut s, mut c, signed, next)?)
             .None
         } catch {
             ssz.Fault { at } => .Some("doesn't decode at $at"),
@@ -360,9 +432,27 @@ priv fn replay_blocks(args: Vec<str>, mut tally: Tally)
         }
         if first_wrong is .Some(_) { break }
         tally.passed += 1
+        if keeps_all {
+            let parts = own_parts(state)
+            if i >= 32 { if times[i].begins_epoch { part_epochs.push(move parts) } else { part_usual.push(move parts) } }
+            kept.push_linear(ssz.Live.share(state))
+            let now = resident_kib()
+            added.push((times[i].begins_epoch, now))
+        }
     }
     ssz.Live.release(move state)
+    std.Vec.drain_with(move kept) { move one => ssz.Live.release(move one) }
     std.sys.Stdio.write_out("$count validators, first root in ${millis(hashed)} ms, public keys in ${millis(learned)} ms, ${std.tasks.Tasks.width()} threads\n")?
+    if keys_file != "" {
+        std.sys.Stdio.write_out("  $anew of them anew, and the file in ${millis(loaded)} ms\n")?
+        if anew > 0 {
+            begin = std.perf.now_ns()
+            let halves = c.saved_keys_parallel()
+            let made = std.perf.now_ns() - begin
+            std.sys.Fs.write(keys_file, halves)?
+            std.sys.Stdio.write_out("  ${halves.len()} bytes of keys made in ${millis(made)} ms, and written in ${millis(std.perf.now_ns() - begin - made)} ms\n")?
+        }
+    }
     if first_wrong is .Some(why) { tally.note("${args[3]}/${names[times.len()]}", .Some(why))? }
     // The first blocks are left out: they read the keys of who left lately, and add up new committees.
     let firsts: Vec<Times> = []
@@ -370,5 +460,22 @@ priv fn replay_blocks(args: Vec<str>, mut tally: Tally)
     for i in 32..times.len() { if times[i].begins_epoch { firsts.push(times[i].clone()) } else { others.push(times[i].clone()) } }
     print_times("first of an epoch", firsts)?
     print_times("others", others)?
-    if args.len() == 5 { std.sys.Stdio.write_out("  before a block, ms: ${describe(others, { t => t.ahead })}\n")? }
+    if keeps_all && added.len() > 32 {
+        let usual: Vec<u64> = []
+        let epochs: Vec<u64> = []
+        for i in 32..added.len() {
+            let more = added[i].1.saturating_sub(added[i - 1].1)
+            if added[i].0 { epochs.push(more) } else { usual.push(more) }
+        }
+        usual.sort_u64()
+        epochs.sort_u64()
+        std.sys.Stdio.write_out("  memory: with one state and the keys, the program has ${with_all / 1024} MiB. Each kept state added, in KiB: ${middle_of(usual)}, the first of an epoch ${middle_of(epochs)}, and all ${added.len()} of them ${added[added.len() - 1].1 - with_all}. The program had ${added[31].1 / 1024} MiB after 32 blocks and ${added[added.len() - 1].1 / 1024} after all\n")?
+        std.sys.Stdio.write_out("  in KiB, items and nodes of validators, balances, scores, participation before and now: the first state ${middles_of([parts_first])}; after a block ${middles_of(part_usual)}; the first of an epoch: ${middles_of(part_epochs)}\n")?
+    }
+    if is_ahead {
+        let usual: Vec<Times> = []
+        let changes: Vec<Times> = []
+        for i in 32..times.len() { if times[i].changes_epoch { changes.push(times[i].clone()) } else { usual.push(times[i].clone()) } }
+        std.sys.Stdio.write_out("  before a block, ms: ${describe(usual, { t => t.ahead })}, before the first of an epoch: ${describe(changes, { t => t.ahead })}\n")?
+    }
 }

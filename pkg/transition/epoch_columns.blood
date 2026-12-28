@@ -55,21 +55,25 @@ pub struct Columns {
     /// Who is active in the first epoch without known duties, slashed or not. Only from Fulu on,
     /// which fixes the duties so early.
     priv later: Vec<u32>
+    /// How many of those are slashed.
+    priv later_slashed: u64
 }
 
 /// The columns alone, for a single step.
 pub fn Columns.of(state: types.BeaconState, s: spec.Spec) -> Columns fails { Invalid } {
-    look_at_all(state, s, mut no_search())?
+    check_lists(state, s)?
+    look_at_some(state, s, no_rows(), no_search(), 0, state.validators.len()).c
 }
 
 /// What the pass needs of a validator.
 @derive(Copy)
 priv struct Glance {
     effective_balance: u64
-    activation_eligibility_epoch: u64
     activation_epoch: u64
     exit_epoch: u64
     withdrawable_epoch: u64
+    /// It was never eligible to become active.
+    is_new: bool
     slashed: bool
     compounds: bool
 }
@@ -78,11 +82,70 @@ priv struct Glance {
 /// is nearest to the processor.
 priv const GLANCES: u64 = 256
 
-/// Goes through all validators once. It only knows the votes from Altair until Izar.
-/// `count_votes` marks them for the other forks.
-priv fn look_at_all(state: types.BeaconState, s: spec.Spec, mut search: KeySearch) -> Columns fails { Invalid } {
+/// How many validators a task works on.
+priv const SHARE: u64 = 65536
+
+/// The first places of the shares of so many validators.
+priv fn shares_of(count: u64) -> Vec<u64> { Vec.from_fn((count + SHARE - 1) / SHARE) { i => i * SHARE } }
+
+/// The columns of some of the validators, and whose keys were found there.
+priv struct Share {
+    c: Columns
+    found: Vec<(u64, u64)>
+}
+
+/// Goes through all validators once, in shares for several threads. `rows` are those of the state, or
+/// none: then the pass goes through the registry itself. It only knows the votes from Altair until
+/// Izar. `count_votes` marks them for the other forks.
+priv fn look_at_all(state: types.BeaconState, s: spec.Spec, rows: Rows, mut search: KeySearch) -> Columns needs { std.tasks.Tasks } fails { Invalid } {
+    let n = state.validators.len()
+    check_lists(state, s)?
+    let asked = search
+    let shares = std.tasks.par_map_dynamic(shares_of(n), 1) { from =>
+        look_at_some(state, s, rows, asked, from, std.num.min<u64>(from + SHARE, n))
+    }
+    let c = no_columns(get_current_epoch(state, s))
+    for share in move shares {
+        search.found.append_copy(share.found)
+        c.add(share.c)
+    }
+    c
+}
+
+/// Whether the pass can go through the lists of a state.
+priv fn check_lists(state: types.BeaconState, s: spec.Spec) fails { Invalid } {
     let n = state.validators.len()
     check(n <= std.u32.MAX.to_u64(), "there are too many validators")?
+    if s.has(.Altair) && !s.has(.Izar) {
+        if state.previous_epoch_participation.len() != n || state.current_epoch_participation.len() != n { fail short() }
+    }
+}
+
+priv fn no_columns(epoch: u64) -> Columns {
+    Columns {
+        epoch, marks: [], effective: [], limits: [], active: Sum { balance: 0, count: 0 }, did: [0; 3], current_target: 0
+        delays: [], includers: [], unsettled: [], punished: [], later: [], later_slashed: 0
+    }
+}
+
+/// Adds the columns of the validators after these.
+priv fn Columns.add(mut c: Columns, next: Columns) {
+    c.marks.append_copy(next.marks)
+    c.effective.append_copy(next.effective)
+    c.limits.append_copy(next.limits)
+    c.active.balance = c.active.balance.saturating_add(next.active.balance)
+    c.active.count += next.active.count
+    for duty in 0..3 { c.did[duty] = c.did[duty].saturating_add(next.did[duty]) }
+    c.current_target = c.current_target.saturating_add(next.current_target)
+    c.unsettled.append_copy(next.unsettled)
+    c.punished.append_copy(next.punished)
+    c.later.append_copy(next.later)
+    c.later_slashed += next.later_slashed
+}
+
+/// The same for the validators `from..to`.
+priv fn look_at_some(state: types.BeaconState, s: spec.Spec, rows: Rows, search: KeySearch, from: u64, to: u64) -> Share {
+    let n = to - from
     let epoch = get_current_epoch(state, s)
     let previous = epoch.saturating_sub(1)
     let next = epoch + 1
@@ -93,9 +156,8 @@ priv fn look_at_all(state: types.BeaconState, s: spec.Spec, mut search: KeySearc
     let previous_flags: Vec<u8> = []
     let current_flags: Vec<u8> = []
     if has_flags {
-        previous_flags = state.previous_epoch_participation.to_vec()
-        current_flags = state.current_epoch_participation.to_vec()
-        if previous_flags.len() != n || current_flags.len() != n { fail short() }
+        state.previous_epoch_participation.append_to(from, to, mut previous_flags)
+        state.current_epoch_participation.append_to(from, to, mut current_flags)
     }
     let is_electra = s.has(.Electra)
     let is_izar = s.has(.Izar)
@@ -104,43 +166,66 @@ priv fn look_at_all(state: types.BeaconState, s: spec.Spec, mut search: KeySearc
     let least = if is_electra { s.min_activation_balance } else { s.max_effective_balance }
     let compounds_exist = is_electra && !is_izar
     let is_searching = search.keys.len() > 0
+    let has_rows = !rows.each.is_empty()
+    let increment = s.effective_balance_increment
 
-    let marks: Vec<u8> = Vec.with_capacity(n)
-    let effective: Vec<u64> = Vec.with_capacity(n)
-    let limits: Vec<u64> = if is_izar { Vec.with_capacity(n) } else { [] }
-    let later: Vec<u32> = if fixes_duties { Vec.with_capacity(n) } else { [] }
-    let unsettled: Vec<u64> = []
-    let punished: Vec<u64> = []
+    let c = no_columns(epoch)
+    let found: Vec<(u64, u64)> = []
+    c.marks.reserve(n)
+    c.effective.reserve(n)
+    if is_izar { c.limits.reserve(n) }
+    if fixes_duties { c.later.reserve(n) }
     let active = Sum { balance: 0, count: 0 }
     let source: u64 = 0
     let target: u64 = 0
     let head: u64 = 0
     let current_target: u64 = 0
     let glances: Vec<Glance> = Vec.with_capacity(GLANCES)
-    let from: u64 = 0
-    while from < n {
+    let start = from
+    while start < to {
         // Validators come from far away in memory. A loop that only copies a little of each lets the
         // processor fetch many at once, which it can't do while there is other work between them.
         glances.clear()
-        let to = std.num.min<u64>(from + GLANCES, n)
-        state.validators.each_in(from, to) { i, v =>
-            glances.push(Glance {
-                effective_balance: v.effective_balance
-                activation_eligibility_epoch: v.activation_eligibility_epoch
-                activation_epoch: v.activation_epoch
-                exit_epoch: v.exit_epoch
-                withdrawable_epoch: v.withdrawable_epoch
-                slashed: v.slashed
-                compounds: compounds_exist && v.withdrawal_credentials[0] == COMPOUNDING_WITHDRAWAL_PREFIX
-            })
-            if is_izar { limits.push(v.max_effective_balance) }
+        let end = std.num.min<u64>(start + GLANCES, to)
+        if has_rows {
+            for i in start..end {
+                let row = rows.each[i]
+                glances.push(Glance {
+                    effective_balance: row.increments.to_u64() * increment
+                    activation_epoch: long_epoch(row.activation_epoch)
+                    exit_epoch: long_epoch(row.exit_epoch)
+                    withdrawable_epoch: long_epoch(row.withdrawable_epoch)
+                    is_new: row.traits & IS_NEW != 0
+                    slashed: row.traits & IS_SLASHED != 0
+                    compounds: compounds_exist && row.traits & IS_COMPOUNDING != 0
+                })
+            }
             if is_searching {
-                let byte = if is_izar { v.pq_pubkey[12] } else { v.pubkey[20] }
-                if search.has_byte[byte.to_u64()] { search.look(i, name_of(v, s)) }
+                for i in start..end {
+                    if search.has_tag[rows.tags[i].to_u64()] { state.validators.with(i) { v => search.look(i, v.pubkey, mut found) } }
+                }
+            }
+        } else {
+            state.validators.each_in(start, end) { i, v =>
+                glances.push(Glance {
+                    effective_balance: v.effective_balance
+                    activation_epoch: v.activation_epoch
+                    exit_epoch: v.exit_epoch
+                    withdrawable_epoch: v.withdrawable_epoch
+                    is_new: v.activation_eligibility_epoch == spec.FAR_FUTURE
+                    slashed: v.slashed
+                    compounds: compounds_exist && v.withdrawal_credentials[0] == COMPOUNDING_WITHDRAWAL_PREFIX
+                })
+                if is_izar { c.limits.push(v.max_effective_balance) }
+                if is_searching {
+                    // From Izar on, a name starts with eight zeros.
+                    let tag = if is_izar { std.bytes.load_u16_le(v.pq_pubkey, 12) } else { tag_of(v.pubkey) }
+                    if search.has_tag[tag.to_u64()] { search.look(i, name_of(v, s), mut found) }
+                }
             }
         }
         for k in 0..glances.len() {
-            let i = from + k
+            let i = start + k
             let v = glances[k]
             let balance = v.effective_balance
             let was_active = v.activation_epoch <= previous && previous < v.exit_epoch
@@ -150,14 +235,14 @@ priv fn look_at_all(state: types.BeaconState, s: spec.Spec, mut search: KeySearc
             if v.slashed {
                 mark = SLASHED
                 if previous + 1 < v.withdrawable_epoch { mark = mark | ELIGIBLE }
-                if v.withdrawable_epoch == punished_at { punished.push(i) }
+                if v.withdrawable_epoch == punished_at { c.punished.push(i) }
             } else if has_flags {
                 // Nobody can guess who did what, so there are no branches for it.
-                mark = if was_active { previous_flags[i] & DUTIES } else { 0 }
+                mark = if was_active { previous_flags[i - from] & DUTIES } else { 0 }
                 source = source.saturating_add(only_if(balance, mark & SOURCE != 0))
                 target = target.saturating_add(only_if(balance, mark & TARGET != 0))
                 head = head.saturating_add(only_if(balance, mark & HEAD != 0))
-                current_target = current_target.saturating_add(only_if(balance, is_active && current_flags[i] & TARGET != 0))
+                current_target = current_target.saturating_add(only_if(balance, is_active && current_flags[i - from] & TARGET != 0))
             }
             if was_active && !is_izar { mark = mark | ELIGIBLE }
             if is_active {
@@ -168,33 +253,26 @@ priv fn look_at_all(state: types.BeaconState, s: spec.Spec, mut search: KeySearc
             if is_izar && lasts { mark = mark | LASTS }
             if v.compounds { mark = mark | COMPOUNDS }
 
-            let is_unsettled = if v.activation_eligibility_epoch == spec.FAR_FUTURE {
+            let is_unsettled = if v.is_new {
                 if is_electra { balance >= least } else { balance == least }
             } else {
                 v.activation_epoch == spec.FAR_FUTURE
             }
             let is_poor = is_active && lasts && balance <= ejection_balance
-            if is_unsettled || is_poor { unsettled.push(i) }
-            if fixes_duties && v.activation_epoch <= later_epoch && later_epoch < v.exit_epoch { later.push(i.to_u32()) }
-            marks.push(mark)
-            effective.push(balance)
+            if is_unsettled || is_poor { c.unsettled.push(i) }
+            if fixes_duties && v.activation_epoch <= later_epoch && later_epoch < v.exit_epoch {
+                c.later.push(i.to_u32())
+                if v.slashed { c.later_slashed += 1 }
+            }
+            c.marks.push(mark)
+            c.effective.push(balance)
         }
-        from = to
+        start = end
     }
-    Columns {
-        epoch
-        marks
-        effective
-        limits
-        active
-        did: [source, target, head]
-        current_target
-        delays: []
-        includers: []
-        unsettled
-        punished
-        later
-    }
+    c.active = active
+    c.did = [source, target, head]
+    c.current_target = current_target
+    Share { c, found }
 }
 
 @inline(always)
@@ -205,22 +283,23 @@ priv struct KeySearch {
     keys: Vec<[u8; 48]>
     /// Which key each found validator has: a place in `keys`, and one in the registry.
     found: Vec<(u64, u64)>
-    /// Most validators can be passed over by one byte of their key.
-    has_byte: [bool; 256]
+    /// Most validators can be passed over by two bytes of their key.
+    has_tag: Vec<bool>
 }
 
-priv fn no_search() -> KeySearch { KeySearch { keys: [], found: [], has_byte: [false; 256] } }
+priv fn no_search() -> KeySearch { KeySearch { keys: [], found: [], has_tag: [] } }
 
 priv fn search_for(keys: Vec<[u8; 48]>) -> KeySearch {
-    let search = no_search()
-    for key in keys { search.has_byte[key[20].to_u64()] = true }
-    search.keys = keys.clone()
-    search
+    if keys.is_empty() { return no_search() }
+    let has_tag = Vec.filled(65536, false)
+    for key in keys { has_tag[tag_of(key).to_u64()] = true }
+    KeySearch { keys: keys.clone(), found: [], has_tag }
 }
 
+/// Compares a validator's name with all of them.
 @inline(never)
-priv fn KeySearch.look(mut search: KeySearch, place: u64, name: [u8; 48]) {
-    for i in 0..search.keys.len() { if search.keys[i] == name { search.found.push((i, place)) } }
+priv fn KeySearch.look(search: KeySearch, place: u64, name: [u8; 48], mut found: Vec<(u64, u64)>) {
+    for i in 0..search.keys.len() { if search.keys[i] == name { found.push((i, place)) } }
 }
 
 /// Tells the context what was found and what wasn't, in a registry of `count` validators.

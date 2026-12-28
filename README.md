@@ -20,7 +20,7 @@ All 97,952 published cases that eth-cl-rattle is tested with pass here too.
 | Upgrades of the state between all forks | 434 of 434 cases of `fork`, and 506 of 506 of `transition` |
 | The first state from deposits | 10 of 10 cases of `genesis` |
 | Which columns of the blobs a node keeps | 128 of 128 cases of `networking/get_custody_groups` and `compute_columns_for_custody_group` |
-| Slots, blocks and all operations of all forks | 6,249 of 6,249 cases of `operations`, 1,620 of 1,620 of `sanity`, 100 of 100 of `finality`, 320 of 320 of `random`, 600 of 600 of `shuffling`. Real blocks: 403 of 403 of Hoodi and 423 of 423 of Sepolia. One of Hoodi, with 1.74 million validators, takes 31 to 34 ms on one thread of an EPYC 7B12 and about 20 ms on six ([more](docs/DESIGN.md#slots-and-blocks)) |
+| Slots, blocks and all operations of all forks | 6,249 of 6,249 cases of `operations`, 1,620 of 1,620 of `sanity`, 100 of 100 of `finality`, 320 of 320 of `random`, 600 of 600 of `shuffling`. Real blocks: 403 of 403 of Hoodi and 423 of 423 of Sepolia. One of Hoodi, with 1.74 million validators, takes 31 ms on one thread of an EPYC 7B12 and 14 ms on six. The first of an epoch takes 183 and 80 ms, or 13 ms if a client prepares it ([more](docs/DESIGN.md#slots-and-blocks)) |
 | The end of an epoch of all forks, and its rewards | 2,368 of 2,368 cases of `epoch_processing`, and 926 of 926 of `rewards` |
 | BLS signatures, on top of [blst](https://github.com/supranational/blst) | 139 of 139 cases |
 | KZG commitments and proofs for blobs and cells, on top of [c-kzg-4844](https://github.com/ethereum/c-kzg-4844) | 344 of 344 cases |
