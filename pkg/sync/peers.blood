@@ -1,0 +1,255 @@
+/// Whom the node is connected to: what each of them has, how quick it is, and how well it has
+/// behaved.
+namespace sync
+
+/// What can be asked for. The first of each pair asks for a range of slots, the second for the
+/// blocks with some roots.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Blocks
+    BlockRoots
+    Envelopes
+    EnvelopeRoots
+    Columns
+    ColumnRoots
+}
+
+priv fn index_of(kind: Kind) -> u64 {
+    match kind {
+        .Blocks => 0,
+        .BlockRoots => 1,
+        .Envelopes => 2,
+        .EnvelopeRoots => 3,
+        .Columns => 4,
+        .ColumnRoots => 5,
+    }
+}
+
+/// What a peer says of itself, as in its status message.
+@derive(Copy, Eq)
+pub struct Status {
+    pub fork_digest: [u8; 4]
+    pub finalized: types.Checkpoint
+    pub head_root: [u8; 32]
+    pub head_slot: u64
+    /// Since when it has all blocks, and what belongs to them.
+    pub earliest_slot: u64 = 0
+}
+
+/// What a peer did wrong.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    /// It took too long, or gave less than it has.
+    Slow
+    /// It didn't answer, or left out something that it must have.
+    Useless
+    /// It sent something wrong, which no honest node does.
+    Wrong
+    /// It is of no use at all, now or later.
+    Fatal
+}
+
+/// The points of a fault. A node with a bad connection is slow about once a minute, and keeps
+/// below the limit at that. Two wrong answers in ten minutes are enough.
+priv fn points_of(fault: Fault) -> u64 {
+    match fault {
+        .Slow => 1,
+        .Useless => 5,
+        .Wrong => 10,
+        .Fatal => 100,
+    }
+}
+
+/// The points at which a peer has to go, and those at which it may not come back for a while.
+const MOST_POINTS: u64 = 20
+const BAN_POINTS: u64 = 50
+/// For how long it may not: long enough that it isn't tried again and again, and short enough
+/// that an address isn't lost to who has it next.
+const BAN_MS: u64 = 1_800_000
+/// Points are halved this often, so that old faults are forgiven.
+const HALF_LIFE_MS: u64 = 600_000
+/// With so few peers, none goes because it is slow or gave too little. There may be no others.
+const FEW_PEERS: u64 = 4
+/// The most peers that are known here. Nodes connect to 50 to 200 others.
+const MOST_PEERS: u64 = 256
+/// The most requests of a kind that a peer has at a time, by the specs' `MAX_CONCURRENT_REQUESTS`.
+const MOST_OPEN: u64 = 2
+/// How long a peer isn't asked for the same kind after it said that it has got too many requests.
+/// Clients count requests over 10 seconds.
+const REST_MS: u64 = 10_000
+/// What an answer is taken to need as long as nobody has given one.
+const FIRST_GUESS_MS: u64 = 500
+/// How much longer than it took a peer counts that left something out, so that others come first.
+const LACK_MS: u64 = 2_000
+/// How long a peer isn't asked for the chain after it was seen on another one. It may come back to
+/// ours when it has seen more blocks.
+const APART_MS: u64 = 300_000
+
+/// The requests of one kind at a peer.
+@derive(Copy)
+priv struct Line {
+    open: u64 = 0
+    /// How long an answer takes, in milliseconds. 0 as long as nobody knows.
+    time: u64 = 0
+    rests_until: u64 = 0
+}
+
+/// A peer and what is known about it.
+@derive(Copy)
+pub struct Peer {
+    pub id: u64
+    pub status: Status
+    /// The columns that it keeps.
+    pub columns: std.BitSet128
+    priv lines: [Line; 6]
+    priv points: u64 = 0
+    /// Since when the points are as they are.
+    priv points_at: u64
+    /// Until when it counts as being on another chain.
+    priv apart_until: u64 = 0
+    priv has_to_go: bool = false
+}
+
+/// All peers. Their numbers are given by the program, so nobody else can choose them.
+pub struct Peers {
+    priv list: Vec<Peer>
+}
+
+pub fn Peers.new() -> Peers { Peers { list: [] } }
+
+pub fn Peers.len(peers: Peers) -> u64 { peers.list.len() }
+
+/// Where a peer is in the list.
+priv fn place_of(peers: Peers, id: u64) -> Option<u64> {
+    for i in 0..peers.list.len() { if peers.list[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Notes a peer, or what is new about it. False if there are too many.
+pub fn Peers.put(mut peers: Peers, id: u64, status: Status, columns: std.BitSet128, now: u64) -> bool {
+    if place_of(peers, id) is .Some(place) {
+        peers.list[place].status = status
+        peers.list[place].columns = columns
+        return true
+    }
+    if peers.list.len() >= MOST_PEERS { return false }
+    peers.list.push(Peer { id, status, columns, lines: [Line {}; 6], points_at: now })
+    true
+}
+
+pub fn Peers.remove(mut peers: Peers, id: u64) {
+    if place_of(peers, id) is .Some(place) { let _ = peers.list.try_remove(place) }
+}
+
+// ── How they behave ──
+
+/// The points that are left at some time.
+priv fn points_at(peer: Peer, now: u64) -> u64 {
+    peer.points >> std.num.min<u64>(now.saturating_sub(peer.points_at) / HALF_LIFE_MS, 63)
+}
+
+/// Notes a fault. Whoever has too many points has to go, see `leaving`.
+pub fn Peers.blame(mut peers: Peers, id: u64, fault: Fault, now: u64) {
+    let .Some(place) = place_of(peers, id) else { return }
+    let is_few = peers.list.len() < FEW_PEERS
+    let points = points_at(peers.list[place], now) + points_of(fault)
+    peers.list[place].points = points
+    // The rest of the half-life goes on.
+    let since = now.saturating_sub(peers.list[place].points_at)
+    peers.list[place].points_at = now - since % HALF_LIFE_MS
+    let is_harmless = fault == .Slow || fault == .Useless
+    if points >= MOST_POINTS && !(is_few && is_harmless) { peers.list[place].has_to_go = true }
+}
+
+/// Someone that the node should leave, and for how long it shouldn't come back.
+@derive(Copy, Eq, Show)
+pub struct Leave {
+    pub peer: u64
+    pub ban_ms: u64
+}
+
+/// Takes out one peer that has to go.
+priv fn take_leaving(mut peers: Peers, now: u64) -> Option<Leave> {
+    for i in 0..peers.list.len() {
+        if !peers.list[i].has_to_go { continue }
+        let peer = peers.list[i]
+        let _ = peers.list.try_remove(i)
+        let ban_ms: u64 = if points_at(peer, now) >= BAN_POINTS { BAN_MS } else { 0 }
+        return .Some(Leave { peer: peer.id, ban_ms })
+    }
+    .None
+}
+
+/// Marks a peer as being on another chain for a while.
+priv fn set_apart(mut peers: Peers, id: u64, now: u64) {
+    if place_of(peers, id) is .Some(place) { peers.list[place].apart_until = now + APART_MS }
+}
+
+priv fn is_apart(peer: Peer, now: u64) -> bool { now < peer.apart_until }
+
+// ── Whom to ask ──
+
+/// The peer that will probably answer first, given what each is worth to the caller. One that is
+/// worth nothing isn't asked. `most` is how many requests of the kind it may have open then.
+///
+/// A new peer is taken to be half as quick as the quickest: so each is tried soon, but not all at
+/// once as long as a good one is free.
+priv fn choose(peers: Peers, kind: Kind, most: u64, now: u64, worth: |Peer| -> u64) -> Option<u64> {
+    let line = index_of(kind)
+    let quickest = std.u64.MAX
+    for peer in peers.list {
+        let time = peer.lines[line].time
+        if time > 0 && time < quickest { quickest = time }
+    }
+    let guess = if quickest == std.u64.MAX { FIRST_GUESS_MS } else { quickest * 2 }
+    let best: Option<u64> = .None
+    let best_cost: u64 = 0
+    let best_worth: u64 = 1
+    for i in 0..peers.list.len() {
+        let at = peers.list[i].lines[line]
+        if at.open >= most || now < at.rests_until || peers.list[i].has_to_go { continue }
+        let value = worth(peers.list[i])
+        if value == 0 { continue }
+        let cost = (if at.time > 0 { at.time } else { guess }) * (at.open + 1)
+        if best.is_none() || cost * best_worth < best_cost * value {
+            best = .Some(i)
+            best_cost = cost
+            best_worth = value
+        }
+    }
+    best
+}
+
+/// How long an answer of this kind should take a peer.
+priv fn expected(peers: Peers, id: u64, kind: Kind) -> u64 {
+    let .Some(place) = place_of(peers, id) else { return FIRST_GUESS_MS }
+    let line = peers.list[place].lines[index_of(kind)]
+    if line.time > 0 { line.time } else { FIRST_GUESS_MS }
+}
+
+priv fn note_asked(mut peers: Peers, place: u64, kind: Kind) { peers.list[place].lines[index_of(kind)].open += 1 }
+
+/// Notes that a request is over, after some milliseconds. New times count for half.
+priv fn note_ended(mut peers: Peers, id: u64, kind: Kind, took: u64) {
+    let .Some(place) = place_of(peers, id) else { return }
+    let i = index_of(kind)
+    let line = peers.list[place].lines[i]
+    line.open = line.open.saturating_sub(1)
+    // An answer that comes at once still isn't for free.
+    let took = std.num.max<u64>(took, 1)
+    line.time = if line.time == 0 { took } else { (line.time + took + 1) / 2 }
+    peers.list[place].lines[i] = line
+}
+
+/// The same for one that was stopped, which says nothing about the peer.
+priv fn note_stopped(mut peers: Peers, id: u64, kind: Kind) {
+    let .Some(place) = place_of(peers, id) else { return }
+    let i = index_of(kind)
+    let open = peers.list[place].lines[i].open
+    peers.list[place].lines[i].open = open.saturating_sub(1)
+}
+
+/// Asks a peer no more for a kind for a while.
+priv fn let_rest(mut peers: Peers, id: u64, kind: Kind, now: u64) {
+    if place_of(peers, id) is .Some(place) { peers.list[place].lines[index_of(kind)].rests_until = now + REST_MS }
+}

@@ -1,0 +1,146 @@
+/// The blocks that the node has, as far as they can still matter: those since the last final one.
+namespace sync
+
+/// What has to be known of a block to find its place in the chain, and what belongs to it.
+@derive(Copy, Eq)
+pub struct Facts {
+    pub slot: u64
+    pub root: [u8; 32]
+    pub parent: [u8; 32]
+    /// How many blobs it has.
+    pub blobs: u64 = 0
+    /// Whether its payload comes in an envelope of its own, as from Gloas on. Then the blobs
+    /// belong to the payload.
+    pub has_envelope: bool = false
+    /// The hash of its payload, and of the one that it builds on. Zeros before Gloas.
+    pub payload: [u8; 32] = [0; 32]
+    pub parent_payload: [u8; 32] = [0; 32]
+}
+
+/// The facts of a block whose root is known.
+pub fn Facts.of(block: types.BeaconBlock, root: [u8; 32], s: spec.Spec) -> Facts {
+    let facts = Facts { slot: block.slot, root, parent: block.parent_root, blobs: block.body.blob_kzg_commitments.items.len() }
+    if s.fork_at(block.slot / s.slots_per_epoch) >= .Gloas {
+        let bid = block.body.signed_execution_payload_bid.message
+        facts.has_envelope = true
+        facts.payload = bid.block_hash
+        facts.parent_payload = bid.parent_block_hash
+        facts.blobs = bid.blob_kzg_commitments.items.len()
+    }
+    facts
+}
+
+/// Whether a block builds on another one with its payload.
+priv fn builds_on_payload(child: Facts, parent: Facts) -> bool {
+    parent.has_envelope && child.parent == parent.root && child.parent_payload == parent.payload
+}
+
+@derive(Eq)
+priv struct Root { bytes: [u8; 32] }
+
+impl std.SipHash for Root {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { std.crypto.SipKey.hash13(key, x.bytes) }
+}
+
+/// The last roots of some sort, up to a number. An older one goes when a new one comes.
+priv struct Recent {
+    ages: std.SecureMap<Root, u64>
+    ring: Vec<[u8; 32]>
+    next: u64
+    most: u64
+}
+
+priv fn new_recent(most: u64, key: std.crypto.SipKey) -> Recent {
+    Recent { ages: std.SecureMap.with_key(key), ring: [], next: 0, most }
+}
+
+/// When a root was noted, if it is still known.
+priv fn noted_at(recent: Recent, root: [u8; 32]) -> Option<u64> { recent.ages.get_cloned(Root { bytes: root }) }
+
+priv fn note(mut recent: Recent, root: [u8; 32], now: u64) {
+    if noted_at(recent, root).is_none() {
+        if recent.ring.len() < recent.most {
+            recent.ring.push(root)
+        } else {
+            let old = recent.ring[recent.next]
+            let _ = recent.ages.remove(Root { bytes: old })
+            recent.ring[recent.next] = root
+            recent.next = (recent.next + 1) % recent.most
+        }
+    }
+    recent.ages.insert(Root { bytes: root }, now)
+}
+
+/// A block that the node has.
+@derive(Copy)
+priv struct Known {
+    facts: Facts
+    /// Whether its payload is here too, if it comes apart.
+    has_payload: bool
+}
+
+/// The most blocks since the last final one: more than two weeks of them. After that, the older half
+/// is forgotten, and branches from there aren't found any more.
+const MOST_KNOWN: u64 = 131_072
+/// The most roots of blocks that turned out to be invalid. They only save time.
+const MOST_BAD: u64 = 512
+
+pub struct Chain {
+    priv known: std.SecureMap<Root, Known>
+    priv bad: Recent
+    /// The last final block.
+    pub final_slot: u64
+    pub final_root: [u8; 32]
+    /// The block that the chain ends with, as far as this node has it.
+    pub head_slot: u64
+    pub head_root: [u8; 32]
+}
+
+/// A chain that starts from a final block.
+pub fn Chain.new(start: Facts, key: std.crypto.SipKey) -> Chain {
+    let chain = Chain {
+        known: std.SecureMap.with_key(key), bad: new_recent(MOST_BAD, key)
+        final_slot: start.slot, final_root: start.root, head_slot: start.slot, head_root: start.root
+    }
+    chain.add(start)
+    chain
+}
+
+pub fn Chain.len(chain: Chain) -> u64 { chain.known.len() }
+
+pub fn Chain.has(chain: Chain, root: [u8; 32]) -> bool { chain.known.contains(Root { bytes: root }) }
+
+priv fn find_known(chain: Chain, root: [u8; 32]) -> Option<Known> { chain.known.get_cloned(Root { bytes: root }) }
+
+/// Notes a block that the node has, and moves the head on if it is newer.
+pub fn Chain.add(mut chain: Chain, facts: Facts) {
+    if chain.has(facts.root) || facts.slot < chain.final_slot { return }
+    if chain.known.len() >= MOST_KNOWN {
+        let middle = (chain.final_slot + chain.head_slot) / 2
+        chain.known.retain() { _, known => known.facts.slot >= middle }
+    }
+    chain.known.insert(Root { bytes: facts.root }, Known { facts, has_payload: false })
+    if facts.slot > chain.head_slot {
+        chain.head_slot = facts.slot
+        chain.head_root = facts.root
+    }
+}
+
+/// Notes that the payload of a block is here.
+pub fn Chain.add_payload(mut chain: Chain, root: [u8; 32]) {
+    let .Some(known) = find_known(chain, root) else { return }
+    chain.known.insert(Root { bytes: root }, Known { facts: known.facts, has_payload: true })
+}
+
+/// Sets the last final block, and forgets what is older.
+pub fn Chain.set_final(mut chain: Chain, slot: u64, root: [u8; 32]) {
+    if slot <= chain.final_slot { return }
+    chain.final_slot = slot
+    chain.final_root = root
+    chain.known.retain() { _, known => known.facts.slot >= slot }
+}
+
+/// Whether a block is known to be invalid.
+pub fn Chain.is_bad(chain: Chain, root: [u8; 32]) -> bool { noted_at(chain.bad, root).is_some() }
+
+priv fn condemn(mut chain: Chain, root: [u8; 32], now: u64) { note(mut chain.bad, root, now) }
