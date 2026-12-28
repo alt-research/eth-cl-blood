@@ -84,20 +84,88 @@ pub fn eth_fast_aggregate_verify(keys: [PublicKey], message: [u8], signature: Si
 /// Checks many signatures at once. Each is multiplied with a factor of its own, so that wrong ones
 /// can't cancel each other out. The factors come from `seed`, which nobody else may know before
 /// the signatures are fixed: take a new random one for each call.
+///
+/// Signatures of the same message are added up first, and so are their keys. Then all of them take
+/// one pairing. That is so for the votes of a committee.
 pub fn verify_batch(sets: [SignatureSet], seed: [u8; 32]) -> bool needs { Blst } {
+    provide { std.tasks.Tasks.Deterministic } { verify_batch_parallel(sets, seed) }
+}
+
+/// The same with the work split over all threads. The parts are one product, so only its last step
+/// takes one thread. Signatures of the same message can be in two parts, and then take a pairing in
+/// each.
+pub fn verify_batch_parallel(sets: [SignatureSet], seed: [u8; 32]) -> bool needs { Blst, std.tasks.Tasks } {
     if sets.len() == 0 { return true }
-    let .Some(product) = multiply_sets(sets, seed, 0, sets.len()) else { return false }
+    // Those with the same message come after each other then.
+    let order: Vec<(u64, u64)> = Vec.with_capacity(sets.len())
+    for i in 0..sets.len() { order.push((std.bytes.load_u64_le(sets[i].message, 0), i)) }
+    order.sort()
+    let width = std.num.clamp<u64>(std.tasks.Tasks.width(), 1, sets.len())
+    let size = (sets.len() + width - 1) / width
+    let starts: Vec<u64> = Vec.from_fn((sets.len() + size - 1) / size) { i => i * size }
+    let parts = std.tasks.par_map_dynamic(starts, 1) { start =>
+        multiply_sets(sets, order[start..std.num.min<u64>(start + size, order.len())], seed)
+    }
+    let product = Pairing.start()
+    for part in parts {
+        let .Some(some) = part else { return false }
+        if !product.merge(some) { return false }
+    }
     product.is_one()
 }
 
-/// The product for some of the sets, or nothing if blst refuses one.
-priv fn multiply_sets(sets: [SignatureSet], seed: [u8; 32], from: u64, to: u64) -> Option<Pairing> needs { Blst } {
+/// The product for the sets at some places, sorted by message. Nothing if blst refuses one.
+priv fn multiply_sets(sets: [SignatureSet], order: [(u64, u64)], seed: [u8; 32]) -> Option<Pairing> needs { Blst } {
     let pairing = Pairing.start()
-    for i in from..to {
-        if !pairing.add(sets[i].key, sets[i].message, .Some(sets[i].signature), factor(seed, i)) { return .None }
+    let start: u64 = 0
+    while start < order.len() {
+        let first = sets[order[start].1]
+        let end = start + 1
+        while end < order.len() && sets[order[end].1].message == first.message { end += 1 }
+        if end == start + 1 {
+            if !pairing.add(first.key, first.message, .Some(first.signature), factor(seed, order[start].1)) { return .None }
+        } else {
+            let .Some((key, signature)) = add_up(sets, order[start..end], seed) else { return .None }
+            if !pairing.add(key, first.message, .Some(signature), 1) { return .None }
+        }
+        start = end
     }
     Blst.pairing_commit(mut pairing.words)
     .Some(pairing)
+}
+
+/// The keys and the signatures at some places, each times the factor of its place, in one sum each.
+/// Nothing if the keys cancel each other out.
+priv fn add_up(sets: [SignatureSet], places: [(u64, u64)], seed: [u8; 32]) -> Option<(PublicKey, Signature)> needs { Blst } {
+    let bits = std.ffi.CSize.from_u64(64)
+    let keys = no_p1()
+    let signatures = no_p2()
+    for place in places {
+        let bytes: [u8; 8] = [0; 8]
+        std.bytes.store_u64_le_slice(mut bytes, 0, factor(seed, place.1))
+        // Adding to nothing gives a point its third coordinate.
+        let key = no_p1()
+        Blst.p1_add(mut key, no_p1(), sets[place.1].key.point)
+        let product = no_p1()
+        Blst.p1_multiply(mut product, key, bytes, bits)
+        let sum = no_p1()
+        Blst.p1_join(mut sum, keys, product)
+        keys = sum
+
+        let signature = no_p2()
+        Blst.p2_add(mut signature, no_p2(), sets[place.1].signature.point)
+        let product_2 = no_p2()
+        Blst.p2_multiply(mut product_2, signature, bytes, bits)
+        let sum_2 = no_p2()
+        Blst.p2_join(mut sum_2, signatures, product_2)
+        signatures = sum_2
+    }
+    let key = no_p1_affine()
+    Blst.p1_to_affine(mut key, keys)
+    if Blst.p1_is_infinity(key) != 0 { return .None }
+    let signature = no_p2_affine()
+    Blst.p2_to_affine(mut signature, signatures)
+    .Some((PublicKey { point: key }, Signature { point: signature }))
 }
 
 /// A number of 64 bits, never 0 or 1.
@@ -107,22 +175,4 @@ priv fn factor(seed: [u8; 32], i: u64) -> u64 {
     std.bytes.store_u64_le_slice(mut block, 32, i)
     let hash = std.crypto.sha256(block)
     std.bytes.load_u64_le(hash, 0) | 2
-}
-
-/// The same with the work split over all threads. The factors are the same, too, and all parts are
-/// one product, so only its last step takes one thread.
-pub fn verify_batch_parallel(sets: [SignatureSet], seed: [u8; 32]) -> bool needs { Blst, std.tasks.Tasks } {
-    let width = std.num.min<u64>(std.tasks.Tasks.width(), sets.len())
-    if width <= 1 { return verify_batch(sets, seed) }
-    let size = (sets.len() + width - 1) / width
-    let starts: Vec<u64> = Vec.from_fn((sets.len() + size - 1) / size) { i => i * size }
-    let parts = std.tasks.par_map_dynamic(starts, 1) { start =>
-        multiply_sets(sets, seed, start, std.num.min<u64>(start + size, sets.len()))
-    }
-    let product = Pairing.start()
-    for part in parts {
-        let .Some(some) = part else { return false }
-        if !product.merge(some) { return false }
-    }
-    product.is_one()
 }

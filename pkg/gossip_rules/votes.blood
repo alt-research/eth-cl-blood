@@ -1,0 +1,141 @@
+/// Votes and other messages of many validators, whose signatures are checked together. That takes much
+/// less time than one after another.
+namespace gossip_rules
+
+/// How many messages are checked again together if one of all is wrong.
+priv const GROUP: u64 = 8
+
+/// Who voted with a message, for whoever counts or keeps it.
+pub struct Voters {
+    /// Where they are in their committee: one of attesters, that of a slot which watches payloads, or
+    /// the whole sync committee. Someone can be in the last two more than once.
+    pub places: Vec<u64>
+    /// Their indices, in the same order. For contributions of the sync committee there are none.
+    pub validators: Vec<u64>
+    /// The number of the committee in its slot or of the part of the sync committee, and how many
+    /// members it has.
+    pub committee: u64
+    pub length: u64
+    /// The block that decided who attests, from `transition.decision_root`. Zeros for other votes.
+    pub decision: [u8; 32]
+    /// Until Izar: the signature of the votes themselves.
+    pub signature: Option<bls.Signature>
+    /// From Izar on: the key of the voter.
+    pub pq_key: Option<[u8; 40]>
+}
+
+/// What is noted of a message once its signatures are known to be right.
+priv enum Note {
+    /// The target's epoch and the attester.
+    Vote { epoch: u64, attester: u64 }
+    PayloadVote { key: Key }
+    SyncMessage { key: Key }
+    Aggregate { epoch: u64, aggregator: u64, key: RootKey, votes: Votes }
+    Contribution { contributor: Key, key: RootKey, votes: Votes }
+}
+
+/// A message with which nothing is wrong, except maybe its signatures.
+pub struct Unsettled {
+    priv sets: Vec<bls.SignatureSet>
+    /// Those from Izar on.
+    priv pq_claims: Vec<transition.PqClaim>
+    priv note: Note
+    priv voters: Voters
+}
+
+/// The signatures that a message needs, and who voted with it.
+priv struct Found {
+    sets: Vec<bls.SignatureSet>
+    pq_claims: Vec<transition.PqClaim>
+    voters: Voters
+}
+
+/// Takes the signatures that a message needs out of the context. `voters` comes without them.
+priv fn take_signatures(state: types.BeaconState, mut c: transition.Context, move voters: Voters) -> Found needs { bls.Blst } fails { Refusal } {
+    let pq_claims = std.mem.take(mut c.pq_claims)
+    let sets = must(try c.take_sets(state))?
+    // Whoever puts votes together signs twice for that, and those come first.
+    if !sets.is_empty() { voters.signature = .Some(sets[sets.len() - 1].signature) }
+    if !pq_claims.is_empty() { voters.pq_key = .Some(pq_claims[0].key) }
+    Found { sets, pq_claims, voters: move voters }
+}
+
+priv fn unsettled(move found: Found, move note: Note) -> Unsettled {
+    let Found { sets, pq_claims, voters } = move found
+    Unsettled { sets, pq_claims, note: move note, voters }
+}
+
+/// Whether all signatures from before Izar are right.
+priv fn are_signed(messages: [Unsettled], seed: [u8; 32]) -> bool needs { bls.Blst } {
+    let sets: Vec<bls.SignatureSet> = []
+    for message in messages { for set in message.sets { sets.push(set) } }
+    bls.verify_batch(sets, seed)
+}
+
+/// Whether the signatures from Izar on are right. Nothing is gained from checking them together.
+priv fn are_claims_right(message: Unsettled) -> bool {
+    message.pq_claims.all { claim => xmss.verify(claim.key, transition.padded(claim.message), claim.signature) }
+}
+
+/// For each message, whether all of its signatures are right. This needs no `Gate`, so another thread
+/// can do it. `seed` has to be random and new.
+pub fn which_are_signed(messages: [Unsettled], seed: [u8; 32]) -> Vec<bool> needs { bls.Blst } {
+    let answers: Vec<bool> = Vec.with_capacity(messages.len())
+    let are_all_right = are_signed(messages, seed)
+    let at: u64 = 0
+    while at < messages.len() {
+        let end = std.num.min<u64>(at + GROUP, messages.len())
+        let is_group_right = are_all_right || are_signed(messages[at..end], transition.hash_with_number(seed, at))
+        for i in at..end {
+            let is_right = is_group_right || are_signed(messages[i..i + 1], transition.hash_with_number(seed, i))
+            answers.push(is_right && are_claims_right(messages[i]))
+        }
+        at = end
+    }
+    answers
+}
+
+/// Checks that no message has said the same.
+priv fn check_new(gate: Gate, note: Note) fails { Refusal } {
+    match note {
+        .Vote { epoch, attester } => or_known(!is_in_epoch(gate.seen.attesters, epoch, attester), "a validator has attested already")?,
+        .PayloadVote { key } => or_known(!gate.seen.payload_voters.contains(key), "a validator has attested to the payload already")?,
+        .SyncMessage { key } => or_known(!gate.seen.sync_messages.contains(key), "a validator has signed the block already")?,
+        .Aggregate { epoch, aggregator, key, votes } => {
+            or_known(!has_votes(gate.seen.aggregates, key, votes), "an aggregate's votes are known already")?
+            or_known(!is_in_epoch(gate.seen.aggregators, epoch, aggregator), "an aggregator has sent another aggregate")?
+        }
+        .Contribution { contributor, key, votes } => {
+            or_known(!has_votes(gate.seen.contributions, key, votes), "a contribution's signers are known already")?
+            or_known(!gate.seen.contributors.contains(contributor), "an aggregator has sent another contribution")?
+        }
+    }
+}
+
+/// The last part of the checks of a vote: notes it, if its signatures are right. Another one like it
+/// can have come since the first part.
+pub fn Gate.settle(mut gate: Gate, move message: Unsettled, is_signed: bool) -> Voters fails { Refusal } {
+    or_reject(is_signed, "a signature is wrong")?
+    check_new(gate, message.note)?
+    let Unsettled { note, voters, .. } = move message
+    match move note {
+        .Vote { epoch, attester } => note_in_epoch(mut gate.seen.attesters, epoch, attester),
+        .PayloadVote { key } => gate.seen.payload_voters.insert(key, true),
+        .SyncMessage { key } => gate.seen.sync_messages.insert(key, true),
+        .Aggregate { epoch, aggregator, key, votes } => {
+            note_in_epoch(mut gate.seen.aggregators, epoch, aggregator)
+            add_votes(mut gate.seen.aggregates, key, move votes)
+        }
+        .Contribution { contributor, key, votes } => {
+            gate.seen.contributors.insert(contributor, true)
+            add_votes(mut gate.seen.contributions, key, move votes)
+        }
+    }
+    voters
+}
+
+/// The same for one message, whose signatures weren't checked yet.
+pub fn Gate.settle_alone(mut gate: Gate, move message: Unsettled) -> Voters needs { bls.Blst } fails { Refusal } {
+    let is_signed = bls.verify_batch(message.sets, next_seed(mut gate)) && are_claims_right(message)
+    gate.settle(move message, is_signed)?
+}
