@@ -1,0 +1,349 @@
+/// What a node knows about the chain.
+///
+/// A program makes a `Store` from a block that it trusts, tells it the time with `on_tick`, and
+/// gives it all blocks, votes and payloads. `head` says which block is the last one of the chain.
+///
+/// Whatever others send can only make a function fail with `transition.Invalid`. The store is then
+/// as it was before.
+namespace fork_choice
+
+/// What a vote can say about the payload of a block.
+@derive(Copy, Eq, Ord, Show)
+pub enum Status {
+    /// The chain goes on without the block's payload.
+    Empty
+    /// The chain goes on with it.
+    Full
+    /// The block itself, whatever happens to its payload. Before Gloas there are only such nodes.
+    Pending
+}
+
+/// The number that the specs give a status.
+pub fn Status.index(status: Status) -> u64 {
+    match status {
+        .Empty => 0,
+        .Full => 1,
+        .Pending => 2,
+    }
+}
+
+/// A place in the tree of blocks.
+@derive(Copy, Eq, Show)
+pub struct Node {
+    /// Where the block is in `Store.blocks`.
+    pub place: u64
+    pub status: Status
+}
+
+/// What is known about a block's payload.
+@derive(Copy, Eq, Show)
+pub enum Payload {
+    /// It didn't come, or not yet.
+    Missing
+    /// It came, but the execution layer can't tell yet whether it is valid.
+    Optimistic
+    Valid
+    Invalid
+}
+
+/// A block, and what came of it.
+pub struct Block {
+    pub root: [u8; 32]
+    pub parent_root: [u8; 32]
+    /// `None` for the first block of the store.
+    pub parent: Option<u64>
+    /// Which node of the parent the block builds on.
+    pub parent_status: Status
+    pub slot: u64
+    pub proposer_index: u64
+    /// The hash of the block's payload, whether that came or not.
+    pub block_hash: [u8; 32]
+    /// The hash of the payload that this one builds on.
+    pub parent_hash: [u8; 32]
+    /// What is justified in the block's state, and what would be if its epoch ended with it.
+    pub justified: types.Checkpoint
+    pub unrealized_justified: types.Checkpoint
+    /// What is final in the block's state.
+    pub finalized: types.Checkpoint
+    /// The fork of the block and of its state.
+    pub fork: spec.Fork
+    /// The slot of the state. That of the first block may have gone through empty slots since.
+    pub state_slot: u64
+    /// Whether it came in time for attesters, and for the payload committee.
+    pub is_timely: bool
+    pub is_timely_for_ptc: bool
+    pub payload: Payload
+    /// What the next block has to do for the execution layer, if the payload came apart from this
+    /// block and is in the next one's chain.
+    pub requests: Option<types.ExecutionRequests>
+    /// Whether it has or builds on an invalid payload.
+    pub is_invalid: bool
+    /// The payload committee's votes, by the place in the committee.
+    priv payload_votes: Vec<PayloadVote>
+}
+
+/// Whether the payload comes apart from the block.
+pub fn Block.has_late_payload(block: Block) -> bool { block.fork >= .Gloas }
+
+/// The state at the start of an epoch, if a block is the last one before.
+pub struct Advanced {
+    priv checkpoint: types.Checkpoint
+    priv fork: spec.Fork
+    priv state: types.BeaconState
+}
+
+@derive(Eq)
+priv struct Root { bytes: [u8; 32] }
+
+impl std.SipHash for Root {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { std.crypto.SipKey.hash13(key, x.bytes) }
+}
+
+pub struct Store {
+    /// The rules of each fork, in the order of `spec.FORKS`.
+    priv rules: Vec<spec.Spec>
+    /// What the state transition keeps for itself.
+    priv c: transition.Context
+    /// Random, and only known here. The seeds for checking signatures come from it.
+    priv secret: [u8; 32]
+    priv seeds: u64
+    priv sip_key: std.crypto.SipKey
+    /// The clock, and the start of the chain, in milliseconds.
+    pub time_ms: u64
+    pub genesis_time_ms: u64
+    pub genesis_validators_root: [u8; 32]
+    pub justified: types.Checkpoint
+    pub finalized: types.Checkpoint
+    pub unrealized_justified: types.Checkpoint
+    pub unrealized_finalized: types.Checkpoint
+    /// The block that counts for more because it came in time.
+    priv boosted: Option<u64>
+    /// The slot of the newest block.
+    priv newest_slot: u64
+    /// All blocks, each after the one that it builds on.
+    pub blocks: Vec<Block>
+    /// The state after each of them.
+    priv states: Vec<types.BeaconState>
+    priv places: std.SecureMap<Root, u64>
+    /// The states of checkpoints that were needed so far.
+    priv advanced: Vec<Advanced>
+    /// How much each validator counts at the checkpoint below, or 0 for those who don't.
+    priv balances: Vec<u64>
+    priv balances_at: Option<types.Checkpoint>
+    /// What a slot's committees have on average.
+    priv per_slot: u64
+    /// The last vote of each validator.
+    priv messages: Vec<Message>
+    /// Validators who signed what excludes each other. Their votes don't count.
+    priv equivocating: Vec<bool>
+    /// The balance that votes for each node itself, in the order of `blocks` and then of the
+    /// status. It changes with each vote, since counting all of them takes long.
+    priv tally: Vec<[u64; 3]>
+    /// Whether the tally is right. If not, all votes have to be counted again.
+    priv is_tallied: bool
+    /// How many votes have come since all were counted.
+    priv moved: u64
+    /// Blocks from before the merge, as far as someone asked the execution layer for them.
+    priv pow_blocks: Vec<types.PowBlock>
+}
+
+/// Starts with a block that is trusted, and the state after it. The state may have gone through
+/// empty slots since, as that of a checkpoint does if there is no block in the epoch's first slot.
+/// `s` has the network's settings, and `secret` has to be random.
+pub fn Store.new(s: spec.Spec, move state: types.BeaconState, block: types.BeaconBlock, secret: [u8; 32]) -> Store fails { transition.Invalid } {
+    let fork = s.fork_at(transition.compute_epoch_at_slot(block.slot, s))
+    let rules: Vec<spec.Spec> = []
+    for known in spec.FORKS { rules.push(s.at(known)) }
+    let root = ssz.Ssz.root(block, rules[fork.index()])
+    if wrong_start(mut state, rules[fork.index()], block, root) is .Some(why) {
+        ssz.Live.release(move state)
+        fail transition.Invalid { why }
+    }
+    let checkpoint = types.Checkpoint { epoch: transition.compute_epoch_at_slot(state.slot, s), root }
+    let genesis_time_ms = state.genesis_time.saturating_mul(1000)
+    let half: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut half, ssz.hash_pair(secret, ssz.ZERO_ROOT)[..16])
+    let sip_key = std.crypto.SipKey.from_bytes(half)
+    let first = new_block(rules[fork.index()], state, block, root, .None, .Pending)
+    first.justified = checkpoint
+    first.unrealized_justified = checkpoint
+    first.finalized = checkpoint
+    first.is_timely = true
+    first.is_timely_for_ptc = true
+    let store = Store {
+        rules: move rules
+        c: transition.Context.new(sip_key)
+        secret
+        seeds: 0
+        sip_key
+        time_ms: genesis_time_ms.saturating_add(state.slot.saturating_mul(s.slot_duration_ms))
+        genesis_time_ms
+        genesis_validators_root: state.genesis_validators_root
+        justified: checkpoint
+        finalized: checkpoint
+        unrealized_justified: checkpoint
+        unrealized_finalized: checkpoint
+        boosted: .None
+        newest_slot: block.slot
+        blocks: []
+        states: Vec.new_linear()
+        places: std.SecureMap.with_key(sip_key)
+        advanced: Vec.new_linear()
+        balances: []
+        balances_at: .None
+        per_slot: 0
+        messages: []
+        equivocating: []
+        tally: []
+        is_tallied: false
+        moved: 0
+        pow_blocks: []
+    }
+    let _ = insert(mut store, move first, move state)
+    move store
+}
+
+/// Why a store can't start with a state and a block.
+priv fn wrong_start(mut state: types.BeaconState, s: spec.Spec, block: types.BeaconBlock, root: [u8; 32]) -> Option<str> {
+    if state.slot <= block.slot {
+        return if block.state_root == ssz.Live.root(mut state, s) { .None } else { .Some("the first block has another state") }
+    }
+    // A block has one fork here for itself and its state.
+    if s.fork_at(transition.get_current_epoch(state, s)) != s.fork { return .Some("the first block is of another fork than its state") }
+    // The next slot has put the state's root into the header.
+    if ssz.Ssz.root(state.latest_block_header, s) == root { .None } else { .Some("the first state has another block") }
+}
+
+/// Gives back all states. A program that ends calls it.
+pub fn Store.release(move store: Store) {
+    let Store { states, advanced, .. } = move store
+    std.Vec.drain_with(move states) { move state => ssz.Live.release(move state) }
+    std.Vec.drain_with(move advanced) { move one => release_advanced(move one) }
+}
+
+priv fn release_advanced(move one: Advanced) {
+    let Advanced { state, .. } = move one
+    ssz.Live.release(move state)
+}
+
+/// What is known about a block when it comes. `state` is the one after it.
+priv fn new_block(
+    s: spec.Spec,
+    state: types.BeaconState,
+    block: types.BeaconBlock,
+    root: [u8; 32],
+    parent: Option<u64>,
+    parent_status: Status,
+) -> Block {
+    let is_late = s.has(.Gloas)
+    let bid = block.body.signed_execution_payload_bid.message
+    let payload = block.body.execution_payload
+    Block {
+        root
+        parent_root: block.parent_root
+        parent
+        parent_status
+        slot: block.slot
+        proposer_index: block.proposer_index
+        block_hash: if is_late { bid.block_hash } else { payload.block_hash }
+        parent_hash: if is_late { bid.parent_block_hash } else { payload.parent_hash }
+        justified: state.current_justified_checkpoint
+        unrealized_justified: state.current_justified_checkpoint
+        finalized: state.finalized_checkpoint
+        fork: s.fork
+        state_slot: state.slot
+        is_timely: false
+        is_timely_for_ptc: false
+        payload: if is_late { .Missing } else { .Valid }
+        requests: .None
+        is_invalid: false
+        payload_votes: if is_late { no_votes(s.ptc_seats()) } else { [] }
+    }
+}
+
+/// Adds a block after all others, and gives its place.
+priv fn insert(mut store: Store, move block: Block, move state: types.BeaconState) -> u64 {
+    let place = store.blocks.len()
+    store.places.insert(Root { bytes: block.root }, place)
+    store.newest_slot = std.num.max<u64>(store.newest_slot, block.slot)
+    store.blocks.push(move block)
+    store.states.push_linear(move state)
+    if store.is_tallied { store.tally.push([0; 3]) }
+    place
+}
+
+/// The settings of the network, under the rules of a fork.
+pub fn Store.rules_of(store: Store, fork: spec.Fork) -> view spec.Spec { store.rules[fork.index()] }
+
+/// Settings that don't depend on the fork.
+priv fn base(store: Store) -> view spec.Spec { store.rules[0] }
+
+/// The rules of an epoch.
+priv fn rules_at(store: Store, epoch: u64) -> view spec.Spec { store.rules[store.rules[0].fork_at(epoch).index()] }
+
+/// Where a block is in `blocks`, if it is known.
+pub fn Store.find(store: Store, root: [u8; 32]) -> Option<u64> { store.places.get_cloned(Root { bytes: root }) }
+
+/// The state after a block. The program stops if there is no block at this place.
+pub fn Store.state(store: Store, place: u64) -> view types.BeaconState { store.states[place] }
+
+/// The root of the block that counts for more, or zeros.
+pub fn Store.proposer_boost_root(store: Store) -> [u8; 32] {
+    match store.boosted {
+        .Some(place) => store.blocks[place].root,
+        .None => ssz.ZERO_ROOT,
+    }
+}
+
+/// A new seed that nobody can know before.
+priv fn next_seed(mut store: Store) -> [u8; 32] {
+    store.seeds += 1
+    transition.hash_with_number(store.secret, store.seeds)
+}
+
+// ── Time ──
+
+pub fn Store.epoch_of(store: Store, slot: u64) -> u64 { slot / store.rules[0].slots_per_epoch }
+
+priv fn slot_at(store: Store, time_ms: u64) -> u64 {
+    time_ms.saturating_sub(store.genesis_time_ms) / store.rules[0].slot_duration_ms
+}
+
+pub fn Store.current_slot(store: Store) -> u64 { slot_at(store, store.time_ms) }
+
+pub fn Store.current_epoch(store: Store) -> u64 { store.epoch_of(store.current_slot()) }
+
+/// How long the current slot has lasted, in milliseconds.
+pub fn Store.time_into_slot_ms(store: Store) -> u64 {
+    store.time_ms.saturating_sub(store.genesis_time_ms) % store.rules[0].slot_duration_ms
+}
+
+/// The moment in a slot that is some ten thousandths into it.
+pub fn Store.moment_ms(store: Store, basis_points: u64) -> u64 {
+    basis_points.saturating_mul(store.rules[0].slot_duration_ms).saturating_add(5000) / 10_000
+}
+
+/// Moves the clock on to a time in milliseconds. A clock that was set back changes nothing: else a
+/// slot would start again, and its block would lose the boost.
+pub fn Store.on_tick(mut store: Store, time_ms: u64) {
+    if time_ms < store.time_ms { return }
+    let before = store.current_slot()
+    let now = slot_at(store, time_ms)
+    store.time_ms = time_ms
+    if now == before { return }
+    store.boosted = .None
+    // Whichever epoch started on the way, the checkpoints before it are the same.
+    if store.epoch_of(now) > store.epoch_of(before) {
+        update_checkpoints(mut store, store.unrealized_justified, store.unrealized_finalized)
+    }
+}
+
+priv fn update_checkpoints(mut store: Store, justified: types.Checkpoint, finalized: types.Checkpoint) {
+    if justified.epoch > store.justified.epoch { store.justified = justified }
+    if finalized.epoch > store.finalized.epoch { store.finalized = finalized }
+}
+
+priv fn update_unrealized(mut store: Store, justified: types.Checkpoint, finalized: types.Checkpoint) {
+    if justified.epoch > store.unrealized_justified.epoch { store.unrealized_justified = justified }
+    if finalized.epoch > store.unrealized_finalized.epoch { store.unrealized_finalized = finalized }
+}

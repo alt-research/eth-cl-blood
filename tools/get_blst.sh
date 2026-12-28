@@ -1,6 +1,6 @@
 #!/bin/sh
-# Fetches blst v0.3.17 into .native/blst and builds it. Then build this repository with
-#   export LIBRARY_PATH="$PWD/.native/blst"
+# Fetches blst v0.3.17 into .native/blst and builds it. Then build this repository
+# as README.md says.
 set -eu
 cd "$(dirname "$0")/.."
 commit=54e6e55674722fc2797ebb4bbb71b26d881eb4b8

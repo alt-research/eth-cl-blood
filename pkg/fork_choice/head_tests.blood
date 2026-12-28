@@ -1,0 +1,322 @@
+/// The head and all weights in random trees, compared with a slow way to find them that follows the
+/// specs step by step, without any sums that are kept.
+namespace fork_choice
+
+priv struct Dice { state: u64 }
+
+priv fn Dice.roll(mut dice: Dice, sides: u64) -> u64 {
+    dice.state = dice.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (dice.state >> 33) % sides
+}
+
+priv fn Dice.root(mut dice: Dice) -> [u8; 32] {
+    let root: [u8; 32] = [0; 32]
+    for i in 0..32 { root[i] = dice.roll(256).to_u8() }
+    root
+}
+
+/// The network that all these tests are on. The last fork starts at the third epoch.
+priv fn network(fork: spec.Fork) -> spec.Spec {
+    let s = spec.Spec.minimal(fork)
+    for known in spec.FORKS { if s.has(known) { s.epochs[known.index()] = 0 } }
+    if fork > .Gloas { s.epochs[fork.index()] = 2 }
+    s
+}
+
+/// A store with one block, and no validators.
+priv fn small_store(fork: spec.Fork) -> Store fails { transition.Invalid } {
+    let s = network(fork)
+    let first = s.at(s.fork_at(0))
+    let state = ssz.Live.zero<types.BeaconState>(first)
+    let block = ssz.Ssz.zero<types.BeaconBlock>(first)
+    block.state_root = ssz.Live.root(mut state, first)
+    Store.new(s, move state, block, [9; 32])?
+}
+
+/// Adds a block to a place, with everything else about it at random.
+priv fn grow(mut store: Store, mut dice: Dice, parent: u64) -> u64 {
+    let slot = store.blocks[parent].slot + 1 + dice.roll(8) / 5
+    let fork = store.rules[0].fork_at(store.epoch_of(slot))
+    let is_late = fork >= .Gloas
+    let parent_status: Status = if !store.blocks[parent].has_late_payload() { .Pending } else if store.has_payload(parent) && dice.roll(3) > 0 { .Full } else { .Empty }
+    let votes = if is_late { no_votes(store.rules[0].ptc_seats()) } else { [] }
+    let mood = dice.roll(4)
+    for i in 0..votes.len() {
+        votes[i] = PayloadVote { has_voted: dice.roll(8) > 0, is_present: dice.roll(4) >= mood, is_available: dice.roll(5) >= mood }
+    }
+    let epoch = store.epoch_of(slot)
+    let block = Block {
+        root: dice.root()
+        parent_root: store.blocks[parent].root
+        parent: .Some(parent)
+        parent_status
+        slot
+        proposer_index: dice.roll(3)
+        block_hash: dice.root()
+        parent_hash: store.blocks[parent].block_hash
+        justified: types.Checkpoint { epoch: epoch.saturating_sub(1 + dice.roll(3)), root: ssz.ZERO_ROOT }
+        unrealized_justified: types.Checkpoint { epoch: epoch.saturating_sub(dice.roll(3)), root: ssz.ZERO_ROOT }
+        finalized: store.finalized
+        fork
+        state_slot: slot
+        is_timely: dice.roll(2) == 0
+        is_timely_for_ptc: dice.roll(2) == 0
+        payload: if !is_late || dice.roll(3) == 0 { .Optimistic } else if dice.roll(3) == 0 { .Missing } else { .Valid }
+        requests: .None
+        is_invalid: false
+        payload_votes: votes
+    }
+    if store.blocks[parent].is_invalid || parent_status == .Full && store.blocks[parent].payload == .Invalid { block.is_invalid = true }
+    let state = ssz.Live.share(store.states[parent])
+    insert(mut store, move block, move state)
+}
+
+/// What each validator said last, as the specs keep it.
+priv struct Said {
+    slot: u64
+    root: [u8; 32]
+    is_present: bool
+}
+
+/// The parts of a store that the specs have, and the votes.
+priv struct Slow { said: Vec<Option<Said>>, excluded: Vec<bool>, balances: Vec<u64> }
+
+priv fn slow_supports(store: Store, node: Node, said: Said) -> bool {
+    let .Some(place) = store.find(said.root) else { return false }
+    let block = store.blocks[node.place]
+    if place == node.place {
+        if node.status == .Pending { return true }
+        return said.slot > block.slot && said.is_present == (node.status == .Full)
+    }
+    let .Some(found) = store.ancestor(pending(place), block.slot) else { return false }
+    found.place == node.place && (node.status == .Pending || node.status == found.status)
+}
+
+priv fn slow_score(store: Store, slow: Slow, node: Node) -> u64 {
+    let sum: u64 = 0
+    for i in 0..slow.said.len() {
+        if slow.excluded[i] { continue }
+        if slow.said[i] is .Some(said) && slow_supports(store, node, said) { sum += slow.balances[i] }
+    }
+    sum
+}
+
+priv fn slow_boosts(store: Store, slow: Slow) -> bool {
+    let .Some(boosted) = store.boosted else { return false }
+    let block = store.blocks[boosted]
+    let .Some(parent) = block.parent else { return true }
+    if block.fork < .Gloas || store.blocks[parent].slot + 1 < block.slot { return true }
+    if slow_score(store, slow, pending(parent)) >= store.per_slot * store.rules[0].reorg_head_weight_threshold / 100 { return true }
+    for i in 0..store.blocks.len() {
+        let other = store.blocks[i]
+        if i != parent && other.is_timely_for_ptc && other.slot + 1 == block.slot && other.proposer_index == store.blocks[parent].proposer_index { return false }
+    }
+    true
+}
+
+priv fn slow_weight(store: Store, slow: Slow, node: Node) -> u64 {
+    if node.status != .Pending && store.blocks[node.place].slot + 1 == store.current_slot() { return 0 }
+    let score = slow_score(store, slow, node)
+    let .Some(boosted) = store.boosted else { return score }
+    let said = Said { slot: store.blocks[boosted].slot, root: store.blocks[boosted].root, is_present: false }
+    if !slow_boosts(store, slow) || !slow_supports(store, node, said) { return score }
+    score + store.per_slot * store.rules[0].proposer_score_boost / 100
+}
+
+priv fn slow_children(store: Store, node: Node) -> Vec<Node> {
+    let children: Vec<Node> = []
+    if store.blocks[node.place].has_late_payload() && node.status == .Pending {
+        children.push(Node { place: node.place, status: .Empty })
+        if store.has_payload(node.place) { children.push(Node { place: node.place, status: .Full }) }
+        return children
+    }
+    for i in 0..store.blocks.len() { if !store.blocks[i].is_invalid && store.parent_node(i) == .Some(node) { children.push(pending(i)) } }
+    children
+}
+
+priv fn slow_is_viable(store: Store, node: Node) -> bool {
+    let block = store.blocks[node.place]
+    if block.is_invalid { return false }
+    let children = slow_children(store, node)
+    for child in children { if slow_is_viable(store, child) { return true } }
+    if !children.is_empty() { return false }
+    let current = store.current_epoch()
+    let source = if current > store.epoch_of(block.slot) { block.unrealized_justified.epoch } else { block.justified.epoch }
+    let is_justified = store.justified.epoch == 0 || source == store.justified.epoch || source + 2 >= current
+    is_justified && (store.finalized.epoch == 0 || store.has_checkpoint(node.place, store.finalized))
+}
+
+priv fn slow_rank(store: Store, node: Node) -> u64 {
+    if node.status == .Pending || store.blocks[node.place].slot + 1 != store.current_slot() { return node.status.index() }
+    if node.status == .Empty { return 1 }
+    if should_extend_payload(store, node.place) { 2 } else { 0 }
+}
+
+
+priv fn slow_head(store: Store, slow: Slow) -> Node {
+    let node = pending(store.find(store.justified.root) ?? 0)
+    if !slow_is_viable(store, node) { return if store.blocks[node.place].has_late_payload() { Node { place: node.place, status: .Empty } } else { node } }
+    loop {
+        let best: Option<Node> = .None
+        for child in slow_children(store, node) {
+            if !slow_is_viable(store, child) { continue }
+            let .Some(old) = best else {
+                best = .Some(child)
+                continue
+            }
+            let ours = slow_weight(store, slow, child)
+            let theirs = slow_weight(store, slow, old)
+            let order = std.bytes.cmp(store.blocks[child.place].root, store.blocks[old.place].root)
+            let wins = ours > theirs || ours == theirs && (order is .Greater || order is .Equal && slow_rank(store, child) > slow_rank(store, old))
+            if wins { best = .Some(child) }
+        }
+        let .Some(next) = best else { return node }
+        node = next
+    }
+}
+
+/// Lets some validators vote for one block, in the store and in the slow copy.
+priv fn vote(mut store: Store, mut slow: Slow, mut dice: Dice) {
+    let place = dice.roll(store.blocks.len())
+    let block_slot = store.blocks[place].slot
+    let slot = block_slot + dice.roll(4)
+    let epoch = store.epoch_of(slot)
+    let is_gloas = store.rules[0].fork_at(epoch) >= .Gloas
+    let is_present = is_gloas && slot > block_slot && dice.roll(2) == 0
+    let attesters: Vec<u64> = []
+    for i in 0..slow.said.len() {
+        if dice.roll(6) != 0 { continue }
+        attesters.push(i)
+        let is_newer = if slow.said[i] is .Some(old) { if is_gloas { slot > old.slot } else { epoch > store.epoch_of(old.slot) } } else { true }
+        if is_newer { slow.said[i] = .Some(Said { slot, root: store.blocks[place].root, is_present }) }
+    }
+    let data = types.AttestationData {
+        slot
+        index: if is_present { 1 } else { 0 }
+        beacon_block_root: store.blocks[place].root
+        source: types.Checkpoint { epoch: 0, root: ssz.ZERO_ROOT }
+        target: types.Checkpoint { epoch, root: ssz.ZERO_ROOT }
+    }
+    count_votes(mut store, data, place, attesters)
+}
+
+/// Chooses new checkpoints that fit together, somewhere in the tree.
+priv fn settle_somewhere(mut store: Store, mut dice: Dice) {
+    let tip = dice.roll(store.blocks.len())
+    if store.finalized.epoch > 0 && !store.has_checkpoint(tip, store.finalized) { return }
+    let last = store.epoch_of(store.blocks[tip].slot)
+    let justified = std.num.max<u64>(store.finalized.epoch, last.saturating_sub(dice.roll(2)))
+    let finalized = std.num.max<u64>(store.finalized.epoch, justified.saturating_sub(1 + dice.roll(2)))
+    if store.checkpoint_block(tip, justified) is .Some(place) { store.justified = types.Checkpoint { epoch: justified, root: store.blocks[place].root } }
+    if store.checkpoint_block(tip, finalized) is .Some(place) { store.finalized = types.Checkpoint { epoch: finalized, root: store.blocks[place].root } }
+}
+
+/// What is different between the store and the slow way.
+priv fn compare(mut store: Store, slow: Slow) -> Option<str> needs { bls.Blst } fails { transition.Invalid } {
+    // The weights here don't come from a state.
+    store.balances_at = .Some(counted(store, store.justified))
+    let head = store.head()?
+    let wanted = slow_head(store, slow)
+    if head != wanted { return .Some("the head is $head, not $wanted") }
+    let start = store.find(store.justified.root) ?? 0
+    let count: u64 = 0
+    let leaves = store.leaves()?
+    for place in 0..store.blocks.len() {
+        let is_late = store.blocks[place].has_late_payload()
+        for status in [Status.Empty, Status.Full, Status.Pending] {
+            let node = Node { place, status }
+            if is_late == (status == .Pending) || status == .Full && !store.has_payload(place) { continue }
+            if !slow_is_viable(store, node) || !slow_children(store, node).is_empty() || !is_ancestor(store, node, pending(start)) { continue }
+            count += 1
+            let is_there = false
+            for leaf in leaves { if leaf.node == node { is_there = leaf.weight == slow_weight(store, slow, node) } }
+            if !is_there { return .Some("$node isn't among the leaves, or with another weight") }
+        }
+    }
+    if count == leaves.len() { .None } else { .Some("${leaves.len()} leaves, not $count") }
+}
+
+/// Lets a tree grow at random, and compares after each step.
+priv fn play(mut store: Store, mut dice: Dice, excludes: bool) -> Option<str> needs { bls.Blst } fails { transition.Invalid } {
+    let slow = Slow { said: [], excluded: [], balances: [] }
+    let sum: u64 = 0
+    for _ in 0..40 {
+        slow.said.push(.None)
+        slow.excluded.push(false)
+        let balance = dice.roll(4) * 16
+        slow.balances.push(balance)
+        sum += balance
+    }
+    store.balances = slow.balances.clone()
+    store.per_slot = sum / 8
+    for step in 0..60 {
+        match dice.roll(9) {
+            0 | 1 | 2 | 3 => {
+                let count = store.blocks.len()
+                let parent = if dice.roll(3) == 0 { dice.roll(count) } else { count - 1 }
+                let _ = grow(mut store, mut dice, parent)
+            }
+            4 | 5 => vote(mut store, mut slow, mut dice),
+            6 => {
+                // Who is in a block's committees isn't known here, which excluded validators need.
+                let can_boost = !excludes || store.rules[0].fork_at(0) < .Gloas
+                store.boosted = if can_boost && dice.roll(3) > 0 { .Some(dice.roll(store.blocks.len())) } else { .None }
+            }
+            7 => {
+                let slot = store.newest_slot + dice.roll(3)
+                store.on_tick(slot * store.rules[0].slot_duration_ms)
+            }
+            _ => match dice.roll(4) {
+                0 => settle_somewhere(mut store, mut dice),
+                1 if excludes => {
+                    let i = dice.roll(slow.said.len())
+                    slow.excluded[i] = true
+                    exclude(mut store, i)
+                }
+                2 => {
+                    let place = dice.roll(store.blocks.len())
+                    let hash = store.blocks[place].block_hash
+                    store.on_payload_info(hash, if dice.roll(3) == 0 { .Invalid(.None) } else { .Valid })
+                }
+                _ => store.is_tallied = false,
+            },
+        }
+        if compare(mut store, slow)? is .Some(why) { return .Some("step $step: $why") }
+        if step % 8 == 7 {
+            store.prune()
+            if compare(mut store, slow)? is .Some(why) { return .Some("step $step, after pruning: $why") }
+        }
+    }
+    .None
+}
+
+fn play_all(fork: spec.Fork, excludes: bool) -> Option<str> needs { bls.Blst } fails { transition.Invalid } {
+    for seed in 0..150 {
+        let dice = Dice { state: seed * 7919 + fork.index() }
+        let store = small_store(fork)?
+        let wrong = try { play(mut store, mut dice, excludes)? } catch { transition.Invalid { why } => .Some(why) }
+        store.release()
+        if wrong is .Some(why) { return .Some("seed $seed: $why") }
+    }
+    .None
+}
+
+test "the head is the specs' one before payloads came apart" {
+    provide { bls.Blst } { assert play_all(.Fulu, true)? == .None }
+}
+
+test "the head is the specs' one with payloads apart" {
+    provide { bls.Blst } { assert play_all(.Gloas, false)? == .None }
+}
+
+test "excluded validators don't count for payloads" {
+    provide { bls.Blst } { assert play_all(.Gloas, true)? == .None }
+}
+
+test "the head is the specs' one across a fork" {
+    provide { bls.Blst } { assert play_all(.Heze, false)? == .None }
+}
+
+test "the head is the specs' one in the last fork" {
+    provide { bls.Blst } { assert play_all(.Izar, false)? == .None }
+}
