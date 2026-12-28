@@ -1,0 +1,317 @@
+/// Frames as the specification has them, streams that end, limits, and frames at random.
+namespace libp2p
+
+/// A frame with a flag, the number of a stream, and data.
+priv fn piece(flag: u64, number: u64, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_varint(mut out, number << 3 | flag)
+    push_framed(mut out, data)
+    out
+}
+
+priv fn written(mut m: Mplex) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    m.write(1 << 40, mut out)
+    out.into_vec()
+}
+
+/// What a side makes of some bytes. They have to be right.
+priv fn taken(mut m: Mplex, bytes: [u8]) -> Vec<StreamEvent> {
+    let events: Vec<StreamEvent> = []
+    assert m.receive(bytes, mut events)
+    events
+}
+
+priv fn is_wrong(mut m: Mplex, bytes: [u8]) -> bool {
+    let events: Vec<StreamEvent> = []
+    !m.receive(bytes, mut events)
+}
+
+test "a stream of mplex from start to end" {
+    let first = Mplex.new(true, Limits {})
+    let second = Mplex.new(false, Limits {})
+    // Both sides count from 0, and don't mix up their streams.
+    assert first.open(0) == .Some(1) && first.open(0) == .Some(3) && second.open(0) == .Some(2)
+    assert first.send(3, b"hello")
+    let sent = written(mut first)
+    // New streams 0 and 1 without a name, then a message on stream 1 from the side that opened it.
+    assert sent == hex("000008000a0568656c6c6f")
+    assert taken(mut second, sent) == [.Opened(1), .Opened(3), .Data { stream: 3, bytes: b"hello" }]
+    assert second.send(3, b"you too")
+    second.finish(3)
+    assert !second.send(3, b"more")
+    let sent = written(mut second)
+    // Its own stream 0, then a message and the end on the other side's stream 1.
+    assert sent == join([hex("0000"), hex("0907"), b"you too", hex("0b00")])
+    assert taken(mut first, sent) == [.Opened(2), .Data { stream: 3, bytes: b"you too" }, .Finished(3)]
+    first.finish(3)
+    assert first.waiting(3) == 0 && first.len() == 3
+    let sent = written(mut first)
+    assert sent == hex("0c00") && first.len() == 2
+    assert taken(mut second, sent) == [.Finished(3)] && second.len() == 2
+    // The end of a stream that has gone on both sides.
+    second.reset(1)
+    second.reset(2)
+    assert second.len() == 0
+    let sent = written(mut second)
+    assert sent == hex("05000600")
+    assert taken(mut first, sent) == [.Reset(1), .Reset(2)] && first.len() == 0
+    assert taken(mut first, sent) == [] && written(mut first) == []
+}
+
+test "frames of mplex that other nodes send" {
+    let side = Mplex.new(false, Limits {})
+    // go-libp2p gives its streams names, and nobody says that a frame comes in one piece.
+    let bytes = join([piece(0, 0, b"stream 0"), piece(2, 0, b"\x13/multistream/1.0.0\n"), piece(0, 300, b""), piece(4, 0, b"")])
+    let events: Vec<StreamEvent> = []
+    for i in 0..bytes.len() { assert side.receive(bytes[i..i + 1], mut events) }
+    let data: Vec<u8> = []
+    for event in events { if event is .Data { stream: 1, bytes } { data.push_bytes(bytes) } }
+    assert data == b"\x13/multistream/1.0.0\n"
+    assert events[0] == .Opened(1) && events[events.len() - 2] == .Opened(601) && events[events.len() - 1] == .Finished(1)
+    // The last number that a stream can have here.
+    assert taken(mut side, piece(0, LAST_NUMBER, b"")) == [.Opened(4_294_967_293)]
+    // The name of a new stream belongs to nobody, also not to the stream that spoke last.
+    let events = taken(mut side, join([piece(2, 300, b"a"), piece(0, 301, b"stream 301"), piece(2, 999, b"b")]))
+    assert events == [.Data { stream: 601, bytes: b"a" }, .Opened(603)]
+    // A message without data is none.
+    assert taken(mut side, piece(2, 300, b"")) == []
+}
+
+test "frames of mplex that break the rules" {
+    let good: Vec<u8> = piece(0, 1, b"")
+    for bad in [
+        piece(7, 1, b""), piece(0, 1, b""), piece(0, LAST_NUMBER + 1, b""), piece(2, LAST_NUMBER + 1, b""), hex("0a818040"),
+        hex("8a0000"), hex("0a8000"), hex("ffffffffffffffffff0100"), hex("0affffffffffffffffff01"),
+        Vec.filled(19, 128),
+    ] {
+        let side = Mplex.new(false, Limits {})
+        assert taken(mut side, good) == [.Opened(3)] && is_wrong(mut side, bad)
+    }
+    // The longest message is 1 MiB, and this name is as long.
+    let side = Mplex.new(false, Limits {})
+    assert taken(mut side, hex("10808040")) == [.Opened(5)]
+    // After its end a stream says nothing more, and what comes anyway is passed over.
+    let side = Mplex.new(false, Limits {})
+    let late = join([good.clone(), piece(4, 1, b"xy"), piece(2, 1, b"late"), piece(4, 1, b""), piece(6, 1, b""), piece(2, 1, b"late")])
+    assert taken(mut side, late) == [.Opened(3), .Finished(3), .Reset(3)]
+}
+
+test "streams of mplex that bring too much" {
+    let side = Mplex.new(false, Limits {})
+    let events: Vec<StreamEvent> = []
+    let frame: Vec<u8> = Vec.filled(65_536, 7)
+    assert side.receive(join([piece(0, 0, b""), piece(0, 1, b"")]), mut events)
+    // Four frames are the window, and 16 the longest message.
+    for _ in 0..20 { assert side.receive(piece(2, 0, frame), mut events) }
+    assert side.held == 20 * 65_536 && events.len() == 22
+    side.consumed(1, 65_536)
+    assert side.receive(piece(2, 0, frame), mut events)
+    assert side.len() == 2
+    events.clear()
+    assert side.receive(join([piece(2, 0, b"x"), piece(2, 0, b"y"), piece(2, 1, b"z")]), mut events)
+    assert events == [.Reset(1), .Data { stream: 3, bytes: b"z" }]
+    assert side.held == 1 && written(mut side) == hex("0500")
+    // A stream with a wider window takes more.
+    side.widen(3, 1_048_576)
+    for _ in 0..32 { assert side.receive(piece(2, 1, frame[..65_535]), mut events) }
+    assert side.len() == 1
+    // All streams together have a limit too, and going beyond it ends the connection.
+    let side = Mplex.new(false, Limits { most_held: 100_000 })
+    assert side.receive(join([piece(0, 0, b""), piece(0, 1, b""), piece(2, 0, frame)]), mut events)
+    assert !side.receive(piece(2, 1, frame), mut events)
+}
+
+test "too many streams of mplex" {
+    let side = Mplex.new(false, Limits { most_streams: 2 })
+    assert taken(mut side, join([piece(0, 0, b""), piece(0, 1, b""), piece(0, 2, b"name")])) == [.Opened(1), .Opened(3)]
+    assert written(mut side) == hex("1500")
+    // What comes on the one that was refused is passed over.
+    assert taken(mut side, piece(2, 2, b"hello")) == []
+    side.reset(1)
+    let _ = written(mut side)
+    assert taken(mut side, piece(0, 3, b"")) == [.Opened(7)]
+    // Own streams have a limit as well.
+    for _ in 0..MOST_OURS { assert side.open(0).is_some() }
+    assert side.open(0) == .None
+    side.reset(2)
+    assert side.open(0) == .Some(2 * MOST_OURS.to_u32() + 2)
+    // Whoever leaves takes and opens none.
+    side.reset(4)
+    side.leave()
+    assert side.open(0) == .None
+    side.reset(3)
+    assert taken(mut side, piece(0, 9, b"")) == []
+    // Nobody can fill this side with streams that it refuses.
+    let flood: Vec<u8> = []
+    for i in 100..40_000 { flood.push_bytes(piece(0, i, b"")) }
+    assert is_wrong(mut side, flood)
+}
+
+test "streams of mplex take turns" {
+    let side = Mplex.new(true, Limits {})
+    let bytes: Vec<u8> = Vec.filled(50_000, 1)
+    for _ in 0..3 {
+        let .Some(id) = side.open(0) else { assert false }
+        assert side.send(id, bytes)
+    }
+    let _ = side.open(0)
+    let out = std.bytes.Bytes.new()
+    side.write(40_000, mut out)
+    // One frame of each, and no more than there is room for.
+    assert side.waiting(1) == 50_000 - 16_384 && side.waiting(3) == 50_000 - 16_384 && side.waiting(5) == 50_000 - 16_384
+    assert side.waiting_in_all() == 150_000 - 3 * 16_384
+    assert out.len() == 8 + 3 * (4 + 16_384)
+    side.finish(3)
+    let rest = written(mut side)
+    // The end comes once, after the last byte.
+    assert side.waiting_in_all() == 0 && written(mut side) == []
+    let other = Mplex.new(false, Limits {})
+    let events = taken(mut other, join([out.into_vec(), rest]))
+    assert events.count({ event => event is .Finished(_) }) == 1
+    let sum: u64 = 0
+    for event in events {
+        if event is .Finished(id) { assert id == 3 && sum == 50_000 }
+        if event is .Data { stream: 3, bytes } { sum += bytes.len() }
+    }
+}
+
+test "many streams of mplex at random" {
+    for seed in 1..9 {
+        let numbers = std.rand.seeded(seed)
+        let sides: Vec<Mplex> = [Mplex.new(true, Limits { most_streams: 1000 }), Mplex.new(false, Limits { most_streams: 1000 })]
+        // What each side has sent and got on each stream.
+        let sent: Vec<Vec<Vec<u8>>> = [Vec.filled(100, []), Vec.filled(100, [])]
+        let got = sent.clone()
+        let open: Vec<Vec<u32>> = [[], []]
+        let is_reset: Vec<bool> = Vec.filled(100, false)
+        let has_ended: Vec<Vec<bool>> = [Vec.filled(100, false), Vec.filled(100, false)]
+        let finished = has_ended.clone()
+        let wires: Vec<Vec<u8>> = [[], []]
+        for round in 0..1500 {
+            let me = numbers.below(2)
+            let other = 1 - me
+            let choice = numbers.below(10)
+            if round < 1000 && choice == 0 && open[me].len() < 20 {
+                let .Some(id) = sides[me].open(0) else { assert false }
+                open[me].push(id)
+            } else if round < 1000 && open[me].len() > 0 && choice <= 6 {
+                let id = open[me][numbers.below(open[me].len())]
+                let place = id.to_u64()
+                if choice < 6 {
+                    let data: Vec<u8> = []
+                    let start = numbers.next()
+                    for i in 0..numbers.below(40_000) { data.push((start.wrapping_add(i * i) & 255).to_u8()) }
+                    if sides[me].send(id, data) { sent[me][place].push_bytes(data) }
+                } else if numbers.below(4) == 0 {
+                    sides[me].reset(id)
+                    is_reset[place] = true
+                } else {
+                    sides[me].finish(id)
+                    has_ended[me][place] = true
+                }
+            }
+            for side in 0..2 { wires[side].push_bytes(written(mut sides[side])) }
+            let size = if round < 1000 { std.num.min<u64>(numbers.below(100_000), wires[me].len()) } else { wires[me].len() }
+            let events = taken(mut sides[other], wires[me][..size])
+            wires[me].drop_front(size)
+            for event in events {
+                match event {
+                    .Opened(id) => open[other].push(id),
+                    .Data { stream, bytes } => {
+                        got[other][stream.to_u64()].push_bytes(bytes)
+                        sides[other].consumed(stream, bytes.len())
+                    }
+                    .Reset(id) => { is_reset[id.to_u64()] = true }
+                    .Finished(id) => {
+                        assert has_ended[me][id.to_u64()]
+                        finished[other][id.to_u64()] = true
+                    }
+                    .GoAway(_) => assert false,
+                }
+            }
+        }
+        assert wires[0].len() == 0 && wires[1].len() == 0
+        for id in 0..100 {
+            for me in 0..2 {
+                let all = sent[me][id].view_of()
+                let part = got[1 - me][id].view_of()
+                assert all.starts_with(part)
+                assert is_reset[id] || (all.len() == part.len() && has_ended[me][id] == finished[1 - me][id])
+            }
+        }
+        assert sides[0].held == 0 && sides[1].held == 0
+    }
+}
+
+/// Frames at random never do harm, and what is sent stays small.
+test "frames of mplex at random" {
+    let numbers = std.rand.seeded(98)
+    let good: u64 = 0
+    for _ in 0..5000 {
+        let side = Mplex.new(numbers.below(2) == 0, Limits { most_streams: 3 })
+        let _ = side.open(0)
+        let input: Vec<u8> = []
+        for _ in 0..numbers.below(12) {
+            let data: Vec<u8> = Vec.filled(numbers.below(4), 1)
+            input.push_bytes(piece(numbers.below(7), numbers.below(6), data))
+            if numbers.below(30) == 0 { input.push(numbers.below(256).to_u8()) }
+        }
+        let step = 1 + numbers.below(20)
+        let at: u64 = 0
+        let is_good = true
+        while at < input.len() && is_good {
+            let end = std.num.min<u64>(at + step, input.len())
+            is_good = !is_wrong(mut side, input[at..end])
+            at = end
+        }
+        if is_good { good += 1 }
+        assert side.len() <= 4 && written(mut side).len() <= 2 * 13
+    }
+    assert good > 200 && good < 4800
+}
+
+test "a stream of mplex that this side opens has room for a request's answer" {
+    for (window, room) in [(0u64, 262_144u64), (300_000, 300_000)] {
+        let side = Mplex.new(true, Limits {})
+        let .Some(id) = side.open(window) else { assert false }
+        let frame: Vec<u8> = Vec.filled(1_000_000, 7)
+        assert taken(mut side, piece(2, 0, frame)).len() == 0
+        let events = taken(mut side, piece(1, 0, frame))
+        assert events.count({ event => event is .Data { .. } }) == 1
+        let rest = room + 1_048_576 - 1_000_000
+        assert taken(mut side, piece(1, 0, frame[..rest])).len() == 1 && side.len() == 1
+        assert taken(mut side, piece(1, 0, b"x")) == [.Reset(id)]
+    }
+}
+
+test "whose turn it is stays the same when another stream of mplex ends" {
+    let side = Mplex.new(true, Limits {})
+    let bytes: Vec<u8> = Vec.filled(100_000, 1)
+    for _ in 0..4 {
+        let .Some(id) = side.open(0) else { assert false }
+        assert side.send(id, bytes)
+    }
+    let out = std.bytes.Bytes.new()
+    // Streams 1 and 3 had their turn, and stream 1 goes.
+    side.write(20_000, mut out)
+    assert side.waiting(1) < 100_000 && side.waiting(3) < 100_000 && side.waiting(5) == 100_000
+    side.reset(1)
+    let out = std.bytes.Bytes.new()
+    side.write(10_000, mut out)
+    assert side.waiting(5) < 100_000 && side.waiting(7) == 100_000
+}
+
+test "the next stream of mplex isn't passed over when one ends in its turn" {
+    let side = Mplex.new(true, Limits {})
+    let bytes: Vec<u8> = Vec.filled(100_000, 1)
+    for i in 0..3 {
+        let .Some(id) = side.open(0) else { assert false }
+        assert side.send(id, if i == 0 { bytes[..1] } else { bytes.view_of() })
+    }
+    assert taken(mut side, piece(3, 0, b"")) == [.Finished(1)]
+    side.finish(1)
+    let out = std.bytes.Bytes.new()
+    side.write(10_000, mut out)
+    assert side.len() == 2 && side.waiting(3) < 100_000 && side.waiting(5) == 100_000
+}
