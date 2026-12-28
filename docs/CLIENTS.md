@@ -57,3 +57,14 @@ The code here is written anew from the [consensus specs](https://github.com/ethe
 | | Lighthouse `consensus/proto_array` | Weights that change by differences. A verdict on a payload holds for every block with the same one. States of checkpoints are kept, a few of them. |
 | | Lodestar `src/fork_choice` | Three nodes for a block whose payload comes apart. Everything that can fail comes before the first change to the store. A bound on how many votes are moved one by one before all are counted again. |
 | | Teku `ethereum/spec` (`ForkChoiceUtilGloas`) | Which parts of the rules change with the payloads that come apart, and which stay. |
+| Votes that wait for a block | eth-cl-rattle `crates/pools` | Votes are kept by their data, the block that decided the committees, and the committee. From Izar on nothing is put together, so what counts is the order of the validator's specification and the room for signatures. |
+| | Lighthouse `operation_pool` (`max_cover`, `attestation`) | No vote gains worth when another one is taken, so only the one that looks best has to be counted anew. What the parent's payload asked for can make an exit invalid. |
+| | Lodestar `chain/opPools` | A bound for the sums of a committee. A sum that shares nobody with another one is joined to it, and single votes fill the gaps. |
+| | Teku `statetransition/attestation` | Sort by what the proposer earns, and forget votes that a block had. Here each committee remembers instead who can still earn something. |
+| | [Nimbus](https://github.com/status-im/nimbus-eth2) `consensus_object_pools/attestation_pool` | After a choice, only votes of the same slot and committee are worth less than before. |
+| Making blocks | eth-cl-rattle `crates/produce`, `bin/beacon` | The proposer runs the whole transition on its own block, and leaves out what doesn't fit before it gives up. Which requests of the parent's payload a block in Gloas repeats. |
+| | Lodestar `chain/produceBlock`, Lighthouse `beacon_chain` | What comes from the pools is chosen while the execution client builds. A factor in percent decides between a builder's payload and one's own. |
+| | Lodestar `chain/opPools` | Bids of several builders are kept for a slot and a parent, since the best can still turn out to be of no use. |
+| Tree of deposits | eth-cl-rattle, [EIP-4881](https://eips.ethereum.org/EIPS/eip-4881) | Only the roots on the right edge of the final part are needed to go on. |
+| Networks' files | eth-cl-rattle `crates/config` | A fork that a file doesn't name never comes. Networks with old files end attester slashings (EIP-8560) at the same epoch as the ones with new files. |
+| | Lodestar `packages/config` and `cli/src/networks`, Teku `networks`, [Grandine](https://github.com/grandinetech/grandine) `types/src/config.rs` | The start and the validators' root of public networks are built in, so that a wrong first state is noticed. |
