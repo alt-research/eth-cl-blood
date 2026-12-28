@@ -62,6 +62,22 @@ pub fn Columns.of(state: types.BeaconState, s: spec.Spec) -> Columns fails { Inv
     look_at_all(state, s, mut no_search())?
 }
 
+/// What the pass needs of a validator.
+@derive(Copy)
+priv struct Glance {
+    effective_balance: u64
+    activation_eligibility_epoch: u64
+    activation_epoch: u64
+    exit_epoch: u64
+    withdrawable_epoch: u64
+    slashed: bool
+    compounds: bool
+}
+
+/// How many validators the pass copies before it works on them. The copies stay in the cache that
+/// is nearest to the processor.
+priv const GLANCES: u64 = 256
+
 /// Goes through all validators once. It only knows the votes from Altair until Izar.
 /// `count_votes` marks them for the other forks.
 priv fn look_at_all(state: types.BeaconState, s: spec.Spec, mut search: KeySearch) -> Columns fails { Invalid } {
@@ -86,6 +102,7 @@ priv fn look_at_all(state: types.BeaconState, s: spec.Spec, mut search: KeySearc
     let fixes_duties = s.has(.Fulu)
     let ejection_balance = s.ejection_balance
     let least = if is_electra { s.min_activation_balance } else { s.max_effective_balance }
+    let compounds_exist = is_electra && !is_izar
     let is_searching = search.keys.len() > 0
 
     let marks: Vec<u8> = Vec.with_capacity(n)
@@ -99,50 +116,70 @@ priv fn look_at_all(state: types.BeaconState, s: spec.Spec, mut search: KeySearc
     let target: u64 = 0
     let head: u64 = 0
     let current_target: u64 = 0
-    state.validators.each { i, v =>
-        let balance = v.effective_balance
-        let was_active = v.activation_epoch <= previous && previous < v.exit_epoch
-        let is_active = v.activation_epoch <= epoch && epoch < v.exit_epoch
-        let mark: u8 = 0
-        if v.slashed {
-            mark = SLASHED
-            if previous + 1 < v.withdrawable_epoch { mark = mark | ELIGIBLE }
-            if v.withdrawable_epoch == punished_at { punished.push(i) }
-        } else if has_flags {
-            if was_active {
-                let did = previous_flags[i] & DUTIES
-                mark = did
-                if did & SOURCE != 0 { source = source.saturating_add(balance) }
-                if did & TARGET != 0 { target = target.saturating_add(balance) }
-                if did & HEAD != 0 { head = head.saturating_add(balance) }
+    let glances: Vec<Glance> = Vec.with_capacity(GLANCES)
+    let from: u64 = 0
+    while from < n {
+        // Validators come from far away in memory. A loop that only copies a little of each lets the
+        // processor fetch many at once, which it can't do while there is other work between them.
+        glances.clear()
+        let to = std.num.min<u64>(from + GLANCES, n)
+        state.validators.each_in(from, to) { i, v =>
+            glances.push(Glance {
+                effective_balance: v.effective_balance
+                activation_eligibility_epoch: v.activation_eligibility_epoch
+                activation_epoch: v.activation_epoch
+                exit_epoch: v.exit_epoch
+                withdrawable_epoch: v.withdrawable_epoch
+                slashed: v.slashed
+                compounds: compounds_exist && v.withdrawal_credentials[0] == COMPOUNDING_WITHDRAWAL_PREFIX
+            })
+            if is_izar { limits.push(v.max_effective_balance) }
+            if is_searching {
+                let byte = if is_izar { v.pq_pubkey[12] } else { v.pubkey[20] }
+                if search.has_byte[byte.to_u64()] { search.look(i, name_of(v, s)) }
             }
-            if is_active && current_flags[i] & TARGET != 0 { current_target = current_target.saturating_add(balance) }
         }
-        if was_active && !is_izar { mark = mark | ELIGIBLE }
-        if is_active {
-            active.balance = active.balance.saturating_add(balance)
-            active.count += 1
-        }
-        if v.activation_epoch <= next && next < v.exit_epoch { mark = mark | ACTIVE_NEXT }
-        if is_izar {
-            if v.exit_epoch == spec.FAR_FUTURE { mark = mark | LASTS }
-            limits.push(v.max_effective_balance)
-        } else if is_electra && v.withdrawal_credentials[0] == COMPOUNDING_WITHDRAWAL_PREFIX {
-            mark = mark | COMPOUNDS
-        }
+        for k in 0..glances.len() {
+            let i = from + k
+            let v = glances[k]
+            let balance = v.effective_balance
+            let was_active = v.activation_epoch <= previous && previous < v.exit_epoch
+            let is_active = v.activation_epoch <= epoch && epoch < v.exit_epoch
+            let lasts = v.exit_epoch == spec.FAR_FUTURE
+            let mark: u8 = 0
+            if v.slashed {
+                mark = SLASHED
+                if previous + 1 < v.withdrawable_epoch { mark = mark | ELIGIBLE }
+                if v.withdrawable_epoch == punished_at { punished.push(i) }
+            } else if has_flags {
+                // Nobody can guess who did what, so there are no branches for it.
+                mark = if was_active { previous_flags[i] & DUTIES } else { 0 }
+                source = source.saturating_add(only_if(balance, mark & SOURCE != 0))
+                target = target.saturating_add(only_if(balance, mark & TARGET != 0))
+                head = head.saturating_add(only_if(balance, mark & HEAD != 0))
+                current_target = current_target.saturating_add(only_if(balance, is_active && current_flags[i] & TARGET != 0))
+            }
+            if was_active && !is_izar { mark = mark | ELIGIBLE }
+            if is_active {
+                active.balance = active.balance.saturating_add(balance)
+                active.count += 1
+            }
+            if v.activation_epoch <= next && next < v.exit_epoch { mark = mark | ACTIVE_NEXT }
+            if is_izar && lasts { mark = mark | LASTS }
+            if v.compounds { mark = mark | COMPOUNDS }
 
-        let is_new = v.activation_eligibility_epoch == spec.FAR_FUTURE
-        let has_enough = if is_electra { balance >= least } else { balance == least }
-        let is_poor = is_active && balance <= ejection_balance && v.exit_epoch == spec.FAR_FUTURE
-        if is_poor || (if is_new { has_enough } else { v.activation_epoch == spec.FAR_FUTURE }) { unsettled.push(i) }
-
-        if fixes_duties && v.activation_epoch <= later_epoch && later_epoch < v.exit_epoch { later.push(i.to_u32()) }
-        if is_searching {
-            let byte = if is_izar { v.pq_pubkey[12] } else { v.pubkey[20] }
-            if search.has_byte[byte.to_u64()] { search.look(i, name_of(v, s)) }
+            let is_unsettled = if v.activation_eligibility_epoch == spec.FAR_FUTURE {
+                if is_electra { balance >= least } else { balance == least }
+            } else {
+                v.activation_epoch == spec.FAR_FUTURE
+            }
+            let is_poor = is_active && lasts && balance <= ejection_balance
+            if is_unsettled || is_poor { unsettled.push(i) }
+            if fixes_duties && v.activation_epoch <= later_epoch && later_epoch < v.exit_epoch { later.push(i.to_u32()) }
+            marks.push(mark)
+            effective.push(balance)
         }
-        marks.push(mark)
-        effective.push(balance)
+        from = to
     }
     Columns {
         epoch
@@ -159,6 +196,9 @@ priv fn look_at_all(state: types.BeaconState, s: spec.Spec, mut search: KeySearc
         later
     }
 }
+
+@inline(always)
+priv fn only_if(balance: u64, counts: bool) -> u64 { if counts { balance } else { 0 } }
 
 /// The public keys of deposits, whose validators the pass finds on its way.
 priv struct KeySearch {
