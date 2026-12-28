@@ -1,0 +1,231 @@
+/// Payloads that come apart from their blocks (EIP-7732), and the votes on whether they came in time.
+namespace fork_choice
+
+/// A vote of a member of the payload committee.
+@derive(Copy, Eq)
+pub struct PayloadVote {
+    priv has_voted: bool
+    priv is_present: bool
+    priv is_available: bool
+}
+
+priv fn no_votes(seats: u64) -> Vec<PayloadVote> {
+    let votes: Vec<PayloadVote> = Vec.with_capacity(seats)
+    for _ in 0..seats { votes.push(PayloadVote { has_voted: false, is_present: false, is_available: false }) }
+    votes
+}
+
+/// The payload committee's votes on a block, by the place in the committee: whether the payload was
+/// there, and whether its blobs were. `None` for those who haven't voted.
+pub fn Store.payload_votes(store: Store, place: u64) -> Vec<Option<(bool, bool)>> {
+    let votes: Vec<Option<(bool, bool)>> = []
+    for vote in store.blocks[place].payload_votes { votes.push(if vote.has_voted { .Some((vote.is_present, vote.is_available)) } else { .None }) }
+    votes
+}
+
+/// Whether more than half of the committee said that the payload was there in time, or that it wasn't.
+priv fn has_voted_presence(store: Store, place: u64, is_present: bool) -> bool {
+    if !store.has_payload(place) { return !is_present }
+    let count: u64 = 0
+    for vote in store.blocks[place].payload_votes { if vote.has_voted && vote.is_present == is_present { count += 1 } }
+    count > store.blocks[place].payload_votes.len() / 2
+}
+
+/// The same for the payload's blobs.
+priv fn has_voted_data(store: Store, place: u64, is_available: bool) -> bool {
+    if !store.has_payload(place) { return !is_available }
+    let count: u64 = 0
+    for vote in store.blocks[place].payload_votes { if vote.has_voted && vote.is_available == is_available { count += 1 } }
+    count > store.blocks[place].payload_votes.len() / 2
+}
+
+/// Whether the payload committee can overrule a proposer that left out a payload. From Izar on, no
+/// block shows its votes, and few who say one thing and then another could make the difference of a
+/// narrow majority, so that isn't enough.
+priv fn has_clear_votes(store: Store, place: u64) -> bool {
+    if store.rules[0].fork_at(store.current_epoch()) < .Izar { return true }
+    let present: u64 = 0
+    let available: u64 = 0
+    let voted: u64 = 0
+    for vote in store.blocks[place].payload_votes {
+        if !vote.has_voted { continue }
+        voted += 1
+        if vote.is_present { present += 1 }
+        if vote.is_available { available += 1 }
+    }
+    let margin = percent_of(store.blocks[place].payload_votes.len(), store.rules[0].proposer_score_boost)
+    (2 * present).saturating_sub(voted) > margin && (2 * available).saturating_sub(voted) > margin
+}
+
+/// Whether the last slot's payload should stay in the chain.
+priv fn should_extend_payload(store: Store, place: u64) -> bool {
+    if !store.has_payload(place) { return false }
+    if has_voted_presence(store, place, true) && has_voted_data(store, place, true) && has_clear_votes(store, place) { return true }
+    let .Some(boosted) = store.boosted else { return true }
+    let .Some(parent) = store.parent_node(boosted) else { return true }
+    parent.place != place || parent.status == .Full
+}
+
+/// Whether a proposer of a slot should build on the head's payload.
+pub fn Store.should_build_on_full(store: Store, head: Node, slot: u64) -> bool {
+    if head.status != .Full { return false }
+    if store.blocks[head.place].slot.saturating_add(1) != slot { return true }
+    !has_voted_presence(store, head.place, false) && !has_voted_data(store, head.place, false)
+}
+
+/// Whether a block that came in time counts for more. It doesn't if it builds on a weak block whose
+/// proposer made another one.
+priv fn should_boost(mut store: Store, boosted: u64, rows: Vec<Row>) -> bool needs { bls.Blst } fails { transition.Invalid } {
+    if !store.blocks[boosted].has_late_payload() { return true }
+    let .Some(parent) = store.blocks[boosted].parent else { return true }
+    let slot = store.blocks[boosted].slot
+    if store.blocks[parent].slot.saturating_add(1) < slot { return true }
+    let proposer = store.blocks[parent].proposer_index
+    let is_alone = true
+    for place in 0..store.blocks.len() {
+        let other = store.blocks[place]
+        if place != parent && other.is_timely_for_ptc && other.proposer_index == proposer && other.slot.saturating_add(1) == slot { is_alone = false }
+    }
+    is_alone || !is_weak(mut store, parent, rows)?
+}
+
+/// Whether a block has so few votes that its successor may replace it. Validators who signed two
+/// blocks count here.
+priv fn is_weak(mut store: Store, place: u64, rows: Vec<Row>) -> bool needs { bls.Blst } fails { transition.Invalid } {
+    let needed = percent_of(store.per_slot, store.rules[0].reorg_head_weight_threshold)
+    let weight = rows[place].scores[2]
+    // They can only add to it, and there may be none at all.
+    if weight >= needed { return false }
+    if store.equivocating.is_empty() { return true }
+    let suspects: Vec<u64> = []
+    for member in slot_committee(mut store, place)? { if is_equivocating(store, member) { suspects.push(member) } }
+    if suspects.is_empty() { return true }
+    // Most of them are slashed, and count all the same. So do those who weren't active yet at the
+    // justified checkpoint. From Izar on, only the core counts.
+    let at = advance_to(mut store, counted(store, store.justified))?
+    let state = store.advanced[at].state
+    let s = store.rules[store.advanced[at].fork.index()]
+    let core: Vec<u64> = if s.has(.Izar) { core_of(state, s, transition.get_current_epoch(state, s))? } else { [] }
+    for suspect in suspects {
+        if suspect >= state.validators.len() || s.has(.Izar) && !core.contains(suspect) { continue }
+        weight = weight.saturating_add(state.validators.with(suspect) { validator => validator.effective_balance })
+    }
+    weight < needed
+}
+
+priv fn is_equivocating(store: Store, validator: u64) -> bool { validator < store.equivocating.len() && store.equivocating[validator] }
+
+/// All members of the committees in a block's slot.
+priv fn slot_committee(mut store: Store, place: u64) -> Vec<u64> fails { transition.Invalid } {
+    let slot = store.blocks[place].slot
+    let s = store.rules[store.blocks[place].fork.index()]
+    let committees = store.c.find_committees(store.states[place], s, store.epoch_of(slot))?
+    let members: Vec<u64> = []
+    for index in 0..store.c.committees_per_slot(committees) { store.c.add_committee(committees, slot, index, s, mut members) }
+    members
+}
+
+// ── The payloads ──
+
+/// A payload that fits its block, and what the execution layer has to check for it.
+pub struct BegunPayload {
+    priv root: [u8; 32]
+    pub request: types.NewPayloadRequest
+}
+
+/// Checks a payload that came for a block, with its signature. After that, the caller asks the
+/// execution layer about `request`, makes sure that the payload's blobs are there, and calls
+/// `finish_payload`. Changes nothing.
+pub fn Store.begin_payload(mut store: Store, signed: types.SignedExecutionPayloadEnvelope) -> BegunPayload
+    needs { bls.Blst } fails { transition.Invalid } {
+    let .Some(place) = store.find(signed.message.beacon_block_root) else { fail transition.Invalid { why: "a payload's block isn't known" } }
+    let block = store.blocks[place]
+    transition.check(block.has_late_payload(), "a payload belongs to a block that has one")?
+    let s = store.rules[block.fork.index()]
+    let state = store.states[place]
+    let seed = next_seed(mut store)
+    try {
+        let request = transition.verify_execution_payload_envelope(state, s, mut store.c, signed, block.root, block.parent_root, block.slot)?
+        store.c.verify_claims(state, seed)?
+        BegunPayload { root: block.root, request }
+    } catch {
+        transition.Invalid { why } => {
+            store.c.drop_claims()
+            fail transition.Invalid { why }
+        }
+    }
+}
+
+/// Adds a payload to its block, once the execution layer has judged it and its blobs are there.
+pub fn Store.finish_payload(mut store: Store, begun: BegunPayload, verdict: Verdict) fails { transition.Invalid } {
+    let .Some(place) = store.find(begun.root) else { fail transition.Invalid { why: "a payload's block isn't known any more" } }
+    // An invalid payload stays so, whatever the execution layer says later.
+    transition.check(store.blocks[place].payload != .Invalid, "a payload is invalid")?
+    store.blocks[place].requests = .Some(begun.request.execution_requests.clone())
+    if verdict != .Unknown || store.blocks[place].payload != .Valid { store.blocks[place].payload = .Optimistic }
+    take_verdict(mut store, place, verdict)
+    transition.check(store.blocks[place].payload != .Invalid, "a payload is invalid")?
+}
+
+/// Counts a vote of a member of the payload committee, from the network.
+pub fn Store.on_payload_attestation_message(mut store: Store, message: types.PayloadAttestationMessage) needs { bls.Blst } fails { transition.Invalid } {
+    let seed = next_seed(mut store)
+    take_payload_vote(mut store, message, .Some(seed))?
+}
+
+/// The same if someone has already checked the signature, which takes far longer than the rest.
+pub fn Store.on_checked_payload_vote(mut store: Store, message: types.PayloadAttestationMessage) needs { bls.Blst } fails { transition.Invalid } {
+    take_payload_vote(mut store, message, .None)?
+}
+
+priv fn take_payload_vote(mut store: Store, message: types.PayloadAttestationMessage, seed: Option<[u8; 32]>)
+    needs { bls.Blst } fails { transition.Invalid } {
+    let data = message.data
+    let .Some(place) = store.find(data.beacon_block_root) else { fail transition.Invalid { why: "a payload attestation's block isn't known" } }
+    // It can only be about the payload of its own slot's block.
+    if data.slot != store.blocks[place].state_slot { return }
+    let s = store.rules[store.blocks[place].fork.index()]
+    transition.check(s.has(.Gloas), "a payload attestation is for a block that has its payload")?
+    let state = store.states[place]
+    let committee = transition.get_ptc(state, s, data.slot)?
+    transition.check(committee.contains(message.validator_index), "someone isn't in the payload committee")?
+    transition.check(data.slot == store.current_slot(), "a payload attestation isn't for this slot")?
+    if seed is .Some(fresh) {
+        try {
+            let domain = transition.get_domain(state, s, transition.DOMAIN_PTC_ATTESTER, store.epoch_of(data.slot))
+            let root = transition.compute_signing_root(data, domain, s)
+            store.c.expect_validator(state, s, message.validator_index, root, message.signature, message.pq_signature.items)?
+            store.c.verify_claims(state, fresh)?
+        } catch {
+            transition.Invalid { why } => {
+                store.c.drop_claims()
+                fail transition.Invalid { why }
+            }
+        }
+    }
+    count_payload_votes(mut store, place, committee, [message.validator_index], data)
+}
+
+/// Notes what members of a block's payload committee said. Someone can be there more than once.
+priv fn count_payload_votes(mut store: Store, place: u64, committee: Vec<u64>, members: Vec<u64>, data: types.PayloadAttestationData) {
+    let vote = PayloadVote { has_voted: true, is_present: data.payload_present, is_available: data.blob_data_available }
+    for i in 0..std.num.min<u64>(committee.len(), store.blocks[place].payload_votes.len()) {
+        if members.contains(committee[i]) { store.blocks[place].payload_votes[i] = vote }
+    }
+}
+
+/// Counts the votes that a block has for its parent's payload. The state transition has checked them.
+priv fn take_payload_votes(mut store: Store, place: u64, body: types.BeaconBlockBody) {
+    // Without the committee, the block would have been refused.
+    for attestation in body.payload_attestations.items { let _ = try count_payload_attestation(mut store, place, attestation) }
+}
+
+priv fn count_payload_attestation(mut store: Store, place: u64, attestation: types.PayloadAttestation) fails { transition.Invalid } {
+    let data = attestation.data
+    let .Some(parent) = store.find(data.beacon_block_root) else { return }
+    if store.blocks[parent].state_slot != data.slot { return }
+    let committee = transition.get_ptc(store.states[place], store.rules[store.blocks[place].fork.index()], data.slot)?
+    let members: Vec<u64> = []
+    for i in 0..committee.len() { if attestation.aggregation_bits.get(i) { members.push(committee[i]) } }
+    count_payload_votes(mut store, parent, committee, members, data)
+}

@@ -1,0 +1,152 @@
+/// The server: one task looks after all connections, and others make the answers.
+///
+/// Nothing here waits for a single client, so one that sends or reads slowly keeps nobody else
+/// waiting. A request goes to a worker when all of it is there. The worker sends what it can of
+/// the answer, and gives the connection back with the rest.
+namespace web
+
+/// How long the task sleeps if nothing happens, in milliseconds. Times are looked at that often.
+priv const TICK: u64 = 200
+/// How long a client may take to close after the last answer, and how long a silent one may
+/// stay when others wait for its place.
+priv const SHORT: u64 = 2_000
+/// Tokens of the poller that no connection has.
+priv const AT_DOOR: u64 = 4_294_967_295
+priv const AT_BELL: u64 = 4_294_967_294
+
+priv const BUSY: str = "too many requests wait: ask again later"
+priv const LATE: str = "the request took too long"
+
+/// A request with the connection on which the answer goes out.
+priv linear struct Job {
+    line: Line
+    request: Request
+}
+
+/// What comes back from a worker.
+priv linear struct Back {
+    slot: u64
+    /// Nothing if the connection had to be closed.
+    line: Option<Line>
+}
+
+/// A server that listens, and doesn't answer yet.
+pub linear struct Server {
+    priv door: std.os.Fd
+    priv poller: std.sys.Poller
+    priv port: u16
+    priv remote: Remote
+}
+
+/// Listens on this port, or on one that the system picks if it is 0. Only programs on this
+/// machine can come in, unless the settings name another address.
+pub fn Server.open(port: u16, settings: Settings) -> Server needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let at = match settings.address {
+        .None => std.sys.SocketAddr.localhost(port),
+        .Some(.V4(ip)) => std.sys.SocketAddr.v4(ip, port),
+        .Some(.V6(ip)) => std.sys.SocketAddr.v6(ip, port),
+    }
+    let door = move std.sys.Net.listen(at, std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move door)
+    std.sys.Net.set_nonblocking(door, true)?
+    let actual = std.sys.Net.local_port(door)?
+    let poller = move std.sys.Poll.open()?
+    errdefer { let _ = try std.sys.Poll.close(mut poller) }
+    let waker = move poller.waker(std.sys.Token { raw: AT_BELL })?
+    let common = Shared.new(Common {
+        stop: Atomic.new(0u64), flows: Atomic.new(0u64), going: Atomic.new(0u64), wanted: Atomic.new(0u64),
+        settings: settings.clone(),
+    })
+    let desk = Shared.new_mutex(Desk { news: [], size: 0, is_lost: false })
+    Server {
+        door: move door,
+        poller: move poller,
+        port: actual,
+        remote: Remote { common: move common, desk: move desk, waker: move waker },
+    }
+}
+
+pub fn Server.port(s: Server) -> u16 { s.port }
+
+/// A handle to stop the server and to tell its listeners the news.
+pub fn Server.remote(s: Server) -> Remote { s.remote.share() }
+
+/// Closes a server that was never run.
+pub fn Server.close(move s: Server) needs { std.sys.Net, std.sys.Poll } {
+    let Server { door, poller, remote, .. } = move s
+    remote.release()
+    let _ = try std.sys.Poll.close(mut poller)
+    std.sys.Net.close_quiet(move door)
+}
+
+/// Answers until `Remote.stop` is called. This task looks after the connections.
+pub fn Server.run(move s: Server)
+    needs { Handler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let Server { door, poller, remote, .. } = move s
+    let (workers, waiting) = remote.common.with { c => (std.num.max(c.settings.workers, 1), c.settings.most_waiting) }
+    let jobs = move std.sync.Channel.new<Job>(workers + waiting + 1)
+    let done = move std.sync.Channel.new<Back>(workers + waiting + 1)
+    let room = Room {
+        door: .Some(move door),
+        is_watched: false,
+        poller: move poller,
+        slots: Vec.new_linear<Option<Line>>(),
+        turns: [],
+        free: [],
+        clients: 0,
+        listeners: 0,
+        working: 0,
+        coming: 0,
+        now: std.sys.Clock.now(),
+        is_stopping: false,
+    }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..workers {
+            tasks.push_linear(fork { work(jobs, done, remote) })
+        }
+        attend(mut room, jobs, done, remote)
+        jobs.close()
+        for task in move tasks { task.join_ok() }
+    }
+    jobs.close_drain { move job =>
+        let Job { line, .. } = move job
+        close_line(move line)
+    }
+    done.close_drain { move back =>
+        let Back { line, .. } = move back
+        if move line is .Some(some) { close_line(move some) }
+    }
+    close_room(move room)
+    remote.release()
+}
+
+/// Makes one answer after the other.
+priv fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Back>, remote: Remote)
+    needs { Handler, std.sys.Net, std.sys.Clock } {
+    while move try { jobs.recv()? } is .Ok(job) {
+        let Job { line, request } = move job
+        let slot = line.slot
+        if remote.common.with({ c => c.stop.load(.Acquire) }) > 1 {
+            close_line(move line)
+            give_back(done, Back { slot, line: .None })
+            continue
+        }
+        let answer = new_answer(request.head, .Some(Wire { line: move line, common: remote.common.share() }))
+        Handler.answer(move request, mut answer)
+        let rest = move finish(move answer)
+        give_back(done, Back { slot, line: move rest })
+        remote.waker.wake()
+    }
+}
+
+priv fn give_back(done: std.sync.Channel<Back>, move back: Back) needs { std.sys.Net } {
+    match move done.send(move back) {
+        .Ok(_) => {}
+        // Nobody looks after connections any more.
+        .Err(.Full(left)) | .Err(.Closed(left)) => {
+            let Back { line, .. } = move left
+            if move line is .Some(some) { close_line(move some) }
+        }
+    }
+}

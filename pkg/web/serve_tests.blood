@@ -1,0 +1,219 @@
+/// A real server and clients that behave well, slowly or badly.
+namespace web
+
+/// What the tests ask for. The path says what to do.
+pub layer Handler.Trial: Handler needs { Out, std.sys.Clock } {
+    fn allow(head: Head) -> u64 fails { Refusal } {
+        match head.path {
+            "/none" => fail Refusal { status: 404, why: "there is \"nothing\" here" },
+            "/small" => 10,
+            _ => 10_000_000,
+        }
+    }
+    fn answer(move request: Request, mut answer: Answer) {
+        let count = read_number(request.head.query) ?? 0
+        match request.head.path {
+            "/echo" => {
+                answer.kind("text/plain")
+                answer.body.push_str("${request.head.method} ${request.head.query} ${request.body.len()} ")
+                if request.body.len() < 1000 { answer.body.push_bytes(request.body) }
+            }
+            "/empty" => { answer.status = 204 }
+            "/long" => {
+                for i in 0..count {
+                    push_long_line(mut answer.body, i)
+                    if !Out.flow(mut answer) { return }
+                }
+            }
+            "/whole" => { for i in 0..count { push_long_line(mut answer.body, i) } }
+            "/slow" => {
+                std.sys.Clock.sleep(std.time.Duration { ns: count.to_i64() * 1_000_000 })
+                answer.body.push_str("late")
+            }
+            "/news" => answer.listen(count),
+            _ => answer.refuse(400, "no such trial"),
+        }
+    }
+}
+
+/// 65 bytes.
+priv fn push_long_line(mut out: std.bytes.Bytes, i: u64) {
+    out.push_hex(i, 16, .Lower)
+    out.push_str(" a line of a long answer, as long as the others.\n")
+}
+
+priv fn quick() -> Settings {
+    Settings { workers: 2, idle: 400, head_time: 400, part_time: 400, comment: 100_000, farewell: 3000 }
+}
+
+/// What a client sees that sends these pieces, waits a little after each, and reads to the end.
+priv fn visit(port: u16, pieces: Vec<str>, pause: u64) -> str needs { std.sys.Net, std.sys.Clock } {
+    try {
+        let fd = move std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        for piece in pieces {
+            // Who was refused may not get everything out.
+            let _ = try std.sys.Net.send(fd, piece)
+            wait_ms(pause)
+        }
+        read_to_end(fd)
+    } catch { std.sys.IoError { .. } => "no connection" }
+}
+
+priv fn wait_ms(time: u64) needs { std.sys.Clock } {
+    if time > 0 { std.sys.Clock.sleep(std.time.Duration { ns: time.to_i64() * 1_000_000 }) }
+}
+
+priv fn read_to_end(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    while true {
+        let count = try { std.sys.Net.recv_upto(fd, mut got, 65_536)? } catch { std.sys.IoError { .. } => { got.push_str("(broken)"); 0 } }
+        if count == 0 { break }
+    }
+    got.to_str() ?? "?"
+}
+
+/// Reads until this text came, or the other side closes.
+priv fn read_until(fd: std.os.Fd, text: str) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    while !(got.to_str() ?? "").contains(text) {
+        if (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) == 0 { break }
+    }
+    got.to_str() ?? "?"
+}
+
+/// An answer without the lines that differ each time.
+priv fn plain(answer: str) -> str {
+    let text = ""
+    for line in answer.split("\r\n") {
+        if line.starts_with("Date: ") { continue }
+        if text.len() > 0 { text.push("|") }
+        text.push(line)
+    }
+    text
+}
+
+/// Runs a server with these settings while `$visits` runs.
+priv fn seen_by(settings: Settings, scene: Scene) -> Vec<str>
+    needs { Handler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let server = move Server.open(0, settings)?
+    let port = server.port()
+    let remote = server.remote()
+    defer remote.release()
+    scope {
+        let visits = fork {
+            let all = play(scene, port, remote)
+            remote.stop()
+            all
+        }
+        server.run()
+        visits.join_ok()
+    }
+}
+
+/// What happens in a test, since a task can't be given a closure.
+priv enum Scene {
+    /// One client after the other, each with its pieces and the pause between them.
+    Each(Vec<(Vec<str>, u64)>)
+    SlowOnes
+    Crowd
+    Continue
+    NewsForAll
+    NewsUnread
+    TooManyListeners
+    LongUnread
+    StopInTheMiddle
+    Noise
+}
+
+priv fn play(scene: Scene, port: u16, remote: Remote) -> Vec<str>
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    match scene {
+        .Each(visits) => {
+            let all: Vec<str> = []
+            for (pieces, pause) in visits { all.push(visit(port, pieces, pause)) }
+            all
+        }
+        .SlowOnes => play_slow_ones(port),
+        .Crowd => play_crowd(port),
+        .Continue => play_continue(port),
+        .NewsForAll => play_news_for_all(port, remote),
+        .NewsUnread => play_news_unread(port, remote),
+        .TooManyListeners => play_too_many_listeners(port, remote),
+        .LongUnread => play_long_unread(port),
+        .StopInTheMiddle => play_stop(port, remote),
+        .Noise => play_noise(port),
+    }
+}
+
+priv const GET_ECHO: str = "GET /echo?a HTTP/1.1\r\nHost: a\r\n\r\n"
+priv const LAST_ECHO: str = "GET /echo?z HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+priv const ECHO_A: str = "HTTP/1.1 200 OK|Content-Type: text/plain|Content-Length: 15||Method.Get a 0 "
+priv const ECHO_Z: str = "HTTP/1.1 200 OK|Content-Type: text/plain|Content-Length: 15|Connection: close||Method.Get z 0 "
+
+test "requests one after the other, at once, and in pieces" {
+    let bytes: Vec<str> = []
+    let post = "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nhi\r\n0\r\n\r\n"
+    for i in 0..post.len() { bytes.push(post[i..i + 1].clone()) }
+    let all = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Out.Socket, Handler.Trial } {
+        seen_by(quick(), .Each([
+            ([GET_ECHO.clone(), LAST_ECHO.clone()], 30),
+            (["$GET_ECHO$GET_ECHO$LAST_ECHO"], 0),
+            (["GET /echo?a HTTP/1.1\r\nHo", "st: a\r\n\r\nGET /echo?z HTTP/1.1\r\nHost: a\r\nConnection: cl", "ose\r\n\r\n"], 20),
+            (move bytes, 1),
+        ]))?
+    }
+    assert plain(all[0]) == "$ECHO_A$ECHO_Z"
+    assert plain(all[1]) == "$ECHO_A$ECHO_A$ECHO_Z"
+    assert plain(all[2]) == "$ECHO_A$ECHO_Z"
+    assert plain(all[3]) == "HTTP/1.1 200 OK|Content-Type: text/plain|Content-Length: 17|Connection: close||Method.Post  2 hi"
+}
+
+test "answers without a body, and ones that are refused" {
+    let all = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Out.Socket, Handler.Trial } {
+        seen_by(quick(), .Each([
+            (["HEAD /echo HTTP/1.1\r\nHost: a\r\n\r\nGET /empty HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"], 0),
+            (["GET /none HTTP/1.1\r\nHost: a\r\n\r\n$GET_ECHO"], 0),
+            (["POST /small HTTP/1.1\r\nHost: a\r\nContent-Length: 11\r\n\r\n", std.text.repeat("x", 300_000)], 5),
+            (["GET / HTTP/1.1\r\n\r\n"], 0),
+        ]))?
+    }
+    assert plain(all[0]) == "HTTP/1.1 200 OK|Content-Type: text/plain|Content-Length: 15||HTTP/1.1 204 No Content|Connection: close||"
+    assert plain(all[1]) == "HTTP/1.1 404 Not Found|Content-Type: application/json|Content-Length: 50|Connection: close||{\"code\":404,\"message\":\"there is \\\"nothing\\\" here\"}"
+    assert plain(all[2]) == "HTTP/1.1 413 Content Too Large|Content-Type: application/json|Content-Length: 45|Connection: close||{\"code\":413,\"message\":\"the body is too long\"}"
+    assert plain(all[3]).starts_with("HTTP/1.1 400 Bad Request|")
+}
+
+test "a long answer in chunks, and all at once" {
+    // 80 chunks and more.
+    let count: u64 = 330_000
+    let whole = std.bytes.Bytes.new()
+    for i in 0..count { push_long_line(mut whole, i) }
+    let text = whole.to_str()?
+    let all = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Out.Socket, Handler.Trial } {
+        seen_by(quick(), .Each([
+            (["GET /long?$count HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"], 0),
+            (["GET /long?$count HTTP/1.0\r\n\r\n"], 0),
+            (["HEAD /long?$count HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"], 0),
+            (["GET /whole?$count HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"], 0),
+        ]))?
+    }
+    let cut = all[0].find("\r\n\r\n")?
+    assert plain(all[0][..cut]) == "HTTP/1.1 200 OK|Transfer-Encoding: chunked|Connection: close"
+    let intake = Intake.new(1000)
+    intake.add("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n")
+    intake.add(all[0][cut + 4..])
+    let _ = intake.step()?
+    intake.allow(100_000_000)?
+    assert intake.step()? is .Whole
+    let .Some(request) = intake.take() else { fail std.NotFound {} }
+    assert request.body.len() == text.len() && request.body.view_of().eq(whole.view_of())
+
+    let end = all[1].find("\r\n\r\n")?
+    assert plain(all[1][..end]) == "HTTP/1.1 200 OK|Connection: close"
+    assert all[1][end + 4..].clone() == text
+    assert plain(all[2]) == "HTTP/1.1 200 OK|Content-Length: ${text.len()}|Connection: close||"
+    let last = all[3].find("\r\n\r\n")?
+    assert plain(all[3][..last]) == "HTTP/1.1 200 OK|Content-Length: ${text.len()}|Connection: close"
+    assert all[3][last + 4..].clone() == text
+}
