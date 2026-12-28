@@ -58,6 +58,7 @@ priv const VOTES_REST_MS: u64 = 2000
 
 /// A block that waits, or is about to be added.
 priv struct Held {
+    ticket: u64
     signed: types.SignedBeaconBlock
     root: [u8; 32]
     origin: Origin
@@ -74,6 +75,7 @@ priv struct Held {
 }
 
 priv struct HeldPayload {
+    ticket: u64
     signed: types.SignedExecutionPayloadEnvelope
     root: [u8; 32]
     origin: Origin
@@ -329,6 +331,42 @@ pub fn Desk.missing(d: Desk, root: [u8; 32], slot: u64, blobs: u64) -> std.BitSe
     }
 }
 
+/// Tells the others what is missing, with all that they have to know to look for it.
+pub fn Desk.call_for(mut d: Desk, need: Need, ticket: u64) {
+    let root = match need {
+        .Block(root) => root,
+        .Envelope(root) => root,
+        .Columns { root, .. } => root,
+    }
+    let facts = if need is .Block(_) { Option<Facts>.None } else { d.facts_of(root) }
+    let columns = if facts is .Some(known) { d.missing(root, known.slot, known.blobs) } else { std.BitSet128.empty() }
+    d.say(.Need { need, ticket, facts, columns })
+}
+
+/// What is known of a block that is in the chain or waits. The number of its blobs may be left out if
+/// all is there.
+pub fn Desk.facts_of(d: Desk, root: [u8; 32]) -> Option<Facts> {
+    if d.store.find(root) is .Some(place) {
+        let known = d.store.blocks[place]
+        let is_waiting = known.has_late_payload() && known.payload == .Missing
+        return .Some(Facts {
+            slot: known.slot, root, parent: known.parent_root, blobs: if is_waiting { d.blobs_of(place) } else { 0 }
+            has_envelope: known.has_late_payload(), payload: known.block_hash, parent_payload: known.parent_hash
+        })
+    }
+    let .Some(i) = d.held(root) else { return .None }
+    let block = d.blocks[i].signed.message
+    let fork = d.fork_of(block.slot)
+    let bid = block.body.signed_execution_payload_bid.message
+    .Some(Facts {
+        slot: block.slot, root, parent: block.parent_root, blobs: commitments_in(block, fork).len(), has_envelope: fork >= .Gloas
+        payload: if fork >= .Gloas { bid.block_hash } else { ssz.ZERO_ROOT }, parent_payload: if fork >= .Gloas { bid.parent_block_hash } else { ssz.ZERO_ROOT }
+    })
+}
+
+/// How many blobs a block of the chain has promised, from Gloas on.
+priv fn Desk.blobs_of(d: Desk, place: u64) -> u64 { d.store.state(place).latest_execution_payload_bid.blob_kzg_commitments.items.len() }
+
 /// The blobs that a block promises.
 priv fn commitments_in(block: types.BeaconBlock, fork: spec.Fork) -> view Vec<[u8; 48]> {
     if fork >= .Gloas { block.body.signed_execution_payload_bid.message.blob_kzg_commitments.items } else { block.body.blob_kzg_commitments.items }
@@ -461,7 +499,7 @@ pub fn Desk.take_block(mut d: Desk, move letter: Letter) needs { bls.Blst } {
         d.judge(ticket, is_judged, .Ignore)
         return
     }
-    let held = Held { signed, root, origin, size, came_ns, since: d.slot, is_asked: false, said: .None, is_quiet: false }
+    let held = Held { ticket, signed, root, origin, size, came_ns, since: d.slot, is_asked: false, said: .None, is_quiet: false }
     let wait = d.wait_of(held)
     if wait is .Never(_) || held.signed.message.slot > d.slot + 1 {
         d.judge(ticket, is_judged, .Ignore)
@@ -581,7 +619,7 @@ pub fn Desk.say_need(mut d: Desk, i: u64, need: Need) {
     d.blocks[i].said = .Some(need)
     if need is .Block(root) && d.held(root) is .Some(_) { return }
     if need is .Envelope(root) && d.payloads.any({ held => held.root == root }) { return }
-    d.say(.Need(need))
+    d.call_for(need, d.blocks[i].ticket)
 }
 
 /// Asks the execution client about a block's payload, if it has one inside. The answer may come
@@ -634,7 +672,7 @@ pub fn Desk.on_wrong(mut d: Desk, held: Held, slot: u64, why: str) needs { bls.B
         d.out.lines.push("block ${short(held.root)} of slot $slot isn't signed by its proposer")
         d.say(.Lost { root: held.root })
     }
-    if d.work is .Some(work) && work.root == held.root && work.is_begun { d.set_flaw(.Block) }
+    if d.work is .Some(work) && work.root == held.root && work.is_begun { d.set_flaw(if d.is_refused(held.root) { .Block } else { .Signature }) }
 }
 
 pub fn Desk.set_flaw(mut d: Desk, flaw: Flaw) {
@@ -683,7 +721,7 @@ pub fn Desk.take_envelope(mut d: Desk, move letter: Letter) needs { bls.Blst } {
     let .Envelope(signed) = message else { return }
     let root = signed.message.beacon_block_root
     let slot = signed.message.payload.slot_number
-    let held = HeldPayload { signed, root, origin, size: 2 * size, since: d.slot, begun: .None, said: .None, is_quiet: false }
+    let held = HeldPayload { ticket, signed, root, origin, size: 2 * size, since: d.slot, begun: .None, said: .None, is_quiet: false }
     let .Some(place) = d.store.find(root) else {
         let is_recent = slot <= d.slot + 1 && slot + 1 >= d.slot
         let twins = d.payloads.count { one => one.root == root }
@@ -783,7 +821,7 @@ pub fn Desk.step_payloads(mut d: Desk) -> bool needs { bls.Blst } {
         if d.payloads[i].said is .None && !d.payloads[i].is_quiet {
             let need = Need.Columns { root, columns: missing }
             d.payloads[i].said = .Some(need)
-            d.say(.Need(need))
+            d.call_for(need, d.payloads[i].ticket)
         }
     }
     false
@@ -1055,7 +1093,8 @@ pub fn Desk.look_at_votes(mut d: Desk, move letters: Vec<Letter>) needs { bls.Bl
 
 /// Keeps a vote until its block or payload comes, and asks for that, if it isn't here and waits, too.
 pub fn Desk.hold_vote(mut d: Desk, move letter: Letter, need: Need) {
-    d.judge(letter.news.ticket, letter.is_judged, .Ignore)
+    let ticket = letter.news.ticket
+    d.judge(ticket, letter.is_judged, .Ignore)
     letter.is_judged = true
     let is_here = match need {
         .Block(root) => {
@@ -1069,7 +1108,7 @@ pub fn Desk.hold_vote(mut d: Desk, move letter: Letter, need: Need) {
     d.votes.push((d.slot, letter))
     if is_here || d.asked_for.contains(need) || d.asked_for.len() >= MOST_ASKED_FOR { return }
     d.asked_for.push(need)
-    d.say(.Need(need))
+    d.call_for(need, ticket)
 }
 
 /// Asks the gate about a message. `None` if all is right with it, and else what is left to check.
@@ -1208,14 +1247,14 @@ pub fn Desk.begin_unit(mut d: Desk, mut work: Work) {
             return
         }
         if d.store.find(root) is .None && d.held(root) is .None {
-            d.blocks.push(Held { signed: signed.clone(), root, origin: .Asked, size: 0, came_ns: 0, since: d.slot, is_asked: false, said: .None, is_quiet: true })
+            d.blocks.push(Held { ticket: 0, signed: signed.clone(), root, origin: .Asked, size: 0, came_ns: 0, since: d.slot, is_asked: false, said: .None, is_quiet: true })
         }
     }
     for column in unit.columns { d.free_columns.push(Side { ticket: 0, origin: .Asked, column: column.clone(), subnet: 0, is_judged: true }) }
     if unit.envelope is .Some(signed) {
         let is_known = d.store.find(unit.root) is .Some(place) && d.store.blocks[place].payload != .Missing
         if signed.message.beacon_block_root != unit.root { work.flaw = .Some(.Envelope) } else if !is_known {
-            d.payloads.push(HeldPayload { signed: signed.clone(), root: unit.root, origin: .Asked, size: 0, since: d.slot, begun: .None, said: .None, is_quiet: true })
+            d.payloads.push(HeldPayload { ticket: 0, signed: signed.clone(), root: unit.root, origin: .Asked, size: 0, since: d.slot, begun: .None, said: .None, is_quiet: true })
         }
     }
 }
