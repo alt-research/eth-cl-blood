@@ -1,0 +1,301 @@
+/// Chains for the tests of the rule: real blocks and votes that go through the store. Nobody signs,
+/// and all else is checked.
+namespace fast_confirmation
+
+priv struct Dice { state: u64 }
+
+priv fn roll(mut dice: Dice, sides: u64) -> u64 {
+    dice.state = dice.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (dice.state >> 33) % sides
+}
+
+/// Whether something with a chance in percent happens.
+priv fn happens(mut dice: Dice, percent: u64) -> bool { roll(mut dice, 100) < percent }
+
+priv const SLOT_MS: u64 = 6000
+priv const SLOTS: u64 = 8
+
+/// A network on which all forks until this one have started, and nobody checks signatures.
+priv fn network(fork: spec.Fork) -> spec.Spec {
+    let s = spec.Spec.minimal(fork)
+    for known in spec.FORKS { if s.has(known) { s.epochs[known.index()] = 0 } }
+    s.checks_signatures = false
+    s.core_size = 48
+    s.orbit_size = 16
+    s.max_attestation_signatures_per_block = 1024
+    s.max_orbit_attestation_signatures_per_block = 128
+    s
+}
+
+// ── The secrets that proposers reveal from Izar on ──
+
+priv const SECRET: [u8; 40] = [7; 40]
+
+/// All validators have the same tree of secrets here. Only its first leaves are known.
+priv struct Secrets { levels: Vec<Vec<[u8; 40]>>, root: [u8; 40] }
+
+priv fn hash_both(left: [u8; 40], right: [u8; 40]) -> [u8; 40] {
+    let pair: [u8; 80] = [0; 80]
+    let _ = std.slice.copy_bytes(mut pair[..40], left)
+    let _ = std.slice.copy_bytes(mut pair[40..], right)
+    let node: [u8; 40] = [0; 40]
+    std.crypto.shake256_into(pair, mut node)
+    node
+}
+
+priv fn make_secrets() -> Secrets {
+    let level: Vec<[u8; 40]> = []
+    for slot in 0..256 {
+        let leaf: [u8; 56] = [0; 56]
+        let _ = std.slice.copy_bytes(mut leaf[..8], b"VRF_LEAF")
+        let _ = std.slice.copy_bytes(mut leaf[8..48], SECRET)
+        std.bytes.store_u64_le_slice(mut leaf, 48, slot)
+        let node: [u8; 40] = [0; 40]
+        std.crypto.shake256_into(leaf, mut node)
+        level.push(node)
+    }
+    let levels: Vec<Vec<[u8; 40]>> = []
+    for _ in 0..32 {
+        let above: Vec<[u8; 40]> = []
+        for i in 0..std.num.max<u64>(level.len() / 2, 1) { above.push(hash_both(level[2 * i], if 2 * i + 1 < level.len() { level[2 * i + 1] } else { [0; 40] })) }
+        levels.push(std.mem.replace(mut level, above))
+    }
+    Secrets { levels: move levels, root: level[0] }
+}
+
+priv fn proof_of(secrets: Secrets, slot: u64) -> Vec<[u8; 40]> {
+    let proof: Vec<[u8; 40]> = [SECRET]
+    let at = slot
+    for level in secrets.levels {
+        proof.push(if (at ^ 1) < level.len() { level[at ^ 1] } else { [0; 40] })
+        at = at >> 1
+    }
+    proof
+}
+
+// ── The first block ──
+
+/// Validators with all kinds of balances. If `is_mixed`, some are slashed, and some come later or
+/// leave soon.
+priv fn first_state(s: spec.Spec, count: u64, is_mixed: bool, mut dice: Dice, secrets: Secrets, body: types.BeaconBlockBody) -> types.BeaconState fails { transition.Invalid } {
+    let state = ssz.Live.zero<types.BeaconState>(s)
+    let version = s.version_of(s.fork)
+    state.fork = types.Fork { previous_version: version, current_version: version, epoch: 0 }
+    let v = ssz.Ssz.zero<types.Validator>(s)
+    let committee = ssz.Ssz.zero<types.SyncCommittee>(s)
+    for i in 0..count {
+        let most: u64 = if s.has(.Electra) { 60 } else { 16 }
+        let effective = if is_mixed { (17 + roll(mut dice, most)) * 1_000_000_000 } else { 32_000_000_000 }
+        std.bytes.store_u64_le_slice(mut v.pubkey, 0, i + 1)
+        std.bytes.store_u64_le_slice(mut v.pq_pubkey, 0, i + 1)
+        v.withdrawal_credentials[0] = if s.has(.Electra) { 2 } else { 0 }
+        v.withdrawal_credentials[31] = 5
+        v.vrf_root = secrets.root
+        v.max_effective_balance = s.max_effective_balance_izar
+        v.effective_balance = effective
+        v.slashed = is_mixed && i > 40 && roll(mut dice, 12) == 0
+        v.activation_epoch = if is_mixed && i > 40 && roll(mut dice, 8) == 0 { 1 + roll(mut dice, 4) } else { 0 }
+        v.exit_epoch = if is_mixed && i > 40 && roll(mut dice, 8) == 0 { v.activation_epoch + 1 + roll(mut dice, 4) } else { spec.FAR_FUTURE }
+        v.withdrawable_epoch = spec.FAR_FUTURE
+        state.validators.push(v)
+        state.balances.push(effective)
+        if s.has(.Altair) {
+            state.previous_epoch_participation.push(0)
+            state.current_epoch_participation.push(0)
+            state.inactivity_scores.push(0)
+        }
+        if i < committee.pubkeys.items.len() { committee.pubkeys.items[i] = v.pubkey }
+    }
+    if s.has(.Altair) && !s.has(.Izar) {
+        state.current_sync_committee.set(committee.clone())
+        state.next_sync_committee.set(committee)
+    }
+    for i in 0..s.epochs_per_historical_vector { state.randao_mixes.set(i, ssz.number_chunk(roll(mut dice, 1_000_000))) }
+    if s.has(.Izar) {
+        let able = transition.get_attesting_candidates(state, 0)
+        for epoch in 0..2u64 {
+            let core = able[..s.core_size].to_vec()
+            let orbit: Vec<u64> = []
+            for index in able[s.core_size..] { if orbit.len() < s.orbit_size { orbit.push(index) } }
+            let candidates = able.len() - s.core_size
+            state.attesting_sets.set(epoch, types.AttestingSet { epoch, core: ssz.Seq { items: core }, orbit: ssz.Seq { items: orbit }, orbit_candidate_count: candidates })
+        }
+    }
+    if s.has(.Fulu) {
+        let proposers = try {
+            let both = transition.get_beacon_proposer_indices(state, s, 0)?
+            both.append_copy(transition.get_beacon_proposer_indices(state, s, 1)?)
+            both
+        } catch {
+            transition.Invalid { why } => {
+                ssz.Live.release(move state)
+                fail transition.Invalid { why }
+            }
+        }
+        for i in 0..proposers.len() { state.proposer_lookahead.items[i] = proposers[i] }
+    }
+    // The first payload is there, and never came.
+    if s.has(.Gloas) {
+        state.latest_block_hash = [2; 32]
+        state.latest_execution_payload_bid.block_hash = [1; 32]
+    } else if s.has(.Bellatrix) {
+        state.latest_execution_payload_header.block_hash = [2; 32]
+    }
+    state.latest_block_header.body_root = ssz.Ssz.root(body, s)
+    move state
+}
+
+priv fn first_store(fork: spec.Fork, count: u64, is_mixed: bool, mut dice: Dice, secrets: Secrets) -> fork_choice.Store fails { transition.Invalid } {
+    let s = network(fork)
+    let block = ssz.Ssz.zero<types.BeaconBlock>(s)
+    if s.has(.Gloas) { block.body.signed_execution_payload_bid.message.block_hash = [1; 32] }
+    let state = first_state(s, count, is_mixed, mut dice, secrets, block.body)?
+    block.state_root = ssz.Live.root(mut state, s)
+    fork_choice.Store.new(s, move state, block, [9; 32])?
+}
+
+priv fn store_context() -> transition.Context { transition.Context.new(std.crypto.SipKey.from_bytes([3; 16])) }
+
+// ── More blocks ──
+
+/// What is up to the proposer.
+priv struct Wish {
+    parent: u64
+    slot: u64
+    /// Whether it builds on the parent's payload, if that comes apart from the parent.
+    is_full: bool
+    attestations: Vec<types.Attestation>
+    /// Tells it apart from others like it.
+    mark: u8
+}
+
+priv fn fill_block(mut state: types.BeaconState, s: spec.Spec, mut c: transition.Context, secrets: Secrets, wish: Wish) -> types.SignedBeaconBlock
+    needs { bls.Blst } fails { transition.Invalid } {
+    let signed = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+    let epoch = transition.get_current_epoch(state, s)
+    let parent_root = ssz.Ssz.root(state.latest_block_header, s)
+    let mix = transition.get_randao_mix(state, s, epoch)
+    let hash = ssz.hash_pair(parent_root, ssz.number_chunk(wish.slot * 256 + wish.mark.to_u64()))
+    signed.message.slot = wish.slot
+    signed.message.proposer_index = c.proposer(state, s)?
+    signed.message.parent_root = parent_root
+    signed.message.body.graffiti[0] = wish.mark
+    signed.message.body.attestations.items = wish.attestations.clone()
+    if s.has(.Gloas) {
+        let bid = ssz.Ssz.zero<types.SignedExecutionPayloadBid>(s)
+        bid.signature = transition.INFINITY_SIGNATURE
+        bid.message.builder_index = transition.BUILDER_INDEX_SELF_BUILD
+        bid.message.slot = wish.slot
+        bid.message.parent_block_hash = if wish.is_full { state.latest_execution_payload_bid.block_hash } else { state.latest_block_hash }
+        bid.message.block_hash = hash
+        bid.message.parent_block_root = parent_root
+        bid.message.prev_randao = mix
+        bid.message.execution_requests_root = ssz.Ssz.root(ssz.Ssz.zero<types.ExecutionRequests>(s), s)
+        signed.message.body.signed_execution_payload_bid = move bid
+        if s.has(.Izar) { signed.message.body.vrf_reveal.items = proof_of(secrets, wish.slot) }
+    } else if s.has(.Bellatrix) {
+        signed.message.body.execution_payload.parent_hash = state.latest_execution_payload_header.block_hash
+        signed.message.body.execution_payload.prev_randao = mix
+        signed.message.body.execution_payload.timestamp = transition.compute_time_at_slot(state.genesis_time, wish.slot, s)?
+        signed.message.body.execution_payload.block_hash = hash
+    }
+    transition.process_block(mut state, s, mut c, signed.message)?
+    signed.message.state_root = ssz.Live.root(mut state, s)
+    signed
+}
+
+priv fn make_block(store: fork_choice.Store, secrets: Secrets, wish: Wish) -> types.SignedBeaconBlock needs { bls.Blst } fails { transition.Invalid } {
+    let s = store.rules_of(store.blocks[wish.parent].fork).to_owned()
+    let state = ssz.Live.share<types.BeaconState>(store.state(wish.parent))
+    let c = store_context()
+    try {
+        transition.process_slots(mut state, mut s, mut c, wish.slot)?
+        let signed = fill_block(mut state, s, mut c, secrets, wish)?
+        ssz.Live.release(move state)
+        signed
+    } catch {
+        transition.Invalid { why } => {
+            ssz.Live.release(move state)
+            fail transition.Invalid { why }
+        }
+    }
+}
+
+/// Adds a block to a store, and gives its place.
+priv fn add_block(mut store: fork_choice.Store, signed: types.SignedBeaconBlock) -> u64 needs { bls.Blst } fails { transition.Invalid } {
+    match move store.begin_block(signed, true)? {
+        .Some(begun) => store.finish_block(signed, move begun, .Valid)?,
+        .None => (),
+    }
+    let s = store.rules_of(store.blocks[0].fork)
+    let .Some(place) = store.find(ssz.Ssz.root(signed.message, s)) else { fail transition.Invalid { why: "a block got lost" } }
+    place
+}
+
+/// A new block, without its attestations if they don't fit. `None` if nobody can propose.
+priv fn propose(store: fork_choice.Store, secrets: Secrets, wish: Wish) -> Option<types.SignedBeaconBlock> needs { bls.Blst } {
+    try { .Some(make_block(store, secrets, wish)?) } catch {
+        transition.Invalid { .. } => {
+            let bare = Wish { parent: wish.parent, slot: wish.slot, is_full: wish.is_full, attestations: [], mark: wish.mark }
+            try { .Some(make_block(store, secrets, bare)?) } catch { transition.Invalid { .. } => .None }
+        }
+    }
+}
+
+// ── Votes ──
+
+/// An attestation, and who signed it.
+priv struct Ballot {
+    attestation: types.Attestation
+    voters: Vec<u64>
+}
+
+/// The members of all committees of a slot in a block's chain, in their order.
+priv fn members_at(mut store: fork_choice.Store, place: u64, slot: u64) -> Vec<Vec<u64>> needs { bls.Blst } fails { transition.Invalid } {
+    let epoch = std.num.max<u64>(store.epoch_of(slot), store.epoch_of(store.blocks[place].state_slot))
+    store.at_epoch(place, epoch) { state, s, mut c =>
+        let at = c.find_committees(state, s, slot / SLOTS)?
+        let all: Vec<Vec<u64>> = []
+        for index in 0..c.committees_per_slot(at) {
+            let members: Vec<u64> = []
+            c.add_committee(at, slot, index, s, mut members)
+            all.push(members)
+        }
+        all
+    }?
+}
+
+/// The votes in a slot for a block, of those members of its committees who want that.
+priv fn cast(mut store: fork_choice.Store, place: u64, slot: u64, is_payload_there: bool, wants: Vec<bool>) -> Vec<Ballot>
+    needs { bls.Blst } fails { transition.Invalid } {
+    let epoch = store.epoch_of(slot)
+    let .Some(target) = store.checkpoint_block(place, epoch) else { fail transition.Invalid { why: "a vote has no target" } }
+    let s = store.rules_of(store.rules_of(.Phase0).fork_at(epoch)).to_owned()
+    let source = store.at_epoch(place, epoch) { state, _, mut _c => state.current_justified_checkpoint }?
+    let committees = members_at(mut store, place, slot)?
+    let ballots: Vec<Ballot> = []
+    for index in 0..committees.len() {
+        let attestation = ssz.Ssz.zero<types.Attestation>(s)
+        let says = if s.has(.Gloas) { if is_payload_there && store.blocks[place].slot < slot { 1 } else { 0 } } else if s.has(.Electra) { 0 } else { index }
+        attestation.data = types.AttestationData {
+            slot
+            index: says
+            beacon_block_root: store.blocks[place].root
+            source
+            target: types.Checkpoint { epoch, root: store.blocks[target].root }
+        }
+        let members = committees[index]
+        attestation.aggregation_bits.len = members.len()
+        attestation.aggregation_bits.bytes = Vec.filled((members.len() + 7) / 8, 0u8)
+        if s.has(.Electra) { transition.set_bit(mut attestation.committee_bits, index, true) }
+        let voters: Vec<u64> = []
+        for i in 0..members.len() {
+            if !wants[members[i]] { continue }
+            transition.set_bit(mut attestation.aggregation_bits, i, true)
+            voters.push(members[i])
+        }
+        if s.has(.Izar) { for _ in voters { attestation.pq_signatures.items.push(ssz.Seq { items: [] }) } }
+        if !voters.is_empty() { ballots.push(Ballot { attestation: move attestation, voters: move voters }) }
+    }
+    ballots
+}
