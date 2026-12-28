@@ -134,6 +134,27 @@ A state hashes its fields once (`ssz.Live.tree`), and the three branches that cl
 
 The official tests only have updates that are right. The refusals are tested on a made up chain in `pkg/light`, which has the few parts of states and blocks that clients look at.
 
+## Slots and blocks
+
+`transition.process_slots` and `process_block` change a state in place, and `state_transition` is both with the block's signature and state root. What many of their steps ask for stays in a `Context`: the proposer, the balance and the effective balances of an epoch, committees, the places of keys, and public keys as points. Each of these notes the block that decided about it, so one context can serve several branches.
+
+Processing doesn't check signatures. It leaves claims in the context, each with who signed what, and `Context.verify_claims` checks all of them in one batch. A caller that refuses a block drops them.
+
+Most of that check goes into adding up public keys, since a block of a large network has votes of more than 30,000 validators. The sum of a whole committee is kept, and the keys of those who didn't vote are taken off it. `Context.learn_committees` makes the sums of a slot while a client waits for the block.
+
+Made up states are small, so `conformance replay` also applies the blocks of a real network and compares each state root. It found two mistakes in what the context keeps from one epoch to the next, before the official tests ran again on that version. They notice the first one, with old effective balances, in 20 cases. The second one, in `learn_committees`, only shows when a client works ahead.
+
+| Blocks of real networks, one after the other, on one thread | Hoodi, 1.74 million validators | Sepolia, 2,089 validators |
+|---|---|---|
+| Blocks with the right state root and signatures | 403 of 403 | 423 of 423 |
+| A block, if nothing is done ahead | 71.0 ms (50.7 to 206.8) | 5.9 ms (4.9 to 9.9) |
+| A block, with its committees added up before | 24.5 ms (18.4 to 129.2) | 5.9 ms (4.8 to 9.8) |
+| Adding up the committees of a slot | 37.9 ms (31.3 to 49.8) | less than 0.1 ms |
+| The first block of an epoch, with the end of the last one | 361.5 ms (317.5 to 616.8) | 39.6 ms (33.6 to 43.8) |
+| Our Rattle client v0.1.0, all blocks | 56.0 ms (47.9 to 862.3) | 7.3 ms (6.0 to 110.5) |
+
+These are the middle and the range, without the first 32 blocks, which read public keys for the first time. Other programs ran on the machine, fewer of them while the Rattle client had its turn. Its times also have the reading of the block, which ours leave out. So on Hoodi ours is slower, unless the sums are made ahead.
+
 ## Upgrades
 
 The state has one type, so an upgrade changes it in place and says only what is new. Fields with a fixed number of entries are empty before their fork, so the upgrade has to make them. It has to give them their length too, which the encoding doesn't show: `fork` tests passed without it, and one of `transition` failed.
