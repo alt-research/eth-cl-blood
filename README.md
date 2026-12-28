@@ -12,6 +12,7 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 |---|---|
 | Encoding, decoding and hash tree roots of all containers, Phase 0 to Izar | 66,312 of 66,312 cases of `ssz_static` |
 | BLS signatures, on top of [blst](https://github.com/supranational/blst) | 139 of 139 cases |
+| Signatures and key agreement on secp256k1, on top of [libsecp256k1](https://github.com/bitcoin-core/secp256k1) | 959 of 1,215 cases of [Project Wycheproof](https://github.com/C2SP/wycheproof), 256 not run |
 | Everything else | Not there yet |
 
 ## Try it
@@ -20,12 +21,14 @@ It needs Blood 0.0.25, Clang and Git on Linux.
 
 ```sh
 tools/get_blst.sh
-export LIBRARY_PATH="$PWD/.native/blst"
+tools/get_secp256k1.sh
+export LIBRARY_PATH="$PWD/.native/blst:$PWD/.native/secp256k1"
 blood check
 blood test
 blood build conformance.main -o conformance
 ./conformance consensus PATH/TO/TESTS minimal fulu ssz_static
 ./conformance bls PATH/TO/BLS-TESTS
+./conformance secp256k1 .native/secp256k1/src/wycheproof
 ```
 
 The program names each case that fails, and counts those that it can't run yet.
@@ -38,6 +41,7 @@ The program names each case that fails, and counts those that it can't run yet.
 | `pkg/ssz` | Simple Serialize: encoding, hash trees, and the derive for containers |
 | `pkg/types` | All containers |
 | `pkg/bls` | Keys, signatures and their checks |
+| `pkg/secp256k1` | Signatures, recovery and key agreement for the network layer |
 | `apps/conformance` | Runs the official tests |
 | `apps/speed` | Times the parts that take most of the time |
 
