@@ -19,9 +19,16 @@ const PATIENCE: u64 = 10_000
 const WIDE: u64 = 1_048_576
 const NARROW: u64 = 262_144
 
+/// After `Taken` there is room for so many bytes of further chunks: one block with its votes, or several small
+/// ones.
+const NEXT_BYTES: u64 = 1_572_864
+
 /// How often a peer is asked whether it's still there, and how long that may take.
 const PING_EVERY: u64 = 15_000
 const PING_LIMIT: u64 = 20_000
+
+/// How many times a peer may cut off the stream for this side's RPCs before the connection ends.
+const MOST_CUTS: u64 = 5
 
 /// How many streams with pings one peer may have open.
 const MOST_ECHOES: u64 = 2
@@ -40,7 +47,7 @@ pub enum Why {
     /// It couldn't be reached.
     Unreachable
     Broken(libp2p.ConnectionError)
-    /// It sent RPCs that make no sense, or doesn't take any.
+    /// It sent RPCs that make no sense, or doesn't take any on any stream.
     BadGossip
     /// It doesn't read what it gets.
     Stuck
@@ -79,8 +86,8 @@ pub enum Event {
     Unsubscribed { conn: Conn, digest: [u8; 4], topic: libp2p.gossip.Topic }
     /// The peer wants something. It gets it with `respond`, and `end_response` in the end.
     Asked { conn: Conn, stream: u32, protocol: libp2p.reqresp.Protocol, ssz: Vec<u8> }
-    /// Little of a response waits any more, so there is room for its next chunk. Comes only after much
-    /// of it has waited.
+    /// Little of a response waits any more, and there is room for its next chunks, 1.5 MiB together. Comes once
+    /// after each chunk, or after some that were sent at the same time.
     Taken { conn: Conn, stream: u32 }
     /// The peer wants nothing more of a response, or has stopped taking it. Also comes if it has all that
     /// it wanted before `end_response`.
@@ -124,7 +131,7 @@ priv struct Stream {
     id: u32
     role: Role
     since: u64
-    /// Much of a response waits, and its caller has to hear when it doesn't any more.
+    /// A response has got a chunk, or there was no room for one, and its caller has to hear when there is.
     is_behind: bool
 }
 
@@ -134,6 +141,8 @@ priv struct Link {
     /// It is over, and only its last bytes are left to be sent.
     is_ending: bool
     is_dialed: bool
+    /// The socket has taken something of this side.
+    has_sent: bool = false
     address: libp2p.Multiaddr
     connection: libp2p.quic.Wire
     id: Option<libp2p.PeerId>
@@ -142,13 +151,21 @@ priv struct Link {
     streams: Vec<Stream>
     /// The stream for this side's RPCs, and the peer's name in the router once it's agreed on.
     gossip: Option<u32>
+    /// How many times the peer has cut that stream off.
+    gossip_cuts: u64 = 0
     peer: Option<libp2p.gossip.Peer>
     pinger: libp2p.Pinger
+    /// When the RPC began of which the rest is still to come.
+    rpc_since: u64
     pings: Option<u32>
     pinged: u64
     /// It is on the list of those that have something to send.
     is_listed: bool
 }
+
+/// Whether this side has dialed over TCP, and the socket never took anything. Whoever dials speaks first,
+/// so nobody was there.
+priv fn Link.is_unreached(link: Link) -> bool { link.is_dialed && !link.has_sent && !link.connection.is_quic() }
 
 /// What a node says of itself, and what it lets others do.
 pub struct Settings {
@@ -163,8 +180,12 @@ pub struct Settings {
     pub most: u64 = 200
     pub most_unready: u64 = 32
     pub most_from_one: u64 = 8
-    /// When so many bytes wait for all peers together, nobody gets further chunks of responses.
+    /// So many bytes of responses may wait for all peers together. `most_shared` of them go to whoever comes
+    /// first, and the rest is divided among `most` peers. So each one gets its part, whatever the others do.
     pub most_waiting: u64 = 536_870_912
+    pub most_shared: u64 = 134_217_728
+    /// RPCs of which only a part has come may have so many bytes for all peers together.
+    pub most_unfinished: u64 = 134_217_728
 }
 
 pub struct Host {
@@ -282,6 +303,35 @@ pub fn Host.dial(mut h: Host, address: libp2p.Multiaddr, id: Option<libp2p.PeerI
     h.add(true, address, libp2p.quic.Wire.over_tcp(move connection), now)
 }
 
+/// Makes room for a call from some address if too many others aren't ready yet. Those who only want to
+/// be in the way are many at one address, or slow, so the one that goes is the oldest one of the address
+/// with the most of them. Has to be called before `may_accept`.
+pub fn Host.make_room(mut h: Host, from: std.sys.SocketAddr, now: u64) {
+    let group = libp2p.gossip.group_of(from)
+    let same: u64 = 0
+    let unready: Vec<(u64, Vec<u8>)> = []
+    for place in 0..h.links.len() {
+        if !h.links[place].is_here || h.links[place].is_dialed { continue }
+        let .Some(other) = socket_of(h.links[place].address) else { continue }
+        let its = libp2p.gossip.group_of(other)
+        if its == group { same += 1 }
+        if h.links[place].id.is_none() && !h.links[place].is_ending { unready.push((place, its)) }
+    }
+    if unready.len() < h.settings.most_unready || same >= h.settings.most_from_one || h.len() >= h.settings.most { return }
+    let most: u64 = 0
+    let first: u64 = 0
+    for one in unready {
+        let count = unready.count({ other => other.1 == one.1 })
+        // Until a connection is ready, this is when it began.
+        let is_older = h.links[one.0].pinged < h.links[first].pinged
+        if count > most || count == most && is_older {
+            most = count
+            first = one.0
+        }
+    }
+    if most > 0 { h.fail(first, .Broken(.TooSlow), now) }
+}
+
 /// Whether there is room for a connection that comes from some address. Those over TCP and over QUIC
 /// count together.
 pub fn Host.may_accept(h: Host, from: std.sys.SocketAddr) -> bool {
@@ -290,7 +340,7 @@ pub fn Host.may_accept(h: Host, from: std.sys.SocketAddr) -> bool {
     let same: u64 = 0
     for link in h.links {
         if !link.is_here || link.is_dialed { continue }
-        if link.id.is_none() { unready += 1 }
+        if link.id.is_none() && !link.is_ending { unready += 1 }
         if socket_of(link.address) is .Some(other) { if libp2p.gossip.group_of(other) == group { same += 1 } }
     }
     h.len() < h.settings.most && unready < h.settings.most_unready && same < h.settings.most_from_one
@@ -304,9 +354,11 @@ fn Host.room_for_quic(h: Host) -> (u64, u64) {
     for link in h.links {
         if !link.is_here || link.connection.is_quic() { continue }
         all += 1
-        if !link.is_dialed && link.id.is_none() { unready += 1 }
+        if !link.is_dialed && link.id.is_none() && !link.is_ending { unready += 1 }
     }
-    (h.settings.most.saturating_sub(all), h.settings.most_unready.saturating_sub(unready))
+    // Calls over TCP that say nothing don't take all the places, since the endpoint can't make them go.
+    let places = std.num.max<u64>(h.settings.most_unready.saturating_sub(unready), h.settings.most_unready / 4)
+    (h.settings.most.saturating_sub(all), places)
 }
 
 /// A connection that another node has dialed.
@@ -337,7 +389,7 @@ priv fn Host.add(mut h: Host, is_dialed: bool, address: libp2p.Multiaddr, move c
     let turn: u32 = if place < h.links.len() { h.links[place].turn.wrapping_add(1) } else { 0 }
     let link = Link {
         turn, is_here: true, is_ending: false, is_dialed, address: address.clone(), connection, id: .None,
-        served: h.settings.served.clone(), streams: [], gossip: .None, peer: .None, pinger: libp2p.Pinger.new(), pings: .None,
+        served: h.settings.served.clone(), streams: [], gossip: .None, peer: .None, pinger: libp2p.Pinger.new(), pings: .None, rpc_since: now,
         pinged: now, is_listed: false,
     }
     if place == h.links.len() { h.links.push(link) } else { h.links[place] = link }
@@ -500,8 +552,16 @@ priv fn Host.greet(mut h: Host, place: u64, now: u64) {
     if h.links[place].connection.open([libp2p.IDENTIFY_PROTOCOL], NARROW) is .Some(stream) {
         h.put(place, stream, .Identify(libp2p.InfoReader.new()), now)
     }
+    h.open_gossip(place, now)
+}
+
+/// Opens the stream for this side's RPCs.
+priv fn Host.open_gossip(mut h: Host, place: u64, now: u64) {
     let versions: Vec<str> = libp2p.gossip.PROTOCOLS[..].to_vec()
-    if h.links[place].connection.open(versions, NARROW) is .Some(stream) { h.put(place, stream, .GossipOut, now) }
+    match h.links[place].connection.open(versions, NARROW) {
+        .Some(stream) => h.put(place, stream, .GossipOut, now),
+        .None => h.fail(place, .BadGossip, now),
+    }
 }
 
 priv fn Host.put(mut h: Host, place: u64, id: u32, move role: Role, since: u64) {
@@ -526,6 +586,11 @@ priv fn Host.agree(mut h: Host, place: u64, stream: u32, name: u64, now: u64) {
             let group = match socket_of(h.links[place].address) {
                 .Some(socket) => libp2p.gossip.group_of(socket),
                 .None => [],
+            }
+            if h.links[place].peer is .Some(peer) {
+                // The router knows the peer from the stream that broke.
+                h.links[place].gossip = .Some(stream)
+                return h.gossip.restart(peer)
             }
             let peer = h.gossip.connect(id, libp2p.gossip.Version.from_place(name), h.links[place].is_dialed, group, now)
             h.links[place].gossip = .Some(stream)
@@ -678,6 +743,7 @@ priv fn Host.read(mut h: Host, place: u64, stream: u32, move role: Role, bytes: 
 
 /// Gives the RPCs on that are whole, and keeps the rest for later.
 priv fn Host.read_gossip(mut h: Host, place: u64, stream: u32, move input: Vec<u8>, bytes: [u8], now: u64) {
+    if input.len() == 0 { h.links[place].rpc_since = now }
     input.push_bytes(bytes)
     // As long as the router doesn't know the peer, the bytes don't count as used. So the peer
     // can't send more of them than the stream's window has.
@@ -714,7 +780,10 @@ priv fn Host.read_gossip(mut h: Host, place: u64, stream: u32, move input: Vec<u
         return
     }
     // A long RPC comes in many parts, so it isn't moved each time.
-    if used > 0 { input.drop_front(used) }
+    if used > 0 {
+        input.drop_front(used)
+        h.links[place].rpc_since = now
+    }
     h.put(place, stream, .GossipIn(input), now)
 }
 
@@ -787,7 +856,14 @@ priv fn Host.lose(mut h: Host, place: u64, stream: u32, failure: Failure, now: u
         .Asking(request, _) => h.events.push(.Failed { conn, request, failure }),
         .Answer(request, _, _) => h.events.push(.Failed { conn, request, failure }),
         .Answering(_) => h.events.push(.Dropped { conn, stream }),
-        .GossipOut => h.fail(place, .BadGossip, now),
+        .GossipOut => {
+            h.links[place].gossip = .None
+            h.links[place].gossip_cuts += 1
+            // A peer that is about to leave can cut its streams off first, and one stream that breaks is no
+            // reason to part.
+            if failure != .Cut || h.links[place].gossip_cuts >= MOST_CUTS { return h.fail(place, .BadGossip, now) }
+            h.open_gossip(place, now)
+        }
         .Ping => {
             // Those that don't answer pings are only noticed when they can't be reached.
             h.links[place].pings = .None
@@ -862,33 +938,41 @@ pub fn Host.waiting(h: Host, conn: Conn, stream: u32) -> u64 {
     }
 }
 
-/// Whether there is room for another chunk that goes to a peer.
-priv fn Host.has_room(h: Host, place: u64) -> bool {
-    if h.links[place].connection.waiting_in_all() > MOST_WAITING { return false }
-    let all: u64 = 0
-    for link in h.links { if link.is_here { all += link.connection.waiting_in_all() } }
-    all <= h.settings.most_waiting
+/// How many bytes may wait for a peer in any case.
+priv fn Host.part_of_each(h: Host) -> u64 {
+    h.settings.most_waiting.saturating_sub(h.settings.most_shared) / std.num.max<u64>(h.settings.most, 1)
 }
 
-/// Puts bytes of a response behind those that wait already.
+/// Whether there is room for a chunk of some size that goes to a peer. Peers that don't take what they asked
+/// for can't use up all the room, however many they are.
+priv fn Host.has_room(h: Host, place: u64, size: u64) -> bool {
+    let mine = h.links[place].connection.waiting_in_all()
+    // Gossip has a limit of its own.
+    if h.links[place].gossip is .Some(stream) { mine -= h.links[place].connection.waiting(stream) }
+    if mine + size <= h.part_of_each() { return true }
+    let all: u64 = 0
+    for link in h.links { if link.is_here { all += link.connection.waiting_in_all() } }
+    if mine <= MOST_WAITING && all + size <= std.num.min<u64>(h.settings.most_shared, h.settings.most_waiting) { return true }
+    // One that is larger than such a part.
+    mine <= NARROW && all + size <= h.settings.most_waiting
+}
+
+/// Puts bytes of a response behind those that wait already, if there is room.
 priv fn Host.send_chunk(mut h: Host, place: u64, stream: u32, bytes: [u8]) -> bool {
     h.list(place)
-    if !h.links[place].connection.send(stream, bytes) { return false }
-    if h.links[place].connection.waiting(stream) > NARROW {
-        for i in 0..h.links[place].streams.len() {
-            if h.links[place].streams[i].id == stream { h.links[place].streams[i].is_behind = true }
-        }
+    for i in 0..h.links[place].streams.len() {
+        if h.links[place].streams[i].id == stream { h.links[place].streams[i].is_behind = true }
     }
-    true
+    if !h.has_room(place, bytes.len()) { return false }
+    h.links[place].connection.send(stream, bytes)
 }
 
 /// Sends a chunk of a response, whose SSZ is of the fork with some digest. False if the peer has
-/// gone or doesn't want it any more, or if too much waits for it or for all peers. A
-/// caller with a long response had best send the next chunk after `Taken`, or as long as `waiting`
-/// says that little waits.
+/// gone or doesn't want it any more, or if too much waits for it or for all peers. A caller with a long
+/// response has to wait for `Taken` before it sends the next chunks, or a slow peer loses the rest. If little waits
+/// on the peer's other streams, there is always room then.
 pub fn Host.respond(mut h: Host, conn: Conn, stream: u32, digest: [u8; 4], ssz: [u8]) -> bool {
     let .Some((place, protocol)) = h.answering(conn, stream) else { return false }
-    if !h.has_room(place) { return false }
     let out: Vec<u8> = []
     libp2p.reqresp.push_chunk(mut out, protocol, digest, ssz)
     h.send_chunk(place, stream, out)
@@ -897,7 +981,6 @@ pub fn Host.respond(mut h: Host, conn: Conn, stream: u32, digest: [u8; 4], ssz: 
 /// The same for SSZ of some length that is in Snappy's frames already.
 pub fn Host.respond_framed(mut h: Host, conn: Conn, stream: u32, digest: [u8; 4], length: u64, frames: [u8]) -> bool {
     let .Some((place, protocol)) = h.answering(conn, stream) else { return false }
-    if !h.has_room(place) { return false }
     let out: Vec<u8> = []
     libp2p.reqresp.push_framed_chunk(mut out, protocol, digest, length, frames)
     h.send_chunk(place, stream, out)
@@ -942,9 +1025,10 @@ pub fn Host.fill(mut h: Host, conn: Conn, now: u64) {
         }
     }
     h.links[place].connection.fill()
+    let next = std.num.min<u64>(NEXT_BYTES, h.part_of_each() / 2)
     for i in 0..h.links[place].streams.len() {
         let stream = h.links[place].streams[i].id
-        if h.links[place].streams[i].is_behind && h.links[place].connection.waiting(stream) <= NARROW {
+        if h.links[place].streams[i].is_behind && h.links[place].connection.waiting(stream) <= NARROW && h.has_room(place, next) {
             h.links[place].streams[i].is_behind = false
             h.events.push(.Taken { conn, stream })
         }
@@ -960,7 +1044,9 @@ pub fn Host.output(h: Host, conn: Conn) -> [u8] {
 /// Says that so many bytes of the output were sent.
 pub fn Host.sent(mut h: Host, conn: Conn, count: u64) {
     let .Some(place) = h.place_of(conn) else { return }
-    if !h.links[place].connection.is_quic() { h.links[place].connection.tcp[0].output.drop(count) }
+    if h.links[place].connection.is_quic() { return }
+    if count > 0 { h.links[place].has_sent = true }
+    h.links[place].connection.tcp[0].output.drop(count)
 }
 
 /// Has to be called every 700 ms, for all that depends on time.
@@ -968,8 +1054,34 @@ pub fn Host.tick(mut h: Host, now: u64) {
     let events: Vec<libp2p.gossip.Event> = []
     h.gossip.heartbeat(now, mut events)
     h.pass_gossip(move events, now)
+    h.limit_unfinished(now)
     for place in 0..h.links.len() {
         if h.links[place].is_here && !h.links[place].is_ending { h.tick_link(place, now) }
+    }
+}
+
+/// Parts with those whose RPCs began first, as long as too much is kept of RPCs that aren't whole.
+priv fn Host.limit_unfinished(mut h: Host, now: u64) {
+    loop {
+        let all: u64 = 0
+        let first: Option<u64> = .None
+        for place in 0..h.links.len() {
+            if !h.links[place].is_here || h.links[place].is_ending { continue }
+            for stream in h.links[place].streams {
+                if stream.role is .GossipIn(input) {
+                    if input.len() == 0 { continue }
+                    all += input.len()
+                    let is_older = match first {
+                        .Some(other) => h.links[place].rpc_since < h.links[other].rpc_since,
+                        .None => true,
+                    }
+                    if is_older { first = .Some(place) }
+                }
+            }
+        }
+        let .Some(place) = first else { return }
+        if all <= h.settings.most_unfinished { return }
+        h.fail(place, .Broken(.TooSlow), now)
     }
 }
 
@@ -977,7 +1089,7 @@ priv fn Host.tick_link(mut h: Host, place: u64, now: u64) {
     let events: Vec<libp2p.Event> = []
     let result = try h.links[place].connection.tick(now, mut events)
     h.handle_all(place, move events, now)
-    if result is .Err(e) { h.fail(place, .Broken(e), now) }
+    if result is .Err(e) { h.fail(place, if e == .TooSlow && h.links[place].is_unreached() { .Unreachable } else { .Broken(e) }, now) }
     if h.links[place].is_ending || !h.links[place].connection.is_ready() { return }
     h.give_up_slow(place, now)
     if h.links[place].pinger.waits(now) >= PING_LIMIT {

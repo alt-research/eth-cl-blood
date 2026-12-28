@@ -252,7 +252,7 @@ test "a request and its response" {
         carry(mut w)
         assert news(mut w, 0) == ["chunk", "answered"]
         // More can't come, so the one that asked was the first to end it.
-        assert w.hosts[1].take_events() == [.Dropped { conn: from, stream }]
+        assert w.hosts[1].take_events() == [.Taken { conn: from, stream }, .Dropped { conn: from, stream }]
         w.hosts[1].end_response(from, stream)
         carry(mut w)
         assert w.hosts[0].take_events().len() == 0 && w.hosts[1].take_events().len() == 0
@@ -476,14 +476,22 @@ test "connections that don't get ready" {
     provide { secp256k1.Native } {
         let w = world(1)?
         let there = w.hosts[0].dial(address(2), .None, [1; 32], 0)
+        let quiet = w.hosts[0].dial(address(3), .None, [3; 32], 0)
         let here = w.hosts[0].accept(address(2), [2; 32], 0)
+        // One socket never opens, and the other takes what this side says first.
+        w.hosts[0].sent(there, 0)
+        assert w.hosts[0].output(quiet).len() > 0
+        w.hosts[0].sent(quiet, w.hosts[0].output(quiet).len())
         wait(mut w, 9_800)
         assert w.hosts[0].take_events().len() == 0
         wait(mut w, 700)
-        assert w.hosts[0].is_over(there) && w.hosts[0].is_over(here)
+        assert w.hosts[0].is_over(there) && w.hosts[0].is_over(quiet) && w.hosts[0].is_over(here)
         let slow = Why.Broken(.TooSlow)
-        assert news(mut w, 0) == ["disconnected $slow", "disconnected $slow"]
+        assert w.hosts[0].take_events() == [
+            .Disconnected { conn: there, why: .Unreachable }, .Disconnected { conn: quiet, why: slow }, .Disconnected { conn: here, why: slow },
+        ]
         w.hosts[0].remove(there, .Ended, w.now)
+        w.hosts[0].remove(quiet, .Ended, w.now)
         w.hosts[0].remove(here, .Ended, w.now)
         w.hosts[0].remove(here, .Ended, w.now)
         assert w.hosts[0].take_events().len() == 0 && w.hosts[0].len() == 0
@@ -567,7 +575,7 @@ test "responses for many slow peers" {
         }
         let (first, a) = streams[0]
         let (second, b) = streams[1]
-        assert w.hosts[0].respond_framed(first, a, DIGEST, 2_000_000, Vec.filled(1_000_001, 0u8))
+        assert w.hosts[0].respond_framed(first, a, DIGEST, 2_000_000, Vec.filled(999_990, 0u8))
         assert !w.hosts[0].respond(second, b, DIGEST, b"a block")
         // Some of it goes, and then there is room again, also for others.
         let _ = pass(mut w, 0, first, 1, w.wires[0].there)
@@ -576,5 +584,143 @@ test "responses for many slow peers" {
         w.hosts[0].cut_response(second, b)
         carry(mut w)
         assert w.hosts[2].take_events().any({ event => event is .Failed { request: 1, failure: .Cut, .. } })
+    }
+}
+
+/// Whoever only opens connections and says nothing on them can't keep others out.
+test "calls that say nothing make room for others" {
+    provide { secp256k1.Native } {
+        let h = make_host(1, [])?
+        // One that is ready, one that this side has dialed, and one that is a bit slow.
+        let ready = h.accept(libp2p.Multiaddr.from_tcp(from(100)), [100; 32], 0)
+        h.links[0].id = .Some(h.id)
+        let dialed = h.dial(libp2p.Multiaddr.from_tcp(from(101)), .None, [101; 32], 0)
+        let slow = h.accept(libp2p.Multiaddr.from_tcp(from(102)), [102; 32], 0)
+        let calls: Vec<Conn> = []
+        for i in 0..31u64 {
+            let here = from((i / 8).to_u32() + 1)
+            h.make_room(here, i)
+            assert h.may_accept(here)
+            calls.push(h.accept(libp2p.Multiaddr.from_tcp(here), [i.to_u8(); 32], i + 1))
+        }
+        // The fourth address has 7, and the first three have 8 each, which is all that they may.
+        let events = h.take_events()
+        h.make_room(from(1), 40)
+        assert !h.may_accept(from(1)) && h.take_events().len() == 0
+        for i in 0..3u32 {
+            assert !h.may_accept(from(200))
+            h.make_room(from(200 + i), 50)
+            assert h.take_events() == [.Disconnected { conn: calls[(8 * i).to_u64()], why: .Broken(.TooSlow) }]
+            assert h.may_accept(from(200 + i))
+            let _ = h.accept(libp2p.Multiaddr.from_tcp(from(200 + i)), [(200 + i).to_u8(); 32], 50)
+        }
+        assert !h.is_over(ready) && !h.is_over(dialed) && !h.is_over(slow) && events.len() == 0
+        // One connection each, and the oldest goes.
+        let h = make_host(1, [])?
+        let first = h.accept(libp2p.Multiaddr.from_tcp(from(1)), [1; 32], 5)
+        for i in 2..33u32 { let _ = h.accept(libp2p.Multiaddr.from_tcp(from(i)), [i.to_u8(); 32], 6) }
+        h.make_room(from(200), 50)
+        assert h.may_accept(from(200)) && h.is_over(first)
+    }
+}
+
+/// Many peers may each begin with a long RPC and never end it.
+test "gossip whose end never comes" {
+    provide { secp256k1.Native } {
+        let w = world(5)?
+        for i in 1..5 { let _ = dial(mut w, i, 0) }
+        carry(mut w)
+        w.hosts[0].settings.most_unfinished = 2_500_000
+        let _ = w.hosts[0].take_events()
+        // The most that an RPC may have, and a part of it, which goes on slowly.
+        let part: Vec<u8> = []
+        libp2p.push_varint(mut part, 12_234_442)
+        part.push_bytes(Vec.filled(900_000, 0u8))
+        for i in 1..5u64 {
+            let .Some(stream) = w.hosts[i].links[0].gossip else { assert false }
+            assert w.hosts[i].links[0].connection.send(stream, if i == 4 { part[..100_000].to_vec() } else { part.clone() })
+            w.hosts[i].touch(w.wires[i - 1].there)
+            carry(mut w)
+            wait(mut w, 700)
+            if i < 3 { assert w.hosts[0].len() == 4 && !news(mut w, 0).any({ name => name.starts_with("disconnected") }) }
+        }
+        // Three of them had too much together, so the one that began first has gone. Whole ones count for nothing.
+        assert w.hosts[0].is_over(w.wires[0].here) && w.hosts[0].len() == 3
+        assert news(mut w, 0).any({ name => name.contains("TooSlow") })
+        for i in 1..4u64 { assert !w.hosts[0].is_over(w.wires[i].here) }
+    }
+}
+
+test "slow peers leave room for others" {
+    provide { secp256k1.Native } {
+        let w = world(42)?
+        // Each of 40 may have 600,000 bytes, and all share 1,500,000.
+        w.hosts[0].settings.most = 40
+        w.hosts[0].settings.most_waiting = 25_500_000
+        w.hosts[0].settings.most_shared = 1_500_000
+        let streams: Vec<(Conn, u32)> = []
+        for i in 1..42 {
+            let _ = dial(mut w, i, 0)
+            carry(mut w)
+            let _ = w.hosts[0].take_events()
+            w.hosts[i].ask(w.wires[i - 1].there, 1, [blocks(1000)], w.now)
+            carry(mut w)
+            let (from, stream, _) = asked(mut w, 0)?
+            streams.push((from, stream))
+        }
+        // The first one takes what all share, and nobody takes anything away from the others.
+        let counts: Vec<u64> = []
+        for (from, stream) in streams[..39] {
+            let count: u64 = 0
+            while w.hosts[0].respond_framed(from, stream, DIGEST, 299_000, Vec.filled(299_000, 0u8)) { count += 1 }
+            counts.push(count)
+        }
+        assert counts[0] == 5 && counts[1..].all({ count => count == 2 })
+        // One that is larger than a peer's part goes to those that have little, as long as there is room.
+        let large: Vec<u8> = Vec.filled(1_200_000, 0u8)
+        assert !w.hosts[0].respond_framed(streams[38].0, streams[38].1, DIGEST, 1_200_000, large)
+        assert w.hosts[0].respond_framed(streams[39].0, streams[39].1, DIGEST, 1_200_000, large)
+        assert !w.hosts[0].respond_framed(streams[40].0, streams[40].1, DIGEST, 1_200_000, large)
+        assert w.hosts[0].respond_framed(streams[40].0, streams[40].1, DIGEST, 299_000, large[..299_000])
+    }
+}
+
+/// Whoever sends the next chunks after `Taken` always has room for them.
+test "the next chunks of a response" {
+    provide { secp256k1.Native } {
+        let w = world(2)?
+        for i in 0..2 { assert w.hosts[i].gossip.subscribe(DIGEST, .Block, block_config(), 0) }
+        let _ = dial(mut w, 1, 0)
+        carry(mut w)
+        let _ = w.hosts[0].take_events()
+        // Others have taken all that is shared.
+        w.hosts[0].settings.most_shared = 0
+        w.hosts[0].settings.most_waiting = 400_000_000
+        w.hosts[1].ask(w.wires[0].there, 1, [blocks(1000)], w.now)
+        carry(mut w)
+        let (from, stream, _) = asked(mut w, 0)?
+        // Bytes that don't become fewer.
+        let block: Vec<u8> = []
+        for i in 0..31_250 { block.push_bytes(std.crypto.sha256("part $i")) }
+        for round in 0..30 {
+            // One small chunk, or as much as may come at once.
+            let sizes: Vec<u64> = if round % 3 == 0 { [100] } else { [1_000_000, 570_000] }
+            // A block for gossip comes in between.
+            if round % 3 == 1 { assert w.hosts[0].gossip.publish(DIGEST, .Block, block[round..900_000], w.now).is_some() }
+            w.hosts[0].fill(from, w.now)
+            for size in sizes { assert w.hosts[0].respond(from, stream, DIGEST, block[..size]) }
+            let taken: u64 = 0
+            for _ in 0..100 {
+                let _ = pass(mut w, 0, from, 1, w.wires[0].there)
+                let _ = pass(mut w, 1, w.wires[0].there, 0, from)
+                taken += w.hosts[0].take_events().count({ event => event is .Taken { .. } })
+                if taken > 0 { break }
+            }
+            assert taken == 1
+            w.now += 500
+        }
+        carry(mut w)
+        let events = w.hosts[1].take_events()
+        assert events.count({ event => event is .Chunk { .. } }) == 50 && events.count({ event => event is .Message { .. } }) == 10
     }
 }
