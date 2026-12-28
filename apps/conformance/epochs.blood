@@ -1,0 +1,175 @@
+/// The ends of epochs: `epoch_processing` does one step or all of them, and `rewards` looks at the
+/// parts of rewards one by one.
+namespace conformance
+
+/// Which cache keys a context makes doesn't matter here.
+priv fn new_context() -> transition.Context { transition.Context.new(std.crypto.SipKey.from_bytes([7; 16])) }
+
+/// Does one step at the end of an epoch. False if this program doesn't know its name.
+priv fn do_step(name: str, mut state: types.BeaconState, s: spec.Spec, mut c: transition.Context) -> bool
+    needs { bls.Blst } fails { transition.Invalid } {
+    match name {
+        "justification_and_finalization" => transition.process_justification_and_finalization(mut state, s, mut c)?,
+        "inactivity_updates" => transition.process_inactivity_updates(mut state, s, mut c)?,
+        "rewards_and_penalties" => transition.process_rewards_and_penalties(mut state, s, mut c)?,
+        "registry_updates" => transition.process_registry_updates(mut state, s, mut c)?,
+        "slashings" => transition.process_slashings(mut state, s, mut c)?,
+        "eth1_data_reset" => transition.process_eth1_data_reset(mut state, s),
+        "pending_deposits" | "pending_deposits_churn" => transition.process_pending_deposits(mut state, s, mut c)?,
+        "pending_consolidations" => transition.process_pending_consolidations(mut state, s)?,
+        "builder_pending_payments" => transition.process_builder_pending_payments(mut state, s, mut c)?,
+        "effective_balance_updates" => transition.process_effective_balance_updates(mut state, s)?,
+        "slashings_reset" => transition.process_slashings_reset(mut state, s),
+        "randao_mixes_reset" => transition.process_randao_mixes_reset(mut state, s),
+        "historical_roots_update" | "historical_summaries_update" => transition.process_historical_update(mut state, s),
+        "participation_record_updates" => transition.process_participation_record_updates(mut state),
+        "participation_flag_updates" => transition.process_participation_flag_updates(mut state),
+        "sync_committee_updates" => transition.process_sync_committee_updates(mut state, s, mut c)?,
+        "proposer_lookahead" => transition.process_proposer_lookahead(mut state, s)?,
+        "attesting_set_update" => transition.process_attesting_set_update(mut state, s, mut c)?,
+        "ptc_window" => transition.process_ptc_window(mut state, s)?,
+        "all" => transition.process_epoch(mut state, s, mut c)?,
+        _ => { return false }
+    }
+    true
+}
+
+/// Does a step on one state of a case, and compares the result with another. Without that other
+/// one, the step has to refuse.
+priv fn check_step(s: spec.Spec, place: str, name: str, before: str, after: str) -> Outcome
+    needs { std.sys.Fs, bls.Blst } fails { std.sys.IoError, snappy.Error, ssz.Fault } {
+    let start = read_packed(place, before)?
+    let expected: Option<Vec<u8>> = .None
+    if std.sys.Fs.exists("$place/$after.ssz_snappy")? { expected = .Some(read_packed(place, after)?) }
+    let state = ssz.Live.read<types.BeaconState>(s, start)?
+    // Now the state remembers its trees, and the step has to keep them right.
+    let _ = ssz.Live.root(mut state, s)
+    let c = new_context()
+    let is_known = true
+    let refusal: Option<str> = try {
+        is_known = do_step(name, mut state, s, mut c)?
+        .None
+    } catch {
+        transition.Invalid { why } => .Some(why),
+    }
+    let wrong: Option<str> = match expected {
+        .None => if refusal.is_none() { .Some("$name: accepted what it has to refuse") } else { .None },
+        .Some(bytes) => if refusal is .Some(why) { .Some("$name: refused: $why") } else { difference(mut state, s, bytes) },
+    }
+    ssz.Live.release(move state)
+    if is_known { .Known(wrong) } else { .Unknown }
+}
+
+/// What is wrong with a state that should have this encoding.
+priv fn difference(mut state: types.BeaconState, s: spec.Spec, expected: Vec<u8>) -> Option<str> {
+    let ours: Vec<u8> = []
+    ssz.Live.write(state, s, mut ours)
+    if ours != expected {
+        let at: u64 = 0
+        while at < ours.len() && at < expected.len() && ours[at] == expected[at] { at += 1 }
+        return .Some("another state: ${ours.len()} bytes for ${expected.len()}, and different ones from $at on")
+    }
+    try {
+        let fresh = ssz.Live.read<types.BeaconState>(s, expected)?
+        let is_same = ssz.Live.root(mut fresh, s) == ssz.Live.root(mut state, s)
+        ssz.Live.release(move fresh)
+        if is_same { .None } else { .Some("the right state, but another root") }
+    } catch {
+        ssz.Fault { at } => .Some("the state after it doesn't read at $at"),
+    }
+}
+
+/// `epoch_processing`: a step, and in most cases also the whole end of the epoch. False if this
+/// program doesn't know the step.
+pub fn check_epochs(s: spec.Spec, handler: str, folder: str, mut tally: Tally) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, bls.Blst } fails { std.sys.IoError } {
+    for case in std.sys.Fs.list(folder)? {
+        let place = "$folder/${case.name}"
+        let outcome: Outcome = try {
+            let own = read_network(s, place)?
+            let step = check_step(own, place, handler, "pre", "post")?
+            let is_right = match step {
+                .Known(.None) => true,
+                _ => false,
+            }
+            if is_right && std.sys.Fs.exists("$place/pre_epoch.ssz_snappy")? {
+                check_step(own, place, "all", "pre_epoch", "post_epoch")?
+            } else {
+                step
+            }
+        } catch {
+            std.sys.IoError { .. } => .Known(.Some("one of its files doesn't read")),
+            ssz.Fault { at } => .Known(.Some("doesn't read at $at")),
+            BadInput { what } => .Known(.Some("the test has no $what")),
+            yaml.Error { .. } => .Known(.Some("one of its files isn't YAML")),
+            e => .Known(.Some("one of its files doesn't unpack: $e")),
+        }
+        match outcome {
+            .Known(wrong) => tally.note(place, wrong)?,
+            .Unknown => return false,
+        }
+    }
+    true
+}
+
+// ── Rewards ──
+
+/// The rewards and penalties in a file: two lists of numbers, with the place of each before them.
+priv fn read_deltas(place: str, name: str) -> transition.Deltas
+    needs { std.sys.Fs } fails { std.sys.IoError, snappy.Error, BadInput } {
+    let bytes = read_packed(place, name)?
+    if bytes.len() < 8 { fail BadInput { what: "lists in $name" } }
+    let middle = std.bytes.load_u32_le(bytes, 4).to_u64()
+    let is_sound = std.bytes.load_u32_le(bytes, 0) == 8 && middle >= 8 && middle <= bytes.len()
+    if !is_sound || middle % 8 != 0 || bytes.len() % 8 != 0 { fail BadInput { what: "lists in $name" } }
+    transition.Deltas { rewards: numbers_in(bytes[8..middle]), penalties: numbers_in(bytes[middle..]) }
+}
+
+priv fn numbers_in(bytes: [u8]) -> Vec<u64> {
+    let numbers: Vec<u64> = []
+    for i in 0..bytes.len() / 8 { numbers.push(std.bytes.load_u64_le(bytes, 8 * i)) }
+    numbers
+}
+
+priv fn check_parts(s: spec.Spec, place: str) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, snappy.Error, ssz.Fault, BadInput } {
+    let names: Vec<str> = ["source_deltas", "target_deltas", "head_deltas"]
+    if !s.has(.Altair) { names.push("inclusion_delay_deltas") }
+    names.push("inactivity_penalty_deltas")
+    let expected: Vec<transition.Deltas> = []
+    for name in names { expected.push(read_deltas(place, name)?) }
+    let state = ssz.Live.read<types.BeaconState>(s, read_packed(place, "pre")?)?
+    let c = new_context()
+    let wrong: Option<str> = try {
+        let parts = transition.get_reward_parts(state, s, mut c)?
+        let found: Option<str> = if parts.len() != names.len() { .Some("another number of parts") } else { .None }
+        for i in 0..names.len() {
+            if found.is_none() && parts[i] != expected[i] { found = .Some("other ${names[i]}") }
+        }
+        found
+    } catch {
+        transition.Invalid { why } => .Some("refused: $why"),
+    }
+    ssz.Live.release(move state)
+    wrong
+}
+
+/// `rewards`: what each validator gains and loses, for each part. Always true: all of its folders
+/// have the same form.
+pub fn check_rewards(s: spec.Spec, folder: str, mut tally: Tally) -> bool
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for case in std.sys.Fs.list(folder)? {
+        let place = "$folder/${case.name}"
+        let wrong: Option<str> = try {
+            check_parts(read_network(s, place)?, place)?
+        } catch {
+            std.sys.IoError { .. } => .Some("one of its files doesn't read"),
+            ssz.Fault { at } => .Some("doesn't read at $at"),
+            BadInput { what } => .Some("the test has no $what"),
+            yaml.Error { .. } => .Some("one of its files isn't YAML"),
+            e => .Some("one of its files doesn't unpack: $e"),
+        }
+        tally.note(place, wrong)?
+    }
+    true
+}

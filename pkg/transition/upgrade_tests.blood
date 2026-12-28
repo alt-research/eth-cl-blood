@@ -1,0 +1,324 @@
+/// Every upgrade on made up states, which have far more of everything than those of the official
+/// tests. Those compare each field, and these look at what has to hold for any state.
+namespace transition
+
+/// All balance that belongs to somebody.
+priv fn wealth_of(state: types.BeaconState) -> u64 {
+    let sum: u64 = 0
+    state.balances.each { _, balance => sum += balance }
+    state.pending_deposits.each { _, deposit => sum += deposit.amount }
+    state.builders.each { _, builder => sum += builder.balance }
+    sum
+}
+
+/// Registers keys, and wishes to consolidate, for about half of the validators.
+priv fn add_registrations(mut state: types.BeaconState, mut d: Dice, s: spec.Spec) {
+    let count = state.validators.len()
+    let final_slot = state.finalized_checkpoint.epoch * s.slots_per_epoch
+    for i in 0..count {
+        if Dice.is_lucky(mut d, 40) { continue }
+        let data: [u8; 80] = [0; 80]
+        for k in 0..80 { data[k] = (i + k).to_u8() }
+        state.validator_pq_registrations.push(types.ValidatorPqRegistration {
+            validator_index: i
+            target_index: if Dice.is_lucky(mut d, 80) { i } else { Dice.draw(mut d, count) }
+            pq_data: data
+            sweep_threshold: Dice.draw(mut d, 3000).to_u16()
+            // The last ones came too late to count.
+            slot: if Dice.is_lucky(mut d, 85) { Dice.draw(mut d, final_slot + 1) } else { final_slot + 1 + Dice.draw(mut d, 8) }
+        })
+    }
+    for _ in 0..12 {
+        state.pending_partial_withdrawals.push(types.PendingPartialWithdrawal {
+            validator_index: Dice.draw(mut d, count), amount: Dice.draw(mut d, 3 * ETHER), withdrawable_epoch: 100
+        })
+    }
+}
+
+/// The builders that the payments name. Two thirds register a key, and some have left before.
+priv fn add_builders(mut state: types.BeaconState, mut d: Dice, s: spec.Spec, epoch: u64) {
+    for i in 0..state.builder_pending_payments.len() {
+        let builder = ssz.Ssz.zero<types.Builder>(s)
+        builder.pubkey = [(100 + i).to_u8(); 48]
+        builder.balance = Dice.draw(mut d, 1000) * ETHER
+        builder.withdrawable_epoch = if i % 5 == 4 { Dice.draw(mut d, 2 * epoch + 2) } else { spec.FAR_FUTURE }
+        state.builders.push(builder)
+        if i % 3 != 0 {
+            state.builder_pq_registrations.push(types.BuilderPqRegistration { builder_pubkey: builder.pubkey, pq_data: [i.to_u8(); 40], slot: i })
+        }
+    }
+}
+
+/// Whether the orbit of an epoch is the one that its own seed draws from everyone outside the core.
+priv fn has_right_orbit(state: types.BeaconState, s: spec.Spec, epoch: u64) -> bool {
+    let set = state.attesting_sets.at(epoch % s.attesting_set_epochs)
+    let candidates: Vec<u64> = []
+    for index in get_attesting_candidates(state, epoch) { if !set.core.items.contains(index) { candidates.push(index) } }
+    let seed = get_seed(state, s, epoch, DOMAIN_ORBIT)
+    let orbit: Vec<u64> = []
+    for i in 0..std.num.min<u64>(s.orbit_size, candidates.len()) {
+        orbit.push(candidates[Shuffle.new(seed, candidates.len(), s.shuffle_round_count).at(i)])
+    }
+    orbit.sort()
+    set.epoch == epoch && set.orbit.items == orbit && set.orbit_candidate_count == candidates.len()
+}
+
+/// What is wrong with a state after an upgrade. Nothing if all is well. `is_new` says that nothing
+/// happened since.
+priv fn fault_in(mut state: types.BeaconState, s: spec.Spec, is_new: bool) -> str {
+    let bytes: Vec<u8> = []
+    ssz.Live.write(state, s, mut bytes)
+    let fresh = try { ssz.Live.read<types.BeaconState>(s, bytes)? } catch { ssz.Fault { at } => return "it doesn't read at $at" }
+    // The state had its trees before, and has to know which parts of them are old now.
+    let has_root = ssz.Live.root(mut fresh, s) == ssz.Live.root(mut state, s)
+    let has_bits = fresh.execution_payload_availability.len == state.execution_payload_availability.len
+    ssz.Live.release(move fresh)
+    if !has_root { return "it remembers old roots" }
+    if !has_bits { return "it has another number of payloads" }
+    if !s.has(.Izar) || !is_new { return "" }
+
+    // Whoever has no key leaves, and has no more duties.
+    let epoch = get_current_epoch(state, s)
+    for index in state.proposer_lookahead.items { if state.validators.at(index).exit_epoch <= epoch { return "a proposer has left" } }
+    let wrong = ""
+    state.attesting_sets.each { _, set =>
+        if set.core.items.len() > s.core_size { wrong = "the core is too large" }
+        for index in set.core.items { if state.validators.at(index).exit_epoch != spec.FAR_FUTURE { wrong = "someone in the core has left" } }
+        for index in set.orbit.items { if state.validators.at(index).exit_epoch <= epoch { wrong = "someone in the orbit has left" } }
+    }
+    state.validators.each { _, v => if v.pubkey != [0; 48] || v.withdrawal_credentials != ssz.ZERO_ROOT { wrong = "an old key is still there" } }
+    state.pending_partial_withdrawals.each { _, it =>
+        let key = state.validators.at(it.validator_index).pq_pubkey
+        if key[3] != (it.validator_index + 3).to_u8() || key[4] != (it.validator_index + 4).to_u8() { wrong = "someone without a key waits for a withdrawal" }
+    }
+    state.builders.each { i, builder =>
+        if builder.pubkey != [0; 48] { wrong = "a builder still has its old key" }
+        if i % 3 == 0 && builder.withdrawable_epoch > epoch { wrong = "a builder without a key stays" }
+        if i % 3 != 0 && builder.withdrawable_epoch == spec.FAR_FUTURE && builder.pq_pubkey != [i.to_u8(); 40] { wrong = "a builder has another key" }
+    }
+    wrong
+}
+
+/// Takes a state into the next fork and through two epochs of it. Says what goes wrong.
+priv fn fault_after_upgrade(mut state: types.BeaconState, mut s: spec.Spec, to: spec.Fork) -> str needs { bls.Blst } {
+    let c = example_context()
+    let before = wealth_of(state)
+    let slot = state.slot
+    try {
+        upgrade_to(mut state, mut s, mut c, to)?
+        if s.fork != to || state.fork.current_version != s.version_of(to) { return "it has another fork" }
+        if wealth_of(state) != before { return "it has ${wealth_of(state)} in place of $before" }
+        let fault = fault_in(mut state, s, true)
+        if fault != "" { return fault }
+        let epoch = get_current_epoch(state, s)
+        if to == .Izar && !(has_right_orbit(state, s, epoch) && has_right_orbit(state, s, epoch + 1)) { return "it has another orbit" }
+        process_slots(mut state, mut s, mut c, slot + 2 * s.slots_per_epoch + 1)?
+    } catch {
+        Invalid { why } => return "it refuses: $why",
+    }
+    let fault = fault_in(mut state, s, false)
+    if fault == "" { "" } else { "after two epochs, $fault" }
+}
+
+/// All upgrades of many states, with a note for each that goes wrong.
+priv fn try_upgrades() -> Vec<str> needs { bls.Blst } {
+    let notes: Vec<str> = []
+    let keys = some_keys(170)
+    let d = Dice { last: 2 }
+    for i in 1..spec.FORKS.len() {
+        let to = spec.FORKS[i]
+        let s = spec.Spec.minimal(spec.FORKS[i - 1])
+        s.checks_signatures = false
+        // So few that not everyone fits in.
+        s.core_size = 16
+        s.orbit_size = 8
+        for epoch in [1u64, 7, 23, 63] {
+            let start = d.last
+            let rules = s.clone()
+            rules.epochs[to.index()] = epoch + 1
+            let state = try { some_state(mut d, rules, keys, epoch)? } catch {
+                Invalid { why } => {
+                    notes.push("$to, epoch $epoch, from $start: no state: $why")
+                    continue
+                }
+            }
+            if to == .Izar {
+                add_registrations(mut state, mut d, rules)
+                add_builders(mut state, mut d, rules, epoch)
+            }
+            let _ = ssz.Live.root(mut state, rules)
+            // The first slot of the fork.
+            state.slot += 1
+            let fault = fault_after_upgrade(mut state, mut rules, to)
+            ssz.Live.release(move state)
+            if fault != "" { notes.push("$to, epoch $epoch, from $start: $fault") }
+        }
+    }
+    notes
+}
+
+test "made up states get through every upgrade with all their balance" {
+    provide { bls.Blst } {
+        let all = ""
+        for note in try_upgrades() { all = "$all\n$note" }
+        assert all == ""
+    }
+}
+
+test "all forks can start at once, but in order" {
+    provide { bls.Blst } {
+        let s = spec.Spec.minimal(.Phase0)
+        s.checks_signatures = false
+        for i in 1..spec.FORKS.len() { s.epochs[i] = 6 }
+        let state = example_state(s, 0)
+        let keys = some_keys(64)
+        let validator = ssz.Ssz.zero<types.Validator>(s)
+        validator.effective_balance = s.max_effective_balance
+        validator.exit_epoch = spec.FAR_FUTURE
+        validator.withdrawable_epoch = spec.FAR_FUTURE
+        for key in keys {
+            validator.pubkey = key
+            state.validators.push(validator)
+            state.balances.push(s.max_effective_balance)
+        }
+        let c = example_context()
+        let skipped = try { upgrade_to(mut state, mut s, mut c, .Bellatrix)?; "" } catch { Invalid { why } => why }
+        let same = try { upgrade_to(mut state, mut s, mut c, .Phase0)?; "" } catch { Invalid { why } => why }
+        let still = s.fork
+        // Without any keys, nobody could attest after Izar. So it starts later.
+        s.epochs[spec.Fork.Izar.index()] = 100
+        let refusal = try { process_slots(mut state, mut s, mut c, 6 * s.slots_per_epoch)?; "" } catch { Invalid { why } => why }
+        let version = state.fork.current_version
+        let previous = state.fork.previous_version
+        let epoch = state.fork.epoch
+        ssz.Live.release(move state)
+        assert skipped == "forks can't be left out" && same == "forks can't be left out" && still == .Phase0
+        assert refusal == ""
+        assert s.fork == .Heze && version == s.version_of(.Heze) && previous == s.version_of(.Gloas) && epoch == 6
+    }
+}
+
+/// Upgrades a state that has to survive that.
+priv fn must_upgrade(mut state: types.BeaconState, s: spec.Spec, to: spec.Fork) -> str needs { bls.Blst } {
+    let rules = s.clone()
+    try { upgrade_to(mut state, mut rules, mut example_context(), to)?; "" } catch { Invalid { why } => why }
+}
+
+test "Electra lets only what is too much wait" {
+    provide { bls.Blst } {
+        let s = spec.Spec.minimal(.Deneb)
+        let state = example_state(s, 8)
+        // The first three have 32, 40 and 40 ether. Only the first two want more of it to count.
+        for i in 0..3 {
+            state.balances.set(i, if i == 0 { 32 * ETHER } else { 40 * ETHER })
+            state.validators.edit(i) { mut v => v.withdrawal_credentials[0] = if i < 2 { 2 } else { 1 } }
+        }
+        let refusal = must_upgrade(mut state, s, .Electra)
+        let waiting = state.pending_deposits.to_vec()
+        let balances = state.balances.to_vec()
+        ssz.Live.release(move state)
+        assert refusal == "" && waiting.len() == 1
+        assert waiting[0].pubkey == [1; 48] && waiting[0].amount == 8 * ETHER && waiting[0].slot == 0
+        assert balances[0] == 32 * ETHER && balances[1] == 32 * ETHER && balances[2] == 40 * ETHER
+    }
+}
+
+/// A state of Heze in which all validators have registered keys.
+priv fn registered_state(s: spec.Spec, count: u64) -> types.BeaconState {
+    let state = example_state(s, count)
+    for i in 0..count {
+        state.validator_pq_registrations.push(types.ValidatorPqRegistration {
+            validator_index: i, pq_data: [(i + 1).to_u8(); 80], target_index: i, sweep_threshold: 0, slot: 0
+        })
+    }
+    state
+}
+
+test "Izar settles the payments of builders without a key, and no others" {
+    provide { bls.Blst } {
+        let s = spec.Spec.minimal(.Heze)
+        let state = registered_state(s, 64)
+        let epoch = get_current_epoch(state, s)
+        for i in 0..4 {
+            let builder = ssz.Ssz.zero<types.Builder>(s)
+            builder.pubkey = [(200 + i).to_u8(); 48]
+            builder.withdrawable_epoch = if i == 2 { epoch - 2 } else { spec.FAR_FUTURE }
+            state.builders.push(builder)
+            let payment = ssz.Ssz.zero<types.BuilderPendingPayment>(s)
+            payment.withdrawal.builder_index = i
+            payment.withdrawal.amount = 10 + i
+            // Enough votes for all but the last one.
+            payment.weight = if i == 3 { 0 } else { 1_000_000 * ETHER }
+            state.builder_pending_payments.set(i, payment)
+        }
+        // The first one has a key, and changed its mind once.
+        for key in [7u8, 8] {
+            state.builder_pq_registrations.push(types.BuilderPqRegistration { builder_pubkey: [200; 48], pq_data: [key; 40], slot: 1 })
+        }
+        let refusal = must_upgrade(mut state, s, .Izar)
+        let builders = state.builders.to_vec()
+        let payments = state.builder_pending_payments.to_vec()
+        let withdrawals = state.builder_pending_withdrawals.to_vec()
+        ssz.Live.release(move state)
+        assert refusal == ""
+        assert builders[0].pq_pubkey == [8; 40] && builders[0].withdrawable_epoch == spec.FAR_FUTURE
+        assert builders[1].withdrawable_epoch == epoch && builders[2].withdrawable_epoch == epoch - 2
+        assert payments[0].withdrawal.amount == 10
+        for i in 1..4 { assert payments[i].withdrawal.amount == 0 && payments[i].weight == 0 }
+        assert withdrawals.len() == 2 && withdrawals[0].amount == 11 && withdrawals[1].amount == 12
+    }
+}
+
+test "Izar takes keys and limits only if they make sense" {
+    provide { bls.Blst } {
+        let s = spec.Spec.minimal(.Heze)
+        let state = registered_state(s, 64)
+        let epoch = get_current_epoch(state, s)
+        for i in 1..5 {
+            state.validators.edit(i) { mut v =>
+                v.withdrawal_credentials[0] = 2
+                v.effective_balance = 64 * ETHER
+            }
+            state.balances.set(i, 64 * ETHER)
+        }
+        let old_key = compute_legacy_xmss_pubkey([0; 48])
+        state.validator_pq_registrations.edit(0) { mut it => for k in 0..40 { it.pq_data[k] = old_key[k] } }
+        // Less than its balance, less than anybody can have, all that is possible, and too much.
+        for (i, threshold) in [(1u64, 40u16), (2, 31), (3, 8192), (4, 8193)] {
+            state.validator_pq_registrations.edit(i) { mut it => it.sweep_threshold = threshold }
+        }
+        let refusal = must_upgrade(mut state, s, .Izar)
+        let validators = state.validators.to_vec()
+        ssz.Live.release(move state)
+        assert refusal == ""
+        assert validators[0].exit_epoch == epoch
+        for i in 1..64 { assert validators[i].exit_epoch == spec.FAR_FUTURE && validators[i].pq_pubkey == [(i + 1).to_u8(); 40] }
+        let limits: Vec<u64> = []
+        for i in 1..5 { limits.push(validators[i].max_effective_balance / ETHER) }
+        assert limits == [64, 2048, 8192, 2048]
+    }
+}
+
+test "Izar consolidates at once, except for what was to be withdrawn" {
+    provide { bls.Blst } {
+        let s = spec.Spec.minimal(.Heze)
+        let state = registered_state(s, 64)
+        for target in [10u64, 12] { state.validators.edit(target) { mut v => v.withdrawal_credentials[0] = 2 } }
+        state.pending_consolidations.push(types.PendingConsolidation { source_index: 9, target_index: 10 })
+        // A wish that came as a registration, in place of a key.
+        state.validator_pq_registrations.edit(11) { mut it => it.target_index = 12 }
+        for (index, amount) in [(9u64, 3u64), (9, 2), (13, 1)] {
+            state.pending_partial_withdrawals.push(types.PendingPartialWithdrawal { validator_index: index, amount: amount * ETHER, withdrawable_epoch: 100 })
+        }
+        let before = state.balances.to_vec()
+        let refusal = must_upgrade(mut state, s, .Izar)
+        let after = state.balances.to_vec()
+        let waiting = state.pending_partial_withdrawals.len()
+        let consolidations = state.pending_consolidations.len()
+        ssz.Live.release(move state)
+        assert refusal == "" && waiting == 3 && consolidations == 0
+        assert after[9] == 5 * ETHER && after[10] == before[10] + before[9] - 5 * ETHER
+        assert after[11] == 0 && after[12] == before[12] + before[11]
+        assert after[13] == before[13]
+    }
+}
