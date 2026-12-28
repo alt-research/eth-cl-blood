@@ -6,6 +6,37 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 
 > **Work in progress.** Nothing here is ready for use. Blood itself is early pre-alpha, and its makers say not to use its cryptography and TLS in production. Do not run validators with real ETH on this.
 
+## What works
+
+| Part | Official tests (v1.7.3, minimal and mainnet) |
+|---|---|
+| Encoding, decoding and hash tree roots of all containers, Phase 0 to Izar | 66,312 of 66,312 cases of `ssz_static` |
+| Everything else | Not there yet |
+
+## Try it
+
+It needs Blood 0.0.25 and Clang on Linux.
+
+```sh
+blood check
+blood test
+blood build conformance.main -o conformance
+./conformance PATH/TO/consensus-spec-tests/tests minimal fulu ssz_static
+```
+
+The program names each case that fails, and counts those that it can't run yet.
+
+## Where things are
+
+| Folder | |
+|---|---|
+| `pkg/spec` | Forks, presets and a network's settings |
+| `pkg/ssz` | Simple Serialize: encoding, hash trees, and the derive for containers |
+| `pkg/types` | All containers |
+| `apps/conformance` | Runs the official tests |
+
+[docs/DESIGN.md](docs/DESIGN.md) says why it is built like this, with measurements. [docs/CLIENTS.md](docs/CLIENTS.md) says what was learned from which client.
+
 ## Licenses
 
 GPL-3.0-only, see [LICENSE](LICENSE). The folder `.claude/skills/blood` holds the instructions for coding agents from the [Blood repository](https://github.com/anomalyco/blood) at v0.0.25, under its MIT license.
