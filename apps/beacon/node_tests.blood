@@ -18,7 +18,8 @@ priv fn local_setup(w: World, number: u8, has_quic: bool) -> Setup needs { secp2
 /// Opens the chain of a node in a folder, with the network's first block, at the time of a test.
 priv fn open_local(folder: str, w: World, setup: Setup, now_ms: u64) -> Option<Chain> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, bls.Blst, std.tasks.Tasks } {
     let anchor = Anchor { state: share_state(w.made[0].state), block: w.made[0].signed.clone() }
-    let settings = Settings { columns: needed_columns(w.network, setup.name, setup.groups), ..test_settings(w) }
+    // One state is enough, so that each start has blocks from before what is final.
+    let settings = Settings { state_epochs: 100, columns: needed_columns(w.network, setup.name, setup.groups), ..test_settings(w) }
     let .Ok(pair) = move (try Chain.open(folder, settings, .Some(move anchor), [3; 32])) else { return .None }
     let (chain, _) = move pair
     chain.ahead_ms.store(now_ms.to_i64() - std.sys.Clock.wall().ns / 1_000_000, .Relaxed)
@@ -70,8 +71,41 @@ priv fn wait_for_record(signs: Signs) -> str needs { std.sys.Clock, std.tasks.Ta
     }
 }
 
-/// One node has a chain, and another one that only knows the first block gets all of it from there.
-/// What went wrong.
+/// Runs a node from its folder that knows another one, until it has a head. What went wrong.
+priv fn catch_up(folder: str, w: World, setup: Setup, record: str, root: [u8; 32], now_ms: u64) -> str
+    needs {
+        bls.Blst, kzg.Ckzg, secp256k1.Native, libp2p.quic.Engine, libp2p.node.Ends, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio
+        std.tasks.Tasks, Execution
+    } {
+    let .Some(chain) = move open_local(folder, w, setup, now_ms) else { return "the chain can't be opened" }
+    defer Chain.close(move chain)
+    let known: Vec<discv5.Record> = []
+    if (try discv5.Record.from_text(record)) is .Ok(found) { known.push(found.clone()) }
+    let whole = Setup { trusted: known, ..setup.clone() }
+    let signs = Signs.new()
+    defer Signs.release(move signs)
+    let trouble = ""
+    scope {
+        let run = fork { try run_node(chain, whole, signs) }
+        if !wait_for_head(chain, root) { trouble = "the head is of slot ${chain.board.view().head_slot}, with ${signs.peers.load(.Relaxed)} peers" }
+        let before = clock_ms()
+        signs.stop.store(true, .Release)
+        let end = std.tasks.Task.join_ok(move run)
+        if trouble == "" { trouble = trouble_at_end(end, clock_ms() - before) }
+    }
+    trouble
+}
+
+priv fn trouble_at_end(end: Result<Option<str>, Trouble>, time_ms: u64) -> str {
+    match end {
+        .Ok(.Some(why)) => "the node ended: $why",
+        .Err(Trouble { text }) => text.clone(),
+        _ => if time_ms > LONGEST_FAREWELL_MS { "the end took $time_ms ms" } else { "" },
+    }
+}
+
+/// One node has a chain, and another one that only knows the first block gets all of it from there. That
+/// one stops on the way, and goes on from its own disk. What went wrong.
 priv fn sync_a_pair(w: World, last: u64, place: str, has_quic: bool) -> str
     needs {
         bls.Blst, kzg.Ckzg, secp256k1.Native, libp2p.quic.Engine, libp2p.node.Ends, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio
@@ -82,43 +116,32 @@ priv fn sync_a_pair(w: World, last: u64, place: str, has_quic: bool) -> str
     let now_ms = w.time_of(w.made[last].slot + 1, 100)
     let .Some(old) = move open_local("$place/old", w, first, now_ms) else { return "the first chain can't be opened" }
     defer Chain.close(move old)
-    let .Some(new) = move open_local("$place/new", w, second, now_ms) else { return "the second chain can't be opened" }
-    defer Chain.close(move new)
     let parcels = w.parcels_for([first.clone(), second.clone()])
-    let (one, two) = (Signs.new(), Signs.new())
-    defer Signs.release(move one)
-    defer Signs.release(move two)
-    let root = w.made[last].root
+    // By then an epoch is final.
+    let middle = last
+    while w.made[middle].slot > TWO_FINAL_EPOCHS + 1 { middle = w.made[middle].parent }
+    let signs = Signs.new()
+    defer Signs.release(move signs)
     let trouble = ""
     scope {
-        let run_old = fork { try run_node(old, first, one) }
-        give_all(old, parcels)
-        if !wait_for_head(old, root) { trouble = "the first node has another head" }
-        let record = wait_for_record(one)
-        let run_new = fork {
-            let known: Vec<discv5.Record> = []
-            if (try discv5.Record.from_text(record)) is .Ok(found) { known.push(found.clone()) }
-            let setup = Setup { trusted: known, ..second.clone() }
-            try run_node(new, setup, two)
-        }
-        if trouble == "" && !wait_for_head(new, root) {
-            let view = new.board.view()
-            trouble = "the second node has slot ${view.head_slot} for the head, with ${two.peers.load(.Relaxed)} peers"
-        }
-        let before = clock_ms()
-        two.stop.store(true, .Release)
-        let end_new = std.tasks.Task.join_ok(move run_new)
-        one.stop.store(true, .Release)
-        let end_old = std.tasks.Task.join_ok(move run_old)
-        for (name, end) in [("first", end_old), ("second", end_new)] {
-            if trouble != "" { break }
-            match end {
-                .Ok(.Some(why)) => { trouble = "the $name node ended: $why" }
-                .Err(Trouble { text }) => { trouble = "the $name node: $text" }
-                _ => {}
+        let run = fork { try run_node(old, first, signs) }
+        let given: u64 = 0
+        for (turn, goal) in [("first", middle), ("second", last)] {
+            // The first parcel is of the second block of the world.
+            give_all(old, parcels[given..goal])
+            given = goal
+            if !wait_for_head(old, w.made[goal].root) { trouble = "the node that has the chain got no further than slot ${old.board.view().head_slot}" }
+            if trouble == "" && old.board.view().finalized.epoch == 0 { trouble = "nothing is final" }
+            if trouble == "" { trouble = catch_up("$place/new", w, second, wait_for_record(signs), w.made[goal].root, now_ms) }
+            if trouble != "" {
+                trouble = "$trouble, the $turn time"
+                break
             }
         }
-        if trouble == "" && clock_ms() - before > LONGEST_FAREWELL_MS { trouble = "the end took ${clock_ms() - before} ms" }
+        let before = clock_ms()
+        signs.stop.store(true, .Release)
+        let end = std.tasks.Task.join_ok(move run)
+        if trouble == "" { trouble = trouble_at_end(end, clock_ms() - before) }
     }
     trouble
 }
@@ -129,7 +152,7 @@ priv fn sync_in(fork: spec.Fork, has_quic: bool)
         bls.Blst, kzg.Ckzg, secp256k1.Native, libp2p.quic.Engine, libp2p.node.Ends, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random
         std.sys.Stdio, std.tasks.Tasks, std.r#test.Asserts, Execution
     } fails { transition.Invalid, std.sys.IoError } {
-    let (w, last) = long_world(fork, 44)?
+    let (w, last) = long_world(fork, 60)?
     defer World.release(move w)
     let folder = std.r#test.TempDir.with_prefix("node")?
     defer std.r#test.TempDir.close_quiet(move folder)
