@@ -12,18 +12,28 @@ priv fn soon(end: u64) -> u64 needs { std.sys.Clock } { std.num.min(now_ms() + L
 @derive(Copy, Eq)
 priv struct Preferred { slot: u64, root: [u8; 32], fee_recipient: [u8; 20], gas_limit: u64 }
 
+/// How often in a row a node is told what a proposer wants, if it says that something is wrong with it. After
+/// that, only now and then.
+priv const TRIES: u64 = 4
+
+/// What a proposer wants, signed, but no node has taken it yet.
+priv struct Waiting { what: Preferred, signed: types.SignedProposerPreferences, tries: u64 }
+
 /// What was planned already.
 pub struct Planned {
     /// The last epoch in which something was planned.
     pub epoch: Option<u64> = .None
     /// For which epoch our validators were looked up.
     pub looked_up: Option<u64> = .None
+    /// In which epoch it was said that no node knows our keys.
+    priv missed: Option<u64> = .None
     /// For which epoch the nodes know who gets the fees, and what we will do.
     pub told: Option<u64> = .None
     /// Whether duties are new since the nodes were told.
     pub is_new: bool = false
     /// Which preferences the nodes have.
     priv preferred: Vec<Preferred> = []
+    priv waiting: Vec<Waiting> = []
     /// The keys without leaves that were told.
     priv spent: Vec<[u8; 48]> = []
 }
@@ -33,23 +43,43 @@ priv fn has_duties(status: str) -> bool {
     status == "active_ongoing" || status == "active_exiting" || status.starts_with("pending")
 }
 
-/// Asks which of our keys the chain knows, and under which number.
-priv fn look_up(desk: Desk, slot: u64, until: u64) -> bool needs { Nodes, Diary, std.sys.Clock, std.tasks.Tasks } {
-    let kind = desk.plan.chain.key_kind(desk.plan.clock.epoch_of(slot))
-    // Until Izar no node knows a validator by its post-quantum key, and then only by that.
-    let pubkeys = desk.book.with { book => [pubkey for pubkey in book.pubkeys if validator_core.kind_of(pubkey) == kind] }
-    let .Some(request) = validator_core.ask_validators(pubkeys) else { return false }
-    let answer = ask_any<Vec<validator_core.Known>>(desk, request, PATIENCE, until) { answer =>
+/// Which of these keys a state knows, as validators that have duties.
+priv fn find_keys(desk: Desk, pubkeys: Vec<[u8; 48]>, at: Option<u64>, until: u64) -> Result<Vec<validator_core.Ours>, str>
+    needs { Nodes, Diary, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(request) = validator_core.ask_validators(pubkeys, at) else { return .Ok([]) }
+    let known = match ask_any<Vec<validator_core.Known>>(desk, request, PATIENCE, until, { answer =>
         try { .Ok(validator_core.read_validators(answer.body)?) } catch { validator_core.BadAnswer { why } => .Err(why) }
-    }
-    let known = match answer {
+    }) {
         .Ok(known) => known,
-        .Err(why) => { Diary.write("slot $slot: nobody says who our validators are: $why"); return false }
+        .Err(why) => return .Err(why),
     }
     let ours: Vec<validator_core.Ours> = []
     for one in known {
-        if !pubkeys.contains(one.pubkey) { continue }
-        if has_duties(one.status) { ours.push(validator_core.Ours { index: one.index, pubkey: one.pubkey }) }
+        if pubkeys.contains(one.pubkey) && has_duties(one.status) { ours.push(validator_core.Ours { index: one.index, pubkey: one.pubkey }) }
+    }
+    .Ok(ours)
+}
+
+/// Asks which of our keys the chain knows, and under which number. Says whether that is enough for this
+/// epoch.
+priv fn look_up(desk: Desk, mut planned: Planned, slot: u64, until: u64) -> bool needs { Nodes, Diary, std.sys.Clock, std.tasks.Tasks } {
+    let epoch = desk.plan.clock.epoch_of(slot)
+    let kind = desk.plan.chain.key_kind(epoch)
+    // Until Izar no node knows a validator by its post-quantum key, and then only by that.
+    let pubkeys = desk.book.with { book => [pubkey for pubkey in book.pubkeys if validator_core.kind_of(pubkey) == kind] }
+    if pubkeys.is_empty() { return false }
+    let answer = find_keys(desk, pubkeys, .None, until)
+    // Izar's first block isn't there yet when Izar begins, and the state of the head still has the keys of
+    // before. Some nodes know what the state will be in this slot. If none does, it's asked again soon.
+    let is_first = epoch == desk.plan.chain.spec.start_of(.Izar)
+    if is_first && answer == .Ok([]) {
+        // Those that don't know it say so each time, and then the first block is worth more.
+        let short = std.num.min(until, now_ms() + desk.plan.clock.slot_length / 4)
+        if find_keys(desk, pubkeys, .Some(slot), short) is .Ok(ours) { answer = .Ok(ours) }
+    }
+    let ours = match answer {
+        .Ok(ours) => ours,
+        .Err(why) => { Diary.write("slot $slot: nobody says who our validators are: $why"); return false }
     }
     let was = desk.book.with { mut book =>
         // Whoever is new has duties, too.
@@ -58,8 +88,11 @@ priv fn look_up(desk: Desk, slot: u64, until: u64) -> bool needs { Nodes, Diary,
         book.ours = ours.clone()
         was
     }
-    if was != ours.len() { Diary.write("slot $slot: ${ours.len()} of our ${pubkeys.len()} keys belong to validators that have duties") }
-    true
+    if was != ours.len() || ours.is_empty() && planned.missed != .Some(epoch) {
+        Diary.write("slot $slot: ${ours.len()} of our ${pubkeys.len()} keys belong to validators that have duties")
+        planned.missed = .Some(epoch)
+    }
+    !is_first || !ours.is_empty()
 }
 
 priv fn indices_of(desk: Desk) -> Vec<u64> {
@@ -209,7 +242,9 @@ priv fn tell_nodes(desk: Desk, slot: u64, epoch: u64, until: u64) -> bool needs 
             requests.push(validator_core.send_sync_places(duties, (period + 1) * length))
         }
     }
-    if s.fork_at(epoch) < spec.Fork.Gloas && !recipients.is_empty() { requests.push(validator_core.send_recipients(recipients)) }
+    // From Gloas on, the proposers say it themselves, except in Izar's first epoch.
+    let is_told = s.fork_at(epoch) < spec.Fork.Gloas || epoch != 0 && epoch == s.start_of(.Izar)
+    if is_told && !recipients.is_empty() { requests.push(validator_core.send_recipients(recipients)) }
     let all_took = true
     for request in requests {
         let told = tell_all(desk, request, until)
@@ -225,42 +260,58 @@ priv fn prefer(desk: Desk, mut planned: Planned, slot: u64, epoch: u64, until: u
     needs { Nodes, validator_core.Signer, Diary, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let chain: view validator_core.Chain = desk.plan.chain
     let messages: Vec<types.ProposerPreferences> = []
-    let news: Vec<Preferred> = []
     let asked: Vec<([u8; 48], validator_core.Harmless)> = []
-    let fork = chain.spec.fork_at(epoch)
+    planned.preferred.retain { old => old.slot > slot }
+    planned.waiting.retain { old => old.what.slot > slot }
     for at in [epoch, epoch + 1] {
-        // Izar draws the proposers of its first epoch anew, so nobody knows them before.
-        if chain.spec.fork_at(at) < spec.Fork.Gloas || chain.key_kind(at) != chain.key_kind(epoch) { continue }
+        // Izar draws the proposers of its first epoch anew, so nobody knows them before, and then nobody
+        // passes this on.
+        if chain.spec.fork_at(at) < spec.Fork.Gloas || at != 0 && at == chain.spec.start_of(.Izar) { continue }
         let (duties, root) = desk.book.with { book => book.duties.blocks_of(at) }
         for duty in duties {
             if duty.slot <= slot { continue }
             let (may_sign, wants) = desk.book.with { book => (book.lookout.may_sign(duty.pubkey), book.per_key.wants(duty.pubkey)) }
             if !may_sign { continue }
+            // If something else is wanted now, the nodes hear of it again.
+            let new = Preferred { slot: duty.slot, root, fee_recipient: wants.fee_recipient, gas_limit: wants.gas_limit }
+            if planned.preferred.contains(new) || planned.waiting.any({ old => old.what == new }) { continue }
+            planned.waiting.retain { old => old.what.slot != duty.slot }
             let message = types.ProposerPreferences {
                 dependent_root: root, proposal_slot: duty.slot, validator_index: duty.validator_index
                 fee_recipient: wants.fee_recipient, target_gas_limit: wants.gas_limit
             }
-            // If something else is wanted now, the nodes hear of it again.
-            let new = Preferred { slot: duty.slot, root, fee_recipient: wants.fee_recipient, gas_limit: wants.gas_limit }
-            if planned.preferred.contains(new) { continue }
-            news.push(new)
             asked.push((duty.pubkey, chain.preferences(message)))
             messages.push(message)
         }
     }
-    if messages.is_empty() { return }
-    let signatures = sign_harmless(desk, asked)
-    let signed: Vec<types.SignedProposerPreferences> = []
-    for i in 0..messages.len() {
-        if signatures[i] is .Some(seal) { signed.push(validator_core.signed_preferences(messages[i], seal)) }
+    if !messages.is_empty() {
+        let signatures = sign_harmless(desk, asked)
+        for i in 0..messages.len() {
+            let .Some(seal) = signatures[i] else { continue }
+            let m = messages[i]
+            planned.waiting.push(Waiting {
+                what: Preferred { slot: m.proposal_slot, root: m.dependent_root, fee_recipient: m.fee_recipient, gas_limit: m.target_gas_limit }
+                signed: validator_core.signed_preferences(m, seal)
+                tries: 0
+            })
+        }
     }
-    let told = tell_all(desk, validator_core.send_preferences(fork, signed), until)
-    if told.count == 0 {
-        Diary.write("slot $slot: no node took what our proposers want: ${told.why}")
-        return
+    // Before the genesis, no node knows who proposes. So this goes on, but not each time.
+    if planned.waiting.is_empty() || !planned.waiting.any({ one => one.tries < TRIES }) && slot % TRIES != 0 { return }
+    // What no node has taken is sent again as it is: a post-quantum key can't sign for each try.
+    let signed = [one.signed.clone() for one in planned.waiting]
+    let told = tell_all(desk, validator_core.send_preferences(chain.spec.fork_at(epoch), signed), until)
+    let still: Vec<Waiting> = []
+    let are_new = false
+    for i in 0..planned.waiting.len() {
+        let one = planned.waiting[i].clone()
+        let is_taken = if told.left is .Some(places) { !places.contains(i) } else { false }
+        one.tries += 1
+        if one.tries == 1 && !is_taken { are_new = true }
+        if is_taken { planned.preferred.push(one.what) } else { still.push(one) }
     }
-    planned.preferred.retain { old => old.slot >= slot }
-    for new in news { planned.preferred.push(new) }
+    if are_new || told.count == 0 && told.left is .None { Diary.write("slot $slot: no node took what our proposers want in ${still.len()} slots: ${told.why}") }
+    planned.waiting = still
 }
 
 /// Asks whether the network hears of keys of ours that don't sign yet. If it does, someone else has
@@ -340,7 +391,7 @@ pub fn plan_in(desk: Desk, mut planned: Planned, slot: u64)
         let _ = plan_blocks(desk, slot, epoch, soon(end))
         if fork >= spec.Fork.Gloas { plan_payloads(desk, slot, epoch, soon(end)) }
     }
-    if planned.looked_up != .Some(epoch) && look_up(desk, slot, end) { planned.looked_up = .Some(epoch) }
+    if planned.looked_up != .Some(epoch) && look_up(desk, mut planned, slot, end) { planned.looked_up = .Some(epoch) }
     if desk.book.with({ book => book.ours.is_empty() }) { return }
 
     if plan_votes(desk, slot, epoch, soon(end)) { planned.is_new = true }
