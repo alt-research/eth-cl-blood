@@ -378,6 +378,7 @@ test "a peer starts again on another stream" {
     clear(mut s.node, s.peers, 0)
     let _ = tell(mut s.node, peer, graft(), 0)
     assert s.node.mesh(DIGEST, .Block).contains(peer)
+    for i in 0..2 { let _ = tell(mut s.node, s.peers[i], ihave([id_for([i.to_u8()])]), 0) }
     // A message, a subscription and more wait for it.
     assert s.node.publish(DIGEST, .Block, text_of(1, 100), 0).is_some()
     s.node.peers[0].put_subscription(NAME, false)
@@ -388,6 +389,8 @@ test "a peer starts again on another stream" {
     assert s.node.take_waiting() == [peer]
     assert s.node.peers[0].queued_bytes == 0 && !s.node.mesh(DIGEST, .Block).contains(peer)
     assert heard(mut s.node, peer, 0) == [.Subscribe(true)]
+    // What it was asked for before may never have come to it, so that isn't a promise.
+    assert s.node.promises.map({ promise => promise.peer }) == [s.peers[1]]
     // It still follows the topic, so the next heartbeat takes it back.
     tick(mut s.node, 700)
     assert s.node.mesh(DIGEST, .Block).contains(peer)
@@ -396,4 +399,123 @@ test "a peer starts again on another stream" {
     s.node.disconnect(peer, 700)
     s.node.restart(peer)
     assert !s.node.take_waiting().contains(peer)
+}
+
+/// What unpacks to much counts as much, also if it was sent in few bytes.
+test "messages that are much larger than what was sent" {
+    let node = Gossip.new(Config { most_pending_bytes: 80_000_000, ..Config.new(Pace {}) }, [1; 32], 0)
+    node.digests = [DIGEST]
+    assert node.subscribe(DIGEST, .Block, block_config(), 0)
+    let peers = add_peers(mut node, 1, 0)
+    let count: u64 = 0
+    for i in 0..30 {
+        let rpc = message(text_of(i.to_u8(), 2_000_000))
+        assert rpc.len() < 100_000
+        count += tell(mut node, peers[0], rpc, 0).len()
+    }
+    assert count > 0 && count <= 10
+}
+
+/// Peers that follow the topic of blocks, at a router that follows the votes of a subnet too.
+priv fn crowd(count: u64) -> Stage {
+    let s = stage(count)
+    assert s.node.subscribe(DIGEST, .Vote(0), Topic.Vote(0).config(Pace {}, 100.0), 0)
+    s
+}
+
+/// Another message for each number, on some topic.
+priv fn numbered(topic: Topic, number: u64, size: u64) -> Vec<u8> {
+    let text = text_of(9, size)
+    std.bytes.store_u64_le_slice(mut text, 0, number)
+    let body: Vec<u8> = []
+    push_field(mut body, 2, pack(text))
+    push_field(mut body, 4, topic.name(DIGEST))
+    in_field(2, body)
+}
+
+/// Whoever says much takes the room for their own messages only.
+test "a peer can't keep out what others say" {
+    for (size, count) in [(100u64, 5000u64), (9_000_000, 20)] {
+        let s = crowd(2)
+        let taken: u64 = 0
+        for i in 0..count { taken += tell(mut s.node, s.peers[0], numbered(.Block, i, size), 0).len() }
+        assert taken > 1 && taken < count
+        // The other one is heard, and the first one again once there are verdicts.
+        assert tell(mut s.node, s.peers[1], numbered(.Block, count, size), 0).len() == 1
+        let id = MessageId.new(NAME, 1, { let text = text_of(9, size); std.bytes.store_u64_le_slice(mut text, 0, 0); text })
+        s.node.report(id, .Ignore, 0)
+        assert tell(mut s.node, s.peers[0], numbered(.Block, count + 1, size), 0).len() == 1
+        assert tell(mut s.node, s.peers[0], numbered(.Block, count + 2, size), 0).len() == 0
+        // It counts for nobody any more once it's gone, whoever is in that place then.
+        s.node.disconnect(s.peers[0], 0)
+        tick(mut s.node, 2_000_000)
+        tick(mut s.node, 4_000_000)
+        assert s.node.messages.pending == 0 && s.node.messages.pending_bytes == 0
+    }
+}
+
+/// Votes and the like can't keep out blocks, however many send them.
+test "blocks come through a flood of votes" {
+    for (size, count) in [(100u64, 1000u64), (9_000_000, 3)] {
+        let s = crowd(20)
+        let taken: u64 = 0
+        for i in 0..20 {
+            for n in 0..count { taken += tell(mut s.node, s.peers[i], numbered(.Vote(0), 1000 * i + n, size), 0).len() }
+        }
+        assert taken > 1 && taken < 20 * count
+        assert tell(mut s.node, s.peers[19], numbered(.Block, 1, size), 0).len() == 1
+    }
+}
+
+/// If the rest of the program never says what became of a message, it doesn't take up room for long.
+test "messages without a verdict" {
+    let s = stage(2)
+    for peer in s.peers { let _ = tell(mut s.node, peer, graft(), 0) }
+    let first = b"first".to_vec()
+    let second = b"second".to_vec()
+    let third = b"third".to_vec()
+    let _ = tell(mut s.node, s.peers[0], message(first), 0)
+    let _ = tell(mut s.node, s.peers[0], message(second), 0)
+    s.node.report(id_for(first), .Ignore, 0)
+    let _ = tell(mut s.node, s.peers[0], message(third), 20_000)
+    clear(mut s.node, s.peers, 20_000)
+    tick(mut s.node, 30_000)
+    assert s.node.messages.pending == 2
+    tick(mut s.node, 30_001)
+    assert s.node.messages.pending == 1 && s.node.messages.by_peer[0].count == 1
+    clear(mut s.node, s.peers, 30_001)
+    // It isn't new, and nobody waits for it any more.
+    assert tell(mut s.node, s.peers[1], message(second), 30_001).len() == 0
+    s.node.report(id_for(second), .Accept, 30_001)
+    assert heard(mut s.node, s.peers[1], 30_001).len() == 0
+    s.node.report(id_for(third), .Accept, 30_001)
+    assert heard(mut s.node, s.peers[1], 30_001) == [.Message(pack(third))]
+    tick(mut s.node, 100_000)
+    assert s.node.messages.pending == 0 && s.node.messages.waiting.len() == 0
+}
+
+/// What this side has asked for and doesn't want any more is no broken promise.
+test "promises on a topic that this side has left" {
+    for leaves in [false, true] {
+        let s = stage(1)
+        let _ = tell(mut s.node, s.peers[0], ihave([id_for(b"a text")]), 0)
+        assert s.node.promises.len() == 1
+        if leaves {
+            s.node.unsubscribe(DIGEST, .Block, 10)
+            let _ = tell(mut s.node, s.peers[0], message(b"a text"), 20)
+        }
+        tick(mut s.node, 5000)
+        assert s.node.peers[0].behaviour == if leaves { 0.0 } else { 1.0 }
+    }
+}
+
+/// A socket that takes both kinds of addresses gives those of IPv4 in the form of IPv6. All of them
+/// would be one group then.
+test "groups of addresses" {
+    let v4 = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, 1, 2, 3]), 9000)
+    let mapped = std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 10, 1, 2, 3]), 9001)
+    let v6 = std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets([32, 1, 13, 184, 1, 2, 3, 4, 5, 6, 255, 255, 10, 1, 2, 3]), 9000)
+    let home = std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]), 9000)
+    assert group_of(v4) == [10, 1, 2, 3] && group_of(mapped) == group_of(v4)
+    assert group_of(v6) == [32, 1, 13, 184, 1, 2, 3, 4] && group_of(home) == [0, 0, 0, 0, 0, 0, 0, 0]
 }

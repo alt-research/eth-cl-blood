@@ -43,7 +43,7 @@ priv struct Channel {
     published: u64
 }
 
-priv struct Promise { peer: Peer, id: MessageId, until: u64 }
+priv struct Promise { peer: Peer, channel: u64, id: MessageId, until: u64 }
 
 pub struct Gossip {
     config: Config
@@ -217,7 +217,11 @@ priv fn Gossip.note_invalid(mut g: Gossip, place: u64, channel: u64, now: u64) {
 pub fn group_of(address: std.sys.SocketAddr) -> Vec<u8> {
     match address {
         .V4 { ip, .. } => ip.octets()[..].to_vec(),
-        .V6 { ip, .. } => ip.octets()[..8].to_vec(),
+        .V6 { ip, .. } => {
+            let bytes = ip.octets()
+            // One of IPv4, from a socket that takes both.
+            if bytes[..12].eq([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255]) { bytes[12..].to_vec() } else { bytes[..8].to_vec() }
+        }
     }
 }
 
@@ -258,12 +262,14 @@ pub fn Gossip.connect(mut g: Gossip, id: libp2p.PeerId, version: Version, is_dia
 }
 
 /// The stream to a peer broke, and there is another one now. What waited for the peer is gone, it hears
-/// again what this side follows, and the next heartbeats choose anew whether it's in a mesh.
+/// again what this side follows, and the next heartbeats choose anew whether it's in a mesh. It hasn't promised
+/// anything, since what it was asked for may be lost too.
 pub fn Gossip.restart(mut g: Gossip, peer: Peer) {
     let .Some(place) = g.find(peer) else { return }
     g.empty_queue(place)
     g.peers[place].subscriptions = []
     g.peers[place].control = []
+    g.promises.retain({ promise => promise.peer != peer })
     for i in 0..g.channels.len() {
         g.leave_mesh(i, peer)
         if g.channels[i].is_joined { g.peers[place].put_subscription(g.channels[i].name, true) }
@@ -420,6 +426,8 @@ pub fn Gossip.unsubscribe(mut g: Gossip, digest: [u8; 4], topic: Topic, now: u64
     let .Some(channel) = g.channel(digest, topic) else { return }
     if !g.channels[channel].is_joined { return }
     g.channels[channel].is_joined = false
+    // What still comes isn't looked at, so nobody could keep a promise.
+    g.promises.retain({ promise => promise.channel != channel })
     for place in 0..g.peers.len() {
         if g.peers[place].is_here {
             g.peers[place].put_subscription(g.channels[channel].name, false)
@@ -502,7 +510,7 @@ pub fn Gossip.publish(mut g: Gossip, digest: [u8; 4], topic: Topic, ssz: [u8], n
     // A peer that has promised to send it may find out first that this side has it.
     g.keep_promise(id)
     let message = g.messages.add(Message {
-        id, topic: channel, verdict: .Some(.Accept), beat: g.beat, is_kept: true, users: 0,
+        id, topic: channel, verdict: .Some(.Accept), beat: g.beat, is_kept: true, users: 0, load: 0, is_vital: true,
         rpc: write_message(name, data), senders: [], asked: [],
     })
     let good = g.followers_above(channel, g.config.publish_threshold)
@@ -599,12 +607,15 @@ priv fn Gossip.receive_message(mut g: Gossip, place: u64, message: [u8], now: u6
         g.note_invalid(place, channel, now)
         return true
     }
-    if g.messages.pending >= g.config.most_pending
-        || g.messages.pending_bytes + data.len() > g.config.most_pending_bytes { return true }
+    let rpc = write_message(g.channels[channel].name, data)
+    let load = rpc.len() + ssz.len()
+    let is_vital = topic.is_vital()
+    if !g.messages.has_room(from, is_vital, load, g.config) { return true }
     let _ = g.messages.add(Message {
-        id, topic: channel, verdict: .None, beat: 0, is_kept: true, users: 0,
-        rpc: write_message(g.channels[channel].name, data), senders: [from], asked: [],
+        id, topic: channel, verdict: .None, beat: 0, is_kept: true, users: 0, load, is_vital,
+        rpc, senders: [from], asked: [],
     })
+    g.messages.waiting.push_back((id, now))
     if data.len() >= g.config.idontwant_size { g.refuse_copies(channel, id, from) }
     if g.is_timed(channel) { g.start_timing(channel, id, from, now) }
     events.push(.Message { id, digest, topic, ssz, from })
@@ -774,7 +785,7 @@ priv fn Gossip.receive_ihave(mut g: Gossip, place: u64, message: [u8], now: u64)
     g.dice.choose(mut ids, room)
     if ids.len() == 0 { return true }
     if g.promises.len() < MOST_PROMISES {
-        g.promises.push(Promise { peer: g.name_peer(place), id: ids[0], until: now + g.config.iwant_followup })
+        g.promises.push(Promise { peer: g.name_peer(place), channel, id: ids[0], until: now + g.config.iwant_followup })
     }
     g.peers[place].asked += ids.len()
     let body: Vec<u8> = []
@@ -894,6 +905,7 @@ pub fn Gossip.heartbeat(mut g: Gossip, now: u64, mut events: Vec<Event>) {
         }
         if fresh[channel].len() > 0 { g.announce(channel, fresh[channel]) }
     }
+    g.messages.give_up(now, g.config)
     g.messages.age(g.beat + 1 - std.num.min<u64>(g.beat + 1, g.config.history_length), now, g.config)
     if decays { g.forget_channels() }
 }
