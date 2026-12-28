@@ -1,0 +1,119 @@
+/// First states: against another program's, and with chains that go on from them.
+namespace genesis
+
+/// Bytes from hexadecimal digits.
+priv fn bytes_32(digits: str) -> [u8; 32] {
+    let bytes: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut bytes, std.enc.hex_decode_vec(digits) ?? [])
+    bytes
+}
+
+test "ethereum-genesis-generator has the same validators, proposers and payload committees" {
+    // What its version 6.2.15 has for 64 validators from the same words, after these blocks. Only the
+    // first sync committees differ: it draws others than the specs do.
+    let cases: Vec<(str, str, Vec<u64>, str)> = [
+        (
+            "--fulu 0",
+            "0f7fe296761495af012c26a749bb53b7b244ca7db4be8eae56ebfbb112160949",
+            [20u64, 12, 34, 54, 62, 8, 45, 58, 63, 16, 20, 5, 35, 55, 17, 54],
+            "f3e8699d6ee614e2683a8a56b1653f31ba5c40856a1dd027dde89c51c077c843"
+        ),
+        (
+            "--gloas 0",
+            "6eeec92cc2532f8bb1022c09685e1942befb04adf1ed3f2ef5504e30634d2d15",
+            [38u64, 4, 32, 26, 11, 21, 54, 42, 52, 21, 38, 35, 2, 45, 29, 62],
+            "0287d529fae01b797a24500bbb8e0f24d55718578d2dc36e6f02751d2a5c83d8"
+        ),
+    ]
+    provide { std.sys.MemFs, std.sys.Random.Live, bls.Blst } {
+        for i in 0..cases.len() {
+            let (options, hash, proposers, validators_root) = cases[i].clone()
+            let settings = settings_of(options)?
+            let s = settings.network()
+            let first = first_block_of(s)
+            first.block_hash = bytes_32(hash)
+            let state = first_state(s, make_validators(settings, s, "/case$i")?, first)?
+            defer ssz.Live.release(move state)
+            assert state.proposer_lookahead.items == proposers
+            assert state.genesis_validators_root == bytes_32(validators_root)
+            if s.has(.Gloas) {
+                assert state.ptc_window.at(8).items == [36, 60, 60, 46, 17, 30, 52, 21, 30, 21, 46, 36, 58, 17, 52, 17]
+                assert state.ptc_window.at(23).items == [15, 63, 15, 8, 45, 39, 24, 33, 63, 45, 39, 33, 45, 39, 34, 15]
+            }
+        }
+    }
+}
+
+test "a chain can start with each fork, and goes on over the next forks" {
+    let cases: [(str, spec.Fork); 5] = [
+        ("--fulu never", .Electra), ("--fulu 0 --gloas 1 --heze 2", .Fulu), ("--gloas 0 --heze 1", .Gloas), ("--gloas 0 --heze 0", .Heze), ("--fulu 1", .Electra)
+    ]
+    provide { std.sys.MemFs, std.sys.Random.Live, bls.Blst } {
+        for i in 0..cases.len() {
+            let (options, fork) = cases[i]
+            let folder = "/net$i"
+            let made = made_state(settings_of(options)?, folder)?
+            assert made.fork == fork && made.validator_count == 64
+            let network = network_config.read_folder(folder)?
+            let .Some(state) = network.read_genesis_file(folder)? else { assert false; return }
+            defer ssz.Live.release(move state)
+            let s = network.s.clone()
+            assert transition.is_valid_genesis_state(state, s)
+            // The first block is empty, but for the bid that the state has.
+            let body = ssz.Ssz.zero<types.BeaconBlockBody>(s)
+            if s.has(.Gloas) {
+                body.signed_execution_payload_bid.message = state.latest_execution_payload_bid.clone()
+                assert state.latest_execution_payload_bid.parent_block_hash == made.execution_hash && state.latest_block_hash == made.execution_hash
+                assert state.latest_execution_payload_bid.block_hash == [0; 32]
+            } else {
+                assert state.latest_execution_payload_header.block_hash == made.execution_hash
+            }
+            // What the forks' upgrades leave wrong for a chain that starts with them.
+            let fresh = transition.Context.new(std.crypto.SipKey.from_bytes([2; 16]))
+            let committee = transition.get_next_sync_committee(state, s, mut fresh)?
+            assert state.current_sync_committee.with { it => it.pubkeys.items == committee.pubkeys.items } && state.next_sync_committee.with { it => it.pubkeys.items == committee.pubkeys.items }
+            if fork == .Fulu || fork == .Gloas { assert state.deposit_requests_start_index == 64 }
+            if s.has(.Gloas) {
+                assert state.latest_execution_payload_bid.gas_limit == 60_000_000
+                assert state.execution_payload_availability.len == s.slots_per_historical_root && state.execution_payload_availability.bytes.all { it => it == 255 }
+            }
+            assert state.latest_block_header.body_root == ssz.Ssz.root(body, s)
+            assert state.fork.current_version == s.version_of(fork) && state.fork.previous_version == s.version_of(spec.FORKS[fork.index() - 1])
+            // Three epochs without blocks, so over all forks that are set.
+            let now = s.clone()
+            let c = transition.Context.new(std.crypto.SipKey.from_bytes([1; 16]))
+            transition.process_slots(mut state, mut now, mut c, 24)?
+            assert state.slot == 24 && now.fork == s.fork_at(3) && state.fork.current_version == s.version_of(now.fork)
+        }
+    }
+}
+
+/// Why a block isn't taken, or nothing.
+priv fn why_refused(payload: types.ExecutionPayload) -> str needs { std.sys.Fs, bls.Blst } {
+    try { let _ = make_state("/net", std.bytes.of_str(answer_with(payload)))?; "" } catch { Trouble { why } => why.clone() }
+}
+
+test "a block or a deposit that doesn't fit is refused" {
+    provide { std.sys.MemFs, std.sys.Random.Live, bls.Blst } {
+        let settings = settings_of("--validators 8")?
+        let s = settings.network()
+        make_network("/net", settings)?
+        let good = first_block_of(s)
+        let bad = good.clone()
+        bad.gas_limit += 1
+        assert why_refused(bad).contains("but by its fields it is")
+        let late = good.clone()
+        late.timestamp += 1
+        late.block_hash = payload_hash.block_hash(s, late, [0; 32], ssz.Ssz.zero<types.ExecutionRequests>(s))
+        assert why_refused(late).starts_with("the first block is of another time")
+        std.test.assert_eq_str("no block", try { let _ = make_state("/net", std.bytes.of_str("{\"result\":null}"))?; "" } catch { Trouble { why } => why.clone() }, "the first block has no number")
+        assert !(std.sys.Fs.exists("/net/genesis.ssz")?)
+        std.test.assert_eq_str("the right one", why_refused(good), "")
+        assert std.sys.Fs.exists("/net/genesis.ssz")?
+        // A deposit that its validator didn't sign makes no validator.
+        let deposits = read_deposits(std.sys.Fs.read("/net/deposit_data.json")?)?
+        deposits[3].amount += 1
+        std.sys.Fs.write("/net/deposit_data.json", std.bytes.of_str(deposits_text(deposits, s)))?
+        assert why_refused(good).contains("too few validators")
+    }
+}

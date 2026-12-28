@@ -9,36 +9,73 @@ namespace transition
 /// All that happens at the end of the current epoch. It goes through the validators once, and
 /// then only through columns with what it needs of them.
 pub fn process_epoch(mut state: types.BeaconState, s: spec.Spec, mut ctx: Context) needs { bls.Blst } fails { Invalid } {
+    provide { std.tasks.Tasks.Deterministic } { process_epoch_parallel(mut state, s, mut ctx)? }
+}
+
+/// The same on all threads that `Tasks` gives. The result doesn't depend on how many they are.
+pub fn process_epoch_parallel(mut state: types.BeaconState, s: spec.Spec, mut ctx: Context) needs { bls.Blst, std.tasks.Tasks } fails { Invalid } {
     ctx.start()
     let is_electra = s.has(.Electra)
     let search = if is_electra { search_for(depositors(next_deposits(state, s), s)) } else { no_search() }
-    let c = look_at_all(state, s, mut search)?
+    let has_rows = follow_registry(mut ctx, state, s)
+    let c = look_at_all(state, s, if has_rows { ctx.rows } else { no_rows() }, mut search)?
     tell_found(search, mut ctx, c.marks.len())
     if moment_of(state, s) is .Some(now) { ctx.active = .Some((now, active_of(state, s, c, c.epoch, c.active)?)) }
+
+    // The attesters whose duties are fixed now are known already, and so is their seed. Their shuffle
+    // takes longer than all other steps together, so it's done beside them.
+    let to_fix = epoch_to_fix(state, s)
+    let seed = get_seed(state, s, to_fix, DOMAIN_BEACON_ATTESTER)
+    let is_shuffled = s.has(.Gloas) && !s.has(.Izar)
+    let members: Vec<u32> = if is_shuffled { c.later.clone() } else { [] }
+    let rounds = s.shuffle_round_count
+    let outcome: Result<Followed, Invalid> = .Err(Invalid { why: "" })
+    scope {
+        let shuffling = fork { shuffled_members(members, seed, rounds) }
+        outcome = try { .Ok(settle_epoch(mut state, s, mut ctx, mut c)?) } catch { e => .Err(e) }
+        members = std.tasks.Task.join_ok(move shuffling)
+    }
+    let Followed { now, next, weights } = match move outcome {
+        .Ok(followed) => move followed,
+        .Err(e) => fail e,
+    }
+    if s.has(.Izar) { draw_attesting_set(mut state, s, mut ctx, c, Sum { balance: now, count: c.active.count })? }
+    if s.has(.Gloas) {
+        let committees = if is_shuffled { committees_from(s, to_fix, move members) } else { shuffle_committees(state, s, to_fix, ssz.ZERO_ROOT)? }
+        add_ptcs(mut state, s, draw_ptcs(state, s, committees, weights)?)
+        if last_block(state, s) is .Some(root) {
+            committees.decision = root
+            keep_committees(mut ctx, move committees)
+        }
+    }
+    learn_next(mut ctx, state, s, c, next, move weights)?
+}
+
+/// All steps but those that need the shuffled attesters. It gives the new effective balances.
+priv fn settle_epoch(mut state: types.BeaconState, s: spec.Spec, mut ctx: Context, mut c: Columns) -> Followed needs { bls.Blst, std.tasks.Tasks } fails { Invalid } {
     let votes = count_votes(state, s, mut ctx, mut c)?
     justify(mut state, s, votes)?
 
-    let balances = state.balances.to_vec()
-    if c.epoch > GENESIS_EPOCH {
-        if s.has(.Altair) {
-            let scores = state.inactivity_scores.to_vec()
-            let has_changed = settle(c, Terms.of(state, s, c, votes)?, s.effective_balance_increment, mut scores, mut balances)?
-            if has_changed { put_scores(mut state, scores) }
-        } else {
-            apply_parts(parts_of_records(state, s, c, votes)?, true, mut balances)?
-        }
+    let balances: Vec<u64> = []
+    if c.epoch > GENESIS_EPOCH && s.has(.Altair) {
+        let (settled, scores) = settle_all(state, s, c, Terms.of(state, s, c, votes)?)?
+        balances = settled
+        if scores is .Some(new) { put_scores(mut state, new) }
+    } else {
+        balances = state.balances.to_vec()
+        if c.epoch > GENESIS_EPOCH { apply_parts(parts_of_records(state, s, c, votes)?, true, mut balances)? }
     }
     let left = update_registry(mut state, s, mut ctx, c)?
     if s.has(.Izar) { for i in left { c.marks[i] = c.marks[i] & ~LASTS } }
     let total = ctx.total_active_balance(state, s)?
     pay_for_slashings(state, s, total, c, who_pays(state, s, c, left), mut balances)?
     if !s.has(.Heze) { process_eth1_data_reset(mut state, s) }
-    if is_electra {
+    if s.has(.Electra) {
         apply_deposits(mut state, s, mut ctx, mut c, mut balances)?
         consolidate(mut state, c.epoch + 1, mut balances)?
     }
     if s.has(.Gloas) { process_builder_pending_payments(mut state, s, mut ctx)? }
-    let sums = follow_balances(mut state, s, mut c, balances)?
+    let followed = follow_balances(mut state, s, mut c, balances)?
     state.balances.replace(balances)
     process_slashings_reset(mut state, s)
     process_randao_mixes_reset(mut state, s)
@@ -49,10 +86,8 @@ pub fn process_epoch(mut state: types.BeaconState, s: spec.Spec, mut ctx: Contex
     } else {
         process_participation_record_updates(mut state)
     }
-    if s.has(.Fulu) { add_proposers(mut state, s, draw_proposers(state, s, c)?) }
-    if s.has(.Izar) { draw_attesting_set(mut state, s, mut ctx, c, Sum { balance: sums.now, count: c.active.count })? }
-    if s.has(.Gloas) { add_ptcs(mut state, s, draw_ptcs(state, s, mut ctx, c)?) }
-    learn_next(mut ctx, state, s, c, sums.next)?
+    if s.has(.Fulu) { add_proposers(mut state, s, draw_proposers(state, s, c, followed.weights)?) }
+    followed
 }
 
 // ── Votes ──
@@ -150,7 +185,9 @@ pub fn process_pending_consolidations(mut state: types.BeaconState, s: spec.Spec
 /// Lets effective balances follow the real ones.
 pub fn process_effective_balance_updates(mut state: types.BeaconState, s: spec.Spec) fails { Invalid } {
     let c = Columns.of(state, s)?
-    let _ = follow_balances(mut state, s, mut c, state.balances.to_vec())?
+    let balances = state.balances.to_vec()
+    check_balances(s, c, balances)?
+    let _ = apply_moves(mut state, mut c, [moves_of(s, c, balances, 0, balances.len())])
 }
 
 // ── Builders ──
