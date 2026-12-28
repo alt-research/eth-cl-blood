@@ -1,0 +1,215 @@
+/// Tests with real signatures: what is given out does what it should in a state.
+namespace slasher
+
+/// The rules of a network that started with a fork.
+priv fn started_with(fork: spec.Fork) -> spec.Spec {
+    let s = spec.Spec.minimal(fork)
+    for other in spec.FORKS { if s.has(other) { s.epochs[other.index()] = 0 } }
+    s
+}
+
+/// The secret key of a validator is the next number. Several sign together.
+priv fn signed_by(indices: [u64], message: [u8; 32]) -> [u8; 96] needs { bls.Blst } {
+    let all: Vec<bls.Signature> = []
+    for index in indices {
+        let secret: [u8; 32] = [0; 32]
+        secret[31] = (index + 1).to_u8()
+        if move bls.SecretKey.read(secret) is .Some(key) {
+            all.push(key.sign(message))
+            bls.SecretKey.wipe(move key)
+        }
+    }
+    bls.Signature.sum(all).write()
+}
+
+/// A state in epoch 5 whose 16 validators have keys that sign.
+priv fn signing_state(s: spec.Spec) -> types.BeaconState needs { bls.Blst } {
+    let state = transition.example_state(s, 16)
+    for i in 0..16u64 {
+        let secret: [u8; 32] = [0; 32]
+        secret[31] = (i + 1).to_u8()
+        if move bls.SecretKey.read(secret) is .Some(key) {
+            let pubkey = key.public_key().write()
+            state.validators.edit(i) { mut validator => validator.pubkey = pubkey }
+            bls.SecretKey.wipe(move key)
+        }
+    }
+    state
+}
+
+priv fn signed_vote(state: types.BeaconState, s: spec.Spec, source: u64, target: u64, variant: u8, indices: Vec<u64>) -> types.IndexedAttestation
+    needs { bls.Blst } {
+    let data = test_data(source, target, variant)
+    let domain = transition.get_domain(state, s, transition.DOMAIN_BEACON_ATTESTER, target)
+    types.IndexedAttestation {
+        attesting_indices: ssz.Seq { items: indices.clone() }, data, pq_signatures: ssz.Seq { items: [] }
+        signature: signed_by(indices, transition.compute_signing_root(data, domain, s))
+    }
+}
+
+priv fn signed_header(state: types.BeaconState, s: spec.Spec, slot: u64, proposer: u64, variant: u8) -> types.SignedBeaconBlockHeader
+    needs { bls.Blst } {
+    let signed = test_header(slot, proposer, variant)
+    let domain = transition.get_domain(state, s, transition.DOMAIN_BEACON_PROPOSER, slot / s.slots_per_epoch)
+    signed.signature = signed_by([proposer], transition.compute_signing_root(signed.message, domain, s))
+    signed
+}
+
+/// A slasher that has all kinds of findings.
+priv fn give_all(mut slasher: Slasher, state: types.BeaconState, s: spec.Spec) needs { bls.Blst, std.sys.Fs, std.test.Asserts } fails { Trouble } {
+    // Two votes for one target.
+    assert slasher.take_vote(signed_vote(state, s, 3, 4, 0, [1, 2, 3]))
+    slasher.step(5)?
+    assert slasher.take_vote(signed_vote(state, s, 3, 4, 1, [2, 3, 4]))
+    slasher.step(5)?
+    // The newer one surrounds the older one, and the other way round.
+    assert slasher.take_vote(signed_vote(state, s, 2, 3, 0, [5, 7]))
+    assert slasher.take_vote(signed_vote(state, s, 1, 5, 0, [6]))
+    slasher.step(5)?
+    assert slasher.take_vote(signed_vote(state, s, 1, 4, 2, [5]))
+    assert slasher.take_vote(signed_vote(state, s, 2, 3, 0, [6]))
+    slasher.step(5)?
+    // Two blocks for one slot.
+    assert slasher.take_header(signed_header(state, s, 33, 9, 0))
+    assert slasher.take_header(signed_header(state, s, 33, 9, 1))
+    slasher.step(5)?
+}
+
+priv fn open_signed(folder: str, s: spec.Spec) -> Slasher needs { std.sys.Fs } fails { Trouble } {
+    provide { std.sys.Random.Fixed } { Slasher.open(folder, [9; 32], s.slots_per_epoch, simple_config())? }
+}
+
+priv fn test_context() -> transition.Context { transition.Context.new(std.crypto.SipKey.from_bytes([3; 16])) }
+
+test "each fork can slash for what is given out" {
+    provide { std.sys.MemFs, bls.Blst } {
+        for fork in [spec.Fork.Phase0, .Altair, .Bellatrix, .Capella, .Deneb, .Electra, .Fulu, .Gloas] {
+            let s = started_with(fork)
+            let state = signing_state(s)
+            defer ssz.Live.release(move state)
+            let c = test_context()
+            let slasher = open_signed("/slasher-${fork.index()}", s)?
+            defer Slasher.close(move slasher)
+            give_all(mut slasher, state, s)?
+            // Two at first, and then the others.
+            let given = slasher.take_found(state, s, mut c, [4; 32], 2)
+            assert given.len() == 2
+            for more in move slasher.take_found(state, s, mut c, [4; 32], 10) { given.push(move more) }
+            std.test.assert_eq("findings of $fork", [(finding.way, finding.validators.clone()) for finding in given], [
+                (Way.Double, [2u64, 3]), (.Surrounded, [6]), (.Surrounding, [5]), (.Blocks, [9])
+            ])
+            assert slasher.take_found(state, s, mut c, [4; 32], 10).is_empty()
+            let slashed: Vec<u64> = []
+            for finding in given {
+                assert finding.is_usable
+                match finding.proof {
+                    .Attester { slashing } => transition.process_attester_slashing(mut state, s, mut c, slashing)?
+                    .Proposer { slashing } => transition.process_proposer_slashing(mut state, s, mut c, slashing)?
+                }
+                c.verify_claims(state, [5; 32])?
+                slashed.append_copy(finding.validators)
+            }
+            for i in 0..16u64 { assert state.validators.at(i).slashed == slashed.contains(i) }
+            assert slasher.counts().refused == 0
+        }
+    }
+}
+
+test "after a start, findings come again until a state refuses them" {
+    provide { std.sys.MemFs, bls.Blst } {
+        let s = started_with(.Electra)
+        let state = signing_state(s)
+        defer ssz.Live.release(move state)
+        let c = test_context()
+        {
+            let slasher = open_signed("/slasher", s)?
+            defer Slasher.close(move slasher)
+            give_all(mut slasher, state, s)?
+            assert slasher.take_found(state, s, mut c, [4; 32], 10).len() == 4
+        }
+        // The next block had two of them.
+        for index in [2u64, 3, 5] { transition.slash_validator(mut state, s, mut c, index)? }
+        for round in 0..2u64 {
+            let slasher = open_signed("/slasher", s)?
+            defer Slasher.close(move slasher)
+            let given = slasher.take_found(state, s, mut c, [4; 32], 10)
+            assert [finding.way for finding in given] == [.Surrounded, .Blocks]
+            assert slasher.counts().refused == 2
+            // What was refused is gone for good with the next writing.
+            if round == 0 { assert slasher.memory.found.len() == 2 }
+        }
+    }
+}
+
+test "wrong signatures never get out" {
+    provide { std.sys.MemFs, bls.Blst } {
+        let s = started_with(.Fulu)
+        let state = signing_state(s)
+        defer ssz.Live.release(move state)
+        let c = test_context()
+        let slasher = open_signed("/slasher", s)?
+        defer Slasher.close(move slasher)
+        let wrong = signed_vote(state, s, 3, 4, 1, [2])
+        wrong.signature = signed_vote(state, s, 3, 4, 2, [2]).signature
+        assert slasher.take_vote(signed_vote(state, s, 3, 4, 0, [2]))
+        assert slasher.take_vote(wrong)
+        let header = signed_header(state, s, 33, 9, 1)
+        header.message.body_root = [2; 32]
+        assert slasher.take_header(signed_header(state, s, 33, 9, 0))
+        assert slasher.take_header(header)
+        slasher.step(5)?
+        assert slasher.memory.found.len() == 2
+        assert slasher.take_found(state, s, mut c, [4; 32], 10).is_empty()
+        assert slasher.counts().refused == 2
+        // Nothing is left over that would spoil the next check.
+        assert slasher.take_vote(signed_vote(state, s, 3, 4, 0, [7]))
+        assert slasher.take_vote(signed_vote(state, s, 3, 4, 1, [7]))
+        slasher.step(5)?
+        assert slasher.take_found(state, s, mut c, [4; 32], 10).len() == 1
+    }
+}
+
+test "a finding that is refused halfway doesn't spoil the next one" {
+    provide { std.sys.MemFs, bls.Blst } {
+        let s = started_with(.Electra)
+        let state = signing_state(s)
+        defer ssz.Live.release(move state)
+        let c = test_context()
+        let slasher = open_signed("/slasher", s)?
+        defer Slasher.close(move slasher)
+        // One vote with a wrong signature, and one with somebody whom the state doesn't know, in both orders.
+        for (index, is_unknown_first) in [(2u64, false), (3, true)] {
+            let wrong = signed_vote(state, s, 3, 4, 0, [index])
+            wrong.signature = signed_vote(state, s, 3, 4, 2, [index]).signature
+            let unknown = signed_vote(state, s, 3, 4, 1, [index])
+            unknown.attesting_indices.items.push(20)
+            for vote in if is_unknown_first { [unknown.clone(), wrong.clone()] } else { [wrong, unknown] } {
+                assert slasher.take_vote(vote)
+                slasher.step(5)?
+            }
+        }
+        for variant in [0u8, 1] { assert slasher.take_vote(signed_vote(state, s, 3, 4, variant, [7])) }
+        slasher.step(5)?
+        assert slasher.memory.found.len() == 3
+        let given = slasher.take_found(state, s, mut c, [4; 32], 10)
+        assert [finding.validators.clone() for finding in given] == [[7]]
+        assert slasher.counts().refused == 2 && c.claims.is_empty()
+    }
+}
+
+test "attester slashings that are turned off, and Izar" {
+    provide { std.sys.MemFs, bls.Blst } {
+        let s = started_with(.Fulu)
+        s.attester_slashings_disabled_epoch = 5
+        let state = signing_state(s)
+        defer ssz.Live.release(move state)
+        let c = test_context()
+        let slasher = open_signed("/slasher", s)?
+        defer Slasher.close(move slasher)
+        give_all(mut slasher, state, s)?
+        let izar = started_with(.Izar)
+        assert slasher.take_found(state, izar, mut c, [4; 32], 10).is_empty()
+        let given = slasher.take_found(state, s, mut c, [4; 32], 10)
+        assert [finding.is_usable for finding in given] == [false, false, false, true]
+    }
+}
