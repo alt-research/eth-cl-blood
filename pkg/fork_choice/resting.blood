@@ -1,0 +1,344 @@
+/// States that leave the memory while nothing is final.
+///
+/// The store has each block since the last final one. While the chain is well, those are the blocks of
+/// three or four epochs. Without finality there are more and more of them, and each has a state: with
+/// 1.7 million validators, a block adds about 3 MiB, and the start of an epoch over 20. So the states of
+/// older blocks go if the caller asks for it with `rest`. One of them is made again when something needs
+/// it, from an older state that stayed and the blocks in between. The store doesn't have those, so its
+/// caller does that, on another thread if it likes: whatever fails with `RESTING` has noted which state
+/// it needs, `next_revival` gives the work, and `finish_revival` takes what came of it.
+///
+/// A state that would have to be moved on by many epochs, for a block or a vote on an old block, is made
+/// in the same way.
+///
+/// This learns from our client in Rattle, and with it from Lodestar, which has the states of 64 blocks
+/// in memory and makes others again from their blocks, and from Teku and Lighthouse, which do so, too.
+namespace fork_choice
+
+/// Why something can't be looked at yet. Whatever fails with it can come again after the next revival.
+pub const RESTING: str = "a state has to be made again first"
+
+/// Of the head's chain, the first state in each window of so many epochs stays as well, to make others
+/// from it.
+priv const WINDOW_EPOCHS: u64 = 8
+
+/// Older windows have fewer of them: about so many each time that the age doubles.
+priv const PER_DOUBLING: u64 = 2
+
+/// So many of the states that came back stay, however old they are.
+priv const MOST_BACK: u64 = 4
+
+/// Who needs a state, and how many they can wait for at once, and ask for in an epoch. The store itself
+/// always gets what it needs, such as the head's state.
+@derive(Copy, Eq)
+priv enum Asker {
+    Store
+    /// A validator who has signed a block.
+    Proposer
+    /// Whoever sent something that nobody has checked yet.
+    Stranger
+}
+
+priv fn Asker.limits(who: Asker) -> (u64, u64) {
+    match who { .Store => (4, u64.MAX), .Proposer => (4, 16), .Stranger => (1, 4) }
+}
+
+/// By so many epochs a state is moved on at once, without asking for it.
+priv const NEAR_EPOCHS: u64 = 1
+
+/// A state that is needed: that after a block, or if the epoch is later than the block's, that at the
+/// epoch's start, without blocks in between.
+@derive(Copy, Eq, std.Show)
+priv struct Wanted { root: [u8; 32], epoch: u64 }
+
+@derive(Copy, Eq)
+priv struct Asked {
+    wanted: Wanted
+    who: Asker
+    /// Whether someone is making it.
+    is_begun: bool
+}
+
+/// What a store knows about the states that it doesn't have.
+priv struct Rest {
+    /// Whether states go at all.
+    is_on: bool
+    /// The head when they went last.
+    head: [u8; 32]
+    /// What is needed.
+    wanted: Vec<Asked>
+    /// Those that came back lately, the last one at the end.
+    back: Vec<Wanted>
+    /// How many each of them asked for in the epoch below.
+    asked: Vec<(Asker, u64)>
+    asked_in: u64
+}
+
+priv fn no_rest() -> Rest { Rest { is_on: false, head: [0; 32], wanted: [], back: [], asked: [], asked_in: 0 } }
+
+/// Whether the state after a block is here, so that `state` gives it.
+pub fn Store.has_state(store: Store, place: u64) -> bool { store.seats[place] != NOTHING }
+
+/// Notes that the state after a block is needed, moved on to an epoch if that is later. Gives the
+/// reason why the caller has to wait. If `who` has no share left, nobody makes it, and the caller may come again
+/// in the next epoch.
+priv fn want(mut store: Store, place: u64, epoch: u64, who: Asker) -> transition.Invalid {
+    let own = store.epoch_of(store.blocks[place].state_slot)
+    let wanted = Wanted { root: store.blocks[place].root, epoch: std.num.max<u64>(epoch, own) }
+    let now = store.current_epoch()
+    if store.rest.asked_in != now {
+        store.rest.asked_in = now
+        store.rest.asked = []
+    }
+    for one in store.rest.wanted { if one.wanted == wanted { return transition.Invalid { why: RESTING } } }
+    let waiting: u64 = 0
+    for one in store.rest.wanted { if one.who == who { waiting += 1 } }
+    let asked: u64 = 0
+    for one in store.rest.asked { if one.0 == who { asked += one.1 } }
+    let (most_waiting, most_asked) = who.limits()
+    if waiting < most_waiting && asked < most_asked {
+        store.rest.wanted.push(Asked { wanted, who, is_begun: false })
+        store.rest.asked.retain { one => one.0 != who }
+        store.rest.asked.push((who, asked + 1))
+    }
+    transition.Invalid { why: RESTING }
+}
+
+/// Where the state after a block is in `states`. If it isn't there, it is wanted, moved on to an epoch.
+priv fn seat_of(mut store: Store, place: u64, epoch: u64, who: Asker) -> u64 fails { transition.Invalid } {
+    let seat = store.seats[place]
+    if seat == NOTHING { fail want(mut store, place, epoch, who) }
+    seat
+}
+
+/// Whether the state of a block is so far from an epoch that it isn't moved on at once. Those that the
+/// node works with all the time always are.
+priv fn is_far(store: Store, place: u64, epoch: u64) -> bool {
+    let block = store.blocks[place]
+    let own = store.epoch_of(block.state_slot)
+    store.rest.is_on && epoch > own.saturating_add(NEAR_EPOCHS) && block.root != store.rest.head && block.root != store.justified.root
+}
+
+/// Whether the state before a block of an epoch has to be made by a revival.
+priv fn needs_revival(store: Store, parent: u64, epoch: u64) -> bool {
+    if store.epoch_of(store.blocks[parent].state_slot) >= epoch { return !store.has_state(parent) }
+    let checkpoint = types.Checkpoint { epoch, root: store.blocks[parent].root }
+    find_advanced(store, checkpoint) is .None && (!store.has_state(parent) || is_far(store, parent, epoch))
+}
+
+/// Whether the proposer that a block names has signed it. Nothing if the last final state isn't here to
+/// ask. Its validators have the same numbers in all branches, and only they can propose until another
+/// one is final.
+priv fn is_signed_by_proposer(mut store: Store, signed: types.SignedBeaconBlock) -> Option<bool> needs { bls.Blst } {
+    let place = store.find(store.finalized.root) ?? 0
+    let seat = store.seats[place]
+    if seat == NOTHING { return .None }
+    let block = signed.message
+    let epoch = store.epoch_of(block.slot)
+    let s = store.rules[store.rules[0].fork_at(epoch).index()].clone()
+    let domain = transition.compute_domain(transition.DOMAIN_BEACON_PROPOSER, s.version_of(s.fork), store.genesis_validators_root, s)
+    let message = transition.compute_signing_root(block, domain, s)
+    let seed = next_seed(mut store)
+    store.c.drop_claims()
+    let is_right = try {
+        store.c.expect_validator(store.states[seat], s, block.proposer_index, message, signed.signature, signed.pq_signature.items)?
+        store.c.verify_claims(store.states[seat], seed)?
+        true
+    } catch { transition.Invalid { .. } => false }
+    store.c.drop_claims()
+    .Some(is_right)
+}
+
+// ── Which ones stay ──
+
+/// Lets the states of older blocks go if there are more than `most`, and those of older checkpoints. A
+/// caller that can make them again calls it after each block and when the head has changed. With the head
+/// come the states of its chain's newest `most` blocks, of the newest `most` blocks of all and their
+/// parents, of the checkpoints, of a few older blocks in the head's chain, and of what came back lately.
+/// If the head's own is not here, it is asked for.
+///
+/// `state` stops the program for a block whose state went, so ask `has_state` first.
+pub fn Store.rest(mut store: Store, head: Node, most: u64) {
+    store.rest.is_on = true
+    store.rest.head = store.blocks[head.place].root
+    if store.seats[head.place] == NOTHING { let _ = want(mut store, head.place, 0, .Store) }
+    let newest = store.epoch_of(store.newest_slot)
+    let needed = needed_checkpoints(store)
+    keep_advanced(mut store) { _, checkpoint => checkpoint.epoch.saturating_add(1) >= newest || needed.contains(checkpoint) }
+    if store.states.len() > most { keep_states(mut store, who_stays(store, head.place, most)) }
+}
+
+/// The checkpoints whose states stay however many others there are: votes are counted by them, may be
+/// soon, or they came back lately.
+priv fn needed_checkpoints(store: Store) -> Vec<types.Checkpoint> {
+    let needed: Vec<types.Checkpoint> = [store.justified, counted(store, store.justified), store.unrealized_justified]
+    for one in store.rest.back { needed.push(types.Checkpoint { epoch: one.epoch, root: one.root }) }
+    needed
+}
+
+/// For each block, whether its state stays.
+priv fn who_stays(store: Store, head: u64, most: u64) -> Vec<bool> {
+    let count = store.blocks.len()
+    let stays: Vec<bool> = Vec.filled(count, false)
+    // An epoch that is justified next can begin with a parent, however old that is.
+    for place in count.saturating_sub(most)..count {
+        stays[place] = true
+        if store.blocks[place].parent is .Some(parent) { stays[parent] = true }
+    }
+    // All others can be made from the first one.
+    stays[0] = true
+    if store.boosted is .Some(place) { stays[place] = true }
+    let roots: Vec<[u8; 32]> = [store.justified.root, store.finalized.root, store.unrealized_justified.root, store.unrealized_finalized.root]
+    for one in store.rest.back { roots.push(one.root) }
+    for root in roots { if store.find(root) is .Some(place) { stays[place] = true } }
+
+    let length = WINDOW_EPOCHS.saturating_mul(store.rules[0].slots_per_epoch)
+    let now = store.newest_slot / length
+    let next = Option.Some(head)
+    let passed: u64 = 0
+    while next is .Some(place) {
+        let window = store.blocks[place].slot / length
+        let parent = store.blocks[place].parent
+        let is_first = if parent is .Some(before) { store.blocks[before].slot / length < window } else { true }
+        if passed <= most || is_first && stays_long(window, now.saturating_sub(window)) { stays[place] = true }
+        passed += 1
+        next = parent
+    }
+    stays
+}
+
+/// Whether the first state of a window stays when the newest window is `age` later. If it doesn't, it
+/// never does later on.
+priv fn stays_long(window: u64, age: u64) -> bool {
+    let step: u64 = 1
+    let limit = 2 * PER_DOUBLING
+    while age >= limit && step <= window {
+        step *= 2
+        limit = limit.saturating_mul(2)
+    }
+    window % step == 0
+}
+
+/// Drops the states of all blocks but those that stay.
+priv fn keep_states(mut store: Store, stays: Vec<bool>) {
+    let places: Vec<u64> = Vec.filled(store.states.len(), 0u64)
+    for place in 0..store.seats.len() { if store.seats[place] != NOTHING { places[store.seats[place]] = place } }
+    let old = std.mem.replace(mut store.states, Vec.new_linear())
+    let i: u64 = 0
+    std.Vec.drain_with(move old) { move state =>
+        let place = places[i]
+        if stays[place] {
+            store.seats[place] = store.states.len()
+            store.states.push_linear(move state)
+        } else {
+            store.seats[place] = NOTHING
+            ssz.Live.release(move state)
+        }
+        i += 1
+    }
+}
+
+// ── Making one again ──
+
+/// The work of making a state again, for whoever has the blocks.
+pub struct Revival {
+    priv wanted: Wanted
+    /// The blocks to apply, the oldest first.
+    priv way: Vec<[u8; 32]>
+    priv s: spec.Spec
+    priv c: transition.Context
+    priv state: types.BeaconState
+    /// What went wrong, or nothing.
+    priv trouble: str
+}
+
+/// A state that something waits for, if there is one that nobody is making yet. Each of them has to come
+/// back with `finish_revival`, after `Revival.run`.
+pub fn Store.next_revival(mut store: Store) -> Option<Revival> {
+    for i in 0..store.rest.wanted.len() {
+        if store.rest.wanted[i].is_begun { continue }
+        let wanted = store.rest.wanted[i].wanted
+        store.rest.wanted[i].is_begun = true
+        let .Some(place) = store.find(wanted.root) else {
+            let _ = store.rest.wanted.try_remove(i)
+            return store.next_revival()
+        }
+        let way: Vec<[u8; 32]> = []
+        let at = place
+        while store.seats[at] == NOTHING && store.blocks[at].parent is .Some(parent) {
+            way.push(store.blocks[at].root)
+            at = parent
+        }
+        way.reverse()
+        let s = store.rules[store.blocks[at].fork.index()].clone()
+        let c = transition.Context.new(store.sip_key)
+        return .Some(Revival { wanted, way: move way, s: move s, c: move c, state: ssz.Live.share(store.states[store.seats[at]]), trouble: "" })
+    }
+    .None
+}
+
+/// How many blocks a revival applies.
+pub fn Revival.len(r: Revival) -> u64 { r.way.len() }
+
+/// Makes the state. `find` gives the block with a root, which needn't be looked at: another one than that
+/// is noticed.
+pub fn Revival.run(mut r: Revival, find: |[u8; 32]| -> Option<types.SignedBeaconBlock>) needs { bls.Blst } {
+    provide { std.tasks.Tasks.Deterministic } { r.run_parallel() { root => find(root) } }
+}
+
+/// The same on all threads that `Tasks` gives.
+pub fn Revival.run_parallel(mut r: Revival, find: |[u8; 32]| -> Option<types.SignedBeaconBlock>) needs { bls.Blst, std.tasks.Tasks } {
+    for i in 0..r.way.len() {
+        let root = r.way[i]
+        let .Some(signed) = find(root) else {
+            r.trouble = "a block isn't there any more"
+            return
+        }
+        r.trouble = try {
+            let roots = transition.roots_of(signed.message, r.s.at(r.s.fork_at(signed.message.slot / r.s.slots_per_epoch)))
+            if roots.block == root {
+                transition.apply_known_block_parallel(mut r.state, mut r.s, mut r.c, signed, roots)?
+                ""
+            } else { "a block has another root" }
+        } catch { transition.Invalid { why } => why }
+        if r.trouble != "" { return }
+    }
+    let start = r.wanted.epoch.saturating_mul(r.s.slots_per_epoch)
+    if r.state.slot >= start { return }
+    r.trouble = try {
+        transition.process_slots_parallel(mut r.state, mut r.s, mut r.c, start)?
+        let _ = transition.state_root_parallel(mut r.state, r.s)
+        ""
+    } catch { transition.Invalid { why } => why }
+}
+
+/// Takes what came of a revival. After it, whatever failed with `RESTING` can be tried again. Gives the
+/// reason if the state couldn't be made, or nothing.
+pub fn Store.finish_revival(mut store: Store, move revival: Revival) -> str {
+    let Revival { wanted, s, state, trouble, .. } = move revival
+    store.rest.wanted.retain { one => one.wanted != wanted }
+    let found = store.find(wanted.root)
+    if trouble != "" || found is .None {
+        ssz.Live.release(move state)
+        return trouble
+    }
+    let place = found ?? 0
+    let checkpoint = types.Checkpoint { epoch: wanted.epoch, root: wanted.root }
+    if wanted.epoch > store.epoch_of(store.blocks[place].state_slot) {
+        if find_advanced(store, checkpoint) is .None {
+            make_room(mut store)
+            store.advanced.push_linear(Advanced { checkpoint, fork: s.fork, targets: .None, state: move state })
+        } else {
+            ssz.Live.release(move state)
+        }
+    } else if store.seats[place] == NOTHING {
+        store.seats[place] = store.states.len()
+        store.states.push_linear(move state)
+    } else {
+        ssz.Live.release(move state)
+    }
+    store.rest.back.retain { one => one != wanted }
+    if store.rest.back.len() >= MOST_BACK { let _ = store.rest.back.try_remove(0) }
+    store.rest.back.push(wanted)
+    ""
+}

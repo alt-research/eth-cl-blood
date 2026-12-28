@@ -7,68 +7,89 @@ namespace fork_choice
 
 /// The effective balance of who is active in a state's epoch, and of who attested to the target of
 /// the epoch before it and to its own and isn't slashed.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct Targets {
     priv active: u64
     priv previous: u64
     priv current: u64
+    /// The slashed ones that are active in one of these epochs, and don't count.
+    priv slashed: Vec<u32>
 }
 
 /// Whether a state says of each validator what they attested to. Before Altair it has lists of
 /// attestations, and from Izar on only few validators count.
 priv fn has_flags(s: spec.Spec) -> bool { s.has(.Altair) && !s.has(.Izar) }
 
-/// The flag for the right target, for each of eight validators.
-priv const TARGET_FLAGS: u64 = 0x0202020202020202
-
 priv fn has_target(flags: u8) -> bool { flags & 2 != 0 }
+
+/// How many validators a task looks at.
+priv const LOOKED_AT_ONCE: u64 = 65536
+
+/// The first validator of each task.
+priv fn starts_of(count: u64) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    let next: u64 = 0
+    while next < count {
+        starts.push(next)
+        next += LOOKED_AT_ONCE
+    }
+    starts
+}
 
 /// Goes through all validators.
 priv fn targets_of(state: types.BeaconState, s: spec.Spec) -> Targets fails { transition.Invalid } {
-    let epoch = transition.get_current_epoch(state, s)
-    let previous = state.previous_epoch_participation.to_vec()
-    let current = state.current_epoch_participation.to_vec()
+    provide { std.tasks.Tasks.Deterministic } { targets_of_parallel(state, s)? }
+}
+
+/// The same on all threads that `Tasks` gives.
+priv fn targets_of_parallel(state: types.BeaconState, s: spec.Spec) -> Targets needs { std.tasks.Tasks } fails { transition.Invalid } {
     let count = state.validators.len()
-    transition.check(previous.len() == count && current.len() == count, "a state's list is too short")?
-    let sums = Targets { active: 0, previous: 0, current: 0 }
-    state.validators.each { i, v =>
-        let is_active = transition.is_active_validator(v, epoch)
-        let was_active = transition.is_active_validator(v, epoch.saturating_sub(1))
-        if is_active { sums.active = sums.active.saturating_add(v.effective_balance) }
-        if was_active && !v.slashed && has_target(previous[i]) { sums.previous = sums.previous.saturating_add(v.effective_balance) }
-        if is_active && !v.slashed && has_target(current[i]) { sums.current = sums.current.saturating_add(v.effective_balance) }
+    let is_whole = state.previous_epoch_participation.len() == count && state.current_epoch_participation.len() == count
+    transition.check(is_whole, "a state's list is too short")?
+    let epoch = transition.get_current_epoch(state, s)
+    let starts = starts_of(count)
+    let parts = std.tasks.par_map_dynamic(starts, 1) { from => targets_in(state, epoch, from, std.num.min<u64>(from + LOOKED_AT_ONCE, count)) }
+    let sums = Targets { active: 0, previous: 0, current: 0, slashed: [] }
+    for part in parts {
+        sums.active = sums.active.saturating_add(part.active)
+        sums.previous = sums.previous.saturating_add(part.previous)
+        sums.current = sums.current.saturating_add(part.current)
+        sums.slashed.append_copy(part.slashed)
     }
     sums
 }
 
-/// The balance of those who have the flag now and didn't have it before. Who is slashed can get it,
-/// but doesn't count.
-priv fn gained(state: types.BeaconState, before: Vec<u8>, now: Vec<u8>) -> u64 {
-    let sum: u64 = 0
-    let count = std.num.min<u64>(before.len(), now.len())
-    let start: u64 = 0
-    while start < count {
-        let end = std.num.min<u64>(start + 8, count)
-        let is_same = end == start + 8 && (std.bytes.load_u64_le(now, start) & ~std.bytes.load_u64_le(before, start)) & TARGET_FLAGS == 0
-        if !is_same {
-            for i in start..end {
-                if !has_target(now[i]) || has_target(before[i]) { continue }
-                sum = sum.saturating_add(state.validators.with(i) { v => if v.slashed { 0 } else { v.effective_balance } })
-            }
-        }
-        start = end
+priv fn targets_in(state: types.BeaconState, epoch: u64, from: u64, to: u64) -> Targets {
+    let previous: Vec<u8> = []
+    let current: Vec<u8> = []
+    state.previous_epoch_participation.append_to(from, to, mut previous)
+    state.current_epoch_participation.append_to(from, to, mut current)
+    let sums = Targets { active: 0, previous: 0, current: 0, slashed: [] }
+    state.validators.each_in(from, to) { i, v =>
+        let is_active = transition.is_active_validator(v, epoch)
+        let was_active = transition.is_active_validator(v, epoch.saturating_sub(1))
+        if v.slashed && (is_active || was_active) { sums.slashed.push(i.to_u32()) }
+        if is_active { sums.active = sums.active.saturating_add(v.effective_balance) }
+        if was_active && !v.slashed && has_target(previous[i - from]) { sums.previous = sums.previous.saturating_add(v.effective_balance) }
+        if is_active && !v.slashed && has_target(current[i - from]) { sums.current = sums.current.saturating_add(v.effective_balance) }
     }
-    sum
+    sums
 }
 
-/// The sums after a block that slashed nobody. `before` is the state that it changed, in the same
-/// epoch. Effective balances only change at the end of an epoch.
-priv fn targets_after(old: Targets, before: types.BeaconState, now: types.BeaconState) -> Targets {
-    Targets {
-        active: old.active
-        previous: old.previous.saturating_add(gained(now, before.previous_epoch_participation.to_vec(), now.previous_epoch_participation.to_vec()))
-        current: old.current.saturating_add(gained(now, before.current_epoch_participation.to_vec(), now.current_epoch_participation.to_vec()))
+/// The sums after a block that slashed nobody, with what its attestations brought. `before` is the state
+/// that it changed, in the same epoch. Effective balances only change at the end of an epoch.
+priv fn targets_after(old: Targets, counted: transition.Counted, before: types.BeaconState, now: types.BeaconState) -> Targets {
+    let sums = old.clone()
+    sums.previous = sums.previous.saturating_add(counted.previous_target)
+    sums.current = sums.current.saturating_add(counted.current_target)
+    // Who is slashed can get the flag, too.
+    for index in old.slashed {
+        let i = index.to_u64()
+        let balance = now.validators.with(i) { v => v.effective_balance }
+        if has_target(now.previous_epoch_participation.at(i)) && !has_target(before.previous_epoch_participation.at(i)) { sums.previous = sums.previous.saturating_sub(balance) }
+        if has_target(now.current_epoch_participation.at(i)) && !has_target(before.current_epoch_participation.at(i)) { sums.current = sums.current.saturating_sub(balance) }
     }
+    sums
 }
 
 /// What would be justified and final if a state's epoch ended now.

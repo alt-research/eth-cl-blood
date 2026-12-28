@@ -5,6 +5,7 @@
 namespace transition
 
 /// One committee's part in an attestation.
+@derive(Eq)
 pub struct Part {
     /// Whose committees they are, and which of them.
     priv epoch: u64
@@ -14,35 +15,115 @@ pub struct Part {
     priv others: Vec<u32>
 }
 
-/// Which members of one committee signed. Its first bit is at `offset`.
-priv fn part_of(committees: Committees, slot: u64, index: u64, s: spec.Spec, bits: ssz.Bits<types.shape.AggregationBits>, offset: u64) -> Part {
-    let (from, to) = committee_span(committees, slot, index, s)
+/// Where the bits of one committee are in one of some attestations.
+@derive(Copy)
+priv struct Span {
+    attestation: u64
+    /// The place of its epoch's committees in `c.committees`.
+    committees: u64
+    slot: u64
+    index: u64
+    /// Its first bit.
+    offset: u64
+}
+
+/// Appends the committees of an attestation, the one with the number `attestation` of some. Checks that
+/// there are as many bits as they have members.
+priv fn add_spans(state: types.BeaconState, s: spec.Spec, mut c: Context, attestation: types.Attestation, number: u64, mut spans: Vec<Span>) fails { Invalid } {
+    let data = attestation.data
+    let place = c.find_committees(state, s, compute_epoch_at_slot(data.slot, s))?
+    let per_slot = c.committees[place].per_slot
+    let span = Span { attestation: number, committees: place, slot: data.slot, index: data.index, offset: 0 }
+    let bits: u64 = 0
+    if s.has(.Electra) {
+        // EIP-7549 puts the votes of several committees together.
+        check(data.index < (if s.has(.Gloas) { 2 } else { 1 }), "an attestation's index is too large")?
+        for index in 0..attestation.committee_bits.len {
+            if !attestation.committee_bits.get(index) { continue }
+            check(index < per_slot, "there is no such committee")?
+            span.index = index
+            span.offset = bits
+            spans.push(span)
+            let (from, to) = committee_span(c.committees[place], data.slot, index, s)
+            bits += to - from
+        }
+        check(bits > 0, "an attestation has no attesters")?
+    } else {
+        check(data.index < per_slot, "there is no such committee")?
+        spans.push(span)
+        let (from, to) = committee_span(c.committees[place], data.slot, data.index, s)
+        bits = to - from
+    }
+    check(attestation.aggregation_bits.len == bits, "an attestation's bits don't fit its committees")?
+}
+
+/// Which members of one committee signed.
+priv fn part_of(committees: Committees, s: spec.Spec, span: Span, bits: ssz.Bits<types.shape.AggregationBits>) -> Part {
+    let (from, to) = committee_span(committees, span.slot, span.index, s)
     let signed: Vec<u32> = Vec.with_capacity(to - from)
     let others: Vec<u32> = []
     for i in from..to {
-        if bits.get(offset + i - from) { signed.push(committees.members[i]) } else { others.push(committees.members[i]) }
+        if bits.get(span.offset + i - from) { signed.push(committees.members[i]) } else { others.push(committees.members[i]) }
     }
-    Part { epoch: committees.epoch, decision: committees.decision, place: slot % s.slots_per_epoch * committees.per_slot + index, signed, others }
+    Part { epoch: committees.epoch, decision: committees.decision, place: span.slot % s.slots_per_epoch * committees.per_slot + span.index, signed, others }
 }
 
-/// The parts of an attestation that `get_attesting_indices` accepts.
+/// The parts of an attestation, in each of which someone signed.
 priv fn parts_of(state: types.BeaconState, s: spec.Spec, mut c: Context, attestation: types.Attestation) -> Vec<Part> fails { Invalid } {
-    let slot = attestation.data.slot
-    let place = c.find_committees(state, s, compute_epoch_at_slot(slot, s))?
-    let parts: Vec<Part> = []
-    if !s.has(.Electra) {
-        parts.push(part_of(c.committees[place], slot, attestation.data.index, s, attestation.aggregation_bits, 0))
-        return parts
-    }
-    let offset: u64 = 0
-    for index in 0..attestation.committee_bits.len {
-        if !attestation.committee_bits.get(index) { continue }
-        let part = part_of(c.committees[place], slot, index, s, attestation.aggregation_bits, offset)
-        offset += part.signed.len() + part.others.len()
+    let spans: Vec<Span> = []
+    add_spans(state, s, mut c, attestation, 0, mut spans)?
+    let parts: Vec<Part> = Vec.with_capacity(spans.len())
+    for span in spans {
+        let part = part_of(c.committees[span.committees], s, span, attestation.aggregation_bits)
+        check(!part.signed.is_empty(), "nobody in a committee attested")?
         parts.push(move part)
     }
     parts
 }
+
+/// The votes of an attestation whose claim was made: who signed, one committee after the other.
+priv struct Voted {
+    /// Whose committees they are.
+    epoch: u64
+    decision: [u8; 32]
+    message: [u8; 32]
+    attesters: Vec<u32>
+}
+
+/// Notes that the members of some committees have to have signed an attestation.
+priv fn claim_votes(state: types.BeaconState, s: spec.Spec, mut c: Context, attestation: types.Attestation, move parts: Vec<Part>) -> Voted fails { Invalid } {
+    check(!parts.is_empty(), "an attestation has no attesters")?
+    let count: u64 = 0
+    for part in parts {
+        check(!part.signed.is_empty(), "nobody in a committee attested")?
+        count += part.signed.len()
+    }
+    let attesters: Vec<u32> = Vec.with_capacity(count)
+    for part in parts { attesters.append_copy(part.signed) }
+    let voted = Voted { epoch: parts[0].epoch, decision: parts[0].decision, message: message_of(state, s, attestation.data), attesters: move attesters }
+    c.expect(s, Signers.Committees { parts: move parts }, voted.message, attestation.signature)
+    voted
+}
+
+/// What attesters sign.
+priv fn message_of(state: types.BeaconState, s: spec.Spec, data: types.AttestationData) -> [u8; 32] {
+    compute_signing_root(data, get_domain(state, s, DOMAIN_BEACON_ATTESTER, data.target.epoch), s)
+}
+
+/// The votes of the block's next attestation, whose claim is made now if it wasn't ahead.
+priv fn next_votes(state: types.BeaconState, s: spec.Spec, mut c: Context, attestation: types.Attestation) -> Voted fails { Invalid } {
+    if c.ahead.used < c.ahead.votes.len() {
+        let known = std.mem.replace(mut c.ahead.votes[c.ahead.used], no_votes())
+        c.ahead.used += 1
+        let epoch = compute_epoch_at_slot(attestation.data.slot, s)
+        if known.epoch == epoch && decision_root(state, s, epoch) == .Some(known.decision) && known.message == message_of(state, s, attestation.data) { return known }
+        c.ahead.is_off = true
+    }
+    let parts = parts_of(state, s, mut c, attestation)?
+    claim_votes(state, s, mut c, attestation, move parts)?
+}
+
+priv fn no_votes() -> Voted { Voted { epoch: 0, decision: ssz.ZERO_ROOT, message: ssz.ZERO_ROOT, attesters: [] } }
 
 /// Where the committees of a part are in `c.committees`, if they are still there.
 priv fn committees_of(part: Part, c: Context) -> Option<u64> {

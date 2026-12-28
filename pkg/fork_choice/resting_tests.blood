@@ -1,0 +1,454 @@
+/// Stores without finality that keep few states, beside one that keeps all.
+namespace fork_choice
+
+/// The blocks that came, as a node has them on its disk.
+priv struct Disk { roots: Vec<[u8; 32]>, blocks: Vec<types.SignedBeaconBlock> }
+
+priv fn Disk.get(disk: Disk, root: [u8; 32]) -> Option<types.SignedBeaconBlock> {
+    for i in 0..disk.roots.len() { if disk.roots[i] == root { return .Some(disk.blocks[i].clone()) } }
+    .None
+}
+
+/// Makes all states that a store waits for, and gives their number.
+priv fn revive(mut store: Store, disk: Disk) -> u64 needs { bls.Blst } fails { transition.Invalid } {
+    let count: u64 = 0
+    while true {
+        let .Some(work) = move store.next_revival() else { return count }
+        work.run() { root => disk.get(root) }
+        let why = store.finish_revival(move work)
+        transition.check(why == "", why)?
+        count += 1
+    }
+    count
+}
+
+/// Does something with a store, and again once the state is there that it needs. Gives how many states
+/// were made, or nothing if the store doesn't ask for more now.
+priv fn insist(mut store: Store, disk: Disk, act: |mut Store| -> Result<(), transition.Invalid>) -> Option<u64> needs { bls.Blst } fails { transition.Invalid } {
+    let made: u64 = 0
+    for _ in 0..3 {
+        match act(mut store) {
+            .Ok(_) => return .Some(made),
+            .Err(transition.Invalid { why }) => transition.check(why == RESTING, why)?,
+        }
+        let more = revive(mut store, disk)?
+        if more == 0 { return .None }
+        made += more
+    }
+    fail transition.Invalid { why: "a state never gets there" }
+}
+
+priv fn add_whole(mut store: Store, signed: types.SignedBeaconBlock) needs { bls.Blst } fails { transition.Invalid } {
+    if move store.begin_block(signed, true)? is .Some(begun) { store.finish_block(signed, move begun, .Valid)? }
+}
+
+/// The vote of a slot's first committee for the block at a place: of all its members or only the first one.
+priv fn lone_vote(mut store: Store, place: u64, slot: u64, is_whole: bool) -> types.Attestation needs { bls.Blst } fails { transition.Invalid } {
+    let epoch = store.epoch_of(slot)
+    let target = types.Checkpoint { epoch, root: store.blocks[store.checkpoint_block(place, epoch) ?? 0].root }
+    let data = types.AttestationData { slot, index: 0, beacon_block_root: store.blocks[place].root, source: store.blocks[place].justified, target }
+    let empty = ssz.Ssz.zero<types.Attestation>(store.rules[store.blocks[place].fork.index()])
+    store.at_epoch(place, epoch) { state, s, mut c =>
+        let members: Vec<u64> = []
+        let committees = c.find_committees(state, s, epoch)?
+        c.add_committee(committees, slot, 0, s, mut members)
+        let attestation = empty.clone()
+        attestation.data = data
+        attestation.aggregation_bits.len = members.len()
+        attestation.aggregation_bits.bytes = Vec.filled((members.len() + 7) / 8, 0u8)
+        let signers = if is_whole { members.len() } else { 1 }
+        for i in 0..signers { transition.set_bit(mut attestation.aggregation_bits, i, true) }
+        if s.has(.Electra) { transition.set_bit(mut attestation.committee_bits, 0, true) }
+        let domain = transition.get_domain(state, s, transition.DOMAIN_BEACON_ATTESTER, epoch)
+        let root = transition.compute_signing_root(data, domain, s)
+        attestation.signature = bls.Signature.sum([sign_as(member, root) for member in members[..signers]]).write()
+        attestation
+    }?
+}
+
+/// What happened in a long run.
+priv struct Story { made: u64, most_states: u64, most_checkpoints: u64, blocks: u64, epochs: u64, unheard: u64, switches: u64, longest: u64 }
+
+/// Lets both stores hear blocks and votes for a while, of which some are about old blocks.
+priv fn live(mut all: Store, mut few: Store, slots: u64, most: u64) -> Story needs { bls.Blst } fails { transition.Invalid } {
+    let story = Story { made: 0, most_states: 0, most_checkpoints: 0, blocks: 0, epochs: 0, unheard: 0, switches: 0, longest: 0 }
+    let disk = Disk { roots: [], blocks: [] }
+    let dice = Dice { state: 11 }
+    let last: u64 = 0
+    // An old block that all follow for a while, and what they built on it.
+    let rival: u64 = 0
+    for slot in 1..slots {
+        all.on_tick(slot * 6000)
+        few.on_tick(slot * 6000)
+        let count = all.blocks.len()
+        if slot % 40 == 20 { rival = dice.roll(count) }
+        let is_rising = slot % 40 >= 20 && slot % 40 < 36
+        // One validator votes, and seldom for a block that everybody has forgotten.
+        let place = if is_rising { rival } else if dice.roll(8) == 0 { dice.roll(count) } else { all.head()?.place }
+        let vote = lone_vote(mut all, place, slot - 1, is_rising)?
+        let made = insist(mut few, disk) { mut store => try store.on_attestation(vote) }?
+        if made is .Some(n) {
+            all.on_attestation(vote)?
+            story.made += n
+        } else { story.unheard += 1 }
+
+        if dice.roll(7) > 0 {
+            let parent = if is_rising { rival } else if dice.roll(6) == 0 { dice.roll(count) } else { all.head()?.place }
+            let signed = block_after(mut all, parent, slot) { mut _b => () }?
+            disk.roots.push(ssz.Ssz.root(signed.message, all.rules[all.rules[0].fork_at(all.epoch_of(slot)).index()]))
+            disk.blocks.push(signed.clone())
+            add_whole(mut all, signed)?
+            if is_rising { rival = count }
+            let .Some(more) = insist(mut few, disk) { mut store => try add_whole(mut store, signed) }? else { fail transition.Invalid { why: "a block of slot $slot isn't added" } }
+            story.made += more
+        }
+        let head = all.head()?
+        let ours = few.head()?
+        transition.check(few.blocks[ours.place].root == all.blocks[head.place].root && ours.status == head.status, "another head in slot $slot")?
+        transition.check(few.justified == all.justified && few.unrealized_justified == all.unrealized_justified, "another checkpoint in slot $slot")?
+        few.rest(ours, most)
+        story.made += revive(mut few, disk)?
+        transition.check(few.has_state(ours.place), "the head has no state in slot $slot")?
+        if head.place != last && all.blocks[head.place].parent != .Some(last) { story.switches += 1 }
+        last = head.place
+        story.most_states = std.num.max<u64>(story.most_states, few.states.len())
+        story.most_checkpoints = std.num.max<u64>(story.most_checkpoints, few.advanced.len())
+    }
+    story.blocks = few.blocks.len()
+    story.epochs = few.current_epoch()
+    transition.check(all.states.len() == story.blocks && few.finalized.epoch == 0, "something was forgotten or became final")?
+    // Every state can be made again, and is the one that was there.
+    for i in 0..few.blocks.len() {
+        // The newest ones first, so that none of them helps with the next.
+        let place = few.blocks.len() - 1 - i
+        if few.has_state(place) || place % 9 != 0 { continue }
+        few.on_tick(few.time_ms + 8 * 6000)
+        let _ = want(mut few, place, 0, .Store)
+        let .Some(work) = move few.next_revival() else { fail transition.Invalid { why: "nobody makes the state of block $place" } }
+        story.longest = std.num.max<u64>(story.longest, work.len())
+        work.run() { root => disk.get(root) }
+        let why = few.finish_revival(move work)
+        transition.check(why == "" && few.has_state(place), "the state of block $place isn't made again: $why")?
+        let old = ssz.Live.share<types.BeaconState>(few.state(place))
+        let is_same = ssz.Live.root(mut old, few.rules[few.blocks[place].fork.index()]) == disk.blocks[place - 1].message.state_root
+        ssz.Live.release(move old)
+        transition.check(is_same && few.state(place).slot == all.state(place).slot, "block $place has another state")?
+    }
+    story
+}
+
+/// Runs something with two stores that start in the same way.
+priv fn with_two(fork: spec.Fork, run: |mut Store, mut Store| -> Result<str, transition.Invalid>) -> str needs { bls.Blst } fails { transition.Invalid } {
+    let all = signed_start(fork, 0)?
+    let few = match move (try signed_start(fork, 0)) {
+        .Ok(store) => move store,
+        .Err(e) => {
+            all.release()
+            fail e
+        }
+    }
+    let outcome = run(mut all, mut few)
+    all.release()
+    few.release()
+    match outcome { .Ok(why) => why, .Err(transition.Invalid { why }) => why }
+}
+
+/// What is wrong with a store that keeps few states for 22 epochs without finality.
+priv fn try_long(mut all: Store, mut few: Store) -> str needs { bls.Blst } fails { transition.Invalid } {
+    let story = live(mut all, mut few, 180, 12)?
+    let was_hard = story.epochs == 22 && story.blocks > 140 && story.made > 15 && story.switches >= 4 && story.unheard < 10
+    // The newest ones with their parents, the head's chain, the windows, and what came back.
+    let is_small = story.most_states <= 3 * 12 + 16 && story.most_checkpoints <= ADVANCED_KEPT
+    // Between two states of the head's chain there are eight epochs at most.
+    let is_near = story.longest > 12 && story.longest <= 8 * 8
+    if was_hard && is_small && is_near { return "" }
+    "${story.epochs} epochs, ${story.blocks} blocks, ${story.made} made again, ${story.switches} switches, ${story.unheard} votes unheard, ${story.most_states} states, ${story.most_checkpoints} of checkpoints, ${story.longest} blocks for one"
+}
+
+test "without finality, few states stay, and all heads are right" {
+    provide { bls.Blst } {
+        let why = with_two(.Deneb) { mut all, mut few => try try_long(mut all, mut few) }?
+        std.r#test.assert_eq_str("Deneb", why, "")
+    }
+}
+
+test "states come back right after a deposit that was lost" {
+    provide { bls.Blst } {
+        let why = with_two(.Fulu) { mut all, mut few => try try_long(mut all, mut few) }?
+        std.r#test.assert_eq_str("Fulu", why, "")
+    }
+}
+
+/// A chain with a block in each slot, in both stores. Then the second one keeps few states.
+priv fn grow_both(mut all: Store, mut few: Store, slots: u64, most: u64) -> Disk needs { bls.Blst } fails { transition.Invalid } {
+    let disk = Disk { roots: [], blocks: [] }
+    for slot in 1..slots + 1 {
+        all.on_tick(slot * 6000)
+        few.on_tick(slot * 6000)
+        let signed = block_after(mut all, slot - 1, slot) { mut _b => () }?
+        add_whole(mut all, signed)?
+        add_whole(mut few, signed)?
+        disk.roots.push(all.blocks[slot].root)
+        disk.blocks.push(signed)
+    }
+    few.rest(few.head()?, most)
+    disk
+}
+
+/// The places of blocks whose states went, the oldest first.
+priv fn resting_places(store: Store) -> Vec<u64> { [place for place in 0..store.blocks.len() if !store.has_state(place)] }
+
+/// Why a store doesn't take a block now.
+priv fn refusal_of(mut store: Store, signed: types.SignedBeaconBlock) -> str needs { bls.Blst } {
+    match (try add_whole(mut store, signed)) { .Ok(_) => "", .Err(transition.Invalid { why }) => why }
+}
+
+priv fn try_askers(mut all: Store, mut few: Store) -> str needs { bls.Blst } fails { transition.Invalid } {
+    let disk = grow_both(mut all, mut few, 60, 2)?
+    let away = resting_places(few)
+    if away.len() < 40 { return "only ${away.len()} states went" }
+    all.on_tick(61 * 6000)
+    few.on_tick(61 * 6000)
+    let blocks: Vec<types.SignedBeaconBlock> = []
+    for i in 0..26 { blocks.push(block_after(mut all, away[i], 61) { mut _b => () }?) }
+    // Forged ones are refused at once, whatever they build on.
+    for i in 0..8 {
+        let forged = blocks[i].clone()
+        forged.signature = blocks[i + 1].signature
+        if refusal_of(mut few, forged) != "a signature is wrong" || !few.rest.wanted.is_empty() { return "forged block $i isn't refused at once" }
+        let other = blocks[i].clone()
+        other.message.proposer_index = (other.message.proposer_index + 1) % 8
+        if refusal_of(mut few, other) != "a signature is wrong" || !few.rest.wanted.is_empty() { return "block $i of someone else isn't refused at once" }
+    }
+    // What nobody has checked can ask for one state at a time, and for four in an epoch.
+    for i in 0..8 {
+        for _ in 0..2 {
+            if (try few.at_epoch_unsigned(away[i], few.epoch_of(few.blocks[away[i]].state_slot)) { _state, _s, mut _c => () }) is .Ok(_) { return "a state is there" }
+            if (try few.at_epoch_unsigned(away[i + 1], few.epoch_of(few.blocks[away[i + 1]].state_slot)) { _state, _s, mut _c => () }) is .Ok(_) { return "the next state is there" }
+            if few.rest.wanted.len() != (if i < 4 { 1 } else { 0 }) { return "${few.rest.wanted.len()} states wait after stranger $i" }
+        }
+        let made = revive(mut few, disk)?
+        if made != (if i < 4 { 1 } else { 0 }) { return "$made states were made for stranger $i" }
+        few.rest(few.head()?, 2)
+        if i < 4 && !few.has_state(away[i]) { return "what came back goes before anyone can use it" }
+    }
+    if few.rest.back.len() != MOST_BACK { return "${few.rest.back.len()} that came back stay" }
+    // Proposers have their own share.
+    for i in 8..20 { if refusal_of(mut few, blocks[i]) != RESTING || refusal_of(mut few, blocks[i]) != RESTING { return "block $i doesn't wait" } }
+    if few.rest.wanted.len() != 4 { return "${few.rest.wanted.len()} states wait at once" }
+    let begun: Vec<Revival> = Vec.new_linear()
+    while move few.next_revival() is .Some(work) { begun.push_linear(move work) }
+    let count = begun.len()
+    std.Vec.drain_with(move begun) { move work =>
+        work.run() { root => disk.get(root) }
+        let _ = few.finish_revival(move work)
+    }
+    if count != 4 || !few.rest.wanted.is_empty() { return "$count of the waiting states were made" }
+    for i in 8..12 { if refusal_of(mut few, blocks[i]) != "" { return "block $i isn't taken with its state there" } }
+    let more: u64 = 0
+    for i in 12..26 {
+        let _ = refusal_of(mut few, blocks[i])
+        more += revive(mut few, disk)?
+    }
+    if more != 16 - 4 { return "$more states were made after the first four" }
+    // The store itself still gets what it needs, however much the others asked for.
+    for place in resting_places(few)[..6].to_vec() {
+        if place == away[25] { continue }
+        let _ = want(mut few, place, 0, .Store)
+        if revive(mut few, disk)? != 1 { return "the store doesn't get the state of block $place" }
+    }
+    // The next epoch has its own.
+    few.on_tick(64 * 6000)
+    let last = blocks[25].clone()
+    if refusal_of(mut few, last) != RESTING || revive(mut few, disk)? != 1 || refusal_of(mut few, last) != "" { return "the next epoch doesn't take a block" }
+    ""
+}
+
+test "a stranger can ask for one state at a time, and proposers for a few" {
+    provide { bls.Blst } {
+        let why = with_two(.Deneb) { mut all, mut few => try try_askers(mut all, mut few) }?
+        std.r#test.assert_eq_str("askers", why, "")
+    }
+}
+
+priv fn try_wrong_disk(mut all: Store, mut few: Store) -> str needs { bls.Blst } fails { transition.Invalid } {
+    let disk = grow_both(mut all, mut few, 40, 2)?
+    let place = resting_places(few)[12]
+    let twin = block_after(mut all, all.blocks[place].parent ?? 0, all.blocks[place].slot) { mut b => b.body.graffiti = [1; 32] }?
+    let count = few.states.len()
+    for kind in 0..3u64 {
+        let _ = want(mut few, place, 0, .Store)
+        let .Some(work) = move few.next_revival() else { return "nothing waits" }
+        if move few.next_revival() is .Some(second) {
+            let _ = few.finish_revival(move second)
+            let _ = few.finish_revival(move work)
+            return "a state is made twice"
+        }
+        work.run() { root =>
+            if root != few.blocks[place].root { disk.get(root) } else if kind == 0 { .None } else if kind == 1 { .Some(twin.clone()) } else { disk.get(few.blocks[place - 1].root) }
+        }
+        let why = few.finish_revival(move work)
+        let wanted = ["a block isn't there any more", "a block has another root", "a block has another root"][kind]
+        if why != wanted { return "with wrong blocks, $kind: $why" }
+        if few.states.len() != count || few.has_state(place) || !few.rest.wanted.is_empty() || !few.rest.back.is_empty() { return "a failed revival leaves something" }
+    }
+    let _ = want(mut few, place, 0, .Store)
+    if revive(mut few, disk)? != 1 || !few.has_state(place) { return "the right blocks don't help after wrong ones" }
+    ""
+}
+
+test "wrong blocks from the disk make no state" {
+    provide { bls.Blst } {
+        let why = with_two(.Deneb) { mut all, mut few => try try_wrong_disk(mut all, mut few) }?
+        std.r#test.assert_eq_str("disk", why, "")
+    }
+}
+
+/// Whether each state that is here is that of its own block.
+priv fn has_right_seats(store: Store) -> bool {
+    let count: u64 = 0
+    for place in 0..store.blocks.len() {
+        if !store.has_state(place) { continue }
+        count += 1
+        if store.state(place).latest_block_header.slot != store.blocks[place].slot { return false }
+    }
+    count == store.states.len() && store.seats.len() == store.blocks.len()
+}
+
+priv fn try_pruning(mut all: Store, mut few: Store) -> str needs { bls.Blst } fails { transition.Invalid } {
+    let disk = grow_both(mut all, mut few, 40, 4)?
+    if !has_right_seats(few) { return "a state is another block's" }
+    let place = resting_places(few)[15]
+    few.finalized = types.Checkpoint { epoch: 1, root: few.blocks[place].root }
+    let root = few.finalized.root
+    few.justified = few.finalized
+    few.prune()
+    if few.blocks.len() != 41 { return "blocks go without a state for the first one" }
+    if is_signed_by_proposer(mut few, disk.blocks[3]) is .Some(_) { return "someone knows who signed without the final state" }
+    if revive(mut few, disk)? != 1 { return "the final state isn't asked for" }
+    few.prune()
+    if few.blocks.len() != 41 - place || few.blocks[0].root != root || !few.has_state(0) { return "pruning goes wrong" }
+    if !has_right_seats(few) { return "after pruning, a state is another block's" }
+    // All others can still be made.
+    let last = resting_places(few)
+    let _ = want(mut few, last[last.len() - 1], 0, .Store)
+    if revive(mut few, disk)? != 1 || !has_right_seats(few) { return "no state can be made after pruning" }
+    ""
+}
+
+test "after pruning, each state is still its own block's" {
+    provide { bls.Blst } {
+        let why = with_two(.Deneb) { mut all, mut few => try try_pruning(mut all, mut few) }?
+        std.r#test.assert_eq_str("pruning", why, "")
+    }
+}
+
+test "some of the head's old blocks keep their states" {
+    provide { bls.Blst } {
+        let why = with_two(.Deneb) { mut all, mut few =>
+            try {
+                let _ = grow_both(mut all, mut few, 150, 2)?
+                let gap: u64 = 0
+                let longest: u64 = 0
+                for place in 0..few.blocks.len() {
+                    gap = if few.has_state(place) { 0 } else { gap + 1 }
+                    longest = std.num.max<u64>(longest, gap)
+                }
+                // Nothing is final, so only the windows of eight epochs with eight slots keep them.
+                if few.finalized.epoch == 0 && longest > 32 && longest < 64 && few.states.len() < 12 { "" } else { "$longest blocks without a state, ${few.states.len()} states" }
+            }
+        }?
+        assert why == ""
+    }
+}
+
+test "the older the windows, the fewer have a state" {
+    for now in [0u64, 1, 5, 28, 196, 5000] {
+        let count: u64 = 0
+        let last: u64 = 0
+        for window in 0..now + 1 {
+            let age = now - window
+            if !stays_long(window, age) { continue }
+            count += 1
+            // No gap is longer than what comes after it.
+            assert window - last <= age + 1
+            last = window
+            // It has been there all the time.
+            for before in 0..std.num.min<u64>(age, 300) { assert stays_long(window, before) }
+        }
+        assert last == now
+        let doublings: u64 = 0
+        while (now + 1) >> doublings > 0 { doublings += 1 }
+        assert count <= 2 * doublings + 2
+    }
+}
+
+priv fn try_largest(mut all: Store, mut few: Store) -> str needs { bls.Blst } fails { transition.Invalid } {
+    let disk = grow_both(mut all, mut few, 40, 2)?
+    let away = resting_places(few)
+    all.on_tick(41 * 6000)
+    few.on_tick(41 * 6000)
+    let block = block_after(mut all, away[3], 41) { mut _b => () }?
+    let largest = u64.MAX
+    // Blocks that build on a state that isn't there, and are nonsense otherwise.
+    for kind in 0..4u64 {
+        let odd = block.clone()
+        if kind == 0 { odd.message.proposer_index = largest }
+        if kind == 1 { odd.message.slot = largest }
+        if kind == 2 { odd.message.slot = 0 }
+        if kind == 3 { odd.signature = [255; 96] }
+        if refusal_of(mut few, odd) == "" { return "odd block $kind is taken" }
+        let _ = revive(mut few, disk)?
+        if refusal_of(mut few, odd) == "" { return "odd block $kind is taken with its state there" }
+    }
+    // Votes, about blocks whose states aren't there.
+    for kind in 0..6u64 {
+        let vote = lone_vote(mut all, away[10], 40, false)?
+        if kind == 0 { vote.data.slot = largest }
+        if kind == 1 { vote.data.target.epoch = largest }
+        if kind == 2 { vote.data.source.epoch = largest }
+        if kind == 3 { vote.data.index = largest }
+        if kind == 4 {
+            vote.data.slot = largest
+            vote.data.target.epoch = few.epoch_of(largest)
+        }
+        if kind == 5 { vote.aggregation_bits.len = 0 }
+        for _ in 0..2 {
+            if (try few.on_attestation(vote)) is .Ok(_) { return "odd vote $kind is taken" }
+            let _ = revive(mut few, disk)?
+        }
+    }
+    for epoch in [largest, largest - 1, few.current_epoch() + 2] {
+        if (try few.at_epoch(away[5], epoch) { _state, _s, mut _c => () }) is .Ok(_) { return "a state of epoch $epoch" }
+    }
+    few.rest(few.head()?, largest)
+    few.rest(few.head()?, 0)
+    if few.has_state(few.head()?.place) { "" } else { "the head has no state" }
+}
+
+test "the largest numbers stop nothing while states are away" {
+    provide { bls.Blst } {
+        let why = with_two(.Deneb) { mut all, mut few => try try_largest(mut all, mut few) }?
+        std.r#test.assert_eq_str("numbers", why, "")
+    }
+}
+
+priv fn try_far(mut all: Store, mut few: Store) -> str needs { bls.Blst } fails { transition.Invalid } {
+    let disk = grow_both(mut all, mut few, 10, 64)?
+    all.on_tick(50 * 6000)
+    few.on_tick(50 * 6000)
+    if !resting_places(few).is_empty() { return "a state went" }
+    let beside = block_after(mut all, 5, 50) { mut _b => () }?
+    if refusal_of(mut few, beside) != RESTING { return "a state goes through five epochs while everybody waits" }
+    if revive(mut few, disk)? != 1 || refusal_of(mut few, beside) != "" { return "the block isn't taken after that" }
+    let ahead = block_after(mut all, 10, 50) { mut b => b.body.graffiti = [2; 32] }?
+    if refusal_of(mut few, ahead) != "" { return "a block on the head has to wait" }
+    ""
+}
+
+test "a state that is epochs behind is moved on elsewhere, but not the head's" {
+    provide { bls.Blst } {
+        let why = with_two(.Deneb) { mut all, mut few => try try_far(mut all, mut few) }?
+        std.r#test.assert_eq_str("far", why, "")
+    }
+}

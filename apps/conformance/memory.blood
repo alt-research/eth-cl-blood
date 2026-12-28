@@ -1,0 +1,174 @@
+/// The memory of a fork choice store that gets a network's real blocks while nothing is dropped as final.
+namespace conformance
+
+/// The number that follows a word such as `most=`, or the default.
+priv fn number_after(args: Vec<str>, word: str, default: u64) -> u64 fails { BadInput } {
+    for arg in args {
+        if arg.starts_with(word) { return arg[word.len()..].parse_u64() ?? fail BadInput { what: "number after $word" } }
+    }
+    default
+}
+
+/// Gives a store all blocks after its first state, each with a vote for the head from nobody else than the
+/// blocks themselves. With `most=N`, the states of all but the newest N blocks go. After the last block,
+/// as many old states as `again=N` says are made again, spread over the chain, and compared with the
+/// roots that the blocks have. With `ahead`, the state of each new epoch is made before its first block comes.
+///
+/// `args`: `store FOLDER STATE BLOCKS [most=N] [again=N] [ahead]`.
+pub fn replay_store(args: Vec<str>) -> Tally needs { std.sys.Fs, std.sys.Stdio, bls.Blst, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tally = Tally {}
+    let wrong: Option<str> = try {
+        fill_store(args, mut tally)?
+        .None
+    } catch {
+        std.sys.IoError { .. } => .Some("a file doesn't read"),
+        ssz.Fault { at } => .Some("a file doesn't decode at $at"),
+        BadInput { what } => .Some("there is no $what"),
+        transition.Invalid { why } => .Some(why),
+        yaml.Error { .. } => .Some("the configuration isn't YAML"),
+        e => .Some("a file doesn't unpack: $e"),
+    }
+    if wrong is .Some(_) { tally.note(args[1], wrong)? }
+    tally
+}
+
+/// A block with its root.
+priv struct Later { root: [u8; 32], signed: types.SignedBeaconBlock }
+
+priv fn fill_store(args: Vec<str>, mut tally: Tally)
+    needs { std.sys.Fs, std.sys.Stdio, bls.Blst, std.tasks.Tasks }
+    fails { std.sys.IoError, snappy.Error, ssz.Fault, yaml.Error, BadInput, transition.Invalid } {
+    let network = read_network(spec.Spec.mainnet(.Phase0), args[1])?
+    let most = number_after(args, "most=", 0)?
+    let again = number_after(args, "again=", 0)?
+    let start = std.sys.Fs.read(args[2])?
+    if start.len() < 48 { fail BadInput { what: "state" } }
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(args[3])? { names.push(entry.name.clone()) }
+    names.sort_by { a, b => a.cmp(b) }
+    let blocks: Vec<Later> = []
+    for name in names {
+        let bytes = std.sys.Fs.read("${args[3]}/$name")?
+        let rules = network.at(network.fork_at(slot_of_block(bytes)? / network.slots_per_epoch))
+        let signed = ssz.Ssz.read<types.SignedBeaconBlock>(rules, bytes)?
+        blocks.push(Later { root: ssz.Ssz.root(signed.message, rules), signed: move signed })
+    }
+    let s = network.at(network.fork_at(std.bytes.load_u64_le(start, 40) / network.slots_per_epoch))
+    let state = ssz.Live.read<types.BeaconState>(s, start)?
+    start = []
+    let c = transition.Context.new(std.crypto.SipKey.from_bytes(FIXED_KEY))
+    // A store begins at an epoch's start, with the last block before it.
+    let begin_slot = (blocks[0].signed.message.slot / network.slots_per_epoch + 1) * network.slots_per_epoch
+    let count: u64 = 0
+    while count < blocks.len() && blocks[count].signed.message.slot < begin_slot { count += 1 }
+    if count + 2 > blocks.len() {
+        ssz.Live.release(move state)
+        fail BadInput { what: "block after the first epoch" }
+    }
+    let applied: Option<str> = try {
+        for i in 0..count { transition.apply_block_parallel(mut state, mut s, mut c, blocks[i].signed, [6; 32])? }
+        transition.process_slots_parallel(mut state, mut s, mut c, begin_slot)?
+        .None
+    } catch { transition.Invalid { why } => .Some(why) }
+    if applied is .Some(why) {
+        ssz.Live.release(move state)
+        fail transition.Invalid { why }
+    }
+    let rest = blocks[count - 1..].to_vec()
+    let store = fork_choice.Store.new(network, move state, rest[0].signed.message, [7; 32])?
+    let outcome: Option<str> = try {
+        feed(mut store, rest, most, args.contains("ahead"), mut tally)?
+        if again > 0 { make_again(mut store, network, rest, again, mut tally)? }
+        .None
+    } catch {
+        transition.Invalid { why } => .Some(why),
+        std.sys.IoError { .. } => .Some("nothing can be written"),
+    }
+    store.release()
+    if outcome is .Some(why) { fail transition.Invalid { why } }
+}
+
+priv fn count_states(store: fork_choice.Store) -> u64 {
+    let count: u64 = 0
+    for place in 0..store.blocks.len() { if store.has_state(place) { count += 1 } }
+    count
+}
+
+/// How long the parts of adding a block took.
+@derive(Copy)
+priv struct Added { check: u64, add: u64, head: u64, rest: u64 }
+
+priv fn middle(times: Vec<Added>, part: |Added| -> u64) -> str {
+    let each: Vec<u64> = [part(t) for t in times]
+    each.sort_u64()
+    millis(middle_of(each))
+}
+
+/// Adds the blocks one after the other, and says how much memory there is every 32 blocks.
+priv fn feed(mut store: fork_choice.Store, blocks: Vec<Later>, most: u64, is_ahead: bool, mut tally: Tally)
+    needs { std.sys.Fs, std.sys.Stdio, bls.Blst, std.tasks.Tasks } fails { std.sys.IoError, transition.Invalid } {
+    let slot_ms = store.rules_of(.Phase0).slot_duration_ms
+    let usual: Vec<Added> = []
+    let firsts: Vec<Added> = []
+    for i in 1..blocks.len() {
+        let signed = blocks[i].signed
+        let slot = signed.message.slot
+        let begins_epoch = store.epoch_of(slot) > store.epoch_of(blocks[i - 1].signed.message.slot)
+        // What a node does in the time before an epoch's first block.
+        if is_ahead && begins_epoch { store.prepare_epoch_parallel()? }
+        store.on_tick(store.genesis_time_ms + slot * slot_ms)
+        // The folder has no late payloads. For the memory it is enough that they count as valid.
+        if store.find(signed.message.parent_root) is .Some(parent) { store.blocks[parent].payload = .Valid }
+        let begin = std.perf.now_ns()
+        let begun = store.begin_block_parallel(signed, true)?
+        let applied = std.perf.now_ns()
+        if move begun is .Some(own) { store.finish_block(signed, move own, .Valid)? }
+        let added = std.perf.now_ns()
+        let head = store.head()?
+        let found = std.perf.now_ns()
+        if most > 0 { store.rest(head, most) }
+        let took = Added { check: applied - begin, add: added - applied, head: found - added, rest: std.perf.now_ns() - found }
+        if begins_epoch { firsts.push(took) } else { usual.push(took) }
+        tally.passed += 1
+        transition.check(store.blocks[head.place].root == blocks[i].root, "block $i isn't the head")?
+        if i % 32 == 0 || i + 1 == blocks.len() {
+            std.sys.Stdio.write_out("  $i blocks: ${count_states(store)} states, ${resident_kib() / 1024} MiB, final epoch ${store.finalized.epoch}\n")?
+        }
+    }
+    for (name, times) in [("usual blocks", usual), ("first ones of an epoch", firsts)] {
+        std.sys.Stdio.write_out("  ${times.len()} $name, the middle one, ms: ${middle(times, { t => t.check })} to check, ${middle(times, { t => t.add })} to add, then ${middle(times, { t => t.head })} for the head and ${middle(times, { t => t.rest })} to let states go, ${std.tasks.Tasks.width()} threads\n")?
+    }
+}
+
+/// Makes old states again, and looks at their roots.
+priv fn make_again(mut store: fork_choice.Store, network: spec.Spec, blocks: Vec<Later>, count: u64, mut tally: Tally)
+    needs { std.sys.Fs, std.sys.Stdio, bls.Blst, std.tasks.Tasks } fails { std.sys.IoError, transition.Invalid } {
+    let last = blocks[blocks.len() - 1].signed.message.slot
+    for i in 0..count {
+        let place = 1 + i * (store.blocks.len() - 2) / count
+        if store.has_state(place) { continue }
+        // Each epoch only has so many of them.
+        store.on_tick(store.genesis_time_ms + (last + 32 * (i + 1)) * store.rules_of(.Phase0).slot_duration_ms)
+        let why = match (try store.at_epoch(place, store.epoch_of(store.blocks[place].state_slot)) { _state, _s, mut _c => () }) {
+            .Ok(_) => "it is there",
+            .Err(transition.Invalid { why }) => why,
+        }
+        transition.check(why == fork_choice.RESTING, "an old state isn't asked for: $why")?
+        let .Some(work) = move store.next_revival() else { fail transition.Invalid { why: "no state waits" } }
+        let begin = std.perf.now_ns()
+        let length = work.len()
+        work.run_parallel() { root =>
+            for one in blocks { if one.root == root { return .Some(one.signed.clone()) } }
+            .None
+        }
+        let trouble = store.finish_revival(move work)
+        let took = std.perf.now_ns() - begin
+        transition.check(trouble == "", trouble)?
+        let state = ssz.Live.share<types.BeaconState>(store.state(place))
+        let root = ssz.Live.root(mut state, network.at(store.blocks[place].fork))
+        ssz.Live.release(move state)
+        transition.check(root == blocks[place].signed.message.state_root, "the state of block $place is another one")?
+        tally.passed += 1
+        std.sys.Stdio.write_out("  the state of block $place made again from $length blocks in ${millis(took)} ms, ${resident_kib() / 1024} MiB\n")?
+    }
+}
