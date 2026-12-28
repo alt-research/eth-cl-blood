@@ -1,0 +1,319 @@
+/// Tests of what must not be signed.
+namespace validator_core
+
+priv fn main_clock() -> Clock { Clock.new(spec.Spec.mainnet(.Phase0), 0) }
+
+/// Whether a vote may be signed for a slot, by the third committee.
+priv fn votes(s: spec.Spec, data: types.AttestationData, slot: u64, heads: Heads) -> bool {
+    try { check_vote(s, main_clock(), data, slot, 3, heads)?; true } catch { Unfit { .. } => false }
+}
+
+/// A change to an example of something, and whether the check still lets it through.
+priv fn vote_with(slot: u64, source: u64, target: u64, index: u64) -> types.AttestationData {
+    let data = data_of(slot, source, target)
+    data.index = index
+    data
+}
+
+test "a vote has to be the duty's" {
+    let heads = Heads.new()
+    let fulu = spec.Spec.mainnet(.Fulu)
+    assert votes(fulu, data_of(100, 2, 3), 100, heads)
+    assert votes(fulu, data_of(5, 0, 0), 5, heads)
+    for (slot, source, target, index) in [
+        (101u64, 2u64, 3u64, 0u64), (99, 2, 3, 0), (100, 2, 4, 0), (100, 1, 2, 0), (100, 2, std.u64.MAX, 0),
+        (100, 3, 3, 0), (100, 4, 3, 0), (100, std.u64.MAX, 3, 0), (100, 2, 3, 1), (100, 2, 3, 3),
+    ] {
+        assert !votes(fulu, vote_with(slot, source, target, index), 100, heads)
+    }
+    // In the first epoch, the source can't be a later one either.
+    assert !votes(fulu, data_of(5, 1, 0), 5, heads)
+}
+
+test "the index of a vote means something else in some forks" {
+    let heads = Heads.new()
+    for (fork, right, wrong) in [
+        (spec.Fork.Phase0, 3u64, 0u64), (.Deneb, 3, 2), (.Electra, 0, 3), (.Gloas, 0, 2), (.Gloas, 1, 3), (.Izar, 1, 2),
+    ] {
+        let s = spec.Spec.mainnet(fork)
+        assert votes(s, vote_with(100, 2, 3, right), 100, heads)
+        assert !votes(s, vote_with(100, 2, 3, wrong), 100, heads)
+    }
+}
+
+test "a vote is for blocks that can be there" {
+    let fulu = spec.Spec.mainnet(.Fulu)
+    let gloas = spec.Spec.mainnet(.Gloas)
+    let heads = Heads.new()
+    // The first slot of an epoch: its head is also what the epoch starts with.
+    let first = data_of(96, 2, 3)
+    assert !votes(fulu, first, 96, heads)
+    first.target.root = first.beacon_block_root
+    assert votes(fulu, first, 96, heads)
+    for change in 0..3 {
+        let data = data_of(100, 2, 3)
+        if change == 0 { data.beacon_block_root = [0; 32] }
+        if change == 1 { data.target.root = [0; 32] }
+        if change == 2 { data.source.root = [0; 32] }
+        assert !votes(fulu, data, 100, heads)
+    }
+    // Before anything is justified, the source has no root.
+    let early = data_of(40, 0, 1)
+    early.source.root = [0; 32]
+    assert votes(fulu, early, 40, heads)
+
+    heads.put([1; 32], 100)
+    heads.put([3; 32], 95)
+    assert votes(fulu, data_of(100, 2, 3), 100, heads)
+    // Gloas: the payload of a block of this slot can't count yet.
+    assert votes(gloas, vote_with(100, 2, 3, 0), 100, heads)
+    assert !votes(gloas, vote_with(100, 2, 3, 1), 100, heads)
+    let later = Heads.new()
+    later.put([1; 32], 99)
+    assert votes(gloas, vote_with(100, 2, 3, 1), 100, later)
+    later.put([3; 32], 97)
+    assert !votes(gloas, vote_with(100, 2, 3, 1), 100, later)
+    let future = Heads.new()
+    future.put([1; 32], 101)
+    assert !votes(fulu, data_of(100, 2, 3), 100, future)
+}
+
+test "heads are remembered for a while" {
+    let heads = Heads.new()
+    for i in 0..300 { heads.put(ssz.number_chunk(i + 1), i) }
+    assert heads.slot_of(ssz.number_chunk(300)) == .Some(299)
+    assert heads.slot_of(ssz.number_chunk(46)) == .Some(45)
+    assert heads.slot_of(ssz.number_chunk(44)) == .None
+    // The first word counts.
+    heads.put(ssz.number_chunk(300), 7)
+    assert heads.slot_of(ssz.number_chunk(300)) == .Some(299)
+}
+
+priv fn is_payload_vote(data: types.PayloadAttestationData, slot: u64, heads: Heads) -> bool {
+    try { check_payload_vote(data, slot, heads)?; true } catch { Unfit { .. } => false }
+}
+
+test "a payload vote is about this slot's block" {
+    let heads = Heads.new()
+    let seen = types.PayloadAttestationData {
+        beacon_block_root: [4; 32], slot: 9, payload_present: true, blob_data_available: false,
+    }
+    assert is_payload_vote(seen, 9, heads)
+    assert !is_payload_vote(seen, 10, heads)
+    let empty = seen
+    empty.beacon_block_root = [0; 32]
+    assert !is_payload_vote(empty, 9, heads)
+    let known = Heads.new()
+    known.put([4; 32], 8)
+    let error = try { check_payload_vote(seen, 9, known)?; "" } catch { Unfit { why } => why }
+    assert error == "it is about a block of another slot"
+}
+
+priv fn bits_of<L>(len: u64, set: [u64]) -> ssz.Bits<L> {
+    let bytes = Vec.filled((len + 7) / 8, 0u8)
+    for i in set { bytes[i / 8] |= 1u8 << (i % 8).to_u8() }
+    ssz.Bits { bytes, len }
+}
+
+priv fn is_aggregate(s: spec.Spec, aggregate: types.Attestation) -> bool {
+    let duty = VoteDuty {
+        pubkey: [1; 48], validator_index: 6, slot: 100, committee_index: 3, committee_length: 20, committees_at_slot: 64
+        position: 2
+    }
+    try { check_aggregate(s, aggregate, data_of(100, 2, 3), duty)?; true } catch { Unfit { .. } => false }
+}
+
+test "an aggregate is of this vote and this committee" {
+    let s = spec.Spec.mainnet(.Fulu)
+    let example = ssz.Ssz.zero<types.Attestation>(s)
+    example.data = data_of(100, 2, 3)
+    example.aggregation_bits = bits_of(20, [7])
+    example.committee_bits = bits_of(64, [3])
+    assert is_aggregate(s, example)
+    let other = example.clone()
+    other.data.beacon_block_root = [8; 32]
+    assert !is_aggregate(s, other)
+    let committees: [[u64]; 3] = [[4], [3, 4], []]
+    for set in committees {
+        let other = example.clone()
+        other.committee_bits = bits_of(64, set)
+        assert !is_aggregate(s, other)
+    }
+    let other = example.clone()
+    other.aggregation_bits = bits_of(21, [7])
+    assert !is_aggregate(s, other)
+    let other = example.clone()
+    other.aggregation_bits = bits_of(20, [])
+    assert !is_aggregate(s, other)
+}
+
+priv fn is_contribution(given: types.SyncCommitteeContribution, slot: u64, quarter: u64, head: [u8; 32]) -> bool {
+    try { check_contribution(given, slot, quarter, head)?; true } catch { Unfit { .. } => false }
+}
+
+test "a contribution is of this head and quarter" {
+    let s = spec.Spec.mainnet(.Fulu)
+    let example = ssz.Ssz.zero<types.SyncCommitteeContribution>(s)
+    example.slot = 9
+    example.subcommittee_index = 2
+    example.beacon_block_root = [5; 32]
+    example.aggregation_bits = bits_of(128, [100])
+    assert is_contribution(example, 9, 2, [5; 32])
+    assert !is_contribution(example, 8, 2, [5; 32])
+    assert !is_contribution(example, 9, 1, [5; 32])
+    assert !is_contribution(example, 9, 2, [6; 32])
+    example.aggregation_bits = bits_of(128, [])
+    assert !is_contribution(example, 9, 2, [5; 32])
+}
+
+// ── Blocks ──
+
+priv const PROOFS: [u8; 96] = [1; 96]
+priv const BLOBS: [u8; 300] = [2; 300]
+
+priv fn block_duty() -> BlockDuty { BlockDuty { pubkey: [1; 48], validator_index: 6, slot: 77 } }
+
+/// Parts in SSZ, each of which has its place in front.
+priv fn join(parts: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let place = 4 * parts.len()
+    for part in parts {
+        out.push_u32_le(place.to_u32())
+        place += part.len()
+    }
+    for part in parts { out.push_bytes(part) }
+    out
+}
+
+priv fn place_in(bytes: [u8], i: u64) -> u64 { std.bytes.load_u32_le(bytes, 4 * i).to_u64() }
+
+priv fn block_of_77(s: spec.Spec) -> types.BeaconBlock {
+    let block = ssz.Ssz.zero<types.BeaconBlock>(s)
+    block.slot = 77
+    block.proposer_index = 6
+    block.parent_root = [4; 32]
+    block.body.randao_reveal = [8; 96]
+    if !s.has(.Gloas) { block.body.execution_payload.fee_recipient = [5; 20] }
+    block
+}
+
+/// What is wrong with a node's block, or nothing.
+priv fn fault_of(s: spec.Spec, bytes: Vec<u8>, duty: BlockDuty, reveal: Reveal, recipient: [u8; 20], heads: Heads) -> str {
+    try {
+        check_block(s, Contents.read(s, bytes.clone())?, duty, reveal, recipient, heads)?
+        ""
+    } catch { Unfit { why } => why }
+}
+
+test "a block is the one that was asked for" {
+    let heads = Heads.new()
+    for fork in [spec.Fork.Bellatrix, .Capella, .Deneb, .Electra, .Fulu] {
+        let s = spec.Spec.mainnet(fork)
+        let bytes = ssz.encode(block_of_77(s), s)
+        let sent = if s.has(.Deneb) { join([bytes, PROOFS.to_vec(), BLOBS.to_vec()]) } else { bytes }
+        let duty = block_duty()
+        assert fault_of(s, sent, duty, .Signature([8; 96]), [5; 20], heads) == ""
+        assert fault_of(s, sent, duty, .Signature([8; 96]), [4; 20], heads) == "the block's fees go to someone else"
+        assert fault_of(s, sent, duty, .Signature([9; 96]), [5; 20], heads) == "the block has another randao reveal"
+        assert fault_of(s, sent, duty, .Secret([[1; 40]]), [5; 20], heads) == "the block has another randao reveal"
+        let later = duty
+        later.slot = 78
+        assert fault_of(s, sent, later, .Signature([8; 96]), [5; 20], heads) == "the block is for another slot"
+        let other = duty
+        other.validator_index = 7
+        assert fault_of(s, sent, other, .Signature([8; 96]), [5; 20], heads) == "the block is another validator's"
+        let known = Heads.new()
+        known.put([4; 32], 76)
+        assert fault_of(s, sent, duty, .Signature([8; 96]), [5; 20], known) == ""
+        let same = Heads.new()
+        same.put([4; 32], 77)
+        assert fault_of(s, sent, duty, .Signature([8; 96]), [5; 20], same) == "the block's parent isn't of an earlier slot"
+    }
+}
+
+test "a signed block is sent with the bytes that came" {
+    let s = spec.Spec.mainnet(.Fulu)
+    let block = block_of_77(s)
+    let bytes = ssz.encode(block, s)
+    let sent = join([bytes, PROOFS.to_vec(), BLOBS.to_vec()])
+    let contents = Contents.read(s, sent.clone())?
+    assert ssz.Ssz.root(contents.block, s) == ssz.Ssz.root(block, s) && contents.envelope is .None
+    let signed = contents.signed([3; 96])
+    assert place_in(signed, 0) == 12
+    let (proofs, blobs) = (place_in(signed, 1), place_in(signed, 2))
+    let read: types.SignedBeaconBlock = ssz.Ssz.read(s, signed[12..proofs])?
+    assert ssz.Ssz.root(read.message, s) == ssz.Ssz.root(block, s) && read.signature == [3; 96]
+    assert signed[proofs..blobs] == PROOFS && signed[blobs..] == BLOBS
+    // Any cut in the block or its places is noticed.
+    for end in 0..place_in(sent, 1) {
+        let is_read = try { let _ = Contents.read(s, sent[..end].to_vec())?; true } catch { Unfit { .. } => false }
+        assert !is_read
+    }
+    // And so are places that go back or past the end.
+    for i in 0..3 {
+        for place in [0u32, 11, 13, sent.len().to_u32() + 1, std.u32.MAX] {
+            let changed = sent.clone()
+            let _ = std.bytes.store_u32_le_slice(mut changed, 4 * i, place)
+            let is_read = try { let _ = Contents.read(s, changed)?; true } catch { Unfit { .. } => false }
+            assert !is_read
+        }
+    }
+}
+
+/// A block of Gloas and the payload that it promises, after a change to each.
+priv fn late_payload(
+    s: spec.Spec, change_block: fn(mut types.BeaconBlock), change_envelope: fn(mut types.ExecutionPayloadEnvelope),
+) -> Vec<u8> {
+    let envelope = ssz.Ssz.zero<types.ExecutionPayloadEnvelope>(s)
+    envelope.payload.slot_number = 77
+    envelope.payload.fee_recipient = [5; 20]
+    envelope.payload.block_hash = [6; 32]
+    envelope.builder_index = std.u64.MAX
+    envelope.parent_beacon_block_root = [4; 32]
+    let block = block_of_77(s)
+    block.body.signed_execution_payload_bid.message.builder_index = std.u64.MAX
+    block.body.signed_execution_payload_bid.message.block_hash = [6; 32]
+    block.body.signed_execution_payload_bid.message.slot = 77
+    block.body.signed_execution_payload_bid.message.parent_block_root = [4; 32]
+    block.body.signed_execution_payload_bid.message.execution_requests_root = ssz.Ssz.root(envelope.execution_requests, s)
+    change_block(mut block)
+    envelope.beacon_block_root = ssz.Ssz.root(block, s)
+    change_envelope(mut envelope)
+    join([ssz.encode(block, s), ssz.encode(envelope, s), PROOFS.to_vec(), BLOBS.to_vec()])
+}
+
+priv fn fault_of_late(s: spec.Spec, bytes: Vec<u8>) -> str {
+    fault_of(s, bytes, block_duty(), .Signature([8; 96]), [5; 20], Heads.new())
+}
+
+test "a payload is the one that its block promises" {
+    for fork in [spec.Fork.Gloas, .Heze] {
+        let s = spec.Spec.mainnet(fork)
+        let keep_block: fn(mut types.BeaconBlock) = { mut _b => }
+        let keep: fn(mut types.ExecutionPayloadEnvelope) = { mut _e => }
+        let good = late_payload(s, keep_block, keep)
+        assert fault_of_late(s, good) == ""
+        let not_its = "the payload isn't the block's"
+        assert fault_of_late(s, late_payload(s, keep_block, { mut e => e.payload.fee_recipient = [4; 20] })) == "the block's fees go to someone else"
+        assert fault_of_late(s, late_payload(s, keep_block, { mut e => e.payload.slot_number = 78 })) == not_its
+        assert fault_of_late(s, late_payload(s, keep_block, { mut e => e.payload.block_hash = [7; 32] })) == not_its
+        assert fault_of_late(s, late_payload(s, keep_block, { mut e => e.beacon_block_root = [7; 32] })) == not_its
+        assert fault_of_late(s, late_payload(s, keep_block, { mut e => e.parent_beacon_block_root = [7; 32] })) == not_its
+        assert fault_of_late(s, late_payload(s, keep_block, { mut e => e.builder_index = 3 })) == "the block's payload is a builder's"
+        assert fault_of_late(s, late_payload(s, { mut b => b.body.signed_execution_payload_bid.message.execution_requests_root = [7; 32] }, keep)) == not_its
+        assert fault_of_late(s, late_payload(s, { mut b => b.body.signed_execution_payload_bid.message.value = 1 }, keep)) == "the block pays for its own payload"
+        assert fault_of_late(s, late_payload(s, { mut b => b.body.signed_execution_payload_bid.message.builder_index = 3 }, keep)) == "the block's payload is a builder's"
+        assert fault_of_late(s, late_payload(s, { mut b => b.body.signed_execution_payload_bid.message.slot = 78 }, keep)) == "the block's bid is for another block"
+
+        // The block goes alone, and its blobs go with the payload.
+        let contents = Contents.read(s, good.clone())?
+        let read: types.SignedBeaconBlock = ssz.Ssz.read(s, contents.signed([3; 96]))?
+        assert ssz.Ssz.root(read.message, s) == ssz.Ssz.root(contents.block, s) && read.signature == [3; 96]
+        let sent = contents.signed_payload([9; 96])
+        let (proofs, blobs) = (place_in(sent, 1), place_in(sent, 2))
+        let signed: types.SignedExecutionPayloadEnvelope = ssz.Ssz.read(s, sent[place_in(sent, 0)..proofs])?
+        let .Some(envelope) = contents.envelope else { continue }
+        assert ssz.Ssz.root(signed.message, s) == ssz.Ssz.root(envelope, s) && signed.signature == [9; 96]
+        assert sent[proofs..blobs] == PROOFS && sent[blobs..] == BLOBS
+    }
+}

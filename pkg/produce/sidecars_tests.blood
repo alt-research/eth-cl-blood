@@ -1,0 +1,131 @@
+namespace produce
+
+/// Whether a branch leads from a chunk to a part of a block's body.
+priv fn is_in_body(chunk: [u8; 32], branch: Vec<[u8; 32]>, path: [ssz.Step], body_root: [u8; 32], s: spec.Spec) -> bool {
+    let index = ssz.Ssz.index<types.BeaconBlockBody>(s, path) ?? 0
+    index > 0 && ssz.is_valid_branch(chunk, branch, index, body_root)
+}
+
+priv fn block_with(count: u64, s: spec.Spec) -> types.SignedBeaconBlock {
+    let signed = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+    signed.message.slot = 77
+    signed.message.body.graffiti = [3; 32]
+    signed.signature = [8; 96]
+    for i in 0..count { signed.message.body.blob_kzg_commitments.items.push([(i + 1).to_u8(); 48]) }
+    signed
+}
+
+test "each blob's sidecar proves that the block has its commitment" {
+    for fork in [spec.Fork.Deneb, .Electra] {
+        let s = spec.Spec.minimal(fork)
+        for count in [0u64, 1, 4] {
+            let signed = block_with(count, s)
+            let bundle = engine.BlobsBundle { commitments: signed.message.body.blob_kzg_commitments.items.clone(), proofs: [], blobs: [] }
+            for i in 0..count {
+                bundle.proofs.push([(100 + i).to_u8(); 48])
+                bundle.blobs.push(Vec.filled(131_072, i.to_u8()))
+            }
+            let .Some(sidecars) = blob_sidecars(signed, bundle, s) else {
+                assert false
+                return
+            }
+            assert sidecars.len() == count
+            let body_root = ssz.Ssz.root(signed.message.body, s)
+            for i in 0..count {
+                let it = sidecars[i]
+                assert it.index == i && it.blob.items == bundle.blobs[i] && it.kzg_proof == bundle.proofs[i]
+                assert ssz.Ssz.root(it.signed_block_header.message, s) == ssz.Ssz.root(signed.message, s)
+                assert it.signed_block_header.signature == signed.signature
+                let branch = it.kzg_commitment_inclusion_proof.items.clone()
+                assert branch.len() == s.kzg_commitment_inclusion_proof_depth
+                assert is_in_body(ssz.Ssz.root(it.kzg_commitment, s), branch, [.Field("blob_kzg_commitments"), .Item(i)], body_root, s)
+            }
+            if count == 0 { continue }
+            bundle.commitments[0][5] = 77
+            assert blob_sidecars(signed, bundle, s) is .None
+        }
+    }
+    let s = spec.Spec.minimal(.Fulu)
+    assert blob_sidecars(block_with(0, s), engine.BlobsBundle { commitments: [], proofs: [], blobs: [] }, s) is .None
+}
+
+test "columns have their cells of each blob, before and after payloads come apart" {
+    let s = spec.Spec.minimal(.Fulu)
+    let columns = s.number_of_columns
+    let cells: Vec<kzg.Cells> = []
+    let proofs: Vec<[u8; 48]> = []
+    for i in 0..3u64 {
+        let own = kzg.Cells.new()
+        for k in 0..columns {
+            assert (try { own.push(Vec.filled(2_048, (i * 50 + k).to_u8()))?; true } catch { _ => false })
+            proofs.push([(i * 70 + k & 255).to_u8(); 48])
+        }
+        cells.push(move own)
+    }
+    let signed = block_with(3, s)
+    let .Some(sidecars) = column_sidecars(signed, cells, proofs, s) else {
+        assert false
+        return
+    }
+    let later = s.at(.Gloas)
+    let .Some(late) = payload_column_sidecars(5, [6; 32], cells, proofs, later) else {
+        assert false
+        return
+    }
+    assert sidecars.len() == columns && late.len() == columns
+    let body_root = ssz.Ssz.root(signed.message.body, s)
+    for index in 0..columns {
+        let it = sidecars[index]
+        assert it.index == index && late[index].index == index
+        assert late[index].slot == 5 && late[index].beacon_block_root == [6; 32]
+        assert it.kzg_commitments.items == signed.message.body.blob_kzg_commitments.items
+        assert ssz.Ssz.root(it.signed_block_header.message, s) == ssz.Ssz.root(signed.message, s)
+        for i in 0..3 {
+            assert it.column.items[i].items == cells[i].at(index).to_vec()
+            assert it.kzg_proofs.items[i] == proofs[i * columns + index]
+            assert late[index].column.items[i].items == it.column.items[i].items
+            assert late[index].kzg_proofs.items[i] == it.kzg_proofs.items[i]
+        }
+        let branch = it.kzg_commitments_inclusion_proof.items.clone()
+        assert branch.len() == s.kzg_commitments_inclusion_proof_depth
+        assert is_in_body(ssz.Ssz.root(it.kzg_commitments, s), branch, [.Field("blob_kzg_commitments")], body_root, s)
+    }
+    // Something is missing, or it is another fork.
+    assert column_sidecars(block_with(2, s), cells, proofs, s) is .None
+    assert column_sidecars(signed, cells, proofs[1..], s) is .None
+    assert column_sidecars(signed, cells, proofs, later) is .None
+    assert payload_column_sidecars(5, [6; 32], cells, proofs, s) is .None
+    let none = column_sidecars(block_with(0, s), [], [], s)
+    assert none is .Some(it) && it.is_empty()
+}
+
+priv fn in_wei(parts: [u64; 4]) -> [u8; 32] {
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..4 { std.bytes.store_u64_le_slice(mut bytes, 8 * i, parts[i]) }
+    bytes
+}
+
+test "a builder's payload is taken only if it is worth more" {
+    assert wei_of(0) == [0; 32]
+    assert wei_of(3) == in_wei([3_000_000_000, 0, 0, 0])
+    // Here a part and what is carried to it don't fit into 32 bits.
+    assert wei_of(21_474_836_479) == in_wei([3_028_092_405_290_448_384, 1, 0, 0])
+    // 2^64 - 1 times 10^9.
+    assert wei_of(std.u64.MAX) == in_wei([18_446_744_072_709_551_616, 999_999_999, 0, 0])
+    let one = in_wei([1_000, 0, 0, 0])
+    let more = in_wei([1_001, 0, 0, 0])
+    assert prefers_builder(one, more, 100)
+    assert !prefers_builder(one, one, 100)
+    assert !prefers_builder(more, one, 100)
+    assert prefers_builder(more, one, 101)
+    assert !prefers_builder(one, more, 99)
+    // The two ends of what a validator can wish.
+    assert !prefers_builder([0; 32], [255; 32], 0)
+    assert prefers_builder([255; 32], [0; 32], std.u64.MAX)
+    // Large amounts don't overflow, and each part counts.
+    assert prefers_builder([255; 32], [255; 32], 101)
+    assert !prefers_builder([255; 32], [255; 32], 99)
+    assert prefers_builder(in_wei([std.u64.MAX, 0, 0, 0]), in_wei([0, 1, 0, 0]), 100)
+    assert !prefers_builder(in_wei([0, 0, 0, 1]), in_wei([std.u64.MAX, std.u64.MAX, std.u64.MAX, 0]), 100)
+    assert prefers_builder(in_wei([0, 0, 0, 1]), in_wei([1, 0, 0, 0]), std.u64.MAX - 1) == false
+}

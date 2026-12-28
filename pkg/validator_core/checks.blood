@@ -1,0 +1,242 @@
+/// What has to hold of a node's answer before anyone signs it.
+///
+/// A node can be wrong or hostile. The worst that it could do is to have a vote signed for an epoch
+/// far ahead: slashing protection would then refuse every later vote. So everything is compared with
+/// the duty that it is for, and the duty with the clock.
+namespace validator_core
+
+/// Why something isn't signed.
+@derive(Eq, Show)
+pub struct Unfit { pub why: str }
+
+priv fn demand(holds: bool, why: str) fails { Unfit } {
+    if !holds { fail Unfit { why: why.clone() } }
+}
+
+priv const NO_ROOT: [u8; 32] = [0; 32]
+
+/// Refuses a block that is known to be younger than it can be here.
+priv fn not_after(heads: Heads, root: [u8; 32], slot: u64, why: str) fails { Unfit } {
+    if heads.slot_of(root) is .Some(found) && found > slot { fail Unfit { why: why.clone() } }
+}
+
+/// Whether a vote is for this slot and committee. From Electra on, its index is no longer the
+/// committee's, and from Gloas on it says whether the block's payload is in the chain.
+pub fn check_vote(
+    s: spec.Spec, clock: Clock, data: types.AttestationData, slot: u64, committee: u64, heads: Heads,
+) fails { Unfit } {
+    demand(data.slot == slot, "the vote is for another slot")?
+    let fits = if s.has(.Gloas) {
+        data.index <= 1
+    } else if s.has(.Electra) {
+        data.index == 0
+    } else {
+        data.index == committee
+    }
+    demand(fits, "the vote has a wrong index")?
+    let epoch = clock.epoch_of(slot)
+    demand(data.target.epoch == epoch, "the vote's target isn't the slot's epoch")?
+    // Only in the first epoch both can be the same.
+    demand(data.source.epoch < epoch || epoch == 0, "the vote's source isn't before its target")?
+    demand(data.source.epoch <= epoch, "the vote's source is after its target")?
+    demand(data.beacon_block_root != NO_ROOT && data.target.root != NO_ROOT, "the vote is for no block")?
+    demand(data.source.epoch == 0 || data.source.root != NO_ROOT, "the vote's source is no block")?
+    let first = clock.first_slot(epoch)
+    // What an epoch starts with is the head, as long as there was only its first slot.
+    demand(slot != first || data.target.root == data.beacon_block_root, "the vote's target isn't its head")?
+    not_after(heads, data.beacon_block_root, slot, "the vote is for a block of a later slot")?
+    not_after(heads, data.target.root, first, "the vote's target is a block of a later slot")?
+    if s.has(.Gloas) && data.index == 1 {
+        // The payload of this very slot can't be in the chain yet.
+        demand(heads.slot_of(data.beacon_block_root) != .Some(slot), "the vote has a payload that can't be there yet")?
+    }
+}
+
+/// Whether what a payload committee is asked to sign is about this slot's block. Of the rest, only
+/// the node can know.
+pub fn check_payload_vote(data: types.PayloadAttestationData, slot: u64, heads: Heads) fails { Unfit } {
+    demand(data.slot == slot, "it is about the payload of another slot")?
+    demand(data.beacon_block_root != NO_ROOT, "it is about no block")?
+    let found = heads.slot_of(data.beacon_block_root) ?? slot
+    demand(found == slot, "it is about a block of another slot")?
+}
+
+priv fn count_bits(bytes: [u8]) -> u64 {
+    let count: u64 = 0
+    for byte in bytes { count += byte.popcount().to_u64() }
+    count
+}
+
+/// Whether an aggregate is the one that was asked for: of this vote and this committee alone.
+pub fn check_aggregate(
+    s: spec.Spec, aggregate: types.Attestation, data: types.AttestationData, duty: VoteDuty,
+) fails { Unfit } {
+    demand(aggregate.data == data, "the aggregate is of another vote")?
+    if s.has(.Electra) {
+        let bits = aggregate.committee_bits
+        let is_ours = bits.get(duty.committee_index) && count_bits(bits.bytes) == 1
+        demand(is_ours, "the aggregate is of another committee")?
+    }
+    demand(aggregate.aggregation_bits.len == duty.committee_length, "the aggregate's committee has another size")?
+    demand(count_bits(aggregate.aggregation_bits.bytes) > 0, "nobody signed the aggregate")?
+}
+
+pub fn check_contribution(
+    contribution: types.SyncCommitteeContribution, slot: u64, subcommittee: u64, head: [u8; 32],
+) fails { Unfit } {
+    let fits = contribution.slot == slot
+        && contribution.subcommittee_index == subcommittee
+        && contribution.beacon_block_root == head
+    demand(fits, "the contribution is another one than was asked for")?
+    demand(count_bits(contribution.aggregation_bits.bytes) > 0, "nobody signed the contribution")?
+}
+
+// ── Blocks ──
+
+/// What a proposer reveals in its block.
+pub enum Reveal {
+    /// Its signature of the epoch, until Izar.
+    Signature([u8; 96])
+    /// The secret of the slot, and its path to the root that everyone knows, from Izar on.
+    Secret(Vec<[u8; 40]>)
+}
+
+/// A block that a node has made, as it came: from Deneb on with its blobs and their proofs, and
+/// from Gloas on with its payload.
+pub struct Contents {
+    pub block: types.BeaconBlock
+    /// The payload, which is signed on its own from Gloas on.
+    pub envelope: Option<types.ExecutionPayloadEnvelope>
+    priv bytes: Vec<u8>
+    priv has_blobs: bool
+    /// Where the block, the payload, the proofs and the blobs start in `bytes`.
+    priv block_at: u64
+    priv envelope_at: u64
+    priv proofs_at: u64
+    priv blobs_at: u64
+}
+
+priv fn cut() -> Unfit { Unfit { why: "the node's block can't be read" } }
+
+priv fn offset(bytes: [u8], i: u64) -> u64 fails { Unfit } {
+    let at = i * ssz.OFFSET
+    if at + ssz.OFFSET > bytes.len() { fail cut() }
+    std.bytes.load_u32_le(bytes, at).to_u64()
+}
+
+/// Reads one part of a node's block.
+priv fn read_part<T: ssz.Ssz>(s: spec.Spec, bytes: [u8], from: u64, to: u64) -> T fails { Unfit } {
+    if from > to || to > bytes.len() { fail cut() }
+    try { ssz.Ssz.read<T>(s, bytes[from..to])? } catch { ssz.Fault { .. } => fail cut() }
+}
+
+/// Reads a block that a node has made under the rules `s`. The proofs and the blobs aren't looked
+/// at, since the node only wants them back.
+pub fn Contents.read(s: spec.Spec, move bytes: Vec<u8>) -> Contents fails { Unfit } {
+    let end = bytes.len()
+    if !s.has(.Deneb) {
+        let block: types.BeaconBlock = read_part(s, bytes, 0, end)?
+        return Contents {
+            block, envelope: .None, bytes, has_blobs: false, block_at: 0, envelope_at: end, proofs_at: end, blobs_at: end,
+        }
+    }
+    let has_envelope = s.has(.Gloas)
+    let count: u64 = if has_envelope { 4 } else { 3 }
+    let block_at = offset(bytes, 0)?
+    if block_at != count * ssz.OFFSET { fail cut() }
+    let blobs_at = offset(bytes, count - 1)?
+    let proofs_at = offset(bytes, count - 2)?
+    let envelope_at = if has_envelope { offset(bytes, 1)? } else { proofs_at }
+    if proofs_at > blobs_at || blobs_at > end { fail cut() }
+    let block: types.BeaconBlock = read_part(s, bytes, block_at, envelope_at)?
+    let envelope: Option<types.ExecutionPayloadEnvelope> = if has_envelope {
+        .Some(read_part(s, bytes, envelope_at, proofs_at)?)
+    } else {
+        .None
+    }
+    Contents { block, envelope, bytes, has_blobs: true, block_at, envelope_at, proofs_at, blobs_at }
+}
+
+/// Something signed whose bytes are known. It starts with its place, and the signature.
+priv fn signed_bytes(message: [u8], signature: [u8]) -> Vec<u8> {
+    let head = ssz.OFFSET + signature.len()
+    let out: Vec<u8> = Vec.with_capacity(head + message.len())
+    out.push_u32_le(head.to_u32())
+    out.push_bytes(signature)
+    out.push_bytes(message)
+    out
+}
+
+/// Something signed with the proofs and the blobs after it, as it is published.
+priv fn with_blobs(contents: Contents, signed: [u8]) -> Vec<u8> {
+    let proofs = contents.bytes[contents.proofs_at..contents.blobs_at]
+    let blobs = contents.bytes[contents.blobs_at..]
+    let start = 3 * ssz.OFFSET
+    let out: Vec<u8> = Vec.with_capacity(start + signed.len() + proofs.len() + blobs.len())
+    out.push_u32_le(start.to_u32())
+    out.push_u32_le((start + signed.len()).to_u32())
+    out.push_u32_le((start + signed.len() + proofs.len()).to_u32())
+    out.push_bytes(signed)
+    out.push_bytes(proofs)
+    out.push_bytes(blobs)
+    out
+}
+
+/// The block with its signature, as it is published. Its blobs go with it, or from Gloas on with
+/// the payload.
+pub fn Contents.signed(contents: Contents, signature: [u8]) -> Vec<u8> {
+    let signed = signed_bytes(contents.bytes[contents.block_at..contents.envelope_at], signature)
+    if contents.has_blobs && contents.envelope is .None { with_blobs(contents, signed) } else { signed }
+}
+
+/// The payload with its signature and its blobs, as it is published from Gloas on.
+pub fn Contents.signed_payload(contents: Contents, signature: [u8]) -> Vec<u8> {
+    with_blobs(contents, signed_bytes(contents.bytes[contents.envelope_at..contents.proofs_at], signature))
+}
+
+/// Whether a block reveals what its proposer wants to.
+priv fn reveals(block: types.BeaconBlock, reveal: Reveal) -> bool {
+    match reveal {
+        .Signature(signature) => block.body.randao_reveal == signature,
+        .Secret(proof) => block.body.vrf_reveal.items == proof,
+    }
+}
+
+/// Whether the payload is the one that a block promises, and pays whom it should. It has to be the
+/// node's own: that of a builder is for the builder to publish.
+priv fn check_envelope(
+    s: spec.Spec, block: types.BeaconBlock, envelope: types.ExecutionPayloadEnvelope, fee_recipient: [u8; 20],
+) fails { Unfit } {
+    let bid = block.body.signed_execution_payload_bid.message
+    let own = transition.BUILDER_INDEX_SELF_BUILD
+    demand(bid.builder_index == own && envelope.builder_index == own, "the block's payload is a builder's")?
+    demand(bid.value == 0, "the block pays for its own payload")?
+    demand(bid.slot == block.slot && bid.parent_block_root == block.parent_root, "the block's bid is for another block")?
+    let payload = envelope.payload
+    demand(payload.fee_recipient == fee_recipient, "the block's fees go to someone else")?
+    let fits = envelope.beacon_block_root == ssz.Ssz.root(block, s)
+        && envelope.parent_beacon_block_root == block.parent_root
+        && payload.slot_number == block.slot
+        && payload.block_hash == bid.block_hash
+        && ssz.Ssz.root(envelope.execution_requests, s) == bid.execution_requests_root
+    demand(fits, "the payload isn't the block's")?
+}
+
+/// Whether a block is the one that was asked for, goes on from an earlier one, and pays whom it
+/// should. `s` has the rules of the slot.
+pub fn check_block(
+    s: spec.Spec, contents: Contents, duty: BlockDuty, reveal: Reveal, fee_recipient: [u8; 20], heads: Heads,
+) fails { Unfit } {
+    let block = contents.block
+    demand(block.slot == duty.slot, "the block is for another slot")?
+    demand(block.proposer_index == duty.validator_index, "the block is another validator's")?
+    demand(reveals(block, reveal), "the block has another randao reveal")?
+    demand(block.parent_root != NO_ROOT, "the block has no parent")?
+    not_after(heads, block.parent_root, duty.slot.saturating_sub(1), "the block's parent isn't of an earlier slot")?
+    if s.has(.Gloas) {
+        let .Some(envelope) = contents.envelope else { fail Unfit { why: "the block came without its payload" } }
+        check_envelope(s, block, envelope, fee_recipient)?
+    } else if s.has(.Bellatrix) {
+        demand(block.body.execution_payload.fee_recipient == fee_recipient, "the block's fees go to someone else")?
+    }
+}

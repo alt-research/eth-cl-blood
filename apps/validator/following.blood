@@ -1,0 +1,130 @@
+/// Follows each node: which network it is of, whether it is up to date, and what its head is.
+namespace validator
+
+/// How long a node may take to say how it is, in milliseconds.
+priv const SHORT: u64 = 2_000
+/// How long to wait before a node's news are asked for again.
+priv const AGAIN: u64 = 2_000
+/// After how many slots without any news a connection counts as broken.
+priv const SILENT_SLOTS: u64 = 8
+
+/// The network that a node is of.
+pub struct Network {
+    pub genesis: validator_core.Genesis
+    pub spec: spec.Spec
+}
+
+/// Asks one node once.
+priv fn ask_one<T>(node: u64, request: validator_core.Request, read: [u8] -> Result<T, str>) -> Result<T, str> needs { Nodes } {
+    let answer = try { Nodes.ask(node, request, SHORT)? } catch { Silence { why } => return .Err(why.clone()) }
+    if answer.status != 200 { return .Err(refusal_of(answer)) }
+    read(answer.body)
+}
+
+/// Asks a node which network it is of.
+pub fn network_of(node: u64) -> Result<Network, str> needs { Nodes } {
+    let genesis = ask_one<validator_core.Genesis>(node, validator_core.ask_genesis()) { body =>
+        try { .Ok(validator_core.read_genesis(body)?) } catch { validator_core.BadAnswer { why } => .Err(why.clone()) }
+    }
+    let s = ask_one<spec.Spec>(node, validator_core.ask_settings()) { body =>
+        try { .Ok(validator_core.read_settings(body)?) } catch { validator_core.BadAnswer { why } => .Err(why.clone()) }
+    }
+    match (genesis, s) {
+        (.Ok(genesis), .Ok(spec)) => .Ok(Network { genesis, spec: spec.clone() }),
+        (.Err(why), _) => .Err(why.clone()),
+        (_, .Err(why)) => .Err(why.clone()),
+    }
+}
+
+/// Why a node isn't of the network that we sign for, if it isn't. What is signed hangs on all of
+/// this.
+pub fn other_network(plan: Plan, network: Network) -> Option<str> {
+    let s: view spec.Spec = plan.chain.spec
+    if network.genesis.validators_root != plan.chain.genesis_validators_root || network.genesis.time * 1000 != plan.clock.genesis {
+        return .Some("it is of another network")
+    }
+    if network.spec.epochs != s.epochs || network.spec.versions != s.versions { return .Some("it has other forks") }
+    if network.spec.slot_duration_ms != s.slot_duration_ms || network.spec.slots_per_epoch != s.slots_per_epoch { return .Some("it has other slots") }
+    .None
+}
+
+/// Why a node can't be used now, or nothing if it can.
+priv fn trouble_of(state: validator_core.Syncing) -> str {
+    if state.is_execution_offline { return "its execution client is away" }
+    if state.is_optimistic { return "its execution client hasn't checked the head" }
+    if state.sync_distance > NEAR { return "it is ${state.sync_distance} slots behind" }
+    ""
+}
+
+/// Looks again and again at how a node is. Only one of our network is ever used.
+pub fn watch_node(desk: Desk, node: u64) needs { Nodes, Diary, std.sys.Clock, std.tasks.Tasks } {
+    let is_ours = false
+    let last = "?"
+    let half = desk.plan.clock.slot_length / 2
+    while !desk.is_over() {
+        let start = now_ms()
+        let trouble = if is_ours { "" } else {
+            match network_of(node) {
+                .Ok(network) => {
+                    let why = other_network(desk.plan, network) ?? ""
+                    is_ours = why == ""
+                    why
+                }
+                .Err(why) => why,
+            }
+        }
+        if is_ours {
+            let answer = ask_one<validator_core.Syncing>(node, validator_core.ask_syncing()) { body =>
+                try { .Ok(validator_core.read_syncing(body)?) } catch { validator_core.BadAnswer { why } => .Err(why.clone()) }
+            }
+            let syncing: Option<validator_core.Syncing> = .None
+            match answer {
+                .Ok(state) => { syncing = .Some(state); trouble = trouble_of(state) }
+                .Err(why) => { trouble = why }
+            }
+            desk.book.with { mut book => { book.nodes[node] = NodeState { is_ours: true, syncing, at: now_ms() } } }
+        }
+        if trouble != last {
+            Diary.write(if trouble == "" { "node ${node + 1} can be used" } else { "node ${node + 1} can't be used: $trouble" })
+            last = trouble
+        }
+        if !wait_until(desk, start + half) { return }
+    }
+}
+
+/// Takes in what a node tells.
+priv fn take_news(desk: Desk, node: u64, name: str, text: str) needs { std.sys.Clock } {
+    // Something that can't be read is nothing new. What is due is done by the clock then.
+    let news = try { validator_core.read_news(name, std.bytes.of_str(text))? } catch { validator_core.BadAnswer { .. } => return }
+    let (clock, now) = (desk.plan.clock, now_ms())
+    desk.book.with { mut book =>
+        match news {
+            .Some(.Head(head)) => book.take_head(clock, head, now),
+            .Some(.Payload(payload)) => {
+                if clock.slot_at(now) is .Some(slot) && payload.slot <= slot { book.payload = .Some(payload) }
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Listens to a node's news, and connects again whenever that ends.
+pub fn listen_to(desk: Desk, node: u64) needs { Nodes, Diary, std.sys.Clock, std.tasks.Tasks } {
+    let has_gloas = desk.plan.chain.spec.epochs[spec.Fork.Gloas.index()] != spec.FAR_FUTURE
+    let patience = desk.plan.clock.slot_length * SILENT_SLOTS
+    let was_well = true
+    while !desk.is_over() {
+        if desk.book.with({ book => book.nodes[node].is_ours }) {
+            let start = now_ms()
+            let why = try {
+                Nodes.listen(node, validator_core.topics(has_gloas), patience) { name, text => take_news(desk, node, name, text) }?
+                ""
+            } catch { Silence { why } => why.clone() }
+            // A connection that held for a while and ended is nothing to worry about.
+            let is_well = now_ms() > start + desk.plan.clock.slot_length
+            if !is_well && was_well { Diary.write("node ${node + 1} tells no news: $why. Everything is done by the clock then") }
+            was_well = is_well
+        }
+        if !pause(AGAIN) { return }
+    }
+}
