@@ -28,6 +28,7 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | Fork choice of all forks, with late payloads and optimistic sync | 980 of 980 cases of `fork_choice`, 10 of 10 of `sync`, and 10,304 of 10,304 of the specs' compliance tests (minimal, Altair to Gloas) |
 | Which messages from the gossip network a node passes on, of all forks | 3,629 of 3,629 `gossip_*` cases of `networking` |
 | What a validator must not sign (EIP-3076), with a record on disk | 38 of 38 cases |
+| Blocks, payloads, blobs, columns and states on disk, which survive a stop at any write | The blocks, states and sidecars of 1,888 of these tests come back as they were |
 | Keystores and keys from seeds (EIP-2333, 2334, 2335 and BIP-39) | the examples in these EIPs |
 | Everything else | Not there yet |
 
@@ -54,6 +55,10 @@ blood build conformance.main -o conformance
 tools/get_discv5_vectors.sh
 ./conformance discv5 .native/discv5/discv5-wire-test-vectors.md
 ./conformance slashing PATH/TO/SLASHING-PROTECTION-TESTS
+./conformance storage PATH/TO/TESTS NEW-FOLDER
+blood build beacon.main -o beacon
+./beacon apply CONFIG.yaml STATE.ssz PATH/TO/BLOCKS
+./beacon root CONFIG.yaml STATE.ssz
 ```
 
 The program names each case that fails, and counts those that it can't run yet.
@@ -79,7 +84,9 @@ The program names each case that fails, and counts those that it can't run yet.
 | `pkg/gossip_rules` | Which messages from other nodes are right and new, so that a node passes them on |
 | `pkg/sidecars` | Which columns a node keeps, and whether blobs and columns are those of their block |
 | `pkg/slashing_protection` | What a validator has signed, on disk before it signs again |
+| `pkg/storage` | What a node keeps on disk |
 | `pkg/keystore` | Files with secret keys, and keys from seeds and mnemonics |
+| `apps/beacon` | The program. So far it applies saved blocks of a network, and gives the root of a state |
 | `apps/conformance` | Runs the official tests |
 | `apps/speed` | Times the parts that take most of the time |
 | `apps/discover` | Finds nodes and prints their records |

@@ -1,0 +1,484 @@
+/// States on disk, each in a file of its own.
+///
+/// Now and then a state is stored whole. The others are stored as what differs from the newest
+/// whole one before them, see `delta.blood`. So getting any of them back takes two files at most,
+/// and a damaged file costs the states that lean on it and no others.
+///
+/// A file is a header, a record that says what the state is, and records with 4 MiB of the state
+/// or of its delta each. The first record has the check of the whole state, which is compared
+/// after everything is put together again.
+///
+/// Making such a file takes long, so it needs no `Store`, only a `Reader`: it is written under a
+/// temporary name and put on disk while others go on storing blocks. The store then only gives it
+/// its name.
+namespace storage
+
+/// How much of a state is in one record.
+priv const PIECE: u64 = 4 << 20
+/// The length of what the first record says.
+priv const ABOUT_SIZE: u64 = 72
+/// States that aren't final yet: so many of the newest are kept, and the whole ones before them.
+priv const MOST_RECENT: u64 = 64
+
+/// A state that is stored.
+@derive(Copy, Eq)
+pub struct Saved {
+    pub slot: u64
+    /// The root of the state.
+    pub root: [u8; 32]
+    /// The root of the last block before it.
+    pub block: [u8; 32]
+    /// The whole state that it is stored as a difference to, with its slot.
+    priv base: Option<(u64, [u8; 32])>
+}
+
+/// A state that is on disk and has no name yet. It goes to `Store.put_state` or is discarded.
+pub linear struct Draft {
+    priv path: str
+    priv state: Saved
+}
+
+priv fn state_header(slot: u64) -> Header { Header { kind: STATE_CODE, form: .State, start: slot, generation: 0 } }
+
+/// `000015924256-` and the root of the state.
+priv fn state_name(slot: u64, root: [u8; 32]) -> str {
+    let hex = std.enc.hex_32(root)
+    "${digits(slot, 12)}-$hex.state"
+}
+
+/// What the first record of a state's file says besides the state's name.
+@derive(Copy)
+priv struct About {
+    /// The length of the whole state, and its check.
+    full: u64
+    check: u64
+    /// The length of what is in the pieces: the state, or a delta.
+    held: u64
+    base: Option<(u64, [u8; 32])>
+}
+
+priv fn about_bytes(about: About) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(ABOUT_SIZE)
+    out.push_u64_le(about.full)
+    out.push_u64_le(about.check)
+    out.push_u64_le(about.held)
+    out.push_u64_le(if about.base.is_some() { 1 } else { 0 })
+    let (slot, root): (u64, [u8; 32]) = about.base ?? (0, [0; 32])
+    out.push_u64_le(slot)
+    out.push_bytes(root)
+    out
+}
+
+priv fn read_about(bytes: [u8]) -> Option<About> {
+    if bytes.len != ABOUT_SIZE { return .None }
+    let base: Option<(u64, [u8; 32])> = match std.bytes.load_u64_le(bytes, 24) {
+        0 => .None
+        1 => .Some((std.bytes.load_u64_le(bytes, 32), root_at(bytes, 40)))
+        _ => return .None
+    }
+    let about = About {
+        full: std.bytes.load_u64_le(bytes, 0), check: std.bytes.load_u64_le(bytes, 8)
+        held: std.bytes.load_u64_le(bytes, 16), base
+    }
+    if about.full > LONGEST_STATE || about.held > LONGEST_STATE { .None } else { .Some(about) }
+}
+
+/// Writes a state's file under a temporary name and puts it on disk.
+priv fn write_state_file(path: str, tag: u64, state: Saved, about: About, held: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move file)
+    let header = state_header(state.slot)
+    let seed = seed_of(header, tag)
+    let out = header_bytes(header, tag)
+    let first = Head {
+        kind: STATE_CODE, packing: 0, index: 0, slot: state.slot, settled: 0, stored: 0, full: ABOUT_SIZE
+        root: state.root, parent: state.block, check: 0
+    }
+    push_record(mut out, first, about_bytes(about), seed, HEADER_SIZE)
+    let at = out.len()
+    let from: u64 = 0
+    let index: u64 = 0
+    while from < held.len {
+        let to = std.num.min<u64>(from + PIECE, held.len)
+        let (packing, body) = pack(held[from..to])
+        let head = Head { kind: PIECE_CODE, packing, index, full: to - from, ..first }
+        push_record(mut out, head, body, seed, at)
+        std.sys.Fs.write_all(file, out)?
+        out.clear()
+        at += record_size(body.len())
+        from = to
+        index += 1
+    }
+    std.sys.Fs.write_all(file, out)?
+    std.sys.Fs.sync(file, .Stable)?
+}
+
+/// What the start of a state's file says. Nothing if it is damaged or belongs elsewhere.
+priv fn read_state_head(file: std.os.Fd, tag: u64, slot: u64, root: [u8; 32]) -> Option<(Saved, About)>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let header = state_header(slot)
+    let buffer = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(file, 0, HEADER_SIZE + HEAD_SIZE + ABOUT_SIZE, mut buffer)?
+    let bytes = buffer.view_of()
+    if bytes.len != HEADER_SIZE + HEAD_SIZE + ABOUT_SIZE { return .None }
+    let .Some(head) = read_head(bytes[HEADER_SIZE..], seed_of(header, tag), HEADER_SIZE) else { return .None }
+    if head.kind != STATE_CODE || head.slot != slot || head.root != root { return .None }
+    let .Some(body) = unpack(head, bytes[HEADER_SIZE + HEAD_SIZE..]) else { return .None }
+    let .Some(about) = read_about(body) else { return .None }
+    .Some((Saved { slot, root, block: head.parent, base: about.base }, about))
+}
+
+/// The bytes that a state's file holds, with what it says about them. Nothing if it is damaged.
+priv fn read_held(file: std.os.Fd, tag: u64, slot: u64, root: [u8; 32]) -> Option<(About, Vec<u8>)>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some((_, about)) = read_state_head(file, tag, slot, root)? else { return .None }
+    let size = std.sys.Fs.size(file)?
+    let seed = seed_of(state_header(slot), tag)
+    let held: Vec<u8> = Vec.with_capacity(about.held)
+    let at = HEADER_SIZE + record_size(ABOUT_SIZE)
+    let index: u64 = 0
+    let buffer = std.bytes.Bytes.new()
+    while held.len() < about.held {
+        let .Some(head) = head_at(file, size, seed, at, mut buffer)? else { return .None }
+        if head.kind != PIECE_CODE || head.index != index || head.root != root { return .None }
+        if head.full == 0 || head.full > PIECE || head.full > about.held - held.len() { return .None }
+        buffer.clear()
+        let _ = std.sys.Fs.read_at(file, at + HEAD_SIZE, head.stored, mut buffer)?
+        let .Some(piece) = unpack(head, buffer.view_of()) else { return .None }
+        held.push_bytes(piece)
+        at += record_size(head.stored)
+        index += 1
+    }
+    .Some((about, held))
+}
+
+// ── What a node knows about its states ──
+
+/// The whole state that a new one can be stored as a difference to: the newest before it, of the
+/// same fork and not too far away.
+priv fn base_for(ix: Index, slot: u64, first_slot: u64, root: [u8; 32]) -> Option<Saved> {
+    let best: Option<Saved> = .None
+    let from = std.num.max<u64>(first_slot, (slot + 1).saturating_sub(ix.windows.states))
+    for state in ix.states.values_view() {
+        if state.base.is_some() || state.slot > slot || state.slot < from { continue }
+        if state.root == root || ix.bad_states.contains(state.root) { continue }
+        if best is .Some(other) && other.slot >= state.slot { continue }
+        best = .Some(state)
+    }
+    best
+}
+
+/// Whether a state is on the chain that ends with the finalized block. `finals` are the slots of
+/// the final blocks from the oldest state on.
+priv fn is_final_state(ix: Index, state: Saved, final_root: [u8; 32], finals: Vec<u64>) -> bool {
+    // Nobody knows yet what is final there.
+    if state.slot < ix.low { return true }
+    if state.block != final_root && !is_final(ix, state.block) { return false }
+    // A state that went on without a block that is final isn't.
+    let .Some(block_slot) = slot_of(ix, state.block) else { return true }
+    // The first final block after that.
+    let low: u64 = 0
+    let high = finals.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if finals[middle] <= block_slot { low = middle + 1 } else { high = middle }
+    }
+    low >= finals.len() || finals[low] > state.slot
+}
+
+/// The slots of the final blocks from a slot on, in order.
+priv fn final_slots(ix: Index, from: u64) -> Vec<u64> {
+    let slots: Vec<u64> = []
+    for slot in ix.packed.values_view() { if slot >= from { slots.push(slot) } }
+    ix.hot.for_each { root, hot =>
+        if hot.is_final && hot.has_block && hot.slot >= from && !ix.packed.contains(root) { slots.push(hot.slot) }
+    }
+    std.slice.sort(mut slots)
+    slots
+}
+
+/// The states that aren't kept: first those that are differences, then whole ones. Kept are
+///
+/// - of the final ones, those from `first_slot` on, and the two newest in any case: if one is
+///   damaged, a node can still start from the other;
+/// - of those after the finalized block, the newest, and whole ones before them;
+/// - what one of these is a difference to.
+priv fn old_states(ix: Index, first_slot: u64) -> (Vec<Saved>, Vec<Saved>) {
+    let .Some((final_slot, final_root)) = ix.finalized else { return ([], []) }
+    let all = ix.states.values_view().to_vec()
+    if all.is_empty() { return ([], []) }
+    all.sort_by { a, b => b.slot.cmp(a.slot) }
+    let finals = final_slots(ix, std.num.max<u64>(ix.low, all[all.len() - 1].slot.saturating_sub(ix.windows.states)))
+    let kept: Set<Root> = Set.new()
+    let recent: u64 = 0
+    let final_ones: u64 = 0
+    // From the newest to the oldest.
+    for state in all {
+        let is_kept = if state.slot > final_slot {
+            recent += 1
+            recent <= MOST_RECENT || state.base.is_none()
+        } else if is_final_state(ix, state, final_root, finals) {
+            final_ones += 1
+            final_ones <= 2 || state.slot >= first_slot
+        } else { false }
+        if is_kept {
+            kept.insert(key(state.root))
+            if state.base is .Some((_, base)) { kept.insert(key(base)) }
+        }
+    }
+    let deltas = [state for state in all if !kept.contains(key(state.root)) && state.base.is_some()]
+    let wholes = [state for state in all if !kept.contains(key(state.root)) && state.base.is_none()]
+    (deltas, wholes)
+}
+
+/// Reads the names and heads of all states, and removes what a stop left over.
+priv fn open_states(folder: str, tag: u64, mut ix: Index) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let place = "$folder/states"
+    for entry in std.sys.Fs.list(place)? {
+        if entry.name.ends_with(".part") { std.sys.Fs.remove("$place/${entry.name}")?; continue }
+        let .Some((slot, root)) = read_state_name(entry.name) else { continue }
+        let file = std.sys.Fs.open("$place/${entry.name}", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        match read_state_head(file, tag, slot, root)? {
+            .Some((state, _)) => ix.states.insert(key(root), state)
+            .None => {
+                ix.damaged += 1
+                ix.broken_states.push(entry.name.clone())
+            }
+        }
+    }
+    // A difference to a state that isn't there is of no use.
+    let lost: Vec<Saved> = []
+    for state in ix.states.values_view() {
+        if state.base is .Some((_, base)) {
+            let has_base = if ix.states.get_view(key(base)) is .Some(other) { other.base.is_none() } else { false }
+            if !has_base { lost.push(state) }
+        }
+    }
+    for state in lost {
+        let _ = ix.states.remove(key(state.root))
+        ix.damaged += 1
+        ix.broken_states.push(state_name(state.slot, state.root))
+    }
+}
+
+/// The slot and the root in the name of a state's file.
+priv fn read_state_name(name: str) -> Option<(u64, [u8; 32])> {
+    let parts = name.split("-")
+    if parts.len() != 2 || !parts[1].ends_with(".state") { return .None }
+    let .Some(slot) = number(parts[0]) else { return .None }
+    let root: [u8; 32] = [0; 32]
+    let hex = parts[1]
+    let size = std.enc.hex_decode(hex[..hex.len() - ".state".len()], mut root) ?? 0
+    if size == 32 && state_name(slot, root) == name { .Some((slot, root)) } else { .None }
+}
+
+// ── Reading and writing ──
+
+/// The states that are stored, the oldest first.
+pub fn Reader.states(reader: Reader) -> Vec<Saved> {
+    let all: Vec<Saved> = Shared.with_mutex(reader.shared) { mut ix => ix.states.values_view().to_vec() }
+    all.sort_by { a, b => a.slot.cmp(b.slot) }
+    all
+}
+
+/// A state in SSZ, by its root. Nothing if it isn't stored, and a failure if it is damaged.
+pub fn Reader.state_bytes(reader: Reader, root: [u8; 32]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Trouble } {
+    // A file can go while this looks for it, if it isn't kept any longer or is stored anew.
+    for _ in 0..8 {
+        let state: Option<Saved> = Shared.with_mutex(reader.shared) { mut ix => ix.states.lookup(key(root)) }
+        let .Some(state) = state else { return .None }
+        let .Some((about, held)) = reader.read_held_of(state.slot, root)? else { continue }
+        let .Some((base_slot, base_root)) = about.base else {
+            if held.len() == about.full && std.hash.xxh64(held, 0) == about.check { return .Some(held) }
+            fail reader.note_state(state.slot, root)
+        }
+        let .Some((base, whole)) = reader.read_held_of(base_slot, base_root)? else { continue }
+        if apply_delta(whole, held) is .Some(made) {
+            if made.len() == about.full && std.hash.xxh64(made, 0) == about.check { return .Some(made) }
+        }
+        // One of the two files is wrong. If the whole state is right, it's the difference.
+        let is_whole = base.base.is_none() && std.hash.xxh64(whole, 0) == base.check
+        fail if is_whole { reader.note_state(state.slot, root) } else { reader.note_state(base_slot, base_root) }
+    }
+    fail .Disk { error: std.sys.io(.NotFound, reader.folder) }
+}
+
+/// A state, by its root. The caller has to release it. The fork follows from the slot.
+pub fn Reader.state(reader: Reader, s: spec.Spec, root: [u8; 32]) -> Option<types.BeaconState>
+    needs { std.sys.Fs } fails { Trouble } {
+    let .Some(bytes) = reader.state_bytes(root)? else { return .None }
+    if bytes.len() < STATE_START { fail .Refused { why: "not a state" } }
+    let fork = s.fork_at(std.bytes.load_u64_le(bytes, SLOT_PLACE) / s.slots_per_epoch)
+    try { .Some(ssz.Live.read<types.BeaconState>(s.at(fork), bytes)?) } catch {
+        ssz.Fault { at } => fail .Refused { why: "not a state of this network, at byte $at" }
+    }
+}
+
+/// What the file of a state holds. Nothing if the file has gone.
+priv fn Reader.read_held_of(reader: Reader, slot: u64, root: [u8; 32]) -> Option<(About, Vec<u8>)>
+    needs { std.sys.Fs } fails { Trouble } {
+    let path = "${reader.folder}/states/${state_name(slot, root)}"
+    let held = try {
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        read_held(file, reader.tag, slot, root)?
+    } catch {
+        error => {
+            if error.kind is .NotFound { return .None }
+            fail .Disk { error }
+        }
+    }
+    if held is .None { fail reader.note_state(slot, root) }
+    held
+}
+
+/// Notes that a state is damaged, so that it can be stored again.
+priv fn Reader.note_state(reader: Reader, slot: u64, root: [u8; 32]) -> Trouble {
+    Shared.with_mutex(reader.shared) { mut ix =>
+        if !ix.bad_states.contains(root) {
+            ix.bad_states.push(root)
+            ix.damaged += 1
+        }
+    }
+    .Damaged { path: "${reader.folder}/states/${state_name(slot, root)}", at: 0 }
+}
+
+/// Where the slot and the version of the fork are in the SSZ of a state, and how much of a state is
+/// needed to know them.
+priv const SLOT_PLACE: u64 = 40
+priv const VERSION_PLACE: u64 = 52
+priv const STATE_START: u64 = 64
+priv const OTHER_FORK: str = "the state isn't of the fork that this network has at its slot"
+
+/// Puts a state on disk under a temporary name. `block` is the root of the last block before it.
+/// This takes long for a large state, so call it from a task of its own. Nothing if the state is
+/// stored already.
+pub fn Reader.write_state(reader: Reader, s: spec.Spec, block: [u8; 32], root: [u8; 32], state: types.BeaconState)
+    -> Option<Draft> needs { std.sys.Fs } fails { Trouble } {
+    // Written as one of another fork, a state would lose fields.
+    if state.fork.current_version != s.version_of(s.fork_at(state.slot / s.slots_per_epoch)) { fail .Refused { why: OTHER_FORK } }
+    let bytes: Vec<u8> = []
+    ssz.Live.write(state, s.at(s.fork_at(state.slot / s.slots_per_epoch)), mut bytes)
+    reader.write_state_bytes(s, block, root, bytes)?
+}
+
+/// Puts a state in SSZ on disk under a temporary name, as `write_state` does.
+pub fn Reader.write_state_bytes(reader: Reader, s: spec.Spec, block: [u8; 32], root: [u8; 32], bytes: [u8])
+    -> Option<Draft> needs { std.sys.Fs } fails { Trouble } {
+    if bytes.len < STATE_START || bytes.len > LONGEST_STATE { fail .Refused { why: "not a state" } }
+    let slot = std.bytes.load_u64_le(bytes, SLOT_PLACE)
+    if slot >= 1 << 48 { fail .Refused { why: "no such slot" } }
+    let fork = s.fork_at(slot / s.slots_per_epoch)
+    if bytes[VERSION_PLACE..VERSION_PLACE + 4] != s.version_of(fork) { fail .Refused { why: OTHER_FORK } }
+    let known: Option<Saved> = .None
+    let base: Option<Saved> = .None
+    let count: u64 = 0
+    Shared.with_mutex(reader.shared) { mut ix =>
+        let is_bad = ix.bad_states.contains(root)
+        known = ix.states.lookup(key(root))
+        // Others may be a difference to this one, so it is stored whole again if it was before.
+        let has_to_be_whole = known is .Some(old) && old.base.is_none()
+        if known.is_none() || is_bad {
+            known = .None
+            if !has_to_be_whole {
+                base = base_for(ix, slot, s.start_of(fork).saturating_mul(s.slots_per_epoch), root)
+            }
+        }
+        ix.drafts += 1
+        count = ix.drafts
+    }
+    if known.is_some() { return .None }
+    let about = About { full: bytes.len, check: std.hash.xxh64(bytes, 0), held: bytes.len, base: .None }
+    let delta: Vec<u8> = []
+    if base is .Some(whole) {
+        // If the other state can't be read, this one is stored whole.
+        if (try reader.state_bytes(whole.root)) is .Ok(.Some(old)) {
+            delta = make_delta(s.at(fork), old, bytes)
+            // A difference that is long saves little, and takes longer to read.
+            if delta.len() < bytes.len / 2 {
+                about.base = .Some((whole.slot, whole.root))
+                about.held = delta.len()
+            }
+        }
+    }
+    let state = Saved { slot, root, block, base: about.base }
+    let path = "${reader.folder}/states/${state_name(slot, root)}.$count.part"
+    try {
+        if about.base.is_some() { write_state_file(path, reader.tag, state, about, delta)? }
+        else { write_state_file(path, reader.tag, state, about, bytes)? }
+    } catch { error => fail .Disk { error } }
+    .Some(Draft { path, state })
+}
+
+/// Removes a state that was written and isn't wanted after all.
+pub fn Draft.discard(move draft: Draft) needs { std.sys.Fs } {
+    let Draft { path, .. } = move draft
+    // What stays is removed when the folder is opened again.
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Stores a state that was written, and returns when its name is on disk. The answer is whether
+/// it is stored now: not if the state that it is a difference to has gone in the meantime.
+pub fn Store.put_state(mut store: Store, move draft: Draft) -> bool needs { std.sys.Fs } fails { Trouble } {
+    let state = draft.state
+    let has_base = true
+    Shared.with_mutex(store.reader.shared) { mut ix =>
+        if state.base is .Some((_, base)) {
+            has_base = if ix.states.get_view(key(base)) is .Some(whole) { whole.base.is_none() } else { false }
+        }
+    }
+    if store.has_stopped || !has_base {
+        Draft.discard(move draft)
+        if store.has_stopped { fail .Stopped }
+        return false
+    }
+    let Draft { path, .. } = move draft
+    let folder = "${store.reader.folder}/states"
+    try {
+        std.sys.Fs.rename(path, "$folder/${state_name(state.slot, state.root)}")?
+        sync_folder(folder)?
+    } catch {
+        error => {
+            store.has_stopped = true
+            fail .Disk { error }
+        }
+    }
+    Shared.with_mutex(store.reader.shared) { mut ix =>
+        ix.states.insert(key(state.root), state)
+        ix.bad_states.retain { root => root != state.root }
+        let name = state_name(state.slot, state.root)
+        ix.broken_states.retain { other => other != name }
+    }
+    true
+}
+
+/// Removes the states that aren't kept. Differences go before what they are a difference to, and
+/// that is on disk before the others go.
+priv fn tidy_states(mut store: Store, first_slot: u64) needs { std.sys.Fs } fails { Trouble } {
+    let folder = "${store.reader.folder}/states"
+    let deltas: Vec<Saved> = []
+    let wholes: Vec<Saved> = []
+    let broken: Vec<str> = []
+    Shared.with_mutex(store.reader.shared) { mut ix =>
+        let (some, others) = old_states(ix, first_slot)
+        for state in some { let _ = ix.states.remove(key(state.root)) }
+        for state in others { let _ = ix.states.remove(key(state.root)) }
+        std.mem.swap(mut broken, mut ix.broken_states)
+        deltas = some
+        wholes = others
+    }
+    for name in broken { remove_file("$folder/$name")? }
+    for state in deltas { remove_file("$folder/${state_name(state.slot, state.root)}")? }
+    if wholes.is_empty() { return }
+    if deltas.len() > 0 {
+        try { sync_folder(folder)? } catch {
+            error => {
+                store.has_stopped = true
+                fail .Disk { error }
+            }
+        }
+    }
+    for state in wholes { remove_file("$folder/${state_name(state.slot, state.root)}")? }
+}

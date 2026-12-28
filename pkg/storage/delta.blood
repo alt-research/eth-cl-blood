@@ -1,0 +1,297 @@
+/// What differs between two states, much shorter than a state.
+///
+/// Most of a state stays the same from one epoch to the next. But nearly all balances change, by
+/// small amounts, and so does who took part. So a delta treats each list as what it is:
+///
+/// - `Bytes`: stretches that are as before, and new bytes between them. A queue whose first
+///   entries have gone is found at its new place.
+/// - `Numbers`: the difference of each number, where a small one takes a byte or two.
+/// - `Flags`: what changed in each byte, which is mostly nothing.
+///
+/// A delta says itself where each list was and what was done with it. So reading one needs no
+/// knowledge of the fork, and if this file ever takes a list for something else, the delta gets
+/// longer but not wrong. Whoever applies one compares the check of the whole result.
+///
+///     length of the new state | sections | for each: way 1 | old place | old length | new length | changes
+///
+/// Numbers are written with 7 bits in each byte, the last ones first.
+namespace storage
+
+@derive(Copy, Eq)
+priv enum Way {
+    Bytes
+    Numbers
+    Flags
+}
+
+priv fn way_code(way: Way) -> u8 { match way { .Bytes => 0, .Numbers => 1, .Flags => 2 } }
+
+/// A part of two states that belongs together.
+@derive(Copy)
+priv struct Section { way: Way, old_from: u64, old_to: u64, new_from: u64, new_to: u64 }
+
+/// Longer states than this aren't taken.
+priv const LONGEST_STATE: u64 = 1 << 34
+
+priv fn push_number(mut out: Vec<u8>, number: u64) {
+    let rest = number
+    while rest >= 128 {
+        out.push((rest & 127 | 128).to_u8())
+        rest = rest >> 7
+    }
+    out.push(rest.to_u8())
+}
+
+/// The number at a place, which moves behind it. Nothing if there is none.
+priv fn take_number(bytes: [u8], mut at: u64) -> Option<u64> {
+    let number: u64 = 0
+    let shift: u64 = 0
+    while at < bytes.len && shift < 64 {
+        let byte = bytes[at].to_u64()
+        at += 1
+        if shift == 63 && byte > 1 { return .None }
+        number = number | (byte & 127) << shift
+        if byte < 128 { return .Some(number) }
+        shift += 7
+    }
+    .None
+}
+
+/// Where the offsets of a fork's state are: the places that aren't zero in a state of zeros. They
+/// all point behind the part with a fixed length, or at least close to the end.
+priv fn offset_places(s: spec.Spec) -> Vec<u64> {
+    let bytes: Vec<u8> = []
+    let empty = ssz.Live.zero<types.BeaconState>(s)
+    ssz.Live.write(empty, s, mut bytes)
+    ssz.Live.release(move empty)
+    let places: Vec<u64> = []
+    let size = bytes.len()
+    // The first offset is the length of the fixed part, so there are no more after that.
+    let end = size
+    let at: u64 = 0
+    while at + 4 <= end {
+        let word = std.bytes.load_u32_le(bytes, at).to_u64()
+        if word > at && word <= size && word + (1 << 16) > size {
+            if places.is_empty() { end = word }
+            places.push(at)
+            at += 4
+        } else { at += 1 }
+    }
+    places
+}
+
+/// Divides two states of one fork into their fixed part and their lists.
+priv fn sections_of(s: spec.Spec, places: Vec<u64>, old: [u8], new: [u8]) -> Vec<Section> {
+    let all: Vec<Section> = []
+    let whole = Section { way: .Bytes, old_from: 0, old_to: old.len, new_from: 0, new_to: new.len }
+    // The validators come after the historical roots and the votes about deposits.
+    let first: u64 = if s.fork < .Heze { 2 } else { 1 }
+    let last: Section = Section { way: .Bytes, old_from: 0, old_to: 0, new_from: 0, new_to: 0 }
+    for i in 0..places.len() + 1 {
+        let old_to = if i < places.len() { offset_at(old, places[i]) } else { old.len }
+        let new_to = if i < places.len() { offset_at(new, places[i]) } else { new.len }
+        if old_to < last.old_to || new_to < last.new_to || old_to > old.len || new_to > new.len { return [whole] }
+        // `i - 1` is the number of the list that ends here. The fixed part ends where the first one starts.
+        let way: Way = if i == 0 { .Bytes } else {
+            let number = i - 1
+            let has_flags = s.fork >= .Altair
+            if number == first + 1 || (has_flags && number == first + 4) { .Numbers }
+            else if has_flags && (number == first + 2 || number == first + 3) { .Flags }
+            else { .Bytes }
+        }
+        last = Section { way, old_from: last.old_to, old_to, new_from: last.new_to, new_to }
+        if way == .Numbers && ((old_to - last.old_from) % 8 != 0 || (new_to - last.new_from) % 8 != 0) {
+            last.way = .Bytes
+        }
+        all.push(last)
+    }
+    all
+}
+
+/// The offset at a place. One that isn't there is too large for any state.
+priv fn offset_at(bytes: [u8], at: u64) -> u64 {
+    if at + 4 <= bytes.len { std.bytes.load_u32_le(bytes, at).to_u64() } else { std.u64.MAX }
+}
+
+/// What has to be known about `old` to get `new`.
+priv fn make_delta(s: spec.Spec, old: [u8], new: [u8]) -> Vec<u8> {
+    let sections = sections_of(s, offset_places(s), old, new)
+    let out: Vec<u8> = []
+    push_number(mut out, new.len)
+    push_number(mut out, sections.len())
+    for section in sections {
+        out.push(way_code(section.way))
+        push_number(mut out, section.old_from)
+        push_number(mut out, section.old_to - section.old_from)
+        push_number(mut out, section.new_to - section.new_from)
+        let before = old[section.old_from..section.old_to]
+        let after = new[section.new_from..section.new_to]
+        match section.way {
+            .Bytes => push_bytes_changes(mut out, before, after)
+            .Numbers => push_number_changes(mut out, before, after)
+            .Flags => push_flag_changes(mut out, before, after)
+        }
+    }
+    out
+}
+
+/// How much of the front has gone, if what is first now was further back before.
+priv fn shift_of(old: [u8], new: [u8]) -> u64 {
+    // Longer than one entry of any queue, since their first bytes may be the same.
+    let size = std.num.min<u64>(256, new.len)
+    if size < 16 || old.len < size || old[..size] == new[..size] { return 0 }
+    let at = std.bytes.find(old, 0, old.len, new[..size])
+    if at + size <= old.len { at } else { 0 }
+}
+
+/// Stretches that are as before, and what stands between them.
+///
+///     shift | (length as before | length of what is new | new bytes) ...
+priv fn push_bytes_changes(mut out: Vec<u8>, old: [u8], new: [u8]) {
+    let shift = shift_of(old, new)
+    push_number(mut out, shift)
+    let before = old[shift..]
+    let at: u64 = 0
+    while at < new.len {
+        let same: u64 = if at < before.len { std.bytes.common_prefix_len(before[at..], new[at..]) } else { 0 }
+        let from = at + same
+        // What is new ends where eight bytes are as before again.
+        let to = from
+        let both = std.num.min<u64>(before.len, new.len)
+        while to + 8 <= both && std.bytes.load_u64_le(before, to) != std.bytes.load_u64_le(new, to) { to += 8 }
+        if to + 8 > both { to = new.len }
+        push_number(mut out, same)
+        push_number(mut out, to - from)
+        out.push_bytes(new[from..to])
+        at = to
+    }
+}
+
+/// The difference of each number, or how many in a row have none: 0 and one less than their count.
+priv fn push_number_changes(mut out: Vec<u8>, old: [u8], new: [u8]) {
+    let zeros: u64 = 0
+    let at: u64 = 0
+    while at < new.len {
+        let before: u64 = if at < old.len { std.bytes.load_u64_le(old, at) } else { 0 }
+        let change = std.bytes.load_u64_le(new, at).wrapping_sub(before)
+        at += 8
+        if change == 0 { zeros += 1; continue }
+        if zeros > 0 {
+            out.push(0)
+            push_number(mut out, zeros - 1)
+            zeros = 0
+        }
+        // Small negative numbers have to be short as well, so the sign is the last bit.
+        push_number(mut out, change << 1 ^ (0u64).wrapping_sub(change >> 63))
+    }
+    if zeros > 0 {
+        out.push(0)
+        push_number(mut out, zeros - 1)
+    }
+}
+
+/// The bits of each byte that changed.
+priv fn push_flag_changes(mut out: Vec<u8>, old: [u8], new: [u8]) {
+    let both = std.num.min<u64>(old.len, new.len)
+    out.reserve(new.len)
+    let at: u64 = 0
+    while at + 8 <= both {
+        out.push_u64_le(std.bytes.load_u64_le(old, at) ^ std.bytes.load_u64_le(new, at))
+        at += 8
+    }
+    while at < both {
+        out.push(old[at] ^ new[at])
+        at += 1
+    }
+    out.push_bytes(new[both..])
+}
+
+/// The new state from the old one. Nothing if the bytes aren't a delta for a state like this.
+priv fn apply_delta(old: [u8], delta: [u8]) -> Option<Vec<u8>> {
+    let at: u64 = 0
+    let .Some(size) = take_number(delta, mut at) else { return .None }
+    let .Some(count) = take_number(delta, mut at) else { return .None }
+    if size > LONGEST_STATE { return .None }
+    let out: Vec<u8> = Vec.with_capacity(size)
+    for _ in 0..std.num.min<u64>(count, 256) {
+        if at >= delta.len { return .None }
+        let way = delta[at]
+        at += 1
+        let .Some(from) = take_number(delta, mut at) else { return .None }
+        let .Some(old_size) = take_number(delta, mut at) else { return .None }
+        let .Some(new_size) = take_number(delta, mut at) else { return .None }
+        if from > old.len || old_size > old.len - from || new_size > size - out.len() { return .None }
+        let before = old[from..from + old_size]
+        let is_good = match way {
+            0 => take_bytes_changes(mut out, before, new_size, delta, mut at)
+            1 => take_number_changes(mut out, before, new_size, delta, mut at)
+            2 => take_flag_changes(mut out, before, new_size, delta, mut at)
+            _ => false
+        }
+        if !is_good { return .None }
+    }
+    if out.len() == size && at == delta.len { .Some(out) } else { .None }
+}
+
+priv fn take_bytes_changes(mut out: Vec<u8>, old: [u8], size: u64, delta: [u8], mut at: u64) -> bool {
+    let .Some(shift) = take_number(delta, mut at) else { return false }
+    if shift > old.len { return false }
+    let before = old[shift..]
+    let done: u64 = 0
+    while done < size {
+        let .Some(same) = take_number(delta, mut at) else { return false }
+        let .Some(fresh) = take_number(delta, mut at) else { return false }
+        // At least one of the two has to lead on, or a damaged delta could make this run for ever.
+        if same + fresh == 0 || same > size - done || fresh > size - done - same { return false }
+        if same > 0 {
+            if done > before.len || same > before.len - done { return false }
+            out.push_bytes(before[done..done + same])
+        }
+        if fresh > delta.len - at { return false }
+        out.push_bytes(delta[at..at + fresh])
+        at += fresh
+        done += same + fresh
+    }
+    true
+}
+
+priv fn take_number_changes(mut out: Vec<u8>, old: [u8], size: u64, delta: [u8], mut at: u64) -> bool {
+    if old.len % 8 != 0 || size % 8 != 0 { return false }
+    let done: u64 = 0
+    while done < size {
+        let .Some(word) = take_number(delta, mut at) else { return false }
+        if word == 0 {
+            let .Some(more) = take_number(delta, mut at) else { return false }
+            if more >= (size - done) / 8 { return false }
+            let to = done + (more + 1) * 8
+            let both = std.num.clamp<u64>(old.len, done, to)
+            out.push_bytes(old[std.num.min<u64>(done, old.len)..std.num.min<u64>(both, old.len)])
+            for _ in 0..(to - both) / 8 { out.push_u64_le(0) }
+            done = to
+            continue
+        }
+        let before: u64 = if done < old.len { std.bytes.load_u64_le(old, done) } else { 0 }
+        let change = word >> 1 ^ (0u64).wrapping_sub(word & 1)
+        out.push_u64_le(before.wrapping_add(change))
+        done += 8
+    }
+    true
+}
+
+priv fn take_flag_changes(mut out: Vec<u8>, old: [u8], size: u64, delta: [u8], mut at: u64) -> bool {
+    if size > delta.len - at { return false }
+    let changes = delta[at..at + size]
+    at += size
+    let both = std.num.min<u64>(old.len, size)
+    let i: u64 = 0
+    while i + 8 <= both {
+        out.push_u64_le(std.bytes.load_u64_le(old, i) ^ std.bytes.load_u64_le(changes, i))
+        i += 8
+    }
+    while i < both {
+        out.push(old[i] ^ changes[i])
+        i += 1
+    }
+    out.push_bytes(changes[both..])
+    true
+}
