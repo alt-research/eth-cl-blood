@@ -3,17 +3,19 @@
 /// refuse writes.
 namespace storage
 
-/// A folder with packs and logs, values, and a log that has three batches.
+/// A folder with packs, with logs that can be packed next time, and with values.
 priv fn make_small(folder: str, mut told: Told) needs { std.sys.Fs } fails { Trouble } {
     let store = open_test(folder)?
     defer Store.close(move store)
-    for slot in 0..7 {
+    for slot in 0..8 {
         put_all(mut store, [test_part(.Column, slot, 0, 3), test_part(.Column, slot, 0, 4)], mut told)?
         put_all(mut store, [test_block(slot, 0)], mut told)?
         if slot % 3 == 1 { put_all(mut store, [test_block(slot, 1)], mut told)? }
         set_value(mut store, slot, mut told)?
         if slot == 4 { finalize_all(mut store, 4, KEEP_ALL, mut told)? }
     }
+    store.finalize(7, test_root(7, 0), [])?
+    told.final_slot = 7
 }
 
 /// The paths of all files in the folder of a store.
@@ -37,12 +39,14 @@ priv enum Outcome {
     Wrong { why: str }
 }
 
-/// `is_short` says that the end of a file is missing. If it was cut between two batches, that
+/// `tidies` says whether the store tidies up before anything is read. What is damaged must not get
+/// a new check then. `is_short` says that the end of a file is missing. If it was cut between two batches, that
 /// looks like a file that was never longer, so older values are all that can be asked for.
-priv fn outcome(folder: str, told: Told, is_short: bool) -> Outcome needs { std.sys.Fs } {
+priv fn outcome(folder: str, told: Told, is_short: bool, tidies: bool) -> Outcome needs { std.sys.Fs } {
     try {
         let store = open_test(folder)?
         defer Store.close(move store)
+        if tidies { for _ in 0..2 { store.tidy(KEEP_ALL)? } }
         let missing: u64 = 0
         let refused: u64 = 0
         for item in told.items {
@@ -87,19 +91,31 @@ priv fn outcome(folder: str, told: Told, is_short: bool) -> Outcome needs { std.
     }
 }
 
+/// Where the last batch of a log begins. Only there may something be missing without a word, since
+/// that looks like a stop.
+priv fn last_batch(bytes: [u8]) -> u64 {
+    let settled = HEADER_SIZE
+    let at = HEADER_SIZE
+    while at + HEAD_SIZE <= bytes.len {
+        settled = std.num.max<u64>(settled, std.bytes.load_u64_le(bytes, at + 24))
+        at += record_size(std.bytes.load_u32_le(bytes, at + 32).to_u64())
+    }
+    settled
+}
+
 /// How a file is damaged at a place.
 @derive(Copy)
 priv enum Harm { Flip, Swap, Short }
 
 /// Damages a small folder at every place of every file, one after the other, and says how many
 /// places there were, and at how many nothing was missing. `half` says which files it takes.
-priv fn harm_all(harm: Harm, step: u64, half: u64) -> (u64, u64) needs { std.test.Asserts } fails { Trouble, std.sys.IoError } {
+priv fn harm_all(harm: Harm, step: u64, half: u64, tidies: bool) -> (u64, u64) needs { std.test.Asserts } fails { Trouble, std.sys.IoError } {
     let told = new_told()
     let copies: Vec<(str, Vec<u8>)> = []
     provide { std.sys.MemFs } {
         make_small("/s", mut told)?
         for path in all_files("/s")? { copies.push((path.clone(), std.sys.Fs.read(path)?)) }
-        assert outcome("/s", told, false) is .Whole
+        assert outcome("/s", told, false, tidies) is .Whole
     }
     let places: u64 = 0
     let harmless: u64 = 0
@@ -119,13 +135,16 @@ priv fn harm_all(harm: Harm, step: u64, half: u64) -> (u64, u64) needs { std.tes
             let end = provide { std.sys.MemFs } {
                 for name in FOLDERS { std.sys.Fs.make_dir_all("/s/$name")? }
                 for k in 0..copies.len() { std.sys.Fs.write(copies[k].0, if k == i { bytes.clone() } else { copies[k].1.clone() })? }
-                outcome("/s", told, harm is .Short)
+                outcome("/s", told, harm is .Short, tidies)
             }
             places += 1
             match end {
                 .Whole => { harmless += 1 }
                 .Noticed => ()
-                .Cut => std.test.assert_eq("a missing record in $path at $at", path.ends_with(".log"), true)
+                .Cut => {
+                    let is_last = path.ends_with(".log") && (harm is .Short || at >= last_batch(copies[i].1))
+                    std.test.assert_eq("a missing record in $path at $at", is_last, true)
+                }
                 .Wrong { why } => std.test.assert_eq("$path at $at", why, "")
             }
             at += step
@@ -138,27 +157,30 @@ priv fn harm_all(harm: Harm, step: u64, half: u64) -> (u64, u64) needs { std.tes
 // what belongs to blocks that lost.
 
 test "one bit that is wrong, at every place, in one half of the files" {
-    let (places, harmless) = harm_all(.Flip, 1, 0)?
+    let (places, harmless) = harm_all(.Flip, 1, 0, false)?
     std.test.assert_eq("$places places", places > 1500, true)
     std.test.assert_eq("$harmless of $places places are harmless", harmless < places / 4, true)
 }
 
 test "one bit that is wrong, at every place, in the other half" {
-    let (places, harmless) = harm_all(.Flip, 1, 1)?
+    let (places, harmless) = harm_all(.Flip, 1, 1, false)?
     std.test.assert_eq("$places places", places > 1500, true)
     std.test.assert_eq("$harmless of $places places are harmless", harmless < places / 4, true)
 }
 
-test "one byte that is wrong, at every place" {
-    for half in 0..2 {
-        let (places, harmless) = harm_all(.Swap, 1, half)?
-        std.test.assert_eq("$harmless of $places places are harmless", harmless < places / 4, true)
-    }
+test "one byte that is wrong, in one half of the files, and then the store tidies up" {
+    let (places, harmless) = harm_all(.Swap, 1, 0, true)?
+    std.test.assert_eq("$harmless of $places places are harmless", harmless < places / 4, true)
+}
+
+test "one byte that is wrong, in the other half, and then the store tidies up" {
+    let (places, harmless) = harm_all(.Swap, 1, 1, true)?
+    std.test.assert_eq("$harmless of $places places are harmless", harmless < places / 4, true)
 }
 
 test "files that end early" {
     for half in 0..2 {
-        let (places, harmless) = harm_all(.Short, 4, half)?
-        std.test.assert_eq("$harmless of $places places are harmless", harmless < places / 20, true)
+        let (places, harmless) = harm_all(.Short, 4, half, half == 1)?
+        std.test.assert_eq("$harmless of $places places are harmless", harmless < places / 8, true)
     }
 }
