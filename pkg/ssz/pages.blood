@@ -1,0 +1,407 @@
+/// Long lists in pages that their copies share.
+///
+/// A list has three levels: groups of pages, pages, and items. A copy shares all of it and costs
+/// one count. A change copies the page, its group and the list of groups, each only if another
+/// list has it too, and otherwise writes in place. With two levels, the first change to a copy
+/// would have to count every page of the list.
+namespace ssz
+
+/// About so many bytes of items go into a page.
+priv const PAGE_BYTES: u64 = 2048
+priv const NOTHING: u64 = 0xffffffffffffffff
+
+/// What can be in pages. `@derive(ssz.Item)` writes this for a container.
+///
+/// The compiler takes a clone of a borrowed `T` for something that still borrows, because `T`
+/// could be a view. These functions say that it doesn't.
+pub trait Item {
+    fn own(x: Self) -> Self from {}
+    fn own_all(xs: Vec<Self>) -> Vec<Self> from {}
+    /// Appends the items `from..to`.
+    fn own_some(xs: Vec<Self>, from: u64, to: u64, mut out: Vec<Self>)
+    /// How many items go into a page, as a power of two.
+    fn page_shift() -> u64 { shift_for(std.mem.size_of<Self>()) }
+}
+
+/// The largest power of two of items with `size` bytes that fits into a page.
+pub fn shift_for(size: u64) -> u64 {
+    let shift: u64 = 0
+    while shift < 12 && size << (shift + 1) <= PAGE_BYTES { shift += 1 }
+    shift
+}
+
+impl Item for bool {
+    fn own(x: Self) -> bool { x }
+    fn own_all(xs: Vec<Self>) -> Vec<bool> { xs.clone() }
+    fn own_some(xs: Vec<Self>, from: u64, to: u64, mut out: Vec<Self>) { append_run(xs, from, to, mut out) }
+}
+
+impl Item for u8 {
+    fn own(x: Self) -> u8 { x }
+    fn own_all(xs: Vec<Self>) -> Vec<u8> { xs.clone() }
+    fn own_some(xs: Vec<Self>, from: u64, to: u64, mut out: Vec<Self>) { append_run(xs, from, to, mut out) }
+}
+
+impl Item for u64 {
+    fn own(x: Self) -> u64 { x }
+    fn own_all(xs: Vec<Self>) -> Vec<u64> { xs.clone() }
+    fn own_some(xs: Vec<Self>, from: u64, to: u64, mut out: Vec<Self>) { append_run(xs, from, to, mut out) }
+}
+
+impl Item for [u8; 32] {
+    fn own(x: Self) -> [u8; 32] { x }
+    fn own_all(xs: Vec<Self>) -> Vec<[u8; 32]> { xs.clone() }
+    fn own_some(xs: Vec<Self>, from: u64, to: u64, mut out: Vec<Self>) { append_run(xs, from, to, mut out) }
+}
+
+/// Appends the items `from..to` of `xs`.
+priv fn append_run<T: std.Copy>(xs: Vec<T>, from: u64, to: u64, mut out: Vec<T>) {
+    if from == 0 && to == xs.len() { out.append_copy(xs); return }
+    out.reserve(to - from)
+    for i in from..to { out.push(xs[i].clone()) }
+}
+
+/// A list in pages. All pages but the last are full, with 2 to the power of `shift` items.
+pub struct Pages<T> {
+    /// Groups of pages of items.
+    priv top: Shared<Vec<Shared<Vec<Shared<Vec<T>>>>>>
+    priv count: u64
+    priv shift: u64
+    /// How many pages a full group has, as a power of two. A first change counts all groups and
+    /// each group that it touches, so the groups are smaller than many.
+    priv wide: u64
+}
+
+/// Stops the program. Only for what can't happen as long as the pages fit together.
+priv fn torn<T: ?Discard>(is_whole: bool) -> T requires is_whole { torn<T>(is_whole) }
+
+// ── Copies and releases ──
+
+/// The page itself if nobody else has it, and otherwise a copy.
+priv fn own_page<T: Item + std.Storable + std.Portable + std.Shareable>(move page: Shared<Vec<T>>) -> Vec<T> {
+    match move Shared.try_unwrap(move page) {
+        .Ok(own) => move own,
+        .Err(shared) => {
+            let copy = Shared.with(shared) { items => Item.own_all(items) }
+            Shared.release(move shared)
+            move copy
+        }
+    }
+}
+
+/// The same for a group, and for the list of groups. `release` gives back what others keep.
+priv fn own_row<T: ?Discard + std.Portable + std.Shareable>(
+    move row: Shared<Vec<Shared<T>>>,
+    release: |move Shared<Vec<Shared<T>>>| -> (),
+) -> Vec<Shared<T>> {
+    match move Shared.try_unwrap(move row) {
+        .Ok(own) => move own,
+        .Err(shared) => {
+            let copy = Shared.with(shared) { items =>
+                let some: Vec<Shared<T>> = Vec.with_capacity(items.len())
+                for i in 0..items.len() { some.push_linear(Shared.share(items[i])) }
+                move some
+            }
+            release(move shared)
+            move copy
+        }
+    }
+}
+
+priv fn release_group<T: std.Portable + std.Shareable>(move group: Shared<Vec<Shared<Vec<T>>>>) {
+    Shared.release_with(move group) { move pages =>
+        std.Vec.drain_with(move pages) { move page => Shared.release(move page) }
+    }
+}
+
+priv fn release_top<T: std.Portable + std.Shareable>(move top: Shared<Vec<Shared<Vec<Shared<Vec<T>>>>>>) {
+    Shared.release_with(move top) { move groups =>
+        std.Vec.drain_with(move groups) { move group => release_group(move group) }
+    }
+}
+
+// ── A list taken apart ──
+
+/// A list with one group and one page of it taken out, to change them. Where something was taken
+/// out, the last one of its row stands until it comes back.
+priv struct Hand<T> {
+    groups: Vec<Shared<Vec<Shared<Vec<T>>>>>
+    pages: Vec<Shared<Vec<T>>>
+    items: Vec<T>
+    /// Which group and which page of it are out, or `NOTHING`.
+    group: u64
+    page: u64
+    wide: u64
+}
+
+priv fn take_out<T: ?Discard>(mut xs: Vec<T>, i: u64) -> T {
+    xs.swap_remove(i) catch { NotFound => torn<T>(false) }
+}
+
+priv fn put_back<T: ?Discard>(mut xs: Vec<T>, i: u64, move x: T) {
+    xs.push_linear(move x)
+    let last = xs.len() - 1
+    if i < last { xs.swap(i, last) }
+}
+
+priv fn take_apart<T: Item + std.Storable + std.Portable + std.Shareable>(move top: Shared<Vec<Shared<Vec<Shared<Vec<T>>>>>>, wide: u64) -> Hand<T> {
+    let groups = own_row(move top) { move shared => release_top(move shared) }
+    Hand { groups: move groups, pages: Vec.new_linear(), items: [], group: NOTHING, page: NOTHING, wide }
+}
+
+/// Puts back the page that is out.
+priv fn close_page<T: Item + std.Storable + std.Portable + std.Shareable>(mut hand: Hand<T>) {
+    if hand.page == NOTHING { return }
+    let items = std.mem.replace(mut hand.items, [])
+    put_back(mut hand.pages, hand.page, Shared.new(move items))
+    hand.page = NOTHING
+}
+
+/// Puts back the group that is out, with its page.
+priv fn close_group<T: Item + std.Storable + std.Portable + std.Shareable>(mut hand: Hand<T>) {
+    close_page(mut hand)
+    if hand.group == NOTHING { return }
+    let pages = std.mem.replace(mut hand.pages, Vec.new_linear())
+    put_back(mut hand.groups, hand.group, Shared.new(move pages))
+    hand.group = NOTHING
+}
+
+/// Takes out a group.
+priv fn open_group<T: Item + std.Storable + std.Portable + std.Shareable>(mut hand: Hand<T>, group: u64) {
+    if hand.group == group { return }
+    close_group(mut hand)
+    let shared = take_out(mut hand.groups, group)
+    let empty = std.mem.replace(mut hand.pages, own_row(move shared) { move s => release_group(move s) })
+    std.Vec.drain_with(move empty) { move page => Shared.release(move page) }
+    hand.group = group
+}
+
+/// Takes out the page with this number, counted over all groups.
+priv fn open_page<T: Item + std.Storable + std.Portable + std.Shareable>(mut hand: Hand<T>, number: u64) {
+    let page = number & ((1u64 << hand.wide) - 1)
+    open_group(mut hand, number >> hand.wide)
+    if hand.page == page { return }
+    close_page(mut hand)
+    let shared = take_out(mut hand.pages, page)
+    hand.items = own_page(move shared)
+    hand.page = page
+}
+
+/// Takes in hand a new page with this number, after the last one.
+priv fn new_page<T: Item + std.Storable + std.Portable + std.Shareable>(mut hand: Hand<T>, number: u64, space: u64) {
+    if number & ((1u64 << hand.wide) - 1) == 0 {
+        close_group(mut hand)
+        hand.group = number >> hand.wide
+    } else {
+        open_group(mut hand, number >> hand.wide)
+        close_page(mut hand)
+    }
+    hand.items = Vec.with_capacity(space)
+    hand.page = number & ((1u64 << hand.wide) - 1)
+}
+
+priv fn put_together<T: Item + std.Storable + std.Portable + std.Shareable>(move hand: Hand<T>) -> Shared<Vec<Shared<Vec<Shared<Vec<T>>>>>> {
+    close_group(mut hand)
+    let Hand { groups, pages, .. } = move hand
+    std.Vec.drain_with(move pages) { move page => Shared.release(move page) }
+    Shared.new(move groups)
+}
+
+// ── Lists ──
+
+/// An empty list. `room` is about how many items it will have.
+pub fn Pages.new<T: std.Portable + std.Shareable>(shift: u64, room: u64) -> Pages<T> {
+    Pages { top: Shared.new(Vec.new_linear()), count: 0, shift, wide: wide_for((room >> shift) + 1) }
+}
+
+priv fn wide_for(pages: u64) -> u64 {
+    let wide: u64 = 2
+    while pages > 16u64 << (2 * wide) { wide += 1 }
+    wide
+}
+
+/// Another list with the same items, which shares all pages.
+pub fn Pages.share<T: std.Portable + std.Shareable>(xs: Pages<T>) -> Pages<T> {
+    Pages { top: Shared.share(xs.top), count: xs.count, shift: xs.shift, wide: xs.wide }
+}
+
+pub fn Pages.release<T: std.Portable + std.Shareable>(move xs: Pages<T>) {
+    let Pages { top, .. } = move xs
+    release_top(move top)
+}
+
+pub fn Pages.len<T>(xs: Pages<T>) -> u64 { xs.count }
+
+/// Lends a page. Three functions and not three closures in one, which the compiler can't lower.
+priv fn with_page<T: std.Portable + std.Shareable>(xs: Pages<T>, number: u64, f: |Vec<T>| -> ()) {
+    Shared.with(xs.top) { top => page_of_group(top[number >> xs.wide], number & ((1u64 << xs.wide) - 1), f) }
+}
+
+priv fn page_of_group<T: std.Portable + std.Shareable>(group: Shared<Vec<Shared<Vec<T>>>>, place: u64, f: |Vec<T>| -> ()) {
+    Shared.with(group) { pages => items_of_page(pages[place], f) }
+}
+
+priv fn items_of_page<T: std.Portable + std.Shareable>(page: Shared<Vec<T>>, f: |Vec<T>| -> ()) {
+    Shared.with(page) { items => f(items) }
+}
+
+/// Lends an item. The program stops if there is none at this place.
+pub fn Pages.with<T: std.Portable + std.Shareable, R>(xs: Pages<T>, i: u64, f: |T| -> R from {}) -> R {
+    let place = i & ((1u64 << xs.shift) - 1)
+    let out: Option<R> = .None
+    with_page(xs, i >> xs.shift) { items => out = .Some(f(items[place])) }
+    match move out {
+        .Some(x) => move x,
+        .None => torn<R>(false),
+    }
+}
+
+pub fn Pages.at<T: Item + std.Storable + std.Portable + std.Shareable>(xs: Pages<T>, i: u64) -> T {
+    xs.with(i) { x => Item.own(x) }
+}
+
+/// Goes through the pages in order: the place of a page's first item, and the page.
+pub fn Pages.each<T: std.Portable + std.Shareable>(xs: Pages<T>, f: |u64, Vec<T>| -> ()) {
+    let size = 1u64 << xs.shift
+    for number in 0..(xs.count + size - 1) >> xs.shift {
+        with_page(xs, number) { items => f(number << xs.shift, items) }
+    }
+}
+
+/// Lends the items `from..to` in order, each with its place.
+pub fn Pages.each_in<T: std.Portable + std.Shareable>(xs: Pages<T>, from: u64, to: u64, f: |u64, T| -> ()) {
+    let i = from
+    let mask = (1u64 << xs.shift) - 1
+    while i < to {
+        let start = i & mask
+        let end = std.num.min(start + (to - i), mask + 1)
+        with_page(xs, i >> xs.shift) { items => for j in start..end { f(i - start + j, items[j]) } }
+        i += end - start
+    }
+}
+
+/// Appends the items `from..to` to `out`.
+pub fn Pages.append_to<T: Item + std.Storable + std.Portable + std.Shareable>(xs: Pages<T>, from: u64, to: u64, mut out: Vec<T>) {
+    let i = from
+    let mask = (1u64 << xs.shift) - 1
+    while i < to {
+        let start = i & mask
+        let end = std.num.min(start + (to - i), mask + 1)
+        with_page(xs, i >> xs.shift) { items => Item.own_some(items, start, end, mut out) }
+        i += end - start
+    }
+}
+
+pub fn Pages.to_vec<T: Item + std.Storable + std.Portable + std.Shareable>(xs: Pages<T>) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(xs.count)
+    xs.append_to(0, xs.count, mut out)
+    out
+}
+
+/// Lends an item to change it.
+pub fn Pages.edit<T: Item + std.Storable + std.Portable + std.Shareable>(mut xs: Pages<T>, i: u64, f: |mut T| -> ()) {
+    let Pages { top, count, shift, wide } = move xs
+    let hand = take_apart(move top, wide)
+    open_page(mut hand, i >> shift)
+    f(mut hand.items[i & ((1u64 << shift) - 1)])
+    xs = Pages { top: put_together(move hand), count, shift, wide }
+}
+
+pub fn Pages.set<T: Item + std.Storable + std.Portable + std.Shareable>(mut xs: Pages<T>, i: u64, move x: T) {
+    let Pages { top, count, shift, wide } = move xs
+    let hand = take_apart(move top, wide)
+    open_page(mut hand, i >> shift)
+    hand.items[i & ((1u64 << shift) - 1)] = move x
+    xs = Pages { top: put_together(move hand), count, shift, wide }
+}
+
+/// Lends the items at these places, in their order, to change them. A page is opened once for
+/// neighbours in the order of `places`, which are best sorted.
+pub fn Pages.edit_at<T: Item + std.Storable + std.Portable + std.Shareable>(mut xs: Pages<T>, places: [u64], f: |u64, mut T| -> ()) {
+    if places.len() == 0 { return }
+    let Pages { top, count, shift, wide } = move xs
+    let hand = take_apart(move top, wide)
+    for i in places {
+        open_page(mut hand, i >> shift)
+        f(i, mut hand.items[i & ((1u64 << shift) - 1)])
+    }
+    xs = Pages { top: put_together(move hand), count, shift, wide }
+}
+
+/// Makes the list longer. `fill` appends the items `from..to` to a page.
+pub fn Pages.grow<T: Item + std.Storable + std.Portable + std.Shareable>(mut xs: Pages<T>, new_count: u64, fill: |u64, u64, mut Vec<T>| -> ()) {
+    if new_count <= xs.count { return }
+    let Pages { top, count, shift, wide } = move xs
+    let size = 1u64 << shift
+    let hand = take_apart(move top, wide)
+    while count < new_count {
+        let to = std.num.min((count & ~(size - 1)) + size, new_count)
+        if count & (size - 1) == 0 { new_page(mut hand, count >> shift, to - count) } else { open_page(mut hand, count >> shift) }
+        fill(count, to, mut hand.items)
+        count = to
+    }
+    xs = Pages { top: put_together(move hand), count, shift, wide }
+}
+
+/// Appends items.
+pub fn Pages.append<T: Item + std.Storable + std.Portable + std.Shareable>(mut xs: Pages<T>, items: Vec<T>) {
+    let start = xs.count
+    xs.grow(start + items.len()) { from, to, mut page => Item.own_some(items, from - start, to - start, mut page) }
+}
+
+pub fn Pages.of<T: Item + std.Storable + std.Portable + std.Shareable>(items: Vec<T>, shift: u64) -> Pages<T> {
+    let xs: Pages<T> = Pages.new(shift, items.len())
+    xs.append(items)
+    move xs
+}
+
+pub fn Pages.push<T: Item + std.Storable + std.Portable + std.Shareable>(mut xs: Pages<T>, move x: T) {
+    let Pages { top, count, shift, wide } = move xs
+    let hand = take_apart(move top, wide)
+    if count & ((1u64 << shift) - 1) == 0 { new_page(mut hand, count >> shift, 0) } else { open_page(mut hand, count >> shift) }
+    hand.items.push(move x)
+    xs = Pages { top: put_together(move hand), count: count + 1, shift, wide }
+}
+
+/// Drops the items from `count` on.
+pub fn Pages.truncate<T: Item + std.Storable + std.Portable + std.Shareable>(mut xs: Pages<T>, count: u64) {
+    if count >= xs.count { return }
+    let Pages { top, shift, wide, .. } = move xs
+    let hand = take_apart(move top, wide)
+    let size = 1u64 << shift
+    let pages = (count + size - 1) >> shift
+    let groups = (pages + (1u64 << wide) - 1) >> wide
+    while hand.groups.len() > groups {
+        match move hand.groups.try_pop() {
+            .Some(group) => release_group(move group),
+            .None => break,
+        }
+    }
+    if count > 0 {
+        open_group(mut hand, groups - 1)
+        while hand.pages.len() > pages - ((groups - 1) << wide) {
+            match move hand.pages.try_pop() {
+                .Some(page) => Shared.release(move page),
+                .None => break,
+            }
+        }
+        if count & (size - 1) != 0 {
+            open_page(mut hand, pages - 1)
+            hand.items.truncate(count & (size - 1))
+        }
+    }
+    xs = Pages { top: put_together(move hand), count, shift, wide }
+}
+
+/// Puts `items` at the places `first + places[i]`, best in rising order.
+pub fn Pages.put<T: Item + std.Storable + std.Portable + std.Shareable>(mut xs: Pages<T>, first: u64, places: Vec<u64>, items: Vec<T>) {
+    if places.len() == 0 { return }
+    let Pages { top, count, shift, wide } = move xs
+    let hand = take_apart(move top, wide)
+    for i in 0..places.len() {
+        let place = first + places[i]
+        open_page(mut hand, place >> shift)
+        hand.items[place & ((1u64 << shift) - 1)] = Item.own(items[i])
+    }
+    xs = Pages { top: put_together(move hand), count, shift, wide }
+}
