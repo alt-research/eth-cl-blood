@@ -205,6 +205,8 @@ pub struct Desk {
     /// The slot and the payload that the execution client heard of last.
     told: Option<(u64, [u8; 32])>
     is_there: bool
+    /// Whether it still catches up, so that it can't say anything of new payloads.
+    is_syncing: bool
     /// Whether the head may be another one.
     is_moved: bool
     final_epoch: u64
@@ -233,8 +235,10 @@ pub fn Desk.new(move store: fork_choice.Store, move journal: Journal, settings: 
     let slot = store.current_slot()
     let final_epoch = store.finalized.epoch
     let now_ms = store.time_ms
+    let gate = gossip_rules.Gate.new(settings.network, ssz.hash_pair(secret, [2; 32]))
+    gate.counts_unchecked = !settings.has_execution
     Desk {
-        gate: gossip_rules.Gate.new(settings.network, ssz.hash_pair(secret, [2; 32]))
+        gate
         store: move store
         network: settings.network.clone()
         columns: settings.columns
@@ -264,6 +268,7 @@ pub fn Desk.new(move store: fork_choice.Store, move journal: Journal, settings: 
         head: HeadNow { root: first, slot: 0, status: .Pending, is_optimistic: false }
         told: .None
         is_there: settings.has_execution
+        is_syncing: false
         is_moved: true
         final_epoch
         state_epoch
@@ -915,6 +920,7 @@ pub fn Desk.add_payload(mut d: Desk, held: HeldPayload, place: u64) {
 
 /// Takes what the execution client says of a payload.
 pub fn Desk.take_verdict(mut d: Desk, hash: [u8; 32], verdict: fork_choice.Verdict) {
+    d.set_execution(d.is_there, verdict is .Unknown)
     if verdict is .Unknown { return }
     d.verdicts.retain { one => one.0 != hash }
     if d.verdicts.len() >= MOST_VERDICTS { let _ = d.verdicts.try_remove(0) }
@@ -1117,6 +1123,29 @@ pub fn Desk.step_votes(mut d: Desk, inbox: Inbox) -> bool needs { bls.Blst } {
     true
 }
 
+/// Whether the execution client will soon say what a new payload is worth.
+pub fn Desk.expects_verdicts(d: Desk) -> bool { d.is_there && !d.is_syncing }
+
+/// Hears whether it can. If it can't, votes for payloads that nobody has checked count as the payloads do. That is what
+/// the head of a node without an execution client goes by. But they aren't passed on, as in all other clients.
+pub fn Desk.set_execution(mut d: Desk, is_there: bool, is_syncing: bool) {
+    let was = d.expects_verdicts()
+    d.is_there = is_there
+    d.is_syncing = is_syncing
+    d.gate.counts_unchecked = !d.expects_verdicts()
+    if was && !d.expects_verdicts() { d.release_votes() }
+}
+
+/// Whether a vote says that a payload is there which nobody has checked.
+pub fn Desk.is_for_unchecked(d: Desk, message: Message) -> bool {
+    let data = match message {
+        .Vote { attestation, .. } => attestation.data,
+        .Aggregate(signed) => signed.message.aggregate.data,
+        _ => return false,
+    }
+    data.index == 1 && d.fork_of(data.slot) >= .Gloas && d.store.find(data.beacon_block_root) is .Some(place) && d.store.blocks[place].payload == .Optimistic
+}
+
 /// What a vote is about, if it can't be looked at yet: a block that isn't known, or a payload of which
 /// nobody knows yet whether it is valid.
 pub fn Desk.wait_of_vote(d: Desk, message: Message) -> Option<Need> {
@@ -1128,8 +1157,9 @@ pub fn Desk.wait_of_vote(d: Desk, message: Message) -> Option<Need> {
         _ => return .None,
     }
     let .Some(place) = d.store.find(root) else { return .Some(.Block(root)) }
-    let is_about_payload = index == 1 && d.fork_of(slot) >= .Gloas && d.store.blocks[place].has_late_payload()
-    if is_about_payload && d.store.blocks[place].payload is .Missing | .Optimistic { .Some(.Envelope(root)) } else { .None }
+    if index != 1 || d.fork_of(slot) < .Gloas || !d.store.blocks[place].has_late_payload() { return .None }
+    let payload = d.store.blocks[place].payload
+    if payload == .Missing || payload == .Optimistic && d.expects_verdicts() { .Some(.Envelope(root)) } else { .None }
 }
 
 /// Lets those votes go on that needn't wait any more.
@@ -1189,6 +1219,7 @@ pub fn Desk.hold_vote(mut d: Desk, move letter: Letter, need: Need) {
         .Block(root) => {
             if d.is_refused(root) {
                 d.note(letter.news.message, "ignored because its block is wrong")
+                d.judge(ticket, letter.is_judged, .Ignore)
                 return
             }
             d.held(root) is .Some(_)
@@ -1224,7 +1255,6 @@ pub fn Desk.check_message(mut d: Desk, message: Message) -> Option<gossip_rules.
         }
         .ProposerSlashing(slashing) => {
             d.gate.proposer_slashing(mut d.store, slashing)?
-                d.judge(ticket, letter.is_judged, .Ignore)
             .None
         }
         .AttesterSlashing(slashing) => {
@@ -1270,7 +1300,7 @@ pub fn Desk.settle_votes(mut d: Desk, move letters: Vec<Letter>, move unsettled:
         match (try d.gate.settle(open, is_signed)) {
             .Ok(voters) => {
                 d.note(letter.news.message, "good")
-                d.judge(letter.news.ticket, letter.is_judged, .Accept)
+                d.judge(letter.news.ticket, letter.is_judged, if d.is_for_unchecked(letter.news.message) { .Ignore } else { .Accept })
                 d.count(letter.news.message, voters)
                 d.say(.Accepted { message: letter.news.message, voters: .Some(voters) })
             }
@@ -1587,7 +1617,7 @@ pub fn Desk.take_answer(mut d: Desk, move answer: Answer) needs { bls.Blst } {
     match move answer {
         .Verdict { hash, verdict } => d.take_verdict(hash, verdict),
         .Execution { is_there, why } => {
-            d.is_there = is_there
+            d.set_execution(is_there, d.is_syncing)
             d.out.is_new = true
             d.say(.Execution { is_there })
             if is_there {
