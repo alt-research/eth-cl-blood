@@ -147,6 +147,20 @@ priv fn List.note<T: Ssz, S>(mut xs: List<T, S>, i: u64) {
 
 /// Sorts places, and leaves out those that repeat or are past the end.
 priv fn tidy(mut places: Vec<u64>, end: u64) {
+    // Many of them are sorted sooner by noting each in a row of bits.
+    if places.len() >= 64 && places.len() >= end / 64 {
+        let bits: Vec<u64> = Vec.filled(end / 64 + 1, 0u64)
+        for place in places { if place < end { bits[place / 64] = bits[place / 64] | (1u64 << (place % 64)) } }
+        places.clear()
+        for i in 0..bits.len() {
+            let left = bits[i]
+            while left != 0 {
+                places.push(i * 64 + left.trailing_zeros())
+                left = left & (left - 1)
+            }
+        }
+        return
+    }
     places.sort_u64()
     lift(mut places, 0)
     while places.len() > 0 && places[places.len() - 1] >= end { places.truncate(places.len() - 1) }
@@ -228,6 +242,32 @@ pub fn List.drop_first<T: Ssz + Item + std.Storable + std.Portable + std.Shareab
 
 /// The root, which follows the changes since the last one.
 pub fn List.root<T: Ssz + Item + std.Storable + std.Portable + std.Shareable, S: Shape>(mut xs: List<T, S>, s: spec.Spec) -> [u8; 32] {
+    root_with(mut xs, s) { items, c, floor, places =>
+        hash_floor(c, floor, places) { from, to, mut out => add_list_chunks(items, s, from, to, mut out) }
+    }
+}
+
+/// How many nodes a task hashes at once.
+priv const SHARE: u64 = 256
+
+/// The same root, with as many threads as `Tasks` gives. Each of them hashes a part of the nodes that
+/// changed.
+pub fn List.root_parallel<T: Ssz + Item + std.Storable + std.Portable + std.Shareable, S: Shape>(mut xs: List<T, S>, s: spec.Spec) -> [u8; 32] needs { std.tasks.Tasks } {
+    root_with(mut xs, s) { items, c, floor, places =>
+        let count = places.len()
+        if count <= SHARE { return hash_floor(c, floor, places) { from, to, mut out => add_list_chunks(items, s, from, to, mut out) } }
+        let starts: Vec<u64> = Vec.from_fn((count - 1) / SHARE + 1) { i => i * SHARE }
+        let shares = std.tasks.par_map_dynamic(starts, 1) { start =>
+            hash_floor(c, floor, places[start..std.num.min<u64>(start + SHARE, count)]) { from, to, mut out => add_list_chunks(items, s, from, to, mut out) }
+        }
+        let nodes: Vec<[u8; 32]> = Vec.with_capacity(count)
+        for share in shares { nodes.append_copy(share) }
+        nodes
+    }
+}
+
+/// The root, where `hash` makes the nodes of a floor of the tree.
+priv fn root_with<T: Ssz + Item + std.Storable + std.Portable + std.Shareable, S: Shape>(mut xs: List<T, S>, s: spec.Spec, hash: |Pages<T>, Cache, Floor, Vec<u64>| -> Vec<[u8; 32]>) -> [u8; 32] {
     let kind = Shape.of<S>(s)
     let per = per_chunk<T>()
     let outline = outline_of(kind, per)
@@ -236,17 +276,25 @@ pub fn List.root<T: Ssz + Item + std.Storable + std.Portable + std.Shareable, S:
     if knows_tree && xs.root is .Some(root) { return root }
     let List { items, cache, changed, .. } = move xs
     let chunks = chunk_count(items.len(), per)
-    tidy(mut changed, chunks)
     // Following a change costs more than a chunk's share of a new tree. Where items have trees of
     // their own, those cost the most, and only the changed ones are hashed again.
-    let c = if knows_tree && (!is_packed || changed.len() <= chunks / 4) {
-        let own = own_cache(move cache)
-        refresh(mut own, chunks, changed) { from, to, mut out => add_list_chunks(items, s, from, to, mut out) }
-        move own
-    } else {
-        release_cache(move cache)
-        renew(outline, lowest_of<T>(), chunks) { from, to, mut out => add_list_chunks(items, s, from, to, mut out) }
+    let is_kept = knows_tree
+    if is_kept {
+        tidy(mut changed, chunks)
+        is_kept = !is_packed || changed.len() <= chunks / 4
     }
+    let c = if is_kept { own_cache(move cache) } else {
+        release_cache(move cache)
+        changed = all_places(outline, lowest_of<T>(), chunks)
+        new_cache(outline, lowest_of<T>())
+    }
+    refresh(
+        mut c,
+        chunks,
+        changed,
+        |from: u64, to: u64, mut out: Vec<[u8; 32]>| -> () { add_list_chunks(items, s, from, to, mut out) },
+        |c: Cache, floor: Floor, places: Vec<u64>| -> Vec<[u8; 32]> { hash(items, c, floor, places) },
+    )
     let root = root_of(c)
     if kind is .Vector(_) { } else { root = mix_in_length(root, items.len()) }
     changed.clear()
