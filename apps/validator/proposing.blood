@@ -1,20 +1,91 @@
-/// Blocks. A node makes each one, with a payload of its own.
+/// Blocks. A node makes each one, with a payload of its own or, if the user wants that, with a builder's.
 namespace validator
 
 /// How long one node may take for a block before the next one is asked as well, in milliseconds.
 priv const BLOCK_PATIENCE: u64 = 1_500
 
-/// Signs what a proposer reveals in a slot. It's the same for all slots of an epoch.
-priv fn reveal(desk: Desk, duty: validator_core.BlockDuty) -> Option<[u8; 96]> needs { validator_core.Signer } {
-    sign_harmless(desk, [(duty.pubkey, desk.plan.chain.randao(duty.slot))])[0]
+/// What a proposer reveals in a slot: its signature, which is the same for all slots of an epoch, or from
+/// Izar on the secret of the slot. That one goes to the nodes that are asked for a block, and nowhere else.
+priv fn reveal(desk: Desk, duty: validator_core.BlockDuty) -> Option<validator_core.Reveal> needs { validator_core.Signer } {
+    if validator_core.kind_of(duty.pubkey) == .PostQuantum { return validator_core.Signer.reveal(desk.pq_keys, duty.pubkey, duty.slot) }
+    let .Some(proof) = sign_old(desk, [(duty.pubkey, desk.plan.chain.randao(duty.slot))])[0] else { return .None }
+    .Some(.Signature(proof))
 }
 
-/// Sends a block to all nodes, and from Gloas on also its payload to each that has taken the block.
-priv fn publish(desk: Desk, slot: u64, block: validator_core.Request, payload: Option<validator_core.Request>, until: u64)
-    needs { Nodes, Diary, std.sys.Clock, std.tasks.Tasks } {
-    let told = tell_all(desk, block, until)
+/// What a node has made for us.
+priv enum Made {
+    /// A block with the node's own payload.
+    Whole { contents: validator_core.Contents }
+    /// One with a builder's payload, until Fulu, of which it has only the header.
+    Blinded { blinded: validator_core.Blinded }
+    /// One that takes a builder's bid, from Gloas on. The builder is told if the node asked it itself.
+    Bid { contents: validator_core.Contents, url: str }
+    /// One with a builder's payload that isn't right.
+    Unfit { why: str }
+}
+
+/// Which block it is, as slashing protection sees it.
+priv fn Made.promise(made: Made, chain: validator_core.Chain) -> Option<validator_core.Slashable> {
+    match made {
+        .Whole { contents } | .Bid { contents, .. } => .Some(chain.block(contents.block)),
+        .Blinded { blinded } => .Some(chain.blinded_block(blinded.block)),
+        .Unfit { .. } => .None,
+    }
+}
+
+/// Reads what a node has made, and checks that it's what we asked for. A builder's payload is only taken if
+/// the user wants that. `config` has the builders that we named, or is nothing if none's payload is wanted.
+priv fn read_made(desk: Desk, s: spec.Spec, answer: Answer, duty: validator_core.BlockDuty, reveal: validator_core.Reveal, heads: validator_core.Heads, config: Option<types.BuilderConfig>) -> Result<Made, str> {
+    let is_bid = s.has(.Gloas) && answer.has_payload == .Some(false)
+    let is_builders = is_bid || answer.is_blinded
+    if is_builders && config is .None { return .Err("its block has no payload") }
+    if answer.fork is .Some(fork) && fork != s.fork { return .Err("its block is of the fork ${fork.name()}") }
+    try {
+        if answer.is_blinded {
+            let blinded = validator_core.Blinded.read(s, answer.body.clone())?
+            validator_core.check_blinded(blinded, duty, reveal, heads)?
+            return .Ok(.Blinded { blinded })
+        }
+        if is_bid {
+            let contents = validator_core.Contents.read_bid(s, answer.body.clone())?
+            validator_core.check_bid(s, contents, duty, reveal, recipient_for(desk, duty.slot, duty.pubkey, contents), heads)?
+            // It goes to all nodes, and each connects to it. So it has to be an address that the user has given.
+            let is_ours = if config is .Some(config) { config.builders.items.any({ entry => entry.url.text == answer.builder_url }) } else { false }
+            return .Ok(.Bid { contents, url: if is_ours { answer.builder_url.clone() } else { "" } })
+        }
+        let contents = validator_core.Contents.read(s, answer.body.clone())?
+        validator_core.check_block(s, contents, duty, reveal, recipient_for(desk, duty.slot, duty.pubkey, contents), heads)?
+        .Ok(.Whole { contents })
+    } catch { validator_core.Unfit { why } => if is_builders { .Ok(.Unfit { why }) } else { .Err(why) } }
+}
+
+/// Sends a block to all nodes, and from Gloas on also its payload to each that has taken the block. The
+/// payload is signed only then: the block shouldn't wait for that, as it takes a search from Izar on.
+priv fn publish(desk: Desk, duty: validator_core.BlockDuty, made: Made, seal: validator_core.Seal, until: u64)
+    needs { Nodes, validator_core.Signer, Diary, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let slot = duty.slot
+    let fork = desk.plan.chain.fork_of(slot)
+    let contents = match made {
+        .Whole { contents } => contents,
+        .Unfit { .. } => return,
+        .Blinded { blinded } => {
+            let hash = std.enc.hex_str(blinded.block.body.execution_payload_header.block_hash)
+            say_told(desk, slot, "a block with the payload 0x$hash of a builder", tell_all(desk, validator_core.send_blinded(fork, blinded.signed(seal.bytes)), until))
+            return
+        }
+        .Bid { contents, url } => {
+            // Its builder publishes the payload once it has the block.
+            let bid = contents.block.body.signed_execution_payload_bid.message
+            say_told(desk, slot, "a block with the bid of builder ${bid.builder_index} for ${bid.value} gwei", tell_all(desk, validator_core.send_bid(fork, contents.signed(seal.bytes), url), until))
+            return
+        }
+    }
+    let told = tell_all(desk, validator_core.send_block(fork, contents.signed(seal.bytes)), until)
     say_told(desk, slot, "a block", told)
-    if payload is .Some(request) && told.count > 0 { say_told(desk, slot, "its payload", tell_all(desk, request, until)) }
+    let .Some(envelope) = contents.envelope else { return }
+    if told.count == 0 { return }
+    let .Some(seal) = sign_harmless(desk, [(duty.pubkey, desk.plan.chain.payload(envelope))])[0] else { return }
+    say_told(desk, slot, "its payload", tell_all(desk, validator_core.send_payload(fork, contents.signed_payload(seal.bytes)), until))
 }
 
 /// Who has to get a block's fees: whom the key's owner has chosen. If that was someone else a short
@@ -34,7 +105,7 @@ priv fn recipient_for(desk: Desk, slot: u64, pubkey: [u8; 48], contents: validat
 /// middle of the slot still gets their turn, once. The chain's first slot has the block it began with.
 pub fn propose_in(desk: Desk, slot: u64)
     needs { Nodes, validator_core.Signer, Diary, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    if slot == 0 || desk.plan.chain.key_kind(desk.plan.chain.epoch_of(slot)) != .Bls { return }
+    if slot == 0 { look_ahead(desk, 1); return }
     while wait_for_duty(desk, .Blocks, slot, desk.plan.clock.end_of(slot)) {
         let duty = desk.book.with { mut book =>
             let duty = book.next_block(slot)
@@ -43,6 +114,16 @@ pub fn propose_in(desk: Desk, slot: u64)
         } ?? return
         propose(desk, duty)
     }
+    look_ahead(desk, slot + 1)
+}
+
+/// Finds what the block of a slot to come reveals. From Izar on that takes a good part of a second, and a
+/// node that is asked for a block that late has no time left to get a payload.
+priv fn look_ahead(desk: Desk, slot: u64) needs { validator_core.Signer } {
+    let .Some(duty) = desk.book.with { book => book.next_block(slot) } else { return }
+    if validator_core.kind_of(duty.pubkey) != .PostQuantum { return }
+    let .Some(reveal) = reveal(desk, duty) else { return }
+    desk.book.with { mut book => book.ahead = .Some(Ahead { slot, pubkey: duty.pubkey, reveal }) }
 }
 
 /// Has a block made, checks it, signs it and sends it.
@@ -53,28 +134,28 @@ priv fn propose(desk: Desk, duty: validator_core.BlockDuty)
     let clock = desk.plan.clock
     let s = chain.spec_at(slot)
     let end = clock.end_of(slot)
-    let .Some(proof) = reveal(desk, duty) else { return }
+    let ahead = desk.book.with { mut book => std.mem.replace(mut book.ahead, .None) }
+    let is_ready = ahead is .Some(one) && one.slot == slot && one.pubkey == duty.pubkey
+    let revealed = if is_ready { ahead.map({ move one => one.reveal }) } else { reveal(desk, duty) }
+    let .Some(reveal) = revealed else {
+        Diary.write("slot $slot: no block of validator ${duty.validator_index}: its key has nothing to reveal in this slot")
+        return
+    }
     let heads = desk.book.with { book => book.heads.clone() }
     let graffiti = desk.book.with { book => book.per_key.wants(duty.pubkey).graffiti }
-    let made = ask_any<validator_core.Contents>(desk, validator_core.ask_block(s, slot, proof, graffiti), BLOCK_PATIENCE, end) { answer =>
-        if answer.is_blinded { return .Err("its block has no payload") }
-        if answer.fork is .Some(fork) && fork != s.fork { return .Err("its block is of the fork ${fork.name()}") }
-        try {
-            let contents = validator_core.Contents.read(s, answer.body.clone())?
-            validator_core.check_block(s, contents, duty, .Signature(proof), recipient_for(desk, slot, duty.pubkey, contents), heads)?
-            .Ok(contents)
-        } catch { validator_core.Unfit { why } => .Err(why) }
+    let config = builders_for(desk, duty)
+    let own = validator_core.builder_config(validator_core.no_bargain(), duty.pubkey, slot, [])
+    let answer = ask_any<Made>(desk, validator_core.ask_block(s, slot, reveal, graffiti, config ?? own.clone()), BLOCK_PATIENCE, end) { answer => read_made(desk, s, answer, duty, reveal, heads, config) }
+    if answer is .Ok(.Unfit { why }) {
+        // Nothing is signed yet, so the block isn't lost.
+        Diary.write("slot $slot: a builder's payload for validator ${duty.validator_index} isn't taken: $why")
+        answer = ask_any<Made>(desk, validator_core.ask_block(s, slot, reveal, graffiti, own), BLOCK_PATIENCE, end) { answer => read_made(desk, s, answer, duty, reveal, heads, .None) }
     }
-    let contents = match made {
-        .Ok(contents) => contents,
+    let made = match answer {
+        .Ok(made) => made,
         .Err(why) => { Diary.write("slot $slot: no block of validator ${duty.validator_index}: $why"); return }
     }
-    let .Some(signature) = sign_slashable(desk, slot, [(duty.pubkey, chain.block(contents.block))])[0] else { return }
-    let payload: Option<validator_core.Request> = .None
-    if contents.envelope is .Some(envelope) {
-        if sign_harmless(desk, [(duty.pubkey, chain.payload(envelope))])[0] is .Some(signature) {
-            payload = .Some(validator_core.send_payload(s.fork, contents.signed_payload(signature)))
-        }
-    }
-    publish(desk, slot, validator_core.send_block(s.fork, contents.signed(signature)), payload, end)
+    let .Some(promise) = made.promise(chain) else { return }
+    let .Some(seal) = sign_slashable(desk, slot, [(duty.pubkey, promise)])[0] else { return }
+    publish(desk, duty, made, seal, end)
 }
