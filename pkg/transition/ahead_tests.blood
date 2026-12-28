@@ -1,0 +1,502 @@
+/// Tests of blocks whose signatures are checked beside them. They have to come out like those that are
+/// checked one step after the other, whatever is wrong with them.
+namespace transition
+
+/// Who signs something else than they should in a block, or what else is wrong with it.
+@derive(Copy, Eq, std.Show)
+priv enum Wrong { Nothing, Proposer, Randao, Votes { which: u64 }, SyncCommittee, EmptySync, PayloadVotes, Bid, StateRoot, Bits, Nobody, Epoch, Stranger }
+
+/// Signs with the sum of the keys of `signed_by`, as all of these validators do together.
+priv fn signed_together(indices: Vec<u64>, message: [u8; 32]) -> [u8; 96] needs { bls.Blst } {
+    let sum: u64 = 0
+    for index in indices { sum += index + 1 }
+    let secret: [u8; 32] = [0; 32]
+    secret[30] = (sum / 256).to_u8()
+    secret[31] = (sum % 256).to_u8()
+    let signature: [u8; 96] = [0; 96]
+    if move bls.SecretKey.read(secret) is .Some(key) {
+        signature = key.sign(message).write()
+        bls.SecretKey.wipe(move key)
+    }
+    signature
+}
+
+/// The state that these blocks build on. It has a builder from Gloas on.
+priv fn busy_state(s: spec.Spec) -> types.BeaconState needs { bls.Blst } {
+    let state = signing_state(s)
+    if s.has(.Gloas) {
+        state.finalized_checkpoint.epoch = 3
+        let builder = ssz.Ssz.zero<types.Builder>(s)
+        builder.pubkey = some_keys(64)[60]
+        builder.version = PAYLOAD_BUILDER_VERSION
+        builder.balance = 100_000_000_000
+        builder.withdrawable_epoch = spec.FAR_FUTURE
+        state.builders.push(builder)
+        for place in 0..state.ptc_window.len() {
+            state.ptc_window.edit(place) { mut ptc => for i in 0..ptc.items.len() { ptc.items[i] = (place + 3 * i) % 64 } }
+        }
+    }
+    state
+}
+
+/// Votes for a slot by all but the first `missing` members of its committees.
+priv fn votes_at(state: types.BeaconState, s: spec.Spec, mut c: Context, slot: u64, missing: u64, is_wrong: bool) -> Vec<types.Attestation> needs { bls.Blst } fails { Invalid } {
+    let epoch = compute_epoch_at_slot(slot, s)
+    let all: Vec<types.Attestation> = []
+    let sets: Vec<Vec<u64>> = if s.has(.Electra) { [[0, 1]] } else { [[0], [1]] }
+    for indices in sets {
+        let vote = some_votes(s, slot, indices, 4 * indices.len())
+        for i in 0..vote.aggregation_bits.len { set_bit(mut vote.aggregation_bits, i, i >= missing) }
+        vote.data.beacon_block_root = get_block_root_at_slot(state, s, slot)?
+        vote.data.target.root = get_block_root(state, s, epoch)?
+        vote.data.source = if epoch == get_current_epoch(state, s) { state.current_justified_checkpoint } else { state.previous_justified_checkpoint }
+        let signers = get_attesting_indices(state, s, mut c, vote)?
+        if is_wrong { signers[0] += 1 }
+        vote.signature = signed_together(signers, message_of(state, s, vote.data))
+        all.push(vote)
+    }
+    all
+}
+
+/// A block for the state's slot with votes of three slots, one of them in the last epoch, and one of each
+/// kind of signature that there is in a fork.
+priv fn busy_block(state: types.BeaconState, s: spec.Spec, mut c: Context, wrong: Wrong) -> types.BeaconBlock needs { bls.Blst } fails { Invalid } {
+    let block = empty_block(state, s, mut c, if wrong == .Randao { 1 } else { 0 })?
+    let slots = [state.slot - 1, state.slot - 2, state.slot - 5]
+    for i in 0..3 {
+        let missing = if i == 1 { 2 } else { i }
+        for vote in votes_at(state, s, mut c, slots[i], missing, wrong == Wrong.Votes { which: i })? { block.body.attestations.items.push(vote.clone()) }
+    }
+    // The same votes once more, by fewer, bring nothing.
+    for vote in votes_at(state, s, mut c, slots[0], 3, false)? { block.body.attestations.items.push(vote.clone()) }
+    if s.has(.Altair) {
+        let signers: Vec<u64> = []
+        for i in 0..s.sync_committee_size {
+            let has_signed = i % 5 != 1 && wrong != .EmptySync
+            set_bit(mut block.body.sync_aggregate.sync_committee_bits, i, has_signed)
+            if has_signed { signers.push(i) }
+        }
+        if wrong == .SyncCommittee || wrong == .EmptySync { signers.push(40) }
+        let root = get_block_root_at_slot(state, s, state.slot - 1)?
+        let domain = get_domain(state, s, DOMAIN_SYNC_COMMITTEE, compute_epoch_at_slot(state.slot - 1, s))
+        block.body.sync_aggregate.sync_committee_signature = signed_together(signers, signing_root_of(root, domain))
+    }
+    if s.has(.Gloas) {
+        let vote = ssz.Ssz.zero<types.PayloadAttestation>(s)
+        vote.data.beacon_block_root = block.parent_root
+        vote.data.slot = state.slot - 1
+        for i in 0..vote.aggregation_bits.len { set_bit(mut vote.aggregation_bits, i, i % 4 != 2) }
+        let signers = get_payload_attesting_indices(state, s, vote)?
+        if wrong == .PayloadVotes { signers[0] += 1 }
+        let domain = get_domain(state, s, DOMAIN_PTC_ATTESTER, compute_epoch_at_slot(vote.data.slot, s))
+        vote.signature = signed_together(signers, compute_signing_root(vote.data, domain, s))
+        block.body.payload_attestations.items.push(vote)
+        block.body.signed_execution_payload_bid.message.builder_index = 0
+        block.body.signed_execution_payload_bid.message.value = 7
+        let builder: u64 = if wrong == .Bid { 61 } else { 60 }
+        block.body.signed_execution_payload_bid.signature = signed_by(builder, compute_signing_root(block.body.signed_execution_payload_bid.message, get_domain(state, s, DOMAIN_BEACON_BUILDER, get_current_epoch(state, s)), s))
+    }
+    match wrong {
+        .Bits => { block.body.attestations.items[1].aggregation_bits.len += 1; block.body.attestations.items[1].aggregation_bits.bytes.push(0) }
+        .Nobody => { for i in 0..block.body.attestations.items[1].aggregation_bits.len { set_bit(mut block.body.attestations.items[1].aggregation_bits, i, false) } }
+        .Epoch => { block.body.attestations.items[1].data.target.epoch += 1 }
+        _ => {}
+    }
+    block
+}
+
+/// What comes out of a block: why it is refused, or the state's root and balances after it.
+@derive(Eq)
+priv struct Outcome { why: str, root: [u8; 32], balances: Vec<u64> }
+
+/// Applies a block to a copy of a state, with the claims ahead or one step after the other.
+priv fn apply_to_copy(state: types.BeaconState, s: spec.Spec, mut c: Context, signed: types.SignedBeaconBlock, is_ahead: bool) -> Outcome needs { bls.Blst, std.tasks.Tasks } {
+    let after = ssz.Live.share(state)
+    let rules = s.clone()
+    let why = try {
+        if is_ahead {
+            apply_block_parallel(mut after, mut rules, mut c, signed, [9; 32])?
+        } else {
+            state_transition_parallel(mut after, mut rules, mut c, signed)?
+            c.verify_claims_parallel(after, [7; 32])?
+        }
+        ""
+    } catch { Invalid { why } => why }
+    if !is_ahead { c.drop_claims() }
+    let outcome = Outcome { why, root: [0; 32], balances: [] }
+    if outcome.why == "" { outcome.root = ssz.Live.root(mut after, s); outcome.balances = after.balances.to_vec() }
+    ssz.Live.release(move after)
+    outcome
+}
+
+/// Makes a block with this mistake and applies it in both ways. `c` is used for all blocks.
+priv fn try_block(state: types.BeaconState, s: spec.Spec, mut c: Context, wrong: Wrong) -> str needs { bls.Blst, std.tasks.Tasks } fails { Invalid } {
+    let after = ssz.Live.share(state)
+    let made: Result<types.SignedBeaconBlock, Invalid> = try {
+        let own = example_context()
+        let rules = s.clone()
+        process_slots(mut after, mut rules, mut own, state.slot + 1)?
+        let block = busy_block(after, s, mut own, wrong)?
+        let proposer = block.proposer_index
+        let is_whole = wrong != .Bits && wrong != .Nobody && wrong != .Epoch && wrong != .EmptySync
+        let signed = if is_whole {
+            finished_block(mut after, s, mut own, block, if wrong == .Proposer { 1 } else { 0 })?
+        } else {
+            types.SignedBeaconBlock { message: block, signature: [0; 96], pq_signature: ssz.Seq { items: [] } }
+        }
+        if wrong == .StateRoot {
+            signed.message.state_root = [1; 32]
+            signed.signature = signed_by(proposer, compute_signing_root(signed.message, get_domain(after, s, DOMAIN_BEACON_PROPOSER, get_current_epoch(after, s)), s))
+        }
+        if wrong == .Stranger { signed.message.proposer_index = 1000 }
+        .Ok(signed)
+    } catch { Invalid { why } => .Err(Invalid { why }) }
+    ssz.Live.release(move after)
+    let signed = made?
+    let root_before = root_of_copy(state, s)
+    let plain = apply_to_copy(state, s, mut example_context(), signed, false)
+    let ours = apply_to_copy(state, s, mut c, signed, true)
+    check(ours == plain, "$wrong came out as ${ours.why} and not as ${plain.why}")?
+    check(c.claims.is_empty() && c.pq_claims.is_empty() && c.ahead.votes.is_empty() && c.ahead.claims.is_empty(), "$wrong left something in the context")?
+    check(root_of_copy(state, s) == root_before, "$wrong changed the state before it")?
+    ours.why
+}
+
+priv fn root_of_copy(state: types.BeaconState, s: spec.Spec) -> [u8; 32] {
+    let copy = ssz.Live.share(state)
+    let root = ssz.Live.root(mut copy, s)
+    ssz.Live.release(move copy)
+    root
+}
+
+/// All mistakes that a block of a fork can have, with right blocks among them.
+priv fn try_all(fork: spec.Fork) -> str needs { bls.Blst, std.tasks.Tasks } {
+    let s = started_with(fork)
+    let state = busy_state(s)
+    let c = example_context()
+    let why = try {
+        let kinds = [Wrong.Nothing, .Proposer, .Randao, .Votes { which: 0 }, .Votes { which: 2 }, .Nothing, .StateRoot, .Bits, .Nobody, .Epoch, .Stranger]
+        for wrong in kinds {
+            let found = try_block(state, s, mut c, wrong)?
+            let is_signature = match wrong { .Proposer | .Randao | .Votes { .. } => true, _ => false }
+            check((found == "") == (wrong == .Nothing) && (found == "a signature is wrong") == is_signature, "$fork, $wrong: $found")?
+        }
+        if s.has(.Altair) {
+            check(try_block(state, s, mut c, .SyncCommittee)? == "a signature is wrong", "$fork: a wrong sync committee")?
+            check(try_block(state, s, mut c, .EmptySync)? == "a sync aggregate without signers has a signature", "$fork: an empty sync committee")?
+        }
+        if s.has(.Gloas) {
+            for wrong in [Wrong.PayloadVotes, .Bid] { check(try_block(state, s, mut c, wrong)? == "a signature is wrong", "$fork, $wrong")? }
+        }
+        check(try_block(state, s, mut c, .Nothing)? == "", "$fork: a right block at the end")?
+        ""
+    } catch { Invalid { why } => why }
+    ssz.Live.release(move state)
+    why
+}
+
+test "a block comes out the same, whether its signatures are checked beside it or after it" {
+    provide { bls.Blst, std.tasks.PoolTasks } {
+        for fork in [spec.Fork.Phase0, .Altair, .Bellatrix, .Capella, .Deneb, .Electra, .Fulu, .Gloas, .Heze] { assert try_all(fork) == "" }
+    }
+}
+
+test "one thread applies blocks in the same way" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } { for fork in [spec.Fork.Altair, .Gloas] { assert try_all(fork) == "" } }
+}
+
+/// What went wrong before a block was applied, though it can't: something ahead isn't what the block claims.
+@derive(Copy, Eq, std.Show)
+priv enum Slip { OtherClaim, LostClaim, BetterClaim, OtherSigner, OtherMessage, OtherEpoch, OtherCommittees, OtherVotes, LostVotes, MoreVotes }
+
+/// Applies a block after such a slip.
+priv fn try_slip(state: types.BeaconState, s: spec.Spec, wrong: Wrong, slip: Slip) -> str needs { bls.Blst, std.tasks.Tasks } {
+    let after = ssz.Live.share(state)
+    let c = example_context()
+    let why = try {
+        let rules = s.clone()
+        process_slots(mut after, mut rules, mut c, state.slot + 1)?
+        let block = busy_block(after, s, mut c, wrong)?
+        let copy = ssz.Live.share(after)
+        let made: Result<types.SignedBeaconBlock, Invalid> = try { .Ok(finished_block(mut copy, s, mut c, block, if wrong == .Proposer { 1 } else { 0 })?) } catch { Invalid { why } => .Err(Invalid { why }) }
+        ssz.Live.release(move copy)
+        let signed = made?
+        c.drop_claims()
+        verify_block_signature(after, s, mut c, signed)?
+        look_ahead(after, s, mut c, signed)
+        let votes = c.ahead.votes.len()
+        check(votes == signed.message.body.attestations.items.len() && c.ahead.claims.len() == 4, "a claim wasn't made ahead")?
+        match slip {
+            .OtherClaim => {
+                let claim = Claim { signers: .Validators { indices: [3] }, message: [5; 32], signature: signed_by(4, [5; 32]) }
+                c.claims.push(claim.clone())
+                c.ahead.claims.push(claim)
+            }
+            .LostClaim => {
+                for i in 0..c.ahead.claims.len() { let _ = is_dropped(mut c.claims, c.ahead.claims[i]) }
+                c.ahead.claims.clear()
+            }
+            .OtherMessage => { c.ahead.votes[0].message = [1; 32]; drop_votes(mut c, 1) }
+            .OtherCommittees => { c.ahead.votes[0].decision = [1; 32]; drop_votes(mut c, 1) }
+            .LostVotes => { c.ahead.votes.clear(); drop_votes(mut c, votes) }
+            .BetterClaim => {
+                // The proposer's signature of the epoch, which the block may not have.
+                let i: u64 = 0
+                while c.claims[i] != c.ahead.claims[0] { i += 1 }
+                c.claims[i].signature = signed_by(signed.message.proposer_index, c.claims[i].message)
+                c.ahead.claims[0] = c.claims[i].clone()
+            }
+            .OtherSigner => {
+                // The one who signed the epoch in place of the proposer.
+                let i: u64 = 0
+                while c.claims[i] != c.ahead.claims[0] { i += 1 }
+                c.claims[i].signers = .Validators { indices: [signed.message.proposer_index + 1] }
+                c.ahead.claims[0] = c.claims[i].clone()
+            }
+            .OtherEpoch => { c.ahead.votes[0].epoch += 1; drop_votes(mut c, 1) }
+            .OtherVotes => {
+                let i: u64 = 0
+                while !(c.claims[i].signers is .Committees { .. }) { i += 1 }
+                c.claims[i].message = [1; 32]
+                c.ahead.votes[0].message = [1; 32]
+            }
+            .MoreVotes => {
+                c.ahead.votes.push(no_votes())
+                c.claims.push(Claim { signers: .Validators { indices: [3] }, message: [5; 32], signature: signed_by(4, [5; 32]) })
+            }
+        }
+        apply_checked(mut after, s, mut c, signed, [9; 32])?
+        check(c.claims.is_empty() && c.ahead.votes.is_empty() && c.ahead.claims.is_empty(), "something is left in the context")?
+        ""
+    } catch { Invalid { why } => why }
+    ssz.Live.release(move after)
+    why
+}
+
+priv fn is_dropped(mut claims: Vec<Claim>, claim: Claim) -> bool {
+    for i in 0..claims.len() { if claims[i] == claim { let _ = claims.try_remove(i); return true } }
+    false
+}
+
+/// Takes out the claims of the first `count` attestations.
+priv fn drop_votes(mut c: Context, count: u64) {
+    let others: Vec<Claim> = []
+    let left = count
+    for claim in c.claims { if left > 0 && claim.signers is .Committees { .. } { left -= 1 } else { others.push(claim.clone()) } }
+    c.claims = others
+}
+
+test "what a block doesn't claim itself doesn't count, and what it claims always does" {
+    provide { bls.Blst, std.tasks.PoolTasks } {
+        let s = started_with(.Gloas)
+        let state = busy_state(s)
+        for slip in [Slip.OtherClaim, .LostClaim, .BetterClaim, .OtherSigner, .OtherMessage, .OtherEpoch, .OtherCommittees, .OtherVotes, .LostVotes, .MoreVotes] {
+            assert try_slip(state, s, .Nothing, slip) == ""
+            for wrong in [Wrong.Proposer, .Randao, .SyncCommittee, .PayloadVotes, .Bid, .Votes { which: 0 }, .Votes { which: 2 }] {
+                assert try_slip(state, s, wrong, slip) == "a signature is wrong"
+            }
+        }
+        ssz.Live.release(move state)
+    }
+}
+
+/// Whether `find_seats` finds what the state says. Returns why not.
+priv fn flaw_of_seats(state: types.BeaconState, s: spec.Spec, mut c: Context) -> str {
+    let keys = state.current_sync_committee.with { committee => committee.pubkeys.items.clone() }
+    let plain: Vec<u64> = []
+    for key in keys {
+        for i in 0..state.validators.len() { if state.validators.at(i).pubkey == key { plain.push(i); break } }
+    }
+    try {
+        let seats = find_seats(state, s, mut c)?
+        check(seats.indices == plain && seats.pubkeys == keys, "other members")?
+        check(get_sync_committee_indices(state, s, mut c)? == plain, "other indices")?
+        check(seats.order.len() == plain.len(), "another number of seats")?
+        for k in 1..seats.order.len() { check(seats.order[k - 1] < seats.order[k], "seats aren't in order")? }
+        for (index, seat) in seats.order { check(seats.indices[seat] == index, "a seat is somebody else's")? }
+        ""
+    } catch { Invalid { why } => why }
+}
+
+test "who is in the sync committee is found on any branch" {
+    let s = started_with(.Electra)
+    let c = example_context()
+    let keys = plain_keys(ALL)
+    let states: Vec<types.BeaconState> = Vec.new_linear()
+    // Half of the members, some of whom are there twice, are others on each branch.
+    for branch in 0..5u64 {
+        let state = state_of_branch(s, keys, branch)
+        let committee = ssz.Ssz.zero<types.SyncCommittee>(s)
+        for i in 0..s.sync_committee_size { committee.pubkeys.items[i] = keys[if branch == 0 { i % 30 } else { 30 + i % 30 }] }
+        state.current_sync_committee.set(move committee)
+        if branch >= 3 {
+            // These two only part in this epoch, when they can't agree on who will join.
+            for slot in 20..41u64 { state.block_roots.set(slot, [7; 32]) }
+            for i in FIRST_OWN..ALL { state.validators.edit(i) { mut validator => validator.activation_epoch = 9 } }
+        }
+        states.push_linear(move state)
+    }
+    let d = Dice { last: 3 }
+    let kept: u64 = 0
+    for _ in 0..100 {
+        let state = ssz.Live.share(states[d.draw(5)])
+        // Now and then, somebody else is in the committee.
+        if d.is_lucky(20) {
+            let committee = state.current_sync_committee.with { old => old.clone() }
+            committee.pubkeys.items[5] = keys[33]
+            state.current_sync_committee.set(move committee)
+        }
+        assert flaw_of_seats(state, s, mut c) == ""
+        if c.seats is .Some(known) && comes_after(state, known.mark) { kept += 1 }
+        ssz.Live.release(move state)
+    }
+    assert kept > 40
+    Vec.drain_with(move states) { move state => ssz.Live.release(move state) }
+}
+
+/// Counts ballots one voter after the other, as the specs do.
+priv fn plain_flags(mut flags: Vec<u8>, balances: Vec<u16>, unit: u64, ballots: Vec<Ballot>, own: Vec<u64>, orbit: Orbit) -> Vec<Gains> {
+    let all: Vec<Gains> = []
+    for i in own {
+        let gains = Gains { increments: [0; 8], of_orbit: [], first: 0 }
+        for short in ballots[i].attesters {
+            let voter = short.to_u64()
+            let gain = ballots[i].earned & ~flags[voter]
+            if flags[voter] == 0 && gain != 0 { gains.first += balances[voter].to_u64() * unit }
+            flags[voter] = flags[voter] | gain
+            if gain == 0 { continue }
+            if orbit.members.contains(voter) { gains.of_orbit.push((balances[voter].to_u64(), gain)) } else { gains.increments[gain.to_u64()] += balances[voter].to_u64() }
+        }
+        all.push(gains)
+    }
+    all
+}
+
+/// Counts random ballots of `count` validators in both ways.
+priv fn try_flags(count: u64, seed: u64) needs { std.tasks.Tasks } {
+    let s = started_with(.Gloas)
+    let state = example_state(s, 8)
+    let c = example_context()
+    let d = Dice { last: seed }
+    for _ in 0..count { c.increments.push((d.draw(2048) + 1).to_u16()) }
+    let start: Vec<u8> = []
+    for _ in 0..count { start.push(if d.is_lucky(60) { 0 } else { d.draw(8).to_u8() }) }
+    let plain = start.clone()
+    let flags: ssz.List<u8, types.shape.Registry> = ssz.List.of(start)
+    let before = flags.share()
+    let root = before.root(s)
+    for _ in 0..3 {
+        let ballots: Vec<Ballot> = []
+        for k in 0..5u64 {
+            // Everyone at most once in each ballot, in any order.
+            let step = d.draw(9) + 1
+            let attesters: Vec<u32> = []
+            for i in 0..count { if i % step == 0 && !d.is_lucky(20) { attesters.push(i.to_u32()) } }
+            for i in 0..attesters.len() { let j = d.draw(attesters.len()); attesters.swap(i, j) }
+            ballots.push(Ballot { data: ssz.Ssz.zero<types.AttestationData>(s), attesters: move attesters, earned: d.draw(8).to_u8(), is_current: k % 2 == 0 })
+        }
+        let own = [0u64, 2, 3, 4].to_vec()
+        let orbit = Orbit { members: [], candidates: 9 }
+        for i in 0..d.draw(3) { orbit.members.push(i * 5) }
+        let gains = give_flags(mut flags, state, s, c, ballots, own, orbit)
+        let right = plain_flags(mut plain, c.increments, s.effective_balance_increment, ballots, own, orbit)
+        assert flags.to_vec() == plain
+        assert gains.len() == 4
+        for k in 0..4 {
+            gains[k].of_orbit.sort()
+            right[k].of_orbit.sort()
+            assert gains[k].increments == right[k].increments && gains[k].first == right[k].first && gains[k].of_orbit == right[k].of_orbit
+        }
+        let anew: ssz.List<u8, types.shape.Registry> = ssz.List.of(plain)
+        assert flags.root(s) == anew.root(s)
+        anew.release()
+    }
+    assert before.root(s) == root
+    before.release()
+    flags.release()
+    ssz.Live.release(move state)
+}
+
+test "all ballots of a block together give the flags that they give one by one" {
+    provide { std.tasks.PoolTasks } { for count in [1u64, 60, 2048, 2049, 70_000, 200_001] { try_flags(count, count) } }
+    provide { std.tasks.Tasks.Deterministic } { try_flags(5000, 9) }
+}
+
+/// How many committees' sums a context knows.
+priv fn known_sums(c: Context) -> u64 {
+    let count: u64 = 0
+    for own in c.committees { for sum in own.sums { if sum is .Some(_) { count += 1 } } }
+    count
+}
+
+test "what was learned with a block stays, and only for its own branch" {
+    provide { bls.Blst, std.tasks.PoolTasks } {
+        let s = started_with(.Electra)
+        let states: Vec<types.BeaconState> = Vec.new_linear()
+        // Two branches that shuffled the validators in other ways, for the same epoch.
+        for branch in 0..2u64 {
+            let state = busy_state(s)
+            for i in 0..s.epochs_per_historical_vector { state.randao_mixes.set(i, ssz.number_chunk(1000 * branch + i)) }
+            for slot in 20..state.slot { state.block_roots.set(slot, ssz.number_chunk(1000 * branch + slot)) }
+            states.push_linear(move state)
+        }
+        let c = example_context()
+        for i in 0..6 {
+            assert try { try_block(states[i % 2], s, mut c, .Nothing)? } catch { Invalid { why } => why } == ""
+            assert try { try_block(states[i % 2], s, mut c, .Votes { which: 0 })? } catch { Invalid { why } => why } == "a signature is wrong"
+            let known: u64 = 0
+            for index in 0..c.keys.len() { if c.keys.get(index) != .Unknown { known += 1 } }
+            assert known >= 26
+            // Both branches have committees of two epochs here.
+            assert c.committees.len() == std.num.min(2 * (i + 1), 4)
+            assert known_sums(c) >= 2 * std.num.min(i + 1, 2)
+        }
+        Vec.drain_with(move states) { move state => ssz.Live.release(move state) }
+    }
+}
+
+test "votes set the flags of their own epoch, and pay the proposer for each attestation" {
+    provide { bls.Blst, std.tasks.PoolTasks } {
+        for fork in [spec.Fork.Altair, .Electra, .Gloas] {
+            let s = started_with(fork)
+            let state = busy_state(s)
+            // The fourth slot of an epoch: the votes of the last slot are for this epoch, and those of the
+            // fifth slot before it for the last one.
+            let single = ssz.Live.share(state)
+            try {
+                let c = example_context()
+                let slot = state.slot
+                let votes: Vec<types.Attestation> = []
+                for (at, missing) in [(slot - 1, 1u64), (slot - 4, 2), (slot - 1, 0), (slot - 4, 3)] {
+                    for vote in votes_at(state, s, mut c, at, missing, false)? { votes.push(vote.clone()) }
+                }
+                let now: Vec<u8> = Vec.filled(64, 0u8)
+                let before: Vec<u8> = Vec.filled(64, 0u8)
+                let gain: u64 = 0
+                let unit = get_base_reward_per_increment(state, s, mut c)?
+                for vote in votes {
+                    let flags = get_attestation_participation_flags(state, s, vote.data, slot - vote.data.slot, slot - 1)?
+                    assert flags != 0
+                    let sum: u64 = 0
+                    for index in get_attesting_indices(state, s, mut c, vote)? {
+                        let is_current = vote.data.target.epoch == slot / s.slots_per_epoch
+                        let old = if is_current { now[index] } else { before[index] }
+                        sum += s.max_effective_balance / s.effective_balance_increment * unit * weight_of(flags & ~old, s)
+                        if is_current { now[index] = old | flags } else { before[index] = old | flags }
+                    }
+                    gain += sum / ((WEIGHT_DENOMINATOR - PROPOSER_WEIGHT) * WEIGHT_DENOMINATOR / PROPOSER_WEIGHT)
+                }
+                let proposer = c.proposer(state, s)?
+                let start = state.balances.at(proposer)
+                process_attestations_parallel(mut state, s, mut c, votes, slot - 1)?
+                for vote in votes { process_attestation(mut single, s, mut c, vote, slot - 1)? }
+                assert state.current_epoch_participation.to_vec() == now && now != before
+                assert state.previous_epoch_participation.to_vec() == before
+                assert gain > 0 && state.balances.at(proposer) == start + gain
+                assert ssz.Live.root(mut state, s) == ssz.Live.root(mut single, s)
+            } catch { Invalid { why } => assert why == "" }
+            ssz.Live.release(move single)
+            ssz.Live.release(move state)
+        }
+    }
+}

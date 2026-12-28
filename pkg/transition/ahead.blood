@@ -1,0 +1,251 @@
+/// Blocks whose signatures are checked while they are applied.
+///
+/// Whose signatures a block needs, and over what, can nearly always be said from the state before it. So
+/// these claims are made first, and other threads check them while this one changes the state and works
+/// out its root. Grandine and Lodestar do that with the state before the block, too, and our client in
+/// Rattle checks the signatures beside the root.
+///
+/// Nothing rests on "nearly always". The block makes each of its claims once more, when its turn comes,
+/// from the state as it is then. One that was made ahead only counts if it is the same, and any other is
+/// checked afterwards.
+namespace transition
+
+/// What was found out about a block with the state before it.
+priv struct Ahead {
+    /// The votes of its attestations, before Izar.
+    votes: Vec<Voted>
+    /// How many of them were taken.
+    used: u64
+    /// Whether the block needed one of them for something else.
+    is_off: bool
+    /// All other claims that the block has yet to make.
+    claims: Vec<Claim>
+    pq_claims: Vec<PqClaim>
+    /// The root of its body.
+    body_root: Option<[u8; 32]>
+}
+
+priv fn nothing_ahead() -> Ahead { Ahead { votes: [], used: 0, is_off: false, claims: [], pq_claims: [], body_root: .None } }
+
+/// Whether a claim was made ahead. Each of those counts once.
+priv fn is_ahead(mut c: Context, claim: Claim) -> bool {
+    for i in 0..c.ahead.claims.len() {
+        if c.ahead.claims[i] == claim {
+            let _ = c.ahead.claims.try_remove(i)
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_pq_ahead(mut c: Context, key: [u8; 40], message: [u8; 32], signature: Vec<u8>) -> bool {
+    for i in 0..c.ahead.pq_claims.len() {
+        if c.ahead.pq_claims[i].message == message && c.ahead.pq_claims[i].key == key && c.ahead.pq_claims[i].signature == signature {
+            let _ = c.ahead.pq_claims.try_remove(i)
+            return true
+        }
+    }
+    false
+}
+
+/// The kinds of claims that are made ahead.
+@derive(Copy)
+priv enum Kind { Randao, Votes, SyncCommittee, PayloadVotes, Bid }
+
+/// Makes the usual claims of a block for the state's slot. Whatever doesn't fit this state is left to the block.
+priv fn look_ahead(state: types.BeaconState, s: spec.Spec, mut c: Context, signed: types.SignedBeaconBlock) needs { std.tasks.Tasks } {
+    c.ahead = nothing_ahead()
+    let ahead = nothing_ahead()
+    for kind in [Kind.Randao, .Votes, .SyncCommittee, .PayloadVotes, .Bid] {
+        let count = c.claims.len()
+        let pq_count = c.pq_claims.len()
+        let fits = try {
+            claim_kind(state, s, mut c, signed, kind, mut ahead)?
+            true
+        } catch { Invalid { .. } => false }
+        if !fits {
+            c.claims.truncate(count)
+            c.pq_claims.truncate(pq_count)
+        }
+        for i in count..c.claims.len() { if !(c.claims[i].signers is .Committees { .. }) { ahead.claims.push(c.claims[i].clone()) } }
+        for i in pq_count..c.pq_claims.len() { ahead.pq_claims.push(c.pq_claims[i].clone()) }
+    }
+    c.ahead = move ahead
+}
+
+priv fn claim_kind(state: types.BeaconState, s: spec.Spec, mut c: Context, signed: types.SignedBeaconBlock, kind: Kind, mut ahead: Ahead) needs { std.tasks.Tasks } fails { Invalid } {
+    let block = signed.message
+    let body = block.body
+    match kind {
+        .Randao => {
+            let proposer = c.proposer(state, s)?
+            if !s.has(.Izar) { expect_reveal(state, s, mut c, proposer, body.randao_reveal) }
+        }
+        .Votes => {
+            for attestation in body.attestations.items { check_vote_time(state, s, attestation.data)? }
+            if s.has(.Izar) {
+                for attestation in body.attestations.items {
+                    let indices = get_attesting_indices(state, s, mut c, attestation)?
+                    expect_attesters(state, s, mut c, indices, attestation.data, attestation.signature, attestation.pq_signatures)?
+                }
+            } else {
+                ahead.votes = claim_all_votes(state, s, mut c, body.attestations.items)?
+            }
+        }
+        .SyncCommittee => { if s.has(.Altair) && !s.has(.Izar) { let _ = expect_sync_committee(state, s, mut c, body.sync_aggregate)? } }
+        .PayloadVotes => { if s.has(.Gloas) { for attestation in body.payload_attestations.items { expect_payload_votes(state, s, mut c, attestation)? } } }
+        .Bid => {
+            let bid = body.signed_execution_payload_bid
+            if s.has(.Gloas) && bid.message.builder_index != BUILDER_INDEX_SELF_BUILD { expect_bid_signature(state, s, mut c, bid)? }
+        }
+    }
+}
+
+/// `claim_votes` for all attestations of a block.
+priv fn claim_all_votes(state: types.BeaconState, s: spec.Spec, mut c: Context, attestations: Vec<types.Attestation>) -> Vec<Voted> needs { std.tasks.Tasks } fails { Invalid } {
+    // Whoever looks for some committees can move others, so all of them have to be there first.
+    for attestation in attestations { let _ = c.find_committees(state, s, compute_epoch_at_slot(attestation.data.slot, s))? }
+    let spans: Vec<Span> = []
+    for i in 0..attestations.len() { add_spans(state, s, mut c, attestations[i], i, mut spans)? }
+    let committees = c.committees
+    let parts = std.tasks.par_map_dynamic(spans, COMMITTEES_AT_ONCE) { span =>
+        part_of(committees[span.committees], s, span, attestations[span.attestation].aggregation_bits)
+    }
+    parts.reverse()
+    let votes: Vec<Voted> = Vec.with_capacity(attestations.len())
+    let at: u64 = 0
+    for i in 0..attestations.len() {
+        let own: Vec<Part> = []
+        while at < spans.len() && spans[at].attestation == i {
+            if parts.try_pop() is .Some(part) { own.push(move part) }
+            at += 1
+        }
+        votes.push(claim_votes(state, s, mut c, attestations[i], move own)?)
+    }
+    votes
+}
+
+/// How many committees' bits one thread goes through at a time.
+priv const COMMITTEES_AT_ONCE: u64 = 16
+
+/// A context with the public keys and all claims of `c`, and with the sums of committees, so that another
+/// thread can check these claims while `c` goes on with the block. `take_back` returns the keys. Until
+/// then, `c` has none, so it would read the keys that it needs anew.
+priv fn lend_keys(mut c: Context) -> Context {
+    let own = Context.new(c.sip_key)
+    own.keys = std.mem.replace(mut c.keys, bls.KeyTable.new())
+    own.settled = std.mem.replace(mut c.settled, [])
+    own.claims = std.mem.replace(mut c.claims, [])
+    own.pq_claims = std.mem.replace(mut c.pq_claims, [])
+    for i in 0..c.committees.len() {
+        let sums = std.mem.replace(mut c.committees[i].sums, [])
+        let known = c.committees[i]
+        own.committees.push(Committees {
+            epoch: known.epoch
+            decision: known.decision
+            decided_at: known.decided_at
+            is_set: known.is_set
+            per_slot: known.per_slot
+            members: []
+            reach: known.reach
+            sums: move sums
+        })
+    }
+    own
+}
+
+priv fn take_back(mut c: Context, move own: Context) {
+    c.keys = std.mem.replace(mut own.keys, bls.KeyTable.new())
+    c.settled = std.mem.replace(mut own.settled, [])
+    for i in 0..own.committees.len() {
+        for k in 0..c.committees.len() {
+            if are_of(c.committees[k], own.committees[i].epoch, own.committees[i].decision, own.committees[i].is_set) {
+                c.committees[k].sums = std.mem.replace(mut own.committees[i].sums, [])
+                break
+            }
+        }
+    }
+}
+
+/// Applies a block with all checks: those of its signatures and of its state's root, too. Only the
+/// payload before Gloas is left, for which `make_payload_request` is. `seed` is for `bls.verify_batch`: it
+/// has to be new, and nobody may know it before.
+///
+/// If this fails, the state is of no more use, and the caller goes on with one that it shared before.
+/// The context stays right.
+pub fn apply_block(mut state: types.BeaconState, mut s: spec.Spec, mut c: Context, signed: types.SignedBeaconBlock, seed: [u8; 32]) needs { bls.Blst } fails { Invalid } {
+    provide { std.tasks.Tasks.Deterministic } { apply_block_parallel(mut state, mut s, mut c, signed, seed)? }
+}
+
+/// The same on all threads that `Tasks` gives. Which blocks are valid doesn't depend on how many they are.
+pub fn apply_block_parallel(mut state: types.BeaconState, mut s: spec.Spec, mut c: Context, signed: types.SignedBeaconBlock, seed: [u8; 32])
+    needs { bls.Blst, std.tasks.Tasks } fails { Invalid } {
+    if state.slot < signed.message.slot { process_slots_parallel(mut state, mut s, mut c, signed.message.slot)? }
+    // A block has the same root as its header, and its body can be long.
+    let block = signed.message
+    let body_root = ssz.Ssz.root(block.body, s)
+    let header = types.BeaconBlockHeader { slot: block.slot, proposer_index: block.proposer_index, parent_root: block.parent_root, state_root: block.state_root, body_root }
+    expect_block_signature(state, s, mut c, signed, ssz.Ssz.root(header, s))?
+    look_ahead(state, s, mut c, signed)
+    c.ahead.body_root = .Some(body_root)
+    apply_checked(mut state, s, mut c, signed, seed)?
+}
+
+/// Applies a block for the state's slot while the claims that were made ahead are checked.
+priv fn apply_checked(mut state: types.BeaconState, s: spec.Spec, mut c: Context, signed: types.SignedBeaconBlock, seed: [u8; 32])
+    needs { bls.Blst, std.tasks.Tasks } fails { Invalid } {
+    let before = ssz.Live.share(state)
+    let desk = std.sync.Mutex.new(lend_keys(mut c))
+    let flaw = ""
+    let flaw_ahead = ""
+    scope {
+        let checks = fork { desk.with { mut own => flaw_of_claims(mut own, before, seed) } }
+        flaw = flaw_of_block(mut state, s, mut c, signed)
+        flaw_ahead = std.tasks.Task.join_ok(move checks)
+    }
+    take_back(mut c, desk.into_inner())
+    let ahead = std.mem.replace(mut c.ahead, nothing_ahead())
+    // Another seed that nobody knows.
+    let next_seed = signing_root_of(seed, [1; 32])
+    if flaw == "" { flaw = flaw_of_claims(mut c, state, next_seed) }
+    if flaw == "" && flaw_ahead != "" {
+        // That only counts if the block has made all of these claims itself.
+        let is_same = !ahead.is_off && ahead.used == ahead.votes.len() && ahead.claims.is_empty() && ahead.pq_claims.is_empty()
+        flaw = if is_same { flaw_ahead } else { flaw_in_order(before, s, mut c, signed, signing_root_of(seed, [2; 32])) }
+    }
+    ssz.Live.release(move before)
+    c.drop_claims()
+    if flaw != "" { fail Invalid { why: flaw } }
+}
+
+/// Changes the state as a block says, and compares its root. Returns why the block isn't valid, if so.
+priv fn flaw_of_block(mut state: types.BeaconState, s: spec.Spec, mut c: Context, signed: types.SignedBeaconBlock) -> str needs { bls.Blst, std.tasks.Tasks } {
+    try {
+        process_block_parallel(mut state, s, mut c, signed.message)?
+        check(state_root_parallel(mut state, s) == signed.message.state_root, "a block has the wrong state root")?
+        ""
+    } catch { Invalid { why } => why }
+}
+
+/// Checks the claims so far, and returns why they aren't right, if so.
+priv fn flaw_of_claims(mut c: Context, state: types.BeaconState, seed: [u8; 32]) -> str needs { bls.Blst, std.tasks.Tasks } {
+    if c.claims.is_empty() && c.pq_claims.is_empty() { return "" }
+    try {
+        c.verify_claims_parallel(state, seed)?
+        ""
+    } catch { Invalid { why } => why }
+}
+
+/// What is wrong with a block's signatures, with nothing ahead. `before` is the state in the block's slot.
+priv fn flaw_in_order(before: types.BeaconState, s: spec.Spec, mut c: Context, signed: types.SignedBeaconBlock, seed: [u8; 32]) -> str needs { bls.Blst, std.tasks.Tasks } {
+    let state = ssz.Live.share(before)
+    c.drop_claims()
+    let flaw = try {
+        verify_block_signature(state, s, mut c, signed)?
+        process_block_parallel(mut state, s, mut c, signed.message)?
+        c.verify_claims_parallel(before, seed)?
+        ""
+    } catch { Invalid { why } => why }
+    ssz.Live.release(move state)
+    flaw
+}
