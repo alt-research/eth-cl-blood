@@ -25,11 +25,20 @@ priv struct Message {
     is_kept: bool
     /// How many peers have to get it still.
     users: u64
+    /// How much memory it takes while it waits for its verdict: these bytes, and what they unpack to,
+    /// which the rest of the program has by then.
+    load: u64
+    /// Without it no chain can go on, see `Topic.is_vital`.
+    is_vital: bool
     /// The RPC that has only this message, with its length. All peers get the same bytes.
     rpc: Vec<u8>
     senders: Vec<Peer>
     asked: Vec<Asked>
 }
+
+/// How many messages wait for a verdict, and how much memory they take.
+@derive(Copy)
+priv struct Load { count: u64 = 0, bytes: u64 = 0 }
 
 /// What is known of an id: the message, while there is one, and whether it was bad.
 @derive(Copy)
@@ -48,6 +57,11 @@ pub struct Messages {
     accepted: std.VecDeque<u64>
     pending: u64
     pending_bytes: u64
+    /// Those that wait, in the order in which they came, and some that did.
+    waiting: std.VecDeque<(MessageId, u64)>
+    /// How much of that isn't vital, and how much came first from the peer in each place.
+    spare: Load
+    by_peer: Vec<Load>
     kept_bytes: u64
     /// The bytes of all messages, also of those that only wait for slow peers.
     bytes: u64
@@ -56,7 +70,8 @@ pub struct Messages {
 pub fn Messages.new(key: std.crypto.SipKey) -> Messages {
     Messages {
         known: std.SecureMap.with_key(key), batches: std.VecDeque.new(), batch: [], list: [], free: [],
-        accepted: std.VecDeque.new(), pending: 0, pending_bytes: 0, kept_bytes: 0, bytes: 0,
+        accepted: std.VecDeque.new(), pending: 0, pending_bytes: 0, waiting: std.VecDeque.new(), spare: Load {}, by_peer: [],
+        kept_bytes: 0, bytes: 0,
     }
 }
 
@@ -70,13 +85,34 @@ pub fn Messages.find(m: Messages, id: MessageId) -> Option<u64> {
     }
 }
 
+/// Whether another message may wait for its verdict. One peer can take a quarter of the room, and what
+/// isn't vital three quarters of the places and half of the bytes. So others are heard, and blocks come
+/// through, however much somebody sends.
+pub fn Messages.has_room(m: Messages, from: Peer, is_vital: bool, load: u64, config: Config) -> bool {
+    if m.pending >= config.most_pending || m.pending_bytes + load > config.most_pending_bytes { return false }
+    if !is_vital && (m.spare.count >= config.most_pending / 4 * 3 || m.spare.bytes + load > config.most_pending_bytes / 2) { return false }
+    let place = from.place.to_u64()
+    if place >= m.by_peer.len() { return true }
+    m.by_peer[place].count < config.most_pending / 4 && m.by_peer[place].bytes + load <= config.most_pending_bytes / 4
+}
+
 pub fn Messages.add(mut m: Messages, move message: Message) -> u64 {
     let size = message.rpc.len()
     let id = message.id
     m.bytes += size
     if message.verdict.is_none() {
         m.pending += 1
-        m.pending_bytes += size
+        m.pending_bytes += message.load
+        if !message.is_vital {
+            m.spare.count += 1
+            m.spare.bytes += message.load
+        }
+        for sender in message.senders {
+            let from = sender.place.to_u64()
+            while m.by_peer.len() <= from { m.by_peer.push(Load {}) }
+            m.by_peer[from].count += 1
+            m.by_peer[from].bytes += message.load
+        }
     } else {
         m.kept_bytes += size
     }
@@ -107,7 +143,18 @@ pub fn Messages.decide(mut m: Messages, place: u64, verdict: Verdict, beat: u64)
     let size = m.list[place].rpc.len()
     m.list[place].verdict = .Some(verdict)
     m.pending -= 1
-    m.pending_bytes -= size
+    m.pending_bytes -= m.list[place].load
+    let load = m.list[place].load
+    if !m.list[place].is_vital {
+        m.spare.count -= 1
+        m.spare.bytes -= load
+    }
+    // Others may have sent it since, but only the first one has taken the room.
+    if m.list[place].senders.len() > 0 {
+        let from = m.list[place].senders[0].place.to_u64()
+        m.by_peer[from].count -= 1
+        m.by_peer[from].bytes -= load
+    }
     if verdict == .Accept {
         m.list[place].beat = beat
         m.kept_bytes += size
@@ -115,6 +162,23 @@ pub fn Messages.decide(mut m: Messages, place: u64, verdict: Verdict, beat: u64)
     } else {
         if verdict == .Reject { m.known.insert(m.list[place].id, Known { place: .Some(place), is_bad: true }) }
         m.let_go(place)
+    }
+}
+
+/// Gives up messages that have waited for their verdict for too long. By then everybody else has them,
+/// and perhaps the rest of the program has lost them.
+pub fn Messages.give_up(mut m: Messages, now: u64, config: Config) {
+    loop {
+        let .Some(front) = m.waiting.front() else { return }
+        let id = front.0
+        let since = front.1
+        if m.find(id) is .Some(place) {
+            if m.list[place].verdict.is_none() {
+                if passed(now, since) <= config.longest_verdict { return }
+                m.decide(place, .Ignore, 0)
+            }
+        }
+        let _ = m.waiting.pop_front()
     }
 }
 
