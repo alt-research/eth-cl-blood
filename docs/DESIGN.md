@@ -731,7 +731,9 @@ Peers and checkpoint servers can send any number, and in Blood a sum that wraps 
 
 The tests play networks with honest, slow, silent, lying and withholding peers, invalid blocks, branches, empty slots, blocks of megabytes and restarts at any point. Each run has to end with the whole chain and without a good peer lost, and may never go over a limit.
 
-Rare faults only show in many of them. Of 1.76 million networks with random seeds, one stood still for two minutes: a branch left in the middle of a batch, and the peers that gave the batch were doubted for a payload that only the branch had. That is corrected and has a test. Earlier rounds found others, each of which has a test too.
+Rare faults only show in many of them. Of 1.76 million networks with random seeds, one stood still for two minutes: a branch left in the middle of a batch, and the peers that gave the batch were doubted for a payload that only the branch had. That is corrected and has a test, and 735,000 more had no trouble. Earlier rounds found others, each of which has a test too.
+
+354 mistakes were made on purpose, one at a time, and a test notices 346 of them. Of the last 116, 22 went unnoticed at first, and 19 of these needed a new test. Four hit code that did nothing, which is gone. The last four only cost time: they skip a check that saves work, or leave a value that is set anew before anybody reads it.
 
 | Benchmark, on one thread of an AMD EPYC 7B12 | Time | For each block |
 |---|---|---|
