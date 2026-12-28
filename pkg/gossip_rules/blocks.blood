@@ -1,0 +1,197 @@
+/// Blocks, and the headers of blocks that sidecars have with them.
+namespace gossip_rules
+
+/// Who proposes in each slot of an epoch, after some block.
+priv struct Proposers {
+    epoch: u64
+    root: [u8; 32]
+    indices: Vec<u64>
+}
+
+/// For how many epochs and chains the proposers are kept.
+priv const PROPOSERS_KEPT: u64 = 8
+
+/// The proposers of an epoch that the state of `state_epoch` knows. It has to be that epoch or, from
+/// Fulu on, the one before.
+priv fn proposers_in(state: types.BeaconState, s: spec.Spec, epoch: u64) -> Vec<u64> fails { transition.Invalid } {
+    if !s.has(.Fulu) { return transition.get_beacon_proposer_indices(state, s, epoch)? }
+    let now = transition.get_current_epoch(state, s)
+    transition.check(epoch >= now, "an epoch's proposers aren't known any more")?
+    let first = (epoch - now).saturating_mul(s.slots_per_epoch)
+    let end = first.saturating_add(s.slots_per_epoch)
+    transition.check(end <= state.proposer_lookahead.items.len(), "an epoch's proposers aren't known yet")?
+    state.proposer_lookahead.items[first..end].to_vec()
+}
+
+/// Who should propose in a slot, in the chain of a block. `state_epoch` is an epoch whose state knows
+/// that. The last block before it decides, together with the epoch.
+priv fn proposer_of(mut gate: Gate, mut store: fork_choice.Store, place: u64, state_epoch: u64, slot: u64) -> u64 needs { bls.Blst } fails { Refusal } {
+    let epoch = store.epoch_of(slot)
+    let last = start_of(gate, state_epoch).saturating_sub(1)
+    let .Some(before) = store.ancestor(fork_choice.Node { place, status: .Pending }, last) else {
+        fail Refusal.Ignore("the block before the proposers isn't known")
+    }
+    let root = store.blocks[before.place].root
+    let i = slot % base(gate).slots_per_epoch
+    for known in gate.seen.proposers { if known.epoch == epoch && known.root == root { return known.indices[i] } }
+    let indices = look_at(mut store, place, state_epoch) { state, s, mut _c => try { must(try proposers_in(state, s, epoch))? } }?
+    let proposer = indices[i]
+    keep_proposers(mut gate.seen, Proposers { epoch, root, indices })
+    proposer
+}
+
+/// Keeps the proposers of an epoch, and forgets the oldest ones if there are too many.
+priv fn keep_proposers(mut seen: Seen, move proposers: Proposers) {
+    if seen.proposers.len() >= PROPOSERS_KEPT { seen.proposers.drop_front(1) }
+    seen.proposers.push(move proposers)
+}
+
+/// Whether a block of a slot can be of use.
+priv fn check_age(gate: Gate, store: fork_choice.Store, slot: u64) fails { Refusal } {
+    or_ignore(!is_future(gate, store, slot), "a block is from the future")?
+    or_ignore(slot > finalized_slot(gate, store), "a block is older than what is final")?
+}
+
+/// Whether a header with the same signature was checked before. Many sidecars have the same one.
+priv fn is_known_header(gate: Gate, root: [u8; 32], signed: types.SignedBeaconBlockHeader) -> bool {
+    let .Some(known) = gate.seen.headers.get_view(BlockRoot { bytes: root }) else { return false }
+    known.signature == signed.signature && known.pq_signature == signed.pq_signature.items
+}
+
+/// Checks what a header alone says about its block. Gives the place of the block's parent.
+priv fn check_header(mut gate: Gate, mut store: fork_choice.Store, signed: types.SignedBeaconBlockHeader) -> u64 needs { bls.Blst } fails { Refusal } {
+    let header = signed.message
+    check_age(gate, store, header.slot)?
+    let parent = known(gate, store, header.parent_root)?
+    or_reject(header.slot > store.blocks[parent].slot, "a block isn't newer than its parent")?
+    or_reject(is_after_finalized(store, parent), "a block doesn't build on what is final")?
+    let root = ssz.Ssz.root(header, base(gate))
+    if is_known_header(gate, root, signed) { return parent }
+    let epoch = store.epoch_of(header.slot)
+    let claim = Claim {
+        message: message_for(gate, store, header, transition.DOMAIN_BEACON_PROPOSER, epoch)
+        signature: signed.signature
+        pq_signature: signed.pq_signature.items.clone()
+    }
+    if is_izar(gate, store.current_epoch()) && !is_izar(gate, epoch) {
+        // The head no longer has the keys from before Izar, but the parent does.
+        let seed = next_seed(mut gate)
+        look_after(mut store, parent) { state, s, mut c =>
+            try {
+                expect_claim(state, s, mut c, header.proposer_index, false, claim)?
+                must(try c.verify_claims(state, seed))?
+            }
+        }?
+    } else {
+        check_signer(mut gate, mut store, header.proposer_index, epoch, claim)?
+    }
+    let proposer = proposer_of(mut gate, mut store, parent, epoch, header.slot)?
+    or_reject(proposer == header.proposer_index, "a block is from the wrong proposer")?
+    let seen = SeenHeader { slot: header.slot, signature: claim.signature, pq_signature: claim.pq_signature }
+    gate.seen.headers.insert(BlockRoot { bytes: root }, seen)
+    parent
+}
+
+priv fn header_of(signed: types.SignedBeaconBlock, s: spec.Spec) -> types.SignedBeaconBlockHeader {
+    let block = signed.message
+    types.SignedBeaconBlockHeader {
+        message: types.BeaconBlockHeader {
+            slot: block.slot
+            proposer_index: block.proposer_index
+            parent_root: block.parent_root
+            state_root: block.state_root
+            body_root: ssz.Ssz.root(block.body, s)
+        }
+        signature: signed.signature
+        pq_signature: signed.pq_signature.clone()
+    }
+}
+
+/// What follows from the parent's payload before Gloas.
+priv fn check_parent_payload(mut gate: Gate, mut store: fork_choice.Store, block: types.BeaconBlock, fork: spec.Fork) needs { bls.Blst } fails { Refusal } {
+    if fork < .Bellatrix { return }
+    if has_failed(gate.seen, block.parent_root) is .Some(was_checked) {
+        // Whoever sent it may not have known that the payload is wrong.
+        let is_excused = was_checked && (fork > .Bellatrix || is_execution_enabled(mut store, store.find(store.justified.root), block)?)
+        or_reject(is_excused, "a block builds on an invalid one")?
+        fail Refusal.Ignore("a block builds on an invalid payload")
+    }
+    let .Some(parent) = store.find(block.parent_root) else { return }
+    or_ignore(store.blocks[parent].payload != .Invalid, "a block builds on an invalid payload")?
+}
+
+priv fn is_execution_enabled(mut store: fork_choice.Store, place: Option<u64>, block: types.BeaconBlock) -> bool needs { bls.Blst } fails { Refusal } {
+    let .Some(at) = place else { return true }
+    look_after(mut store, at) { state, s, mut _c => .Ok(transition.is_execution_enabled(state, s, block.body)) }?
+}
+
+/// What follows from the payload that a block builds on, from Gloas on.
+priv fn check_bid_parent(store: fork_choice.Store, block: types.BeaconBlock) fails { Refusal } {
+    let bid = block.body.signed_execution_payload_bid.message
+    let .Some(parent) = store.find(block.parent_root) else { return }
+    or_reject(bid.parent_block_root == block.parent_root, "a block's bid has another parent")?
+    let known = store.blocks[parent]
+    if known.has_late_payload() && bid.parent_block_hash == known.block_hash {
+        or_ignore(store.has_payload(parent), "the payload before a block isn't known")?
+        return
+    }
+    // Without its parent's payload, it builds on the one before.
+    let last = if known.has_late_payload() { known.parent_hash } else { known.block_hash }
+    or_reject(bid.parent_block_hash == last, "a block's bid builds on another payload")?
+}
+
+/// Whether each vote in a block has its signature, from Izar on: one for each bit that is set in an
+/// attestation, and one for each attester of the two in a slashing. This doesn't say that any of them
+/// is right.
+priv fn has_each_signature(body: types.BeaconBlockBody) -> bool {
+    for one in body.attestations.items { if one.pq_signatures.items.len() != transition.count_bits(one.aggregation_bits) { return false } }
+    for slashing in body.attester_slashings.items {
+        let first = slashing.attestation_1
+        let second = slashing.attestation_2
+        if first.pq_signatures.items.len() != first.attesting_indices.items.len() { return false }
+        if second.pq_signatures.items.len() != second.attesting_indices.items.len() { return false }
+    }
+    true
+}
+
+/// `beacon_block`. A second block of a proposer for a slot is refused with `Ignore`, whatever is in it.
+pub fn Gate.block(mut gate: Gate, mut store: fork_choice.Store, signed: types.SignedBeaconBlock) needs { bls.Blst } fails { Refusal } {
+    let block = signed.message
+    let key = Key { slot: block.slot, a: block.proposer_index, b: 0 }
+    or_ignore(!gate.seen.blocks.contains(key), "a proposer has made another block")?
+    let epoch = store.epoch_of(block.slot)
+    let fork = base(gate).fork_at(epoch)
+    let can_slash = base(gate).slashes_attesters(epoch) || block.body.attester_slashings.items.is_empty()
+    or_reject(can_slash, "a block slashes attesters, which is turned off")?
+    check_age(gate, store, block.slot)?
+    if fork >= .Izar {
+        or_reject(transition.has_valid_signature_counts(block.body, rules_at(gate, epoch)), "a block has too many signatures")?
+        or_reject(has_each_signature(block.body), "a block has votes with too few or too many signatures")?
+    }
+    if fork < .Gloas { check_parent_payload(mut gate, mut store, block, fork)? }
+    let bid = block.body.signed_execution_payload_bid.message
+    let blobs = if fork < .Gloas { block.body.blob_kzg_commitments.items.len() } else { bid.blob_kzg_commitments.items.len() }
+    or_reject(blobs <= rules_at(gate, epoch).max_blobs(epoch), "a block has too many blobs")?
+    if fork >= .Gloas { check_bid_parent(store, block)? }
+    let _ = check_header(mut gate, mut store, header_of(signed, rules_at(gate, epoch)))?
+    if fork >= .Bellatrix && fork < .Gloas {
+        let head = head_of(mut gate, mut store)?.place
+        let has_payload = fork > .Bellatrix || is_execution_enabled(mut store, .Some(head), block)?
+        let time = start_ms(gate, store, block.slot) / 1000
+        or_reject(!has_payload || block.body.execution_payload.timestamp == time, "a payload has the wrong time")?
+    }
+    gate.seen.blocks.insert(key, true)
+}
+
+/// Whether the proposer that a block names has signed it. This can be asked about any block, also if
+/// its parent isn't known.
+pub fn Gate.is_signed(mut gate: Gate, mut store: fork_choice.Store, signed: types.SignedBeaconBlock) -> bool needs { bls.Blst } {
+    let block = signed.message
+    let epoch = store.epoch_of(block.slot)
+    let claim = Claim {
+        message: message_for(gate, store, block, transition.DOMAIN_BEACON_PROPOSER, epoch)
+        signature: signed.signature
+        pq_signature: signed.pq_signature.items.clone()
+    }
+    (try check_signer(mut gate, mut store, block.proposer_index, epoch, claim)) is .Ok(_)
+}

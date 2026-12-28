@@ -64,3 +64,5 @@ The code here is written anew from the [consensus specs](https://github.com/ethe
 | | Lodestar `flatFileStore` | The columns of a block together, with a bit for each index that is there. Nothing is taken for slots that were pruned. |
 | | Nimbus (`e2store`, era files) | Records that can be read without an index, an index at the end of a finished file, and what a node has to know at its start kept short. |
 | | ethlambda `crates/storage` | One whole state and one difference are enough to get a state back. |
+| Gossip | eth-cl-rattle `crates/gossip` | The order of the checks, with cheap ones first, and three kinds of refusals. All but the signatures of a vote is checked first, and then many together. A header that was checked once serves all sidecars of its block. The proposers of an epoch stay known. An update for light clients only has to be the node's own one. |
+| | Lodestar `packages/beacon-node/src/chain/validation` | Votes for the same data are checked together, with one pairing for all. A block's votes count with the state of their own chain, and not only the head's. How a block is known to decide who proposes in an epoch. |

@@ -1,0 +1,103 @@
+/// Signatures of the sync committee, alone and put together, from Altair until Izar.
+namespace gossip_rules
+
+/// How many parts the committee has, each with a subnet of its own.
+priv const SYNC_SUBCOMMITTEES: u64 = 4
+
+/// How many validators of a part should put its signatures together.
+priv const TARGET_SYNC_AGGREGATORS: u64 = 16
+
+/// The part of the sync committee that belongs to a subnet, by its keys.
+priv fn subcommittee(state: types.BeaconState, s: spec.Spec, slot: u64, subnet: u64) -> Vec<[u8; 48]> {
+    // The signatures of a period's last slot are for the first block of the next one.
+    let period = transition.compute_epoch_at_slot(slot.saturating_add(1), s) / s.epochs_per_sync_committee_period
+    let is_current = period == transition.get_current_epoch(state, s) / s.epochs_per_sync_committee_period
+    let size = s.sync_committee_size / SYNC_SUBCOMMITTEES
+    let from = size * subnet
+    if is_current {
+        state.current_sync_committee.with() { committee => committee.pubkeys.items[from..from + size].to_vec() }
+    } else {
+        state.next_sync_committee.with() { committee => committee.pubkeys.items[from..from + size].to_vec() }
+    }
+}
+
+priv fn check_sync(gate: Gate, store: fork_choice.Store, slot: u64, subnet: u64) fails { Refusal } {
+    or_ignore(is_now(gate, store, slot), "a sync message isn't for this slot")?
+    or_reject(subnet < SYNC_SUBCOMMITTEES, "there is no such subcommittee")?
+    let is_over = is_izar(gate, store.current_epoch()) || is_izar(gate, store.epoch_of(slot))
+    or_ignore(!is_over, "there are no sync committees from Izar on")?
+}
+
+/// `sync_committee_{subnet}`. Gives what is left to check, see `which_are_signed`.
+pub fn Gate.sync_message(mut gate: Gate, mut store: fork_choice.Store, signed: types.SyncCommitteeMessage, subnet: u64) -> Unsettled needs { bls.Blst } fails { Refusal } {
+    let index = signed.validator_index
+    let note = Note.SyncMessage { key: Key { slot: signed.slot, a: index, b: subnet } }
+    check_new(gate, note)?
+    check_sync(gate, store, signed.slot, subnet)?
+    let message = message_for(gate, store, signed.beacon_block_root, transition.DOMAIN_SYNC_COMMITTEE, store.epoch_of(signed.slot))
+    let found = look_at_head(mut gate, mut store) { state, s, mut c =>
+        try {
+            let members = subcommittee(state, s, signed.slot, subnet)
+            let pubkey = must(try transition.get_validator(state, index))?.pubkey
+            let voters = Voters {
+                places: [], validators: [], committee: subnet, length: s.sync_committee_size, decision: ssz.ZERO_ROOT, signature: .None, pq_key: .None
+            }
+            for i in 0..members.len() {
+                if members[i] == pubkey {
+                    voters.places.push(subnet * members.len() + i)
+                    voters.validators.push(index)
+                }
+            }
+            or_reject(!voters.places.is_empty(), "a validator isn't in the subcommittee")?
+            c.expect(s, transition.Signers.Validators { indices: [index] }, message, signed.signature)
+            take_signatures(state, mut c, voters)?
+        }
+    }?
+    unsettled(move found, move note)
+}
+
+/// `sync_committee_contribution_and_proof`, in the same way.
+pub fn Gate.contribution(mut gate: Gate, mut store: fork_choice.Store, signed: types.SignedContributionAndProof) -> Unsettled needs { bls.Blst } fails { Refusal } {
+    let proof = signed.message
+    let contribution = proof.contribution
+    let slot = contribution.slot
+    let subnet = contribution.subcommittee_index
+    let bits = contribution.aggregation_bits
+    let note = Note.Contribution {
+        contributor: Key { slot, a: proof.aggregator_index, b: subnet }
+        key: RootKey { slot, root: contribution.beacon_block_root, index: subnet }
+        votes: votes_of(bits)
+    }
+    check_new(gate, note)?
+    check_sync(gate, store, slot, subnet)?
+    let epoch = store.epoch_of(slot)
+    let selection = types.SyncAggregatorSelectionData { slot, subcommittee_index: subnet }
+    let messages: [[u8; 32]; 3] = [
+        message_for(gate, store, selection, transition.DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF, epoch)
+        message_for(gate, store, proof, transition.DOMAIN_CONTRIBUTION_AND_PROOF, epoch)
+        message_for(gate, store, contribution.beacon_block_root, transition.DOMAIN_SYNC_COMMITTEE, epoch)
+    ]
+    let found = look_at_head(mut gate, mut store) { state, s, mut c =>
+        try {
+            let members = subcommittee(state, s, slot, subnet)
+            let places = chosen(bits, members.len())
+            or_reject(!places.is_empty(), "a contribution has no signers")?
+            or_reject(is_picked(proof.selection_proof, members.len(), TARGET_SYNC_AGGREGATORS), "a validator isn't an aggregator")?
+            let pubkey = must(try transition.get_validator(state, proof.aggregator_index))?.pubkey
+            or_reject(members.contains(pubkey), "an aggregator isn't in the subcommittee")?
+            let voters = Voters {
+                places: [], validators: [], committee: subnet, length: s.sync_committee_size, decision: ssz.ZERO_ROOT, signature: .None, pq_key: .None
+            }
+            let signers: Vec<[u8; 48]> = []
+            for place in places {
+                signers.push(members[place])
+                voters.places.push(subnet * members.len() + place)
+            }
+            c.expect(s, transition.Signers.Validators { indices: [proof.aggregator_index] }, messages[0], proof.selection_proof)
+            c.expect(s, transition.Signers.Validators { indices: [proof.aggregator_index] }, messages[1], signed.signature)
+            c.expect(s, transition.Signers.Keys { pubkeys: signers }, messages[2], contribution.signature)
+            take_signatures(state, mut c, voters)?
+        }
+    }?
+    unsettled(move found, move note)
+}

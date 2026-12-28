@@ -1,0 +1,216 @@
+/// Which messages of the gossip network a node passes on, and to which it listens.
+///
+/// A `Gate` has one function for each topic. It fails with a `Refusal` if the message is of no use
+/// or wrong, and else notes it, so that the next one like it is known. A program calls `start` with
+/// the time first, and again whenever the store has changed.
+///
+/// What costs little is asked first, and signatures come last. Votes come in such numbers that their
+/// signatures are better checked together: the functions that give an `Unsettled` do the rest,
+/// `which_are_signed` checks the signatures of many, and `settle` notes the right ones.
+namespace gossip_rules
+
+/// Why a message isn't passed on.
+@derive(Eq, Show)
+pub enum Refusal {
+    /// It can be right, but it comes too early or too late, or is for another chain.
+    Ignore(str)
+    /// The same or as much has come before. It's ignored, too, but nothing is wrong with it.
+    Known(str)
+    /// No honest node sends it.
+    Reject(str)
+}
+
+priv fn or_ignore(holds: bool, why: str) fails { Refusal } { if !holds { fail Refusal.Ignore(why.clone()) } }
+
+priv fn or_known(is_new: bool, why: str) fails { Refusal } { if !is_new { fail Refusal.Known(why.clone()) } }
+
+priv fn or_reject(holds: bool, why: str) fails { Refusal } { if !holds { fail Refusal.Reject(why.clone()) } }
+
+/// For what only a wrong message can make fail.
+priv fn must<T>(move answer: Result<T, transition.Invalid>) -> T fails { Refusal } {
+    match move answer {
+        .Ok(value) => value,
+        .Err(transition.Invalid { why }) => fail Refusal.Reject(why),
+    }
+}
+
+/// For what fails if the node itself doesn't know enough.
+priv fn should<T>(move answer: Result<T, transition.Invalid>) -> T fails { Refusal } {
+    match move answer {
+        .Ok(value) => value,
+        .Err(transition.Invalid { why }) => fail Refusal.Ignore(why),
+    }
+}
+
+/// What came before, and what is needed for all checks.
+pub struct Gate {
+    /// The network's rules of each fork, in the order of `spec.FORKS`.
+    priv rules: Vec<spec.Spec>
+    /// The time in milliseconds since 1970.
+    priv time_ms: u64
+    /// Where the head is, once someone asked.
+    priv head: Option<fork_choice.Node>
+    /// Random, and only known here. The seeds for checking signatures come from it.
+    priv secret: [u8; 32]
+    priv seeds: u64
+    priv seen: Seen
+}
+
+/// `s` has the network's settings, and `secret` has to be random.
+pub fn Gate.new(s: spec.Spec, secret: [u8; 32]) -> Gate {
+    let rules: Vec<spec.Spec> = []
+    for known in spec.FORKS { rules.push(s.at(known)) }
+    let half: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut half, ssz.hash_pair(secret, ssz.ZERO_ROOT)[..16])
+    Gate { rules: move rules, time_ms: 0, head: .None, secret, seeds: 0, seen: no_messages(std.crypto.SipKey.from_bytes(half)) }
+}
+
+/// Says what time it is, in milliseconds, before messages are checked, and that the store may have
+/// changed since the last ones. It should know the time, too.
+pub fn Gate.start(mut gate: Gate, time_ms: u64) {
+    gate.time_ms = time_ms
+    gate.head = .None
+}
+
+/// A new seed that nobody can know before.
+priv fn next_seed(mut gate: Gate) -> [u8; 32] {
+    gate.seeds += 1
+    transition.hash_with_number(gate.secret, gate.seeds)
+}
+
+/// Settings that don't depend on the fork.
+priv fn base(gate: Gate) -> view spec.Spec { gate.rules[0] }
+
+/// The rules of an epoch.
+priv fn rules_at(gate: Gate, epoch: u64) -> view spec.Spec { gate.rules[gate.rules[0].fork_at(epoch).index()] }
+
+/// Whether the rules of Izar hold in an epoch.
+priv fn is_izar(gate: Gate, epoch: u64) -> bool { epoch >= gate.rules[0].start_of(.Izar) }
+
+// ── States ──
+
+priv fn head_of(mut gate: Gate, mut store: fork_choice.Store) -> fork_choice.Node needs { bls.Blst } fails { Refusal } {
+    if gate.head is .Some(known) { return known }
+    let head = should(try store.head())?
+    gate.head = .Some(head)
+    head
+}
+
+/// The epoch of the state after a block.
+priv fn own_epoch(store: fork_choice.Store, place: u64) -> u64 { store.epoch_of(store.blocks[place].state_slot) }
+
+/// Looks at the state of a block's chain in an epoch. `look` gets a context without signatures that
+/// someone else left there, and leaves none.
+priv fn look_at<R>(
+    mut store: fork_choice.Store,
+    place: u64,
+    epoch: u64,
+    look: |types.BeaconState, spec.Spec, mut transition.Context| -> Result<R, Refusal>,
+) -> R needs { bls.Blst } fails { Refusal } {
+    let answer = try store.at_epoch(place, epoch) { state, s, mut c =>
+        c.drop_claims()
+        let own = look(state, s, mut c)
+        c.drop_claims()
+        own
+    }
+    let own = should(move answer)?
+    own?
+}
+
+/// Looks at the state after a block.
+priv fn look_after<R>(
+    mut store: fork_choice.Store,
+    place: u64,
+    look: |types.BeaconState, spec.Spec, mut transition.Context| -> Result<R, Refusal>,
+) -> R needs { bls.Blst } fails { Refusal } {
+    let epoch = own_epoch(store, place)
+    look_at(mut store, place, epoch) { state, s, mut c => look(state, s, mut c) }?
+}
+
+/// Looks at the head's state as it is in this epoch.
+priv fn look_at_head<R>(
+    mut gate: Gate,
+    mut store: fork_choice.Store,
+    look: |types.BeaconState, spec.Spec, mut transition.Context| -> Result<R, Refusal>,
+) -> R needs { bls.Blst } fails { Refusal } {
+    let place = head_of(mut gate, mut store)?.place
+    let epoch = std.num.max<u64>(store.current_epoch(), own_epoch(store, place))
+    look_at(mut store, place, epoch) { state, s, mut c => look(state, s, mut c) }?
+}
+
+// ── Signatures ──
+
+/// A message, and what is said to be a validator's signature. Which of the two counts depends on the
+/// fork.
+priv struct Claim {
+    message: [u8; 32]
+    signature: [u8; 96]
+    pq_signature: Vec<u8>
+}
+
+/// What is signed for an object in some epoch. The fork is the one that is planned for then, even if
+/// the head is from before it.
+priv fn message_for<T: ssz.Ssz>(gate: Gate, store: fork_choice.Store, object: T, purpose: [u8; 4], epoch: u64) -> [u8; 32] {
+    let s = rules_at(gate, epoch)
+    let domain = transition.compute_domain(purpose, s.version_of(s.fork), store.genesis_validators_root, s)
+    transition.compute_signing_root(object, domain, s)
+}
+
+/// Notes that a validator has to have signed a message. A state has the keys either from before Izar
+/// or from then on, and says nothing about signatures with the others.
+priv fn expect_claim(state: types.BeaconState, s: spec.Spec, mut c: transition.Context, index: u64, is_new: bool, claim: Claim) fails { Refusal } {
+    or_ignore(s.has(.Izar) == is_new, "a message is from the other side of Izar's start")?
+    let validator = must(try transition.get_validator(state, index))?
+    if is_new {
+        c.expect_pq(s, validator.pq_pubkey, claim.message, claim.pq_signature)
+    } else {
+        // The context keeps the points of validators' keys, so that they are decoded once.
+        c.expect(s, transition.Signers.Validators { indices: [index] }, claim.message, claim.signature)
+    }
+}
+
+/// Looks at a state with the keys for a message of some epoch. It is that after the head, but for the
+/// first block of Izar, which can come a moment before Izar starts.
+priv fn look_at_keys<R>(
+    mut gate: Gate,
+    mut store: fork_choice.Store,
+    epoch: u64,
+    look: |types.BeaconState, spec.Spec, mut transition.Context| -> Result<R, Refusal>,
+) -> R needs { bls.Blst } fails { Refusal } {
+    let now = store.current_epoch()
+    if is_izar(gate, epoch) && !is_izar(gate, now) && epoch == now.saturating_add(1) {
+        let place = head_of(mut gate, mut store)?.place
+        return look_at(mut store, place, epoch) { state, s, mut c => look(state, s, mut c) }?
+    }
+    look_at_head(mut gate, mut store) { state, s, mut c => look(state, s, mut c) }?
+}
+
+/// Checks that a validator signed a message of some epoch.
+priv fn check_signer(mut gate: Gate, mut store: fork_choice.Store, index: u64, epoch: u64, claim: Claim) needs { bls.Blst } fails { Refusal } {
+    let is_new = is_izar(gate, epoch)
+    let seed = next_seed(mut gate)
+    look_at_keys(mut gate, mut store, epoch) { state, s, mut c =>
+        try {
+            expect_claim(state, s, mut c, index, is_new, claim)?
+            must(try c.verify_claims(state, seed))?
+        }
+    }?
+}
+
+// ── Blocks ──
+
+/// The place of a block that has been seen.
+priv fn known(gate: Gate, store: fork_choice.Store, root: [u8; 32]) -> u64 fails { Refusal } {
+    if store.find(root) is .Some(place) { return place }
+    if has_failed(gate.seen, root) is .Some(_) { fail Refusal.Reject("a message builds on an invalid block") }
+    fail Refusal.Ignore("a message's block isn't known")
+}
+
+/// Whether a block builds on what is final, or is the final one.
+priv fn is_after_finalized(store: fork_choice.Store, place: u64) -> bool { store.has_checkpoint(place, store.finalized) }
+
+/// The first slot of an epoch, or the last one of all.
+priv fn start_of(gate: Gate, epoch: u64) -> u64 { epoch.saturating_mul(gate.rules[0].slots_per_epoch) }
+
+/// The first slot of the last final epoch.
+priv fn finalized_slot(gate: Gate, store: fork_choice.Store) -> u64 { start_of(gate, store.finalized.epoch) }
