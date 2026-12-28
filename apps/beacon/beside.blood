@@ -1,0 +1,235 @@
+/// What runs beside the chain's task: the checks of signatures and columns, and the disk.
+namespace beacon
+
+/// What the other tasks have found out for the chain.
+priv enum Answer {
+    /// What the execution client says of a payload.
+    Verdict { hash: [u8; 32], verdict: fork_choice.Verdict }
+    Execution { is_there: bool, why: str }
+    Votes { letters: Vec<Letter>, unsettled: Vec<gossip_rules.Unsettled>, are_signed: Vec<bool> }
+    Columns { root: [u8; 32], columns: Vec<Side>, are_right: Vec<bool> }
+    /// So many writes are on disk.
+    Stored { writes: u64 }
+    /// One of them can't go on, and so the node can't either.
+    Broken { why: str }
+    Warning { text: str }
+}
+
+/// A column on its way.
+priv struct Side {
+    ticket: u64
+    origin: Origin
+    column: types.DataColumnSidecar
+    subnet: u64
+    /// Whether its sender has heard what becomes of it.
+    is_judged: bool
+}
+
+/// Something that takes long and needs nothing of the chain.
+priv enum Check {
+    Votes { letters: Vec<Letter>, unsettled: Vec<gossip_rules.Unsettled>, seed: [u8; 32] }
+    Columns { root: [u8; 32], columns: Vec<Side>, commitments: Vec<[u8; 48]> }
+}
+
+/// The most checks that are under way. As long as there are so many, votes and columns stay in their
+/// queues, which say what goes if there are too many.
+priv const MOST_CHECKS: u64 = 8
+
+/// The task: does checks until there are no more. Each of these tasks has a setup of its own, since
+/// what has to be given back can't be shared.
+priv fn run_checks(checks: std.sync.Channel<Check>, inbox: Inbox) needs { bls.Blst, kzg.Ckzg } {
+    let loaded = try kzg.Setup.load(0)
+    match move loaded {
+        .Ok(setup) => {
+            check_until_closed(checks, inbox, setup)
+            kzg.Setup.free(move setup)
+        }
+        .Err(_) => inbox.answer(.Broken { why: "the numbers for checking columns can't be loaded" }),
+    }
+}
+
+priv fn check_until_closed(checks: std.sync.Channel<Check>, inbox: Inbox, setup: kzg.Setup) needs { bls.Blst, kzg.Ckzg } {
+    loop {
+        let .Ok(check) = try checks.recv() else { return }
+        match move check {
+            .Votes { letters, unsettled, seed } => {
+                let are_signed = gossip_rules.which_are_signed(unsettled, seed)
+                inbox.answer(.Votes { letters, unsettled, are_signed })
+            }
+            .Columns { root, columns, commitments } => {
+                let are_right = which_are_proved(setup, columns, commitments)
+                inbox.answer(.Columns { root, columns, are_right })
+            }
+        }
+    }
+}
+
+/// Which columns have the cells that the commitments of their block stand for. All at once first,
+/// since most often all are right.
+priv fn which_are_proved(setup: kzg.Setup, sides: Vec<Side>, commitments: Vec<[u8; 48]>) -> Vec<bool> needs { kzg.Ckzg } {
+    let columns: Vec<types.DataColumnSidecar> = Vec.with_capacity(sides.len())
+    for side in sides { columns.push(side.column.clone()) }
+    if sidecars.are_columns_proved(setup, columns, commitments) { return Vec.filled(columns.len(), true) }
+    let answers: Vec<bool> = Vec.with_capacity(columns.len())
+    for column in columns { answers.push(sidecars.is_column_proved(setup, column, commitments)) }
+    answers
+}
+
+// ── The disk ──
+
+/// Something for the disk.
+priv enum Write {
+    Items(Vec<storage.Item>)
+    Values(Vec<(str, Vec<u8>)>)
+    /// A block is final, with the values that change with that.
+    Final { slot: u64, root: [u8; 32], values: Vec<(str, Vec<u8>)> }
+    Tidy(storage.Keep)
+}
+
+/// What the task at the disk gets. All of it is done in the order in which it was said.
+priv linear enum Save {
+    Write(Write)
+    /// A state that is on disk already and has no name yet.
+    State(storage.Draft)
+}
+
+/// The most writes that wait for the disk before the chain adds no more blocks.
+priv const MOST_WRITES: u64 = 32
+/// The queue has more room than that, for what comes without a block.
+priv const SAVES_ROOM: u64 = 256
+
+/// The task: owns the store, and writes until there is nothing more to write.
+priv fn run_saver(place: std.sync.Channel<storage.Store>, saves: std.sync.Channel<Save>, inbox: Inbox) needs { std.sys.Fs } {
+    let .Ok(store) = place.try_recv() else { return }
+    let is_well = true
+    loop {
+        let .Ok(first) = try saves.recv() else { break }
+        let group: Vec<Save> = Vec.new_linear()
+        group.push_linear(move first)
+        let _ = saves.drain(mut group)
+        if !is_well {
+            drop_group(move group)
+            continue
+        }
+        match (try write_group(mut store, move group)) {
+            .Ok(writes) => inbox.answer(.Stored { writes }),
+            .Err(error) => {
+                is_well = false
+                inbox.answer(.Broken { why: "the disk doesn't take what the node writes: $error" })
+            }
+        }
+    }
+    storage.Store.close(move store)
+}
+
+priv fn drop_group(move group: Vec<Save>) needs { std.sys.Fs } { std.Vec.drain_with(move group) { move save => drop_save(move save) } }
+
+priv fn drop_save(move save: Save) needs { std.sys.Fs } {
+    match move save {
+        .State(draft) => storage.Draft.discard(move draft),
+        .Write(_) => {}
+    }
+}
+
+/// What was said and isn't written yet.
+priv struct Pending {
+    items: Vec<storage.Item>
+    values: Vec<(str, Vec<u8>)>
+}
+
+/// Writes some things in their order, and says how many writes that were. Items that follow each other
+/// cost one `fsync` together, and of values that follow each other only the last matter. If something
+/// fails, nothing after it is written.
+priv fn write_group(mut store: storage.Store, move group: Vec<Save>) -> u64 needs { std.sys.Fs } fails { storage.Trouble } {
+    let pending = Pending { items: [], values: [] }
+    let failure: Option<storage.Trouble> = .None
+    let writes: u64 = 0
+    std.Vec.drain_with(move group) { move save =>
+        if failure is .Some(_) {
+            drop_save(move save)
+        } else {
+            if save is .Write(_) { writes += 1 }
+            match (try write_save(mut store, mut pending, move save)) {
+                .Ok(_) => {}
+                .Err(error) => { failure = .Some(error) }
+            }
+        }
+    }
+    if failure is .Some(error) { fail error }
+    write_pending(mut store, mut pending)?
+    writes
+}
+
+/// Values may name items, so those come first.
+priv fn write_pending(mut store: storage.Store, mut pending: Pending) needs { std.sys.Fs } fails { storage.Trouble } {
+    if !pending.items.is_empty() {
+        let _ = store.put(pending.items)?
+        pending.items.clear()
+    }
+    if !pending.values.is_empty() {
+        store.set(pending.values)?
+        pending.values.clear()
+    }
+}
+
+priv fn write_save(mut store: storage.Store, mut pending: Pending, move save: Save) needs { std.sys.Fs } fails { storage.Trouble } {
+    match move save {
+        .Write(write) => write_one(mut store, mut pending, move write)?,
+        .State(draft) => {
+            let _ = store.put_state(move draft)?
+        }
+    }
+}
+
+priv fn write_one(mut store: storage.Store, mut pending: Pending, move write: Write) needs { std.sys.Fs } fails { storage.Trouble } {
+    match move write {
+        .Items(more) => pending.items.append_move(more),
+        .Values(values) => {
+            pending.values.retain { old => !values.any { new => new.0 == old.0 } }
+            pending.values.append_move(values)
+        }
+        .Final { slot, root, values } => {
+            write_pending(mut store, mut pending)?
+            store.finalize(slot, root, values)?
+        }
+        .Tidy(keep) => {
+            write_pending(mut store, mut pending)?
+            store.tidy(keep)?
+        }
+    }
+}
+
+/// A state that has to go to disk.
+priv linear struct StateJob {
+    state: types.BeaconState
+    /// The root of the last block before it.
+    block: [u8; 32]
+}
+
+/// The task: makes the files of states, which takes seconds for a large network, and gives them to
+/// the task that owns the store.
+priv fn run_writer(jobs: std.sync.Channel<StateJob>, saves: std.sync.Channel<Save>, reader: storage.Reader, network: spec.Spec, inbox: Inbox)
+    needs { std.sys.Fs } {
+    loop {
+        let .Ok(job) = try jobs.recv() else { return }
+        let StateJob { state, block } = move job
+        let s = network.at(network.fork_at(state.slot / network.slots_per_epoch))
+        let root = ssz.Live.root(mut state, s)
+        let written: Result<Option<storage.Draft>, storage.Trouble> = try reader.write_state(s, block, root, state)
+        ssz.Live.release(move state)
+        match move written {
+            .Ok(.Some(draft)) => put_save(saves, .State(move draft)),
+            .Ok(.None) => {}
+            // The node can go on without it, and starts from an older one.
+            .Err(error) => inbox.answer(.Warning { text: "a state can't be stored: $error" }),
+        }
+    }
+}
+
+/// Leaves something for the disk. It only waits if the disk is far behind.
+priv fn put_save(saves: std.sync.Channel<Save>, move save: Save) needs { std.sys.Fs } {
+    match move saves.send(move save) {
+        .Ok(_) => {}
+        .Err(.Full { item } | .Closed { item }) => drop_save(move item),
+    }
+}

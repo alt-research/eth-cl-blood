@@ -1,0 +1,240 @@
+/// The chain's part of a node: the tasks around a `Desk`.
+///
+/// `Chain.open` starts it from a folder, `Chain.run` does its work until someone calls `Chain.stop`,
+/// and meanwhile any number of tasks may tell it things, take its events and read its board.
+namespace beacon
+
+/// How many slots of what are in one file on disk.
+priv const WINDOWS: storage.Windows = storage.Windows { blocks: 1024, columns: 64, states: 8192 }
+
+/// How long the chain's task sleeps at most, in milliseconds. It looks at the clock then.
+priv const LONGEST_SLEEP_MS: u64 = 100
+
+/// Tasks may borrow a chain.
+pub struct Chain {
+    pub inbox: Inbox
+    pub outbox: Outbox
+    pub board: Board
+    /// What is on disk.
+    pub reader: storage.Reader
+    /// How far the chain's clock is ahead of the machine's, in milliseconds. Only for tests, and for
+    /// blocks from long ago.
+    pub ahead_ms: Atomic<i64>
+    priv office: Office
+    priv network: spec.Spec
+    // Tasks can't be given what they own, so that goes to them through queues.
+    priv desk: std.sync.Channel<Desk>
+    priv disk: std.sync.Channel<storage.Store>
+    priv checks: std.sync.Channel<Check>
+    priv saves: std.sync.Channel<Save>
+    priv jobs: std.sync.Channel<StateJob>
+}
+
+/// Opens a folder and brings the chain to where it was. If the folder is empty, it starts from
+/// `anchor`. `secret` has to be random.
+pub fn Chain.open(folder: str, settings: Settings, move anchor: Option<Anchor>, secret: [u8; 32]) -> (Chain, Vec<str>)
+    needs { std.sys.Fs, std.sys.Random, bls.Blst } fails { BadStart } {
+    let network = settings.network
+    // Before the folder has a state, nobody knows which network it is of.
+    let disk = match (try storage.Store.open(folder, name_of(network), WINDOWS)) {
+        .Ok(value) => value,
+        .Err(error) => {
+            if move anchor is .Some(one) { Anchor.release(move one) }
+            fail BadStart.Disk("$error")
+        }
+    }
+    let begun: Result<(), BadStart> = match move anchor {
+        .Some(one) => {
+            let outcome: Result<(), BadStart> = if disk.reader.report().finalized is .None { try begin_folder(mut disk, network, mut one) } else { .Ok(()) }
+            Anchor.release(move one)
+            outcome
+        }
+        .None => .Ok(()),
+    }
+    if begun is .Err(error) {
+        storage.Store.close(move disk)
+        fail error
+    }
+    let restored: Result<Restored, BadStart> = try restore(disk.reader, network, secret)
+    let known = match move restored {
+        .Ok(value) => value,
+        .Err(error) => {
+            storage.Store.close(move disk)
+            fail error
+        }
+    }
+    let Restored { store, journal, was, state_epoch, lines } = move known
+    let desk = Desk.new(move store, journal, settings, secret, state_epoch)
+    desk.know_columns(disk.reader)
+    desk.find_head()
+    if was is .Some(head) && desk.journal.list.len() > 0 && head != desk.journal_head() {
+        lines.push("the head was ${short(head.root)}, and comes out as ${short(desk.head.root)} now")
+    }
+    let board = Board.new()
+    board.show(desk)
+    let chain = Chain {
+        inbox: Inbox.new()
+        outbox: Outbox.new()
+        board: move board
+        reader: disk.reader.share()
+        ahead_ms: Atomic.new(0)
+        office: Office.new()
+        network: network.clone()
+        desk: std.sync.Channel.new<Desk>(1)
+        disk: std.sync.Channel.new<storage.Store>(1)
+        checks: std.sync.Channel.new<Check>(MOST_CHECKS + 4)
+        saves: std.sync.Channel.new<Save>(SAVES_ROOM)
+        jobs: std.sync.Channel.new<StateJob>(1)
+    }
+    give<Desk>(chain.desk, move desk) { move back => Desk.release(move back) }
+    give<storage.Store>(chain.disk, move disk) { move back => storage.Store.close(move back) }
+    (move chain, lines)
+}
+
+/// Puts something into a new queue, which has room for it.
+priv fn give<T: ?Discard + std.Portable>(queue: std.sync.Channel<T>, move value: T, drop: |move T| -> () from { drop }) {
+    match move queue.try_send(move value) {
+        .Ok(_) => {}
+        .Err(.Full { item } | .Closed { item }) => drop(move item),
+    }
+}
+
+/// What a folder is named after, so that it can't be used for another network.
+priv fn name_of(network: spec.Spec) -> [u8; 32] {
+    let name: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut name[..4], network.versions[0])
+    let numbers: Vec<u8> = []
+    push_u64(mut numbers, network.min_genesis_time)
+    push_u64(mut numbers, network.slots_per_epoch)
+    let _ = std.slice.copy_bytes(mut name[8..24], numbers)
+    name
+}
+
+/// Gives back all that a chain has. Nobody may use it any more.
+pub fn Chain.close(move chain: Chain) needs { std.sys.Fs } {
+    let Chain { inbox, outbox, board, reader, office, desk, disk, checks, saves, jobs, .. } = move chain
+    std.sync.Channel.close_drain<Desk>(move desk) { move one => Desk.release(move one) }
+    std.sync.Channel.close_drain<storage.Store>(move disk) { move one => storage.Store.close(move one) }
+    std.sync.Channel.close_drain<Save>(move saves) { move one => drop_save(move one) }
+    std.sync.Channel.close_drain<StateJob>(move jobs) { move one => drop_job(move one) }
+    std.sync.Channel.release<Check>(move checks)
+    Inbox.release(move inbox)
+    Outbox.release(move outbox)
+    Board.release(move board)
+    Office.release(move office)
+    storage.Reader.release(move reader)
+}
+
+priv fn drop_job(move job: StateJob) {
+    let StateJob { state, .. } = move job
+    ssz.Live.release(move state)
+}
+
+/// Tells the chain something. This never waits.
+pub fn Chain.tell(chain: Chain, move news: News) -> Told { chain.inbox.tell(move news) }
+
+/// Asks the chain to end. `Chain.run` returns once all is on disk.
+pub fn Chain.stop(chain: Chain) { chain.inbox.stop() }
+
+/// The time on the chain's clock, in milliseconds since 1970.
+pub fn Chain.now_ms(chain: Chain) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1_000_000 + chain.ahead_ms.load(.Relaxed)
+    if now < 0 { 0 } else { now.to_u64() }
+}
+
+/// Does the chain's work until it is asked to stop, or can't go on. It can run once. If it couldn't go
+/// on, this says why.
+pub fn Chain.run(chain: Chain) -> Option<str>
+    needs { Execution, bls.Blst, kzg.Ckzg, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let office = fork { chain.office.run(chain.inbox, chain.network) }
+        let saver = fork { run_saver(chain.disk, chain.saves, chain.inbox) }
+        let writer = fork { run_writer(chain.jobs, chain.saves, chain.reader, chain.network, chain.inbox) }
+        let first = fork { run_checks(chain.checks, chain.inbox) }
+        let second = fork { run_checks(chain.checks, chain.inbox) }
+        let trouble = chain.work()
+        // Whoever makes something for another task ends before that one.
+        chain.checks.close()
+        chain.jobs.close()
+        chain.office.close()
+        std.tasks.Task.cancel(move office)
+        std.tasks.Task.join_ok(move first)
+        std.tasks.Task.join_ok(move second)
+        std.tasks.Task.join_ok(move writer)
+        chain.saves.close()
+        std.tasks.Task.join_ok(move saver)
+        chain.outbox.close()
+        trouble
+    }
+}
+
+/// The chain's task.
+priv fn Chain.work(chain: Chain) -> Option<str> needs { bls.Blst, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let .Ok(desk) = chain.desk.try_recv() else { return .Some("the chain has run already") }
+    while desk.trouble is .None && !chain.inbox.is_stopping() {
+        desk.tick(chain.now_ms())
+        for answer in move chain.inbox.answers() { desk.take_answer(move answer) }
+        let was_busy = desk.step(chain.inbox)
+        desk.save_journal(false)
+        chain.hand_out(mut desk)
+        if !was_busy && !desk.is_moved { chain.inbox.wait(LONGEST_SLEEP_MS) }
+    }
+    if desk.is_moved && desk.trouble is .None { desk.find_head() }
+    desk.save_journal(true)
+    if desk.trouble is .Some(why) { desk.say(.Failed { why: why.clone() }) }
+    chain.hand_out(mut desk)
+    let trouble = desk.trouble.clone()
+    Desk.release(move desk)
+    trouble
+}
+
+/// Gives the others what a step has left for them.
+priv fn Chain.hand_out(chain: Chain, mut desk: Desk) needs { std.sys.Fs, std.sys.Stdio, bls.Blst } {
+    let Out { events, questions, choice, checks, writes, states, again, is_new, lines } = std.mem.replace(mut desk.out, Out.new())
+    // Who judges a message waits for the answer, and all else takes longer.
+    if is_new { chain.board.show(desk) }
+    chain.outbox.put(events)
+    for question in move questions { chain.office.ask(question) }
+    for root in again { if desk.question_about(chain.reader, root) is .Some(question) { chain.office.ask(question) } }
+    if choice is .Some(newest) { chain.office.choose(newest) }
+    // There is room for all of them.
+    for check in move checks { let _ = chain.checks.send(check) }
+    for write in move writes { put_save(chain.saves, .Write(write)) }
+    for root in states {
+        let .Some(place) = desk.store.find(root) else { continue }
+        // If the last one isn't written yet, this one isn't worth waiting for.
+        match move chain.jobs.try_send(StateJob { state: share_state(desk.store.state(place)), block: root }) {
+            .Ok(_) => {}
+            .Err(.Full { item } | .Closed { item }) => drop_job(move item),
+        }
+    }
+    for line in lines { say(line) }
+}
+
+/// The question about the payload of a block that was added before, from what is on disk.
+pub fn Desk.question_about(mut d: Desk, reader: storage.Reader, root: [u8; 32]) -> Option<Question> needs { std.sys.Fs, bls.Blst } {
+    let .Some(place) = d.store.find(root) else { return .None }
+    let slot = d.store.blocks[place].slot
+    let hash = d.store.blocks[place].block_hash
+    let s = d.rules_at(slot).to_owned()
+    if !d.store.blocks[place].has_late_payload() {
+        let read: Result<Option<types.SignedBeaconBlock>, storage.Trouble> = try reader.read<types.SignedBeaconBlock>(s, .Block, root, 0)
+        let .Ok(.Some(signed)) = read else { return .None }
+        let .Some(request) = transition.make_payload_request(signed.message, s) else { return .None }
+        return .Some(Question { slot, hash, request, size: 1 << 20, tries: 0 })
+    }
+    let read: Result<Option<types.SignedExecutionPayloadEnvelope>, storage.Trouble> = try reader.read<types.SignedExecutionPayloadEnvelope>(s, .Envelope, root, 0)
+    let .Ok(.Some(signed)) = read else { return .None }
+    let .Ok(begun) = try d.store.begin_payload(signed) else { return .None }
+    .Some(Question { slot, hash, request: begun.request, size: 1 << 20, tries: 0 })
+}
+
+/// Finds out which columns are on disk for the blocks that may still get their payload.
+pub fn Desk.know_columns(mut d: Desk, reader: storage.Reader) {
+    for i in 0..d.store.blocks.len() {
+        if d.store.blocks[i].payload != .Missing { continue }
+        let root = d.store.blocks[i].root
+        let at = d.open_sides(root, d.store.blocks[i].slot)
+        for index in reader.indices(.Column, root) { let _ = d.sides[at].have.set(index) }
+    }
+}

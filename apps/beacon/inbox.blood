@@ -1,0 +1,302 @@
+/// The queues of the chain's task. Any number of tasks put messages in, and one takes them out.
+namespace beacon
+
+/// The queues, those that matter most first.
+@derive(Copy, Eq, Show)
+pub enum Lane {
+    /// Whatever comes from our own validators.
+    Own
+    Blocks
+    Envelopes
+    Columns
+    PayloadVotes
+    Aggregates
+    Votes
+    /// All others.
+    Rest
+}
+
+pub const LANES: [Lane; 8] = [.Own, .Blocks, .Envelopes, .Columns, .PayloadVotes, .Aggregates, .Votes, .Rest]
+
+/// What a queue holds at most.
+@derive(Copy, Eq)
+pub struct Limit {
+    pub messages: u64
+    pub bytes: u64
+    /// What happens if it is full: the oldest message goes, or the new one is refused.
+    pub loses_oldest: bool
+}
+
+pub fn Lane.limit(lane: Lane) -> Limit {
+    match lane {
+        .Own => Limit { messages: 1024, bytes: 256 << 20, loses_oldest: false },
+        .Blocks => Limit { messages: 64, bytes: 64 << 20, loses_oldest: false },
+        .Envelopes => Limit { messages: 64, bytes: 128 << 20, loses_oldest: false },
+        .Columns => Limit { messages: 1024, bytes: 128 << 20, loses_oldest: false },
+        .PayloadVotes => Limit { messages: 2048, bytes: 16 << 20, loses_oldest: true },
+        .Aggregates => Limit { messages: 4096, bytes: 32 << 20, loses_oldest: true },
+        .Votes => Limit { messages: 16_384, bytes: 32 << 20, loses_oldest: true },
+        .Rest => Limit { messages: 1024, bytes: 32 << 20, loses_oldest: false },
+    }
+}
+
+/// Which queue a message goes to.
+pub fn News.lane(news: News) -> Lane {
+    if news.origin == .Own { return .Own }
+    match news.message {
+        .Block(_) => .Blocks,
+        .Envelope(_) => .Envelopes,
+        .Column { .. } => .Columns,
+        .PayloadVote(_) => .PayloadVotes,
+        .Aggregate(_) => .Aggregates,
+        .Vote { .. } | .OldVote { .. } => .Votes,
+        _ => .Rest,
+    }
+}
+
+/// The most parts of a search that wait.
+pub const MOST_PARTS: u64 = 4
+
+/// What became of a message that was put into a queue.
+@derive(Copy, Eq, Show)
+pub enum Told {
+    Taken
+    /// There is no room. It may be said again later.
+    Full
+    /// The chain takes nothing more.
+    Closed
+}
+
+/// How a queue is doing.
+@derive(Copy, Eq)
+pub struct LaneReport {
+    pub waiting: u64
+    pub bytes: u64
+    /// The most that ever waited.
+    pub most: u64
+    /// How many were refused or lost because the queue was full.
+    pub lost: u64
+}
+
+/// A message with the time at which it came, on the clock of `std.perf`.
+priv struct Letter {
+    news: News
+    came_ns: u64
+    /// Whether its sender has heard what becomes of it.
+    is_judged: bool
+}
+
+priv struct Line {
+    letters: std.VecDeque<Letter>
+    bytes: u64
+    most: u64
+    lost: u64
+}
+
+priv struct Lines {
+    lines: Vec<Line>
+    parts: Vec<Part>
+    answers: Vec<Answer>
+    is_stopping: bool
+}
+
+/// The chain's inbox. Tasks may borrow it.
+pub struct Inbox {
+    priv shared: Shared<Mutex<Lines>>
+    /// Has an entry if something came since the chain's task last looked.
+    priv bell: std.sync.Channel<bool>
+}
+
+pub fn Inbox.new() -> Inbox {
+    let lines: Vec<Line> = []
+    for _ in LANES { lines.push(Line { letters: std.VecDeque.new(), bytes: 0, most: 0, lost: 0 }) }
+    Inbox {
+        shared: Shared.new_mutex(Lines { lines: move lines, parts: [], answers: [], is_stopping: false })
+        bell: std.sync.Channel.new<bool>(1)
+    }
+}
+
+pub fn Inbox.release(move inbox: Inbox) {
+    let Inbox { shared, bell } = move inbox
+    Shared.release_mutex(move shared)
+    std.sync.Channel.release<bool>(move bell)
+}
+
+/// Tells the chain something. This never waits.
+pub fn Inbox.tell(inbox: Inbox, move news: News) -> Told {
+    let lane = news.lane()
+    let limit = lane.limit()
+    let came_ns = std.perf.now_ns()
+    let told = Shared.with_mutex(inbox.shared) { mut all => put_letter(mut all, lane, limit, Letter { news: move news, came_ns, is_judged: false }) }
+    if told == .Taken { inbox.ring() }
+    told
+}
+
+priv fn put_letter(mut all: Lines, lane: Lane, limit: Limit, move letter: Letter) -> Told {
+    if all.is_stopping { return .Closed }
+    let line = lane.place()
+    let size = letter.news.size
+    if size > limit.bytes { return .Full }
+    if !limit.loses_oldest {
+        if all.lines[line].letters.len() >= limit.messages || all.lines[line].bytes + size > limit.bytes {
+            all.lines[line].lost += 1
+            return .Full
+        }
+    }
+    while all.lines[line].letters.len() >= limit.messages || all.lines[line].bytes + size > limit.bytes {
+        let .Some(old) = all.lines[line].letters.pop_front() else { break }
+        all.lines[line].bytes -= old.news.size
+        all.lines[line].lost += 1
+    }
+    all.lines[line].bytes += size
+    all.lines[line].letters.push_back(move letter)
+    all.lines[line].most = std.num.max<u64>(all.lines[line].most, all.lines[line].letters.len())
+    .Taken
+}
+
+priv fn Lane.place(lane: Lane) -> u64 {
+    match lane {
+        .Own => 0,
+        .Blocks => 1,
+        .Envelopes => 2,
+        .Columns => 3,
+        .PayloadVotes => 4,
+        .Aggregates => 5,
+        .Votes => 6,
+        .Rest => 7,
+    }
+}
+
+/// Gives the chain a part of a search.
+pub fn Inbox.take_in(inbox: Inbox, move part: Part) -> Told {
+    let told = Shared.with_mutex(inbox.shared) { mut all =>
+        if all.is_stopping {
+            Told.Closed
+        } else if all.parts.len() >= MOST_PARTS {
+            Told.Full
+        } else {
+            all.parts.push(move part)
+            Told.Taken
+        }
+    }
+    if told == .Taken { inbox.ring() }
+    told
+}
+
+/// Asks the chain to end. It takes nothing more from now on.
+pub fn Inbox.stop(inbox: Inbox) {
+    Shared.with_mutex(inbox.shared) { mut all => all.is_stopping = true }
+    inbox.ring()
+}
+
+/// What another task has found out for the chain.
+pub fn Inbox.answer(inbox: Inbox, move answer: Answer) {
+    Shared.with_mutex(inbox.shared) { mut all => all.answers.push(move answer) }
+    inbox.ring()
+}
+
+pub fn Inbox.ring(inbox: Inbox) { let _ = inbox.bell.try_send(true) }
+
+pub fn Inbox.is_stopping(inbox: Inbox) -> bool { Shared.with_mutex(inbox.shared) { mut all => all.is_stopping } }
+
+pub fn Inbox.answers(inbox: Inbox) -> Vec<Answer> { Shared.with_mutex(inbox.shared) { mut all => std.mem.take(mut all.answers) } }
+
+/// Takes the oldest messages of a queue, at most so many.
+pub fn Inbox.take(inbox: Inbox, lane: Lane, most: u64) -> Vec<Letter> {
+    let line = lane.place()
+    Shared.with_mutex(inbox.shared) { mut all =>
+        let found: Vec<Letter> = []
+        while found.len() < most {
+            let .Some(letter) = all.lines[line].letters.pop_front() else { break }
+            all.lines[line].bytes -= letter.news.size
+            found.push(move letter)
+        }
+        found
+    }
+}
+
+pub fn Inbox.next_part(inbox: Inbox) -> Option<Part> { Shared.with_mutex(inbox.shared) { mut all => all.parts.try_remove(0) } }
+
+/// Whether some of the queues have something.
+pub fn Inbox.has_any(inbox: Inbox, lanes: [Lane]) -> bool {
+    Shared.with_mutex(inbox.shared) { mut all =>
+        let found = false
+        for lane in lanes { if !all.lines[lane.place()].letters.is_empty() { found = true } }
+        found
+    }
+}
+
+/// Waits until something comes, but not longer than some milliseconds. It may return earlier.
+pub fn Inbox.wait(inbox: Inbox, time_ms: u64) {
+    // It says nothing whether the time was over or someone rang: the queues tell.
+    let _ = inbox.bell.recv_timeout(time_ms * 1_000_000)
+}
+
+pub fn Inbox.report(inbox: Inbox, lane: Lane) -> LaneReport {
+    let line = lane.place()
+    Shared.with_mutex(inbox.shared) { mut all =>
+        let it = all.lines[line]
+        LaneReport { waiting: it.letters.len(), bytes: it.bytes, most: it.most, lost: it.lost }
+    }
+}
+
+// ── What the chain says ──
+
+/// The most events that wait for someone to take them.
+pub const MOST_EVENTS: u64 = 8192
+
+priv struct Events {
+    list: Vec<Event>
+    lost: u64
+    is_closed: bool
+}
+
+/// The events of the chain. One task takes them, and any other may borrow it.
+pub struct Outbox {
+    priv shared: Shared<Mutex<Events>>
+    priv bell: std.sync.Channel<bool>
+}
+
+pub fn Outbox.new() -> Outbox {
+    Outbox { shared: Shared.new_mutex(Events { list: [], lost: 0, is_closed: false }), bell: std.sync.Channel.new<bool>(1) }
+}
+
+pub fn Outbox.release(move outbox: Outbox) {
+    let Outbox { shared, bell } = move outbox
+    Shared.release_mutex(move shared)
+    std.sync.Channel.release<bool>(move bell)
+}
+
+/// Adds events. If nobody takes them, the newest are lost.
+pub fn Outbox.put(outbox: Outbox, move events: Vec<Event>) {
+    if events.is_empty() { return }
+    Shared.with_mutex(outbox.shared) { mut all =>
+        for event in move events {
+            if all.list.len() < MOST_EVENTS { all.list.push(move event) } else { all.lost += 1 }
+        }
+    }
+    let _ = outbox.bell.try_send(true)
+}
+
+pub fn Outbox.close(outbox: Outbox) {
+    Shared.with_mutex(outbox.shared) { mut all => all.is_closed = true }
+    let _ = outbox.bell.try_send(true)
+}
+
+/// Waits for events, but not longer than some milliseconds. Nothing if the chain has ended and all
+/// that it said was taken.
+pub fn Outbox.next(outbox: Outbox, time_ms: u64) -> Option<Vec<Event>> {
+    let (found, is_closed) = outbox.take()
+    if !found.is_empty() { return .Some(found) }
+    if is_closed { return .None }
+    let _ = outbox.bell.recv_timeout(time_ms * 1_000_000)
+    let (later, is_over) = outbox.take()
+    if later.is_empty() && is_over { .None } else { .Some(later) }
+}
+
+pub fn Outbox.take(outbox: Outbox) -> (Vec<Event>, bool) {
+    Shared.with_mutex(outbox.shared) { mut all => (std.mem.take(mut all.list), all.is_closed) }
+}
+
+/// How many events were lost because nobody took them.
+pub fn Outbox.lost(outbox: Outbox) -> u64 { Shared.with_mutex(outbox.shared) { mut all => all.lost } }

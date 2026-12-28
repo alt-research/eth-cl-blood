@@ -1,0 +1,270 @@
+/// What has happened since the last final block, in the order and at the times in which it counted.
+///
+/// A node that starts again does all of it once more and so comes to the same head. The journal only
+/// says which blocks and payloads counted. They themselves are on disk before the journal that names
+/// them.
+namespace beacon
+
+/// The name of the journal among the store's values.
+priv const JOURNAL: str = "journal"
+
+/// Which way of writing this is.
+priv const JOURNAL_VERSION: u8 = 1
+
+/// The most bytes that the journal takes for votes. All named values of the store together may have
+/// a megabyte.
+priv const MOST_VOTE_BYTES: u64 = 512 << 10
+
+pub enum Entry {
+    Block { root: [u8; 32], slot: u64 }
+    /// A block's payload counts from now on.
+    Payload { root: [u8; 32], slot: u64 }
+    /// What the execution client said later.
+    Verdict { hash: [u8; 32], verdict: fork_choice.Verdict }
+    /// Votes from outside of blocks.
+    Votes(Group)
+    PayloadVotes { data: types.PayloadAttestationData, validators: Vec<u64> }
+    /// The two attestations in SSZ, with the epoch whose rules they have.
+    Slashing { epoch: u64, bytes: Vec<u8> }
+}
+
+priv struct Noted {
+    time_ms: u64
+    entry: Entry
+}
+
+/// The head that all of this leads to.
+@derive(Copy, Eq, Show)
+priv struct Head {
+    root: [u8; 32]
+    status: u64
+}
+
+pub struct Journal {
+    list: Vec<Noted>
+    vote_bytes: u64
+    /// Whether it is on disk as it is.
+    is_saved: bool
+}
+
+pub fn Journal.new() -> Journal { Journal { list: [], vote_bytes: 0, is_saved: true } }
+
+pub fn Entry.vote_size(entry: Entry) -> u64 { if entry is .Votes(group) { 180 + group.bits.len() } else { 0 } }
+
+pub fn Journal.add(mut j: Journal, time_ms: u64, move entry: Entry) {
+    j.is_saved = false
+    j.vote_bytes += entry.vote_size()
+    j.list.push(Noted { time_ms, entry: move entry })
+    if j.vote_bytes <= MOST_VOTE_BYTES { return }
+    // The oldest votes go, a quarter at once.
+    let too_many = j.vote_bytes - MOST_VOTE_BYTES / 4 * 3
+    let gone: u64 = 0
+    j.list.retain { noted =>
+        let size = noted.entry.vote_size()
+        if size == 0 || gone >= too_many { true } else {
+            gone += size
+            false
+        }
+    }
+    j.vote_bytes -= gone
+}
+
+/// Adds the votes of a payload committee. Those of the same time and block share an entry.
+pub fn Journal.add_payload_vote(mut j: Journal, time_ms: u64, data: types.PayloadAttestationData, validator: u64) {
+    if !j.list.is_empty() {
+        let last = j.list.len() - 1
+        if j.list[last].entry is .PayloadVotes { data: before, .. } && is_same_vote(before, data) && j.list[last].time_ms == time_ms {
+            j.is_saved = false
+            let more: Vec<u64> = if j.list[last].entry is .PayloadVotes { validators, .. } { validators.clone() } else { [] }
+            more.push(validator)
+            j.list[last].entry = .PayloadVotes { data, validators: more }
+            return
+        }
+    }
+    j.add(time_ms, .PayloadVotes { data, validators: [validator] })
+}
+
+priv fn is_same_vote(a: types.PayloadAttestationData, b: types.PayloadAttestationData) -> bool {
+    a.beacon_block_root == b.beacon_block_root && a.slot == b.slot && a.payload_present == b.payload_present && a.blob_data_available == b.blob_data_available
+}
+
+/// Drops the entries that `keep` doesn't want.
+pub fn Journal.trim(mut j: Journal, keep: |Entry| -> bool) {
+    let before = j.list.len()
+    j.list.retain { noted => keep(noted.entry) }
+    if j.list.len() == before { return }
+    j.is_saved = false
+    let sum: u64 = 0
+    for noted in j.list { sum += noted.entry.vote_size() }
+    j.vote_bytes = sum
+}
+
+// ── On disk ──
+
+priv fn push_u64(mut out: Vec<u8>, number: u64) { for i in 0..8 { out.push((number >> (8 * i) & 0xff).to_u8()) } }
+
+priv fn push_verdict(mut out: Vec<u8>, verdict: fork_choice.Verdict) {
+    match verdict {
+        .Valid => out.push(0),
+        .Unknown => out.push(1),
+        .Invalid(.None) => out.push(2),
+        .Invalid(.Some(hash)) => {
+            out.push(3)
+            out.push_bytes(hash)
+        }
+    }
+}
+
+/// The journal in bytes, with the head that it leads to.
+pub fn Journal.encode(j: Journal, head: Head) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(j.vote_bytes + 64 * j.list.len() + 64)
+    out.push(JOURNAL_VERSION)
+    out.push_bytes(head.root)
+    push_u64(mut out, head.status)
+    for noted in j.list {
+        push_u64(mut out, noted.time_ms)
+        match noted.entry {
+            .Block { root, slot } => {
+                out.push(0)
+                out.push_bytes(root)
+                push_u64(mut out, slot)
+            }
+            .Payload { root, slot } => {
+                out.push(1)
+                out.push_bytes(root)
+                push_u64(mut out, slot)
+            }
+            .Verdict { hash, verdict } => {
+                out.push(2)
+                out.push_bytes(hash)
+                push_verdict(mut out, verdict)
+            }
+            .Votes(group) => {
+                out.push(3)
+                out.push_bytes(group.name)
+                push_u64(mut out, group.data.slot)
+                push_u64(mut out, group.data.index)
+                out.push_bytes(group.data.beacon_block_root)
+                push_u64(mut out, group.data.source.epoch)
+                out.push_bytes(group.data.source.root)
+                push_u64(mut out, group.data.target.epoch)
+                out.push_bytes(group.data.target.root)
+                push_u64(mut out, group.committee)
+                push_u64(mut out, group.length)
+                out.push_bytes(group.bits)
+            }
+            .PayloadVotes { data, validators } => {
+                out.push(4)
+                out.push_bytes(data.beacon_block_root)
+                push_u64(mut out, data.slot)
+                out.push(if data.payload_present { 1 } else { 0 })
+                out.push(if data.blob_data_available { 1 } else { 0 })
+                push_u64(mut out, validators.len())
+                for one in validators { push_u64(mut out, one) }
+            }
+            .Slashing { epoch, bytes } => {
+                out.push(5)
+                push_u64(mut out, epoch)
+                push_u64(mut out, bytes.len())
+                out.push_bytes(bytes)
+            }
+        }
+    }
+    out
+}
+
+/// The journal's bytes aren't what this program writes.
+@derive(Copy)
+priv struct Unreadable {}
+
+/// Goes through bytes from the start to the end.
+priv struct Pen {
+    bytes: [u8]
+    at: u64
+}
+
+priv fn Pen.take(mut pen: Pen, count: u64) -> [u8] fails { Unreadable } {
+    if count > pen.bytes.len() - pen.at { fail Unreadable {} }
+    let from = pen.at
+    pen.at += count
+    pen.bytes[from..from + count]
+}
+
+priv fn Pen.byte(mut pen: Pen) -> u8 fails { Unreadable } { pen.take(1)?[0] }
+
+priv fn Pen.number(mut pen: Pen) -> u64 fails { Unreadable } { std.bytes.load_u64_le(pen.take(8)?, 0) }
+
+priv fn Pen.root(mut pen: Pen) -> [u8; 32] fails { Unreadable } {
+    let root: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut root, pen.take(32)?)
+    root
+}
+
+priv fn Pen.verdict(mut pen: Pen) -> fork_choice.Verdict fails { Unreadable } {
+    match pen.byte()? {
+        0 => .Valid,
+        1 => .Unknown,
+        2 => .Invalid(.None),
+        3 => .Invalid(.Some(pen.root()?)),
+        _ => fail Unreadable {},
+    }
+}
+
+priv fn Pen.flag(mut pen: Pen) -> bool fails { Unreadable } {
+    match pen.byte()? {
+        0 => false,
+        1 => true,
+        _ => fail Unreadable {},
+    }
+}
+
+priv fn read_journal(bytes: [u8]) -> (Journal, Head) fails { Unreadable } {
+    let pen = Pen { bytes, at: 0 }
+    if pen.byte()? != JOURNAL_VERSION { fail Unreadable {} }
+    let head = Head { root: pen.root()?, status: pen.number()? }
+    let journal = Journal.new()
+    while pen.at < bytes.len() {
+        let time_ms = pen.number()?
+        let entry: Entry = match pen.byte()? {
+            0 => .Block { root: pen.root()?, slot: pen.number()? },
+            1 => .Payload { root: pen.root()?, slot: pen.number()? },
+            2 => .Verdict { hash: pen.root()?, verdict: pen.verdict()? },
+            3 => .Votes(read_group(mut pen)?),
+            4 => read_payload_votes(mut pen)?,
+            5 => {
+                let epoch = pen.number()?
+                let length = pen.number()?
+                .Slashing { epoch, bytes: pen.take(length)?.to_vec() }
+            }
+            _ => fail Unreadable {},
+        }
+        journal.add(time_ms, move entry)
+    }
+    journal.is_saved = true
+    (journal, head)
+}
+
+priv fn read_group(mut pen: Pen) -> Group fails { Unreadable } {
+    let name = pen.root()?
+    let slot = pen.number()?
+    let index = pen.number()?
+    let block = pen.root()?
+    let source = types.Checkpoint { epoch: pen.number()?, root: pen.root()? }
+    let target = types.Checkpoint { epoch: pen.number()?, root: pen.root()? }
+    let committee = pen.number()?
+    let length = pen.number()?
+    if length > 1 << 20 { fail Unreadable {} }
+    let bits = pen.take((length + 7) / 8)?.to_vec()
+    Group { name, data: types.AttestationData { slot, index, beacon_block_root: block, source, target }, committee, length, bits }
+}
+
+priv fn read_payload_votes(mut pen: Pen) -> Entry fails { Unreadable } {
+    let root = pen.root()?
+    let slot = pen.number()?
+    let data = types.PayloadAttestationData { beacon_block_root: root, slot, payload_present: pen.flag()?, blob_data_available: pen.flag()? }
+    let count = pen.number()?
+    if count > 1 << 16 { fail Unreadable {} }
+    let validators: Vec<u64> = Vec.with_capacity(count)
+    for _ in 0..count { validators.push(pen.number()?) }
+    .PayloadVotes { data, validators }
+}
