@@ -1,0 +1,320 @@
+/// What nodes tell each other about other nodes, and what is believed of it.
+namespace discv5
+
+/// The record of node `number` with this address.
+priv fn record_at(number: u64, at: std.sys.SocketAddr, sequence: u64) -> Record
+    needs { secp256k1.Native } fails { std.NotFound } {
+    let key = move secret_for(number)
+    defer key.wipe()
+    let entries = Entries.new()
+    entries.set_address("udp", at)
+    let .Some(record) = entries.sign(key, sequence) else { fail std.NotFound {} }
+    record
+}
+
+priv fn address(text: str) -> std.sys.SocketAddr fails { std.Malformed } { std.sys.SocketAddr.parse(text)? }
+
+/// Whether these are the same records in any order.
+priv fn has_same(a: Vec<Record>, b: Vec<Record>) -> bool {
+    if a.len() != b.len() { return false }
+    for record in a { if !contains(b, record) { return false } }
+    true
+}
+
+test "only nodes that were asked for are taken" {
+    provide { secp256k1.Native } {
+        let a = move node_at_home(0, [])?
+        defer a.close()
+        let evil = move node_at_home(1, [])?
+        defer evil.close()
+        let peer = Peer { id: a.id(), at: home(0) }
+        a.add(100, evil.record())
+        let .Some(number) = a.lookup(100, NodeId { bytes: [0; 32] }) else { assert false }
+        // The handshake up to the question, which this node answers as it likes.
+        for packet in a.take_packets() { evil.receive(100, home(0), packet.bytes) }
+        for packet in evil.take_packets() { a.receive(100, home(1), packet.bytes) }
+        for packet in a.take_packets() { evil.receive(100, home(0), packet.bytes) }
+        let _ = evil.take_packets()
+        assert a.calls.len() == 1
+        let asked_as = a.calls[0].number
+        let id = RequestId.of(asked_as)
+        let asked = a.calls[0].distances.clone()
+        assert asked.len() == 3
+        // Nodes at the distances that were asked for, and others.
+        let right: Vec<Record> = []
+        let wrong: Vec<Record> = []
+        let i: u64 = 10
+        while right.len() < 6 || wrong.len() < 2 {
+            let record = record_at(i, home(i), 1)?
+            if contains(asked, evil.id().distance(record.id())) { right.push(record) } else { wrong.push(record) }
+            i += 1
+        }
+        let lowered = record_at(i, home(i), 1)?
+        while !contains(asked, evil.id().distance(lowered.id())) {
+            i += 1
+            lowered = record_at(i, home(i), 1)?
+        }
+        let bad = right[1].bytes().to_vec()
+        bad[10] = bad[10] ^ 1
+        let sent: Vec<Vec<u8>> = [
+            right[0].bytes().to_vec(),
+            wrong[0].bytes().to_vec(),
+            bad,
+            right[0].bytes().to_vec(),
+            // Addresses that nobody outside has, or that belong to other protocols.
+            record_at(i, address("127.0.0.1:9000")?, 1)?.bytes().to_vec(),
+            wrong[1].bytes().to_vec(),
+        ]
+        assert answer(mut evil, 100, peer, .Nodes { id, total: 3, records: sent })
+        assert answer(mut evil, 100, peer, .Nodes { id, total: 3, records: [right[2].bytes().to_vec()] })
+        for packet in evil.take_packets() { a.receive(100, home(1), packet.bytes) }
+        assert a.calls[0].number == asked_as && a.calls[0].parts == 2
+        assert answer(mut evil, 100, peer, .Nodes { id, total: 3, records: [right[3].bytes().to_vec()] })
+        // One more than it said.
+        assert answer(mut evil, 100, peer, .Nodes { id, total: 3, records: [right[4].bytes().to_vec()] })
+        for packet in evil.take_packets() { a.receive(100, home(1), packet.bytes) }
+        let found: Vec<Record> = []
+        for event in a.take_events() { if event is .Found { record } { found.push(record.clone()) } }
+        assert has_same(found, [right[0].clone(), right[2].clone(), right[3].clone()])
+        // Those are asked next, and nobody has named them to others before they have answered.
+        assert a.calls.len() == 3
+        assert a.nodes().len() == 1
+        assert a.lookups.len() == 1 && a.lookups[0].number == number
+    }
+}
+
+test "more nodes than an answer may have" {
+    provide { secp256k1.Native } {
+        let a = move node_at_home(0, [])?
+        defer a.close()
+        let evil = move node_at_home(1, [])?
+        defer evil.close()
+        let _ = a.ping(100, evil.record())
+        let _ = carry(mut a, mut evil, 100, home(0), home(1))
+        let all: Vec<u64> = []
+        for distance in 1..257 { all.push(distance) }
+        assert find_node(mut a, 100, evil.record(), home(1), .Renew, all)
+        let id = RequestId.of(a.calls[0].number)
+        for part in 0..5 {
+            let records: Vec<Vec<u8>> = []
+            for i in 0..5 { records.push(record_at(10 + 5 * part + i, home(10 + 5 * part + i), 1)?.bytes().to_vec()) }
+            assert answer(mut evil, 100, Peer { id: a.id(), at: home(0) }, .Nodes { id, total: 5, records })
+        }
+        for packet in evil.take_packets() { a.receive(100, home(1), packet.bytes) }
+        assert a.calls.len() == 0 && a.table.closest(a.id(), 100).len() <= 17
+    }
+}
+
+test "addresses that a node may not name" {
+    provide { secp256k1.Native } {
+        let v4 = Config {}
+        let both = Config { uses_v6: true }
+        let only_v6 = Config { uses_v4: false, uses_v6: true }
+        let world = address("8.8.8.8:30303")?
+        let local = address("192.168.1.2:30303")?
+        let machine = address("127.0.0.1:30303")?
+        assert named_endpoint(v4, record_at(1, world, 1)?, home(1)) == .Some(world)
+        assert named_endpoint(v4, record_at(1, local, 1)?, home(1)) == .None
+        assert named_endpoint(v4, record_at(1, local, 1)?, local) == .Some(local)
+        assert named_endpoint(v4, record_at(1, machine, 1)?, local) == .None
+        assert named_endpoint(v4, record_at(1, machine, 1)?, machine) == .Some(machine)
+        for text in ["8.8.8.8:53", "8.8.8.8:1024", "0.0.0.0:9000", "224.0.0.1:9000", "255.255.255.255:9000"] {
+            assert named_endpoint(v4, record_at(1, address(text)?, 1)?, home(1)) == .None
+        }
+        let v6 = address("[2606:4700::1]:9000")?
+        assert named_endpoint(v4, record_at(1, v6, 1)?, home(1)) == .None
+        assert named_endpoint(both, record_at(1, v6, 1)?, home(1)) == .Some(v6)
+        assert named_endpoint(only_v6, record_at(1, v6, 1)?, home(1)) == .Some(v6)
+        assert named_endpoint(only_v6, record_at(1, world, 1)?, home(1)) == .None
+        for text in ["[::1]:9000", "[fe80::1]:9000", "[fc00::1]:9000", "[ff02::1]:9000", "[::ffff:8.8.8.8]:9000"] {
+            assert named_endpoint(only_v6, record_at(1, address(text)?, 1)?, home(1)) == .None
+        }
+    }
+}
+
+test "what a node tells about others" {
+    provide { secp256k1.Native } {
+        let a = move node_at_home(0, [])?
+        defer a.close()
+        let b = move node_at_home(1, [])?
+        defer b.close()
+        let _ = a.ping(100, b.record())
+        let _ = carry(mut a, mut b, 100, home(0), home(1))
+        // Nobody is told about themselves.
+        assert b.table.get(a.id()).is_some()
+        b.table.answered(100, Peer { id: a.id(), at: home(0) })
+        assert contains(b.nodes(), a.record())
+        // Many nodes with long records. Half of them have answered, and one is in a private network.
+        let live_nodes: Vec<Record> = []
+        for i in 10..200 {
+            let key = move secret_for(i)
+            defer key.wipe()
+            let entries = Entries.new()
+            let at = if i == 11 { address("10.0.0.1:9000")? } else { home(i) }
+            entries.set_address("udp", at)
+            entries.set("x", Vec.filled(160, 7u8))
+            let .Some(record) = entries.sign(key, 1) else { assert false }
+            if b.table.add(100, record, at) && (i % 2 == 0 || i == 11) {
+                b.table.answered(100, Peer { id: record.id(), at })
+                if i != 11 { live_nodes.push(record) }
+            }
+        }
+        let peer = Peer { id: a.id(), at: home(0) }
+        for distances in [[256u64].to_vec(), [255, 256, 256, 255], [254], [1, 2, 3], [], [0], [0, 0], [255, 255], [0, 256], [256, 0], [b.id().distance(a.id())]] {
+            on_find_node(mut b, 100, peer, RequestId.of(1), distances)
+            let expected: Vec<Record> = []
+            if contains(distances, 0) { expected.push(b.record()) }
+            for record in live_nodes {
+                if contains(distances, b.id().distance(record.id())) { expected.push(record.clone()) }
+            }
+            let packets = b.take_packets()
+            let got: Vec<Record> = []
+            for packet in packets {
+                assert packet.to == home(0) && packet.bytes.len() <= MAX_PACKET
+                let .Some(plain) = a.sessions.open(100, Peer { id: b.id(), at: home(1) }, Packet.read(a.mask, packet.bytes)?) else { assert false }
+                let .Nodes { id, total, records } = Message.read(plain.view_of())? else { assert false }
+                assert id == RequestId.of(1) && total == packets.len()
+                for bytes in records { got.push(Record.read(bytes)?) }
+            }
+            assert packets.len() > 0
+            if expected.len() <= 16 {
+                assert has_same(got, expected)
+            } else {
+                assert got.len() == 16
+                for record in got { assert contains(expected, record) }
+            }
+        }
+    }
+}
+
+test "an answer in too many parts" {
+    provide { secp256k1.Native } {
+        for total in [0u64, 1, 16, 200, MAX_U64] {
+            let a = move node_at_home(0, [])?
+            defer a.close()
+            let b = move node_at_home(1, [])?
+            defer b.close()
+            let _ = a.ping(100, b.record())
+            let _ = carry(mut a, mut b, 100, home(0), home(1))
+            assert find_node(mut a, 100, b.record(), home(1), .Renew, [0])
+            let _ = a.take_packets()
+            let id = RequestId.of(a.calls[0].number)
+            let parts: u64 = 0
+            while a.calls.len() == 1 && parts < 100 {
+                parts += 1
+                assert answer(mut b, 100, Peer { id: a.id(), at: home(0) }, .Nodes { id, total, records: [] })
+                for packet in b.take_packets() { a.receive(100, home(1), packet.bytes) }
+            }
+            assert parts == if total == 0 || total == 1 { 1 } else { 16 }
+        }
+        // Some parts are lost, and the node counts as there.
+        let a = move node_at_home(0, [])?
+        defer a.close()
+        let b = move node_at_home(1, [])?
+        defer b.close()
+        a.next_refresh = MAX_U64
+        let _ = a.ping(100, b.record())
+        let _ = carry(mut a, mut b, 100, home(0), home(1))
+        a.add(100, b.record())
+        assert find_node(mut a, 100, b.record(), home(1), .Renew, [0])
+        let id = RequestId.of(a.calls[0].number)
+        assert answer(mut b, 900, Peer { id: a.id(), at: home(0) }, .Nodes { id, total: 2, records: [] })
+        for packet in b.take_packets() { a.receive(900, home(1), packet.bytes) }
+        a.table.buckets[a.id().distance(b.id()) - 1].nodes[0].next = MAX_U64
+        a.tick(1899)
+        assert a.calls.len() == 1
+        a.tick(1900)
+        assert a.calls.len() == 0 && a.nodes().len() == 1
+    }
+}
+
+test "answers of another kind" {
+    provide { secp256k1.Native } {
+        let a = move node_at_home(0, [])?
+        defer a.close()
+        let b = move node_at_home(1, [])?
+        defer b.close()
+        let _ = a.ping(100, b.record())
+        let _ = carry(mut a, mut b, 100, home(0), home(1))
+        let _ = a.take_events()
+        let peer = Peer { id: a.id(), at: home(0) }
+        let .Some(first) = a.ping(100, b.record()) else { assert false }
+        let .Some(second) = a.talk(100, b.record(), b"x", []) else { assert false }
+        assert find_node(mut a, 100, b.record(), home(1), .Renew, [0])
+        let third = a.calls[2].number
+        for message in [
+            Message.Nodes { id: RequestId.of(first), total: 1, records: [] },
+            Message.TalkResponse { id: RequestId.of(first), response: [] },
+            Message.Pong { id: RequestId.of(second), sequence: 1, at: home(0) },
+            Message.Nodes { id: RequestId.of(second), total: 1, records: [] },
+            Message.Pong { id: RequestId.of(third), sequence: 1, at: home(0) },
+            Message.TalkResponse { id: RequestId.of(third), response: [] },
+            Message.Pong { id: RequestId.of(third + 1), sequence: 1, at: home(0) },
+        ] {
+            assert answer(mut b, 100, peer, message)
+            for packet in b.take_packets() { a.receive(100, home(1), packet.bytes) }
+            assert a.calls.len() == 3 && a.take_events().len() == 0
+        }
+    }
+}
+
+test "lookups" {
+    provide { secp256k1.Native } {
+        let own = NodeId { bytes: [0; 32] }
+        let target = NodeId { bytes: [0xff; 32] }
+        let lookup = Lookup.new(1, target, own)
+        let records: Vec<Record> = []
+        for i in 0..230 { records.push(record_at(i, home(i), 1)?) }
+        for i in 0..20 { assert lookup.add(records[i], home(i)) }
+        assert !lookup.add(records[7], home(7))
+        // The closest three are asked first, and then one for each answer.
+        let order = records.clone()
+        order.truncate(20)
+        order.sort_by { a, b => if is_closer(target, a.id(), b.id()) { std.Ordering.Less } else { .Greater } }
+        for i in 0..3 {
+            let .Some(node) = lookup.next() else { assert false }
+            assert node.record == order[i]
+        }
+        assert lookup.next().is_none() && !lookup.is_over()
+        // Two are silent, so two more than sixteen are asked.
+        for i in 0..18 {
+            lookup.note(order[i].id(), i != 1 && i != 5)
+            let next = lookup.next()
+            if i + 3 < 18 { assert next is .Some(node) && node.record == order[i + 3] } else { assert next.is_none() }
+        }
+        assert lookup.is_over()
+        let found = lookup.found()
+        assert found.len() == 16 && found[0] == order[0] && found[1] == order[2] && found[15] == order[17]
+        // However many are named, it keeps 200, and asks 64.
+        for i in 20..230 { let _ = lookup.add(records[i], home(i)) }
+        assert lookup.candidates.len() == 200
+        for i in 1..200 {
+            assert is_closer(target, lookup.candidates[i - 1].record.id(), lookup.candidates[i].record.id())
+        }
+        let asked: u64 = 18
+        while lookup.next() is .Some(node) {
+            asked += 1
+            lookup.note(node.record.id(), false)
+        }
+        assert asked == 64
+        let itself = Lookup.new(2, target, records[0].id())
+        assert !itself.add(records[0], home(0)) && itself.next().is_none() && itself.is_over()
+    }
+}
+
+priv fn id_with(first: u8, last: u8) -> NodeId {
+    let bytes: [u8; 32] = [0; 32]
+    bytes[0] = first
+    bytes[31] = last
+    NodeId { bytes }
+}
+
+test "distances to ask for" {
+    let zero = id_with(0, 0)
+    assert zero.distance(zero) == 0 && zero.distance(id_with(0, 1)) == 1 && zero.distance(id_with(0, 255)) == 8
+    assert zero.distance(id_with(1, 0)) == 249 && zero.distance(id_with(128, 0)) == 256 && id_with(128, 0).distance(id_with(129, 7)) == 249
+    assert distances_for(zero, id_with(128, 0)) == [256u64, 255, 254].to_vec()
+    assert distances_for(zero, id_with(64, 0)) == [255u64, 256, 254].to_vec()
+    assert distances_for(zero, id_with(0, 1)) == [1u64, 2, 3].to_vec()
+    assert distances_for(zero, zero) == [0u64, 1, 2].to_vec()
+}
