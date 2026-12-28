@@ -1,0 +1,145 @@
+/// Times and memory of the state's long lists, with a million validators, on one thread.
+namespace speed
+
+priv const COUNT: u64 = 1000000
+
+/// Prints a time in ns with a fitting unit.
+priv fn say(name: str, ns: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = if ns < 10000 { "$ns ns" } else if ns < 10000000 { "${ns / 1000} µs" } else { "${ns / 1000000} ms" }
+    std.sys.Stdio.write_out("$name: $text\n")?
+}
+
+priv fn memory() -> u64 { (std.perf.rss_bytes() ?? 0) / 1024 }
+
+/// The place of the change `i` of the round `round`. No two changes of a round meet.
+priv fn place(i: u64, round: u64) -> u64 { (i * 618033 + round * 7919) % COUNT }
+
+priv fn time_list<T: ssz.Ssz + ssz.Item + std.Storable + std.Portable + std.Shareable, S: ssz.Shape>(
+    name: str,
+    s: spec.Spec,
+    items: Vec<T>,
+    make: |u64| -> T from {},
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("\n$name\n")?
+    let before = memory()
+    let start = std.perf.now_ns()
+    let xs: ssz.List<T, S> = ssz.List.of(items)
+    let made = std.perf.now_ns() - start
+    let with_items = memory()
+    start = std.perf.now_ns()
+    let _ = xs.root(s)[0].black_box()
+    let anew = std.perf.now_ns() - start
+    let with_tree = memory()
+
+    start = std.perf.now_ns()
+    let sum: u64 = 0
+    for _ in 0..100000 {
+        let copy = xs.share()
+        sum += copy.len().black_box()
+        copy.release()
+    }
+    let copied = (std.perf.now_ns() - start) / 100000
+
+    start = std.perf.now_ns()
+    for round in 0..2000 {
+        let copy = xs.share()
+        copy.set(place(0, round), make(round))
+        copy.release()
+    }
+    let one = (std.perf.now_ns() - start) / 2000
+
+    // The best of some rounds, each on a new copy that shares everything at its start.
+    let changes: [u64; 4] = [1, 100, 10000, 100000]
+    let best_set: [u64; 4] = [std.u64.MAX; 4]
+    let best_root: [u64; 4] = [std.u64.MAX; 4]
+    for c in 0..4 {
+        for round in 0..(if changes[c] < 1000 { 200u64 } else { 10 }) {
+            let copy = xs.share()
+            start = std.perf.now_ns()
+            for i in 0..changes[c] { copy.set(place(i, round), make(i + round)) }
+            best_set[c] = std.num.min(best_set[c], std.perf.now_ns() - start)
+            start = std.perf.now_ns()
+            let _ = copy.root(s)[0].black_box()
+            best_root[c] = std.num.min(best_root[c], std.perf.now_ns() - start)
+            copy.release()
+        }
+    }
+    xs.release()
+    say("  made from its items", made)?
+    say("  root anew", anew)?
+    say("  copy and release", copied)?
+    say("  copy, one change, release", one)?
+    for c in 0..4 {
+        say("  ${changes[c]} scattered changes to a copy", best_set[c])?
+        say("  root after them", best_root[c])?
+    }
+    std.sys.Stdio.write_out("  memory: items ${(with_items - before) / 1024} MB, tree ${(with_tree - with_items) / 1024} MB\n")?
+}
+
+/// Times one list, or the whole state, so that memory of another one doesn't get in the way.
+priv fn time_state(which: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s = spec.Spec.mainnet(.Fulu)
+    let blank = ssz.Ssz.zero<types.Validator>(s)
+    if which == "validators" {
+        time_list<types.Validator, types.shape.Registry>("validators", s, Vec.filled(COUNT, blank)) { i =>
+            let v = blank
+            v.effective_balance = i
+            v
+        }?
+    }
+    if which == "balances" {
+        time_list<u64, types.shape.Registry>("balances", s, Vec.from_fn(COUNT) { i => 32000000000 + i }) { i => i }?
+    }
+    if which == "participation" {
+        time_list<u8, types.shape.Registry>("participation", s, Vec.filled(COUNT, 0u8)) { i => (i & 7).to_u8() }?
+    }
+    if which == "all" { whole_state(s)? }
+}
+
+/// A block's changes to a whole state, and the state's root after them.
+priv fn whole_state(s: spec.Spec) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("\nthe whole state\n")?
+    let state = ssz.Live.zero<types.BeaconState>(s)
+    let blank = ssz.Ssz.zero<types.Validator>(s)
+    state.validators.replace(Vec.filled(COUNT, blank))
+    state.balances.replace(Vec.from_fn(COUNT) { i => 32000000000 + i })
+    state.inactivity_scores.replace(Vec.filled(COUNT, 0u64))
+    state.previous_epoch_participation.replace(Vec.filled(COUNT, 7u8))
+    state.current_epoch_participation.replace(Vec.filled(COUNT, 0u8))
+    let start = std.perf.now_ns()
+    let _ = ssz.Live.root(mut state, s)[0].black_box()
+    let anew = std.perf.now_ns() - start
+    start = std.perf.now_ns()
+    for _ in 0..10000 { ssz.Live.release(ssz.Live.share(state)) }
+    let copied = (std.perf.now_ns() - start) / 10000
+
+    let best: [u64; 3] = [std.u64.MAX; 3]
+    for round in 0..20 {
+        let copy = ssz.Live.share(state)
+        start = std.perf.now_ns()
+        copy.slot += round
+        copy.block_roots.set(round, [1; 32])
+        copy.state_roots.set(round, [2; 32])
+        copy.randao_mixes.set(round, [3; 32])
+        // A sync committee's rewards, withdrawals, and the votes of one of 32 slots.
+        let paid: Vec<u64> = Vec.from_fn(530) { i => place(i, round) }
+        paid.sort_u64()
+        copy.balances.edit_at(paid) { _, mut balance => balance += 9 }
+        let voters: Vec<u64> = Vec.from_fn(COUNT / 32) { i => place(i, round) }
+        voters.sort_u64()
+        copy.current_epoch_participation.edit_at(voters) { _, mut flags => flags = 7 }
+        best[0] = std.num.min(best[0], std.perf.now_ns() - start)
+        start = std.perf.now_ns()
+        let _ = ssz.Live.root(mut copy, s)[0].black_box()
+        best[1] = std.num.min(best[1], std.perf.now_ns() - start)
+        start = std.perf.now_ns()
+        ssz.Live.release(move copy)
+        best[2] = std.num.min(best[2], std.perf.now_ns() - start)
+    }
+    ssz.Live.release(move state)
+    say("  root anew", anew)?
+    say("  copy and release", copied)?
+    say("  a block's changes to a copy", best[0])?
+    say("  root after them", best[1])?
+    say("  release after them", best[2])?
+}
