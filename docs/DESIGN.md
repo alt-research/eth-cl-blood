@@ -500,9 +500,10 @@ The official tests don't notice if only the first cell of a batch is checked, or
 
 `pkg/fork_choice` keeps all blocks since the last final one in a list, each after the one that it builds on. So a few passes over the list take the place of walks from block to block, which the specifications describe.
 
-- **Votes.** Going through a million votes for each head takes longer than all the rest. So each node keeps the balance that votes for it, and a new vote only takes a balance from one node and gives it to another. If more than one in eight votes has moved since the last head, as while a node catches up, all are counted again in one pass instead.
+- **Votes.** Going through a million votes for each head takes longer than all the rest. So each node keeps the balance that votes for it, and a new vote only takes a balance from one node and gives it to another. If more than one in eight votes has moved since the last head, as while a node catches up, all are counted again in one pass instead. Who voted with a block's attestations comes from the state transition (`Context.take_counted`), which found it anyway. Messages and balances are in random places of the memory, so they are read in groups of 32 before they are changed, and many reads run at the same time.
 - **Nodes.** From Gloas on, a block has three nodes: itself, the chain with its payload, and the chain without it. Every block has room for all three, so that the older forks take the same way.
-- **What an epoch would justify.** This depends on all validators, and going through them took longer than the rest of a block. So each block keeps the balance of who attested to the right checkpoints, and the next one of the same epoch only adds those whose vote it brought. A block that slashes someone counts them anew. The official tests compare both ways after every block.
+- **What an epoch would justify.** This depends on all validators, and going through them took longer than the rest of a block. So each block keeps the balance of who attested to the right checkpoints, and the next one of the same epoch only adds those whose vote it brought. The state transition counts them while it sets their flags. Slashed ones don't count here, but they get flags, too, so the sums remember who they are. A block that slashes someone counts everything anew, on all threads. Own tests compare both ways after every block.
+- **The first block of an epoch** needs the state at the epoch's start with its root, these sums, and the balances of the checkpoint that becomes justified. All of that depends only on the head, so `prepare_epoch_parallel` makes it in the slot before. Each part is kept with the checkpoint that it is for, and a block of another branch doesn't get it.
 - **States.** Every block has its state, and they share all pages that didn't change. The states at the start of an epoch are made once and kept for all blocks and votes that need them.
 - **States that rest.** While the chain is well, the last final block is three or four epochs old. Without finality, blocks and their states only become more: Hoodi's take 4 MiB each. So after each block, `rest(head, most)` lets the states of older blocks go. It keeps those of the newest `most` blocks and their parents, the newest ones of the head's chain, the checkpoints, the last four that came back, and the first block's. Of the head's chain, the first state in every eight epochs stays as well, and fewer of them the older they are, so that a day without finality has about ten. Whoever needs another one gets the reason `RESTING`, and can come again after the next revival: `next_revival` gives the work, any thread can `run` it with the blocks from the disk, and `finish_revival` takes the state. Nothing waits for that in between.
 - **Who can ask for them.** A block on an old parent only counts if its proposer signed it, which the last final state is enough to tell. Then it costs one revival at most. Proposers together can wait for 4 states and ask for 16 in an epoch, and whatever nobody has checked for one and 4, so that strangers can't keep a node busy. The store itself always gets what it needs. All votes of an epoch and a branch need the same state, that of their target.
@@ -521,6 +522,17 @@ Times on one thread with a million validators and a chain of 320 blocks that isn
 | Head after it | 18 µs |
 
 `speed choice` repeats this.
+
+Times with the same 374 real blocks of Hoodi, 6 threads, with all signatures checked. Before and after the sums came from the state transition, programs taking turns, three rounds, medians in ms. A shared cloud machine with about 20 other busy threads, so these are longer than on a quiet one.
+
+| Block | | Check | Add |
+| --- | --- | --- | --- |
+| Usual one | before | 27 to 35 | 4.7 to 5.4 |
+| | now | 13 to 14 | 2.3 to 2.5 |
+| First of an epoch, prepared | before | 90 to 129 | 62 to 75 |
+| | now | 14 | 8.1 to 8.6 |
+
+Without `prepare_epoch`, the first block of an epoch still takes about 160 and 80 ms there. `conformance store … most=64 ahead` repeats this.
 
 Memory of a store that gets 374 real blocks of Hoodi (1.74 million validators, 12 epochs) while nothing is dropped as final. One run each on a shared cloud machine with 3 threads, in MiB for the whole program, which also has all blocks in memory. `conformance store` repeats this.
 

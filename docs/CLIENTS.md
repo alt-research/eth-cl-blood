@@ -108,6 +108,7 @@ The code here is written anew from the [consensus specs](https://github.com/ethe
 | | Lodestar `packages/beacon-node/src/chain/regen` | States of 64 blocks in memory, the head's always. Others are made again from blocks, with a queue that has an end. |
 | | Lighthouse `beacon_node/store/src/state_cache.rs` | A fixed number of states, and which of them go first: never the head's. |
 | | Teku `ethereum/dataproviders` (`CachingTaskQueue`) | Two who need the same state wait for the same work. It starts from the nearest state on the way. |
+| Sums of attested balances | Lighthouse `progressive_balances_cache.rs`, Lodestar `epochCache.ts` | The state transition counts them while it sets flags, and slashed validators don't count. Here the sums stay with the block in the store, and the state transition only says what a block brought. |
 | Votes that wait for a block | eth-cl-rattle `crates/pools` | Votes are kept by their data, the block that decided the committees, and the committee. From Izar on nothing is put together, so what counts is the order of the validator's specification and the room for signatures. |
 | | Lighthouse `operation_pool` (`max_cover`, `attestation`) | No vote gains worth when another one is taken, so only the one that looks best has to be counted anew. What the parent's payload asked for can make an exit invalid. |
 | | Lodestar `chain/opPools` | A bound for the sums of a committee. A sum that shares nobody with another one is joined to it, and single votes fill the gaps. |

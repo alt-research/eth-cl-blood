@@ -81,9 +81,17 @@ priv fn keep_advanced(mut store: Store, keep: |u64, types.Checkpoint| -> bool) {
     }
 }
 
+/// How much each validator counts by a checkpoint's state, and all of them together.
+priv struct Weighed { checkpoint: types.Checkpoint, each: Vec<u64>, sum: u64 }
+
 /// How much each validator of a state counts, and all of them together. From Izar on, only the core
 /// counts.
 priv fn voting_balances(state: types.BeaconState, s: spec.Spec) -> (Vec<u64>, u64) {
+    provide { std.tasks.Tasks.Deterministic } { voting_balances_parallel(state, s) }
+}
+
+/// The same on all threads that `Tasks` gives.
+priv fn voting_balances_parallel(state: types.BeaconState, s: spec.Spec) -> (Vec<u64>, u64) needs { std.tasks.Tasks } {
     let epoch = transition.get_current_epoch(state, s)
     let each: Vec<u64> = Vec.with_capacity(state.validators.len())
     let sum: u64 = 0
@@ -99,11 +107,18 @@ priv fn voting_balances(state: types.BeaconState, s: spec.Spec) -> (Vec<u64>, u6
         for balance in each { sum = sum.saturating_add(balance) }
         return (each, sum)
     }
-    state.validators.each { _, validator =>
-        let counts = !validator.slashed && transition.is_active_validator(validator, epoch)
-        let balance: u64 = if counts { validator.effective_balance } else { 0 }
-        each.push(balance)
-        sum = sum.saturating_add(balance)
+    let count = state.validators.len()
+    let parts = std.tasks.par_map_dynamic(starts_of(count), 1) { from =>
+        let some: Vec<u64> = Vec.with_capacity(LOOKED_AT_ONCE)
+        state.validators.each_in(from, std.num.min<u64>(from + LOOKED_AT_ONCE, count)) { _, validator =>
+            let counts = !validator.slashed && transition.is_active_validator(validator, epoch)
+            some.push(if counts { validator.effective_balance } else { 0 })
+        }
+        some
+    }
+    for part in parts {
+        for balance in part { sum = sum.saturating_add(balance) }
+        each.append_copy(part)
     }
     (each, sum)
 }
@@ -118,9 +133,12 @@ priv fn core_of(state: types.BeaconState, s: spec.Spec, epoch: u64) -> Vec<u64> 
 priv fn weigh_validators(mut store: Store) needs { bls.Blst } fails { transition.Invalid } {
     let checkpoint = counted(store, store.justified)
     if store.balances_at is .Some(known) && known == checkpoint { return }
-    let at = advance_to(mut store, checkpoint, .Store)?
-    let s = store.rules[store.advanced[at].fork.index()]
-    let (each, sum) = voting_balances(store.advanced[at].state, s)
+    let ready = std.mem.replace(mut store.next_balances, .None)
+    let (each, sum) = if move ready is .Some(weighed) && weighed.checkpoint == checkpoint { (weighed.each, weighed.sum) } else {
+        let at = advance_to(mut store, checkpoint, .Store)?
+        voting_balances(store.advanced[at].state, store.rules[store.advanced[at].fork.index()])
+    }
+    let s = store.rules[0]
     store.per_slot = std.num.max<u64>(sum, s.effective_balance_increment) / s.slots_per_epoch
     store.balances = move each
     for i in 0..std.num.min<u64>(store.balances.len(), store.equivocating.len()) { if store.equivocating[i] { store.balances[i] = 0 } }
@@ -128,9 +146,10 @@ priv fn weigh_validators(mut store: Store) needs { bls.Blst } fails { transition
     store.is_tallied = false
 }
 
-/// Makes the state at the start of the next epoch for the head and hashes it, so that the first block
-/// there doesn't have to wait for either. A node calls it in the last third of an epoch's last slot. The
-/// state is kept with the head's root and the epoch: a block that builds on another one doesn't get it.
+/// Makes the state at the start of the next epoch for the head and hashes it, and looks at all validators
+/// for the sums of that epoch, so that the first block there doesn't have to wait for any of this. A node
+/// calls it in the last third of an epoch's last slot. The state is kept with the head's root and the epoch:
+/// a block that builds on another one doesn't get it.
 pub fn Store.prepare_epoch(mut store: Store) needs { bls.Blst } fails { transition.Invalid } {
     provide { std.tasks.Tasks.Deterministic } { store.prepare_epoch_parallel()? }
 }
@@ -139,7 +158,16 @@ pub fn Store.prepare_epoch(mut store: Store) needs { bls.Blst } fails { transiti
 pub fn Store.prepare_epoch_parallel(mut store: Store) needs { bls.Blst, std.tasks.Tasks } fails { transition.Invalid } {
     let head = store.head()?
     let at = advance_to_parallel(mut store, types.Checkpoint { epoch: store.current_epoch().saturating_add(1), root: store.blocks[head.place].root }, .Store)?
-    let _ = transition.state_root_parallel(mut store.advanced[at].state, store.rules[store.advanced[at].fork.index()])
+    let s = store.rules[store.advanced[at].fork.index()]
+    let _ = transition.state_root_parallel(mut store.advanced[at].state, s)
+    if store.advanced[at].targets is .None && has_flags(s) { store.advanced[at].targets = .Some(targets_of_parallel(store.advanced[at].state, s)?) }
+    // If the epoch's end makes another checkpoint the justified one, its state says who counts.
+    let next = counted(store, if store.unrealized_justified.epoch > store.justified.epoch { store.unrealized_justified } else { store.justified })
+    let is_known = store.balances_at == .Some(next) || store.next_balances is .Some(weighed) && weighed.checkpoint == next
+    if is_known { return }
+    let base = advance_to_parallel(mut store, next, .Store)?
+    let (each, sum) = voting_balances_parallel(store.advanced[base].state, store.rules[store.advanced[base].fork.index()])
+    store.next_balances = .Some(Weighed { checkpoint: next, each: move each, sum })
 }
 
 /// Looks at the state of a block's chain in an epoch, which isn't before the block's own: that after the
