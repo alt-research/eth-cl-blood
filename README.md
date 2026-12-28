@@ -28,6 +28,9 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | Fork choice of all forks, with late payloads and optimistic sync | 980 of 980 cases of `fork_choice`, 10 of 10 of `sync`, and 10,304 of 10,304 of the specs' compliance tests (minimal, Altair to Gloas) |
 | What a validator must not sign (EIP-3076), with a record on disk | 38 of 38 cases |
 | Keystores and keys from seeds (EIP-2333, 2334, 2335 and BIP-39) | the examples in these EIPs |
+| The deposit contract's tree, with its snapshots (EIP-4881) | 512 of 512 cases |
+| Votes, operations and bids that wait for a block, and blocks of all forks made from them | None are published. In the tests, each block of a chain through all forks passes the whole transition with its signatures |
+| Networks' files: `config.yaml`, the first state, nodes to start from | The files of mainnet, Sepolia and Hoodi say the same as what is built in |
 | Everything else | Not there yet |
 
 ## Try it
@@ -52,6 +55,8 @@ blood build conformance.main -o conformance
 tools/get_discv5_vectors.sh
 ./conformance discv5 .native/discv5/discv5-wire-test-vectors.md
 ./conformance slashing PATH/TO/SLASHING-PROTECTION-TESTS
+./conformance deposits PATH/TO/EIP-4881-TESTS
+./conformance networks PATH/TO/NETWORKS
 ```
 
 The program names each case that fails, and counts those that it can't run yet.
@@ -74,6 +79,9 @@ The program names each case that fails, and counts those that it can't run yet.
 | `pkg/discv5` | Node records and node discovery v5.1, without a socket |
 | `pkg/discv5_udp` | The socket and the clock for it |
 | `pkg/fork_choice` | Blocks, votes and payloads as a node learns of them, and the head that follows |
+| `pkg/pools` | What waits for a block: votes, sync committees, slashings, exits, payload votes and bids |
+| `pkg/produce` | Blocks and blinded blocks, their sidecars, and the deposits that they need |
+| `pkg/network_config` | Reads the files that describe a network, and knows mainnet, Sepolia and Hoodi without |
 | `pkg/sidecars` | Which columns a node keeps, and whether blobs and columns are those of their block |
 | `pkg/slashing_protection` | What a validator has signed, on disk before it signs again |
 | `pkg/keystore` | Files with secret keys, and keys from seeds and mnemonics |
