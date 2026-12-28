@@ -29,7 +29,7 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | What a validator must not sign (EIP-3076), with a record on disk | 38 of 38 cases |
 | Blocks, payloads, blobs, columns and states on disk, which survive a stop at any write | The blocks, states and sidecars of 1,888 of these tests come back as they were |
 | Keystores and keys from seeds (EIP-2333, 2334, 2335 and BIP-39) | the examples in these EIPs |
-| A validator client: duties, checks, slashing protection, several nodes, from Electra to Heze | 1,601 of 1,601 tests of blocks and gossip have messages that it would have signed the same way (minimal, all forks). No tests with real nodes yet |
+| A validator client: duties, checks, slashing protection, several nodes, from Electra to Heze | 1,601 of 1,601 tests of blocks and gossip have messages that it would have signed the same way (minimal, all forks). It also ran with a made-up network, and all its questions went to our own Beacon API with made-up answers behind it. Not with a real node yet |
 | Izar's keys that sign, and their secrets for RANDAO | 630 of 636 values that the specs' code gave: keys and signatures, secrets and their tree, signing roots. The other six are bids, which only builders sign. The validator client doesn't use them yet |
 | The Beacon API for validators, explorers and light clients, on an HTTP server of its own. No node stands behind it yet | 751 of 751 chains of `sanity`, `finality` and `random` (minimal) are answered as the files say, and the JSON of all containers agrees with the values of 63,482 of 63,482 cases of `ssz_static` (minimal) |
 | Everything else | Not there yet |

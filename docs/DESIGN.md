@@ -311,7 +311,7 @@ Both payloads have a block access list of 64 KiB. The machine was busy with othe
 
 **Izar.** `pkg/xmss` makes keys and signs with them, `pkg/vrf` has the secrets that take the place of the RANDAO signature, and `Guard.take_leaves` hands out the leaves, each of which may sign only once. The disk has each as used before. The program itself doesn't use them yet, and does nothing in the epochs from Izar on.
 
-**Tests.** The program's effects are services, so a test gives it a made-up network, a disk in memory and a clock that jumps. Six seconds take no time then, and each test runs through many slots: nodes that are slow, hang, lie, contradict each other or are on another branch, a disk that refuses a write, a program that is stopped between writing and sending, and a fork in between. One test runs the whole program over real connections with real signatures. `conformance validators` compares the signing roots and duties with the messages in the official tests of blocks and gossip.
+**Tests.** The program's effects are services, so a test gives it a made-up network, a disk in memory and a clock that jumps. Six seconds take no time then, and each test runs through many slots: nodes that are slow, hang, lie, contradict each other or are on another branch, a disk that refuses a write, a program that is stopped between writing and sending, and a fork in between. One test runs the whole program over real connections with real signatures. Another puts every question to our own `beacon_api`, for each fork from Electra to Heze, and compares both sides. `conformance validators` compares the signing roots and duties with the messages in the official tests of blocks and gossip.
 
 ## What a node keeps on disk
 
