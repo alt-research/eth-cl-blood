@@ -1,0 +1,251 @@
+/// The leaves that each post-quantum key has used, which are on disk before a signature leaves:
+/// `XMSSLeafCounter` of the consensus specs, from Izar on.
+///
+/// A leaf is a one-time key, and one that signs two messages gives itself away. So each message is
+/// signed at a new leaf, whatever it is, and the disk says first that the leaf is used. Each write
+/// reserves more leaves than are needed, so that most signatures need none. A crash loses those, but
+/// never gives one twice, since the next start goes on after them.
+///
+/// The file is written anew each time, and takes the place of the old one in one step. So there is
+/// always a whole one, and one that isn't whole is damage. It lies in the folder of the slashing
+/// protection, whose lock keeps other programs away from both.
+namespace validator_core
+
+/// The leaves of a whole key, `XMSS_KEY_LEAVES`.
+pub const KEY_LEAVES: u64 = 0x1_0000_0000
+/// How many leaves of a key a write reserves.
+priv const AHEAD: u64 = 64
+
+priv const LEAVES_MAGIC: [u8; 8] = b"leaves\x00\x01"
+/// The magic number and the network, and then for each key 40 bytes and two numbers.
+priv const LEAVES_HEAD: u64 = 40
+priv const LEAVES_ENTRY: u64 = 56
+priv const LEAVES_CHECK: u64 = 32
+/// The version of the file that hands the counts over to another program, as our Rattle client has
+/// it.
+priv const LEAVES_VERSION: str = "xmss-leaves-1"
+
+/// Why a key gets no leaf, or can't be counted.
+@derive(Copy, Eq, Show)
+pub enum NoLeaf {
+    /// The key isn't counted here, so nobody knows which of its leaves are used.
+    Unknown
+    /// All of its leaves are used. It needs a new key.
+    Spent
+    /// It's counted already, so it isn't new, or it has another number of leaves.
+    Known
+    /// No key has so many leaves, or so few.
+    Size
+}
+
+/// A leaf that is on disk as used, for one message. Only `Guard.take_leaves` makes one.
+pub linear struct Leaf {
+    priv key: [u8; 40]
+    priv index: u32
+}
+
+pub fn Leaf.key(leaf: Leaf) -> [u8; 40] { leaf.key }
+
+/// Gives a leaf up that signed nothing. It stays used.
+pub fn Leaf.lose(move leaf: Leaf) { let Leaf { .. } = leaf }
+
+@derive(Copy)
+priv struct Count {
+    key: [u8; 40]
+    leaves: u64
+    /// The next leaf to hand out. Those below it are used, or lost.
+    next: u64
+    /// The disk has it that the leaves below this one may have been used.
+    kept: u64
+}
+
+priv struct Leaves {
+    folder: str
+    network: [u8; 32]
+    counts: Vec<Count>
+    /// Something couldn't be written, so nobody knows what the disk has.
+    has_stopped: bool
+}
+
+priv fn Leaves.find(leaves: Leaves, key: [u8; 40]) -> Option<u64> {
+    for i in 0..leaves.counts.len() {
+        if leaves.counts[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+/// Reads the file of a folder. Without one, no key is counted.
+priv fn open_leaves(folder: str, network: [u8; 32]) -> Leaves
+    needs { std.sys.Fs } fails { slashing_protection.Trouble } {
+    let leaves = Leaves { folder: folder.clone(), network, counts: [], has_stopped: false }
+    let file = try { std.sys.Fs.read("$folder/leaves")? } catch {
+        error => {
+            if error.kind is .NotFound { return leaves }
+            fail .Disk { error }
+        }
+    }
+    let end = file.len().saturating_sub(LEAVES_CHECK)
+    let is_whole = end >= LEAVES_HEAD && (end - LEAVES_HEAD) % LEAVES_ENTRY == 0
+        && std.slice.eq(file[..8], LEAVES_MAGIC) && std.slice.eq(file[end..], std.crypto.sha256(file[..end]))
+    if !is_whole { fail .Damaged { damage: .Start } }
+    if !std.slice.eq(file[8..40], network) { fail .Damaged { damage: .OtherNetwork } }
+    for i in 0..(end - LEAVES_HEAD) / LEAVES_ENTRY {
+        let at = LEAVES_HEAD + i * LEAVES_ENTRY
+        let key: [u8; 40] = [0; 40]
+        let _ = std.slice.copy_bytes(mut key, file[at..at + 40])
+        let count = Count { key, leaves: std.bytes.load_u64_le(file, at + 40), next: std.bytes.load_u64_le(file, at + 48), kept: 0 }
+        count.kept = count.next
+        if count.leaves == 0 || count.leaves > KEY_LEAVES || count.next > count.leaves || leaves.find(key) is .Some(_) {
+            fail .Damaged { damage: .Frame { at } }
+        }
+        leaves.counts.push(count)
+    }
+    leaves
+}
+
+/// Puts what the counts say on disk, with a new file in the place of the old one.
+priv fn Leaves.write(mut leaves: Leaves) needs { std.sys.Fs } fails { slashing_protection.Trouble } {
+    let bytes: Vec<u8> = Vec.with_capacity(LEAVES_HEAD + leaves.counts.len() * LEAVES_ENTRY + LEAVES_CHECK)
+    bytes.push_bytes(LEAVES_MAGIC)
+    bytes.push_bytes(leaves.network)
+    for count in leaves.counts {
+        bytes.push_bytes(count.key)
+        bytes.push_u64_le(count.leaves)
+        bytes.push_u64_le(count.kept)
+    }
+    bytes.push_bytes(std.crypto.sha256(bytes))
+    let folder = leaves.folder.clone()
+    try {
+        let file = std.sys.Fs.open("$folder/leaves.new", .Truncate)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, bytes)?
+        std.sys.Fs.sync(file, .Stable)?
+        std.sys.Fs.rename("$folder/leaves.new", "$folder/leaves")?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
+    } catch { error => {
+        leaves.has_stopped = true
+        fail .Disk { error }
+    } }
+}
+
+/// A leaf for each of some keys, in their order, with one write for all. A key that is there more
+/// than once gets as many leaves. When this returns, they are on disk as used. If it fails, nothing
+/// may be signed.
+pub fn Guard.take_leaves(mut guard: Guard, keys: [[u8; 40]]) -> Vec<Result<Leaf, NoLeaf>>
+    needs { std.sys.Fs } fails { slashing_protection.Trouble } {
+    if guard.leaves.has_stopped { fail .Stopped }
+    let found: Vec<Result<([u8; 40], u32), NoLeaf>> = Vec.with_capacity(keys.len())
+    let has_more = false
+    for key in keys {
+        let .Some(i) = guard.leaves.find(key) else {
+            found.push(.Err(.Unknown))
+            continue
+        }
+        let count = guard.leaves.counts[i]
+        if count.next >= count.leaves {
+            found.push(.Err(.Spent))
+            continue
+        }
+        found.push(.Ok((key, count.next.to_u32())))
+        count.next += 1
+        if count.next > count.kept {
+            count.kept = std.num.min<u64>(count.next + AHEAD, count.leaves)
+            has_more = true
+        }
+        guard.leaves.counts[i] = count
+    }
+    if has_more { guard.leaves.write()? }
+    let leaves: Vec<Result<Leaf, NoLeaf>> = Vec.with_capacity(keys.len())
+    for one in found {
+        leaves.push(match one { .Ok((key, index)) => .Ok(Leaf { key, index }), .Err(why) => .Err(why) })
+    }
+    leaves
+}
+
+/// Counts a key from now on that was just made here and never signed. It has `size` leaves: 2^32,
+/// unless it's a key of a test.
+pub fn Guard.count_new_key(mut guard: Guard, key: [u8; 40], size: u64) -> Option<NoLeaf>
+    needs { std.sys.Fs } fails { slashing_protection.Trouble } {
+    if guard.leaves.has_stopped { fail .Stopped }
+    if size == 0 || size > KEY_LEAVES { return .Some(.Size) }
+    if guard.leaves.find(key) is .Some(_) { return .Some(.Known) }
+    guard.leaves.counts.push(Count { key, leaves: size, next: 0, kept: 0 })
+    guard.leaves.write()?
+    .None
+}
+
+/// The leaf where a key signs next, if it's counted. A key that isn't may have signed anything, so
+/// a program shouldn't start with it.
+pub fn Guard.next_leaf(guard: Guard, key: [u8; 40]) -> Option<u64> {
+    let .Some(i) = guard.leaves.find(key) else { return .None }
+    .Some(guard.leaves.counts[i].next)
+}
+
+// ── From one program to another ──
+
+@derive(std.Json)
+priv struct LeavesAbout { interchange_format_version: str, genesis_validators_root: str }
+
+@derive(std.Json)
+priv struct LeavesOf { pubkey: str, leaves: str, next_leaf_index: str }
+
+@derive(std.Json)
+priv struct LeavesFile { metadata: LeavesAbout, data: Vec<LeavesOf> }
+
+/// Why a file of another program can't be taken over.
+@derive(Show)
+pub enum BadLeaves {
+    /// It isn't such a file, or something in it is wrong.
+    Unreadable
+    OtherNetwork
+    /// It has a key that is counted here with another number of leaves.
+    OtherSize
+    Disk { trouble: slashing_protection.Trouble }
+}
+
+/// What all keys have used, for another program. They mustn't sign here any more after that.
+pub fn Guard.export_leaves(guard: Guard) -> str {
+    let data: Vec<LeavesOf> = []
+    for count in guard.leaves.counts {
+        data.push(LeavesOf {
+            pubkey: "0x${std.enc.hex_str(count.key)}"
+            leaves: "${count.leaves}"
+            next_leaf_index: "${count.kept}"
+        })
+    }
+    let metadata = LeavesAbout {
+        interchange_format_version: LEAVES_VERSION.clone()
+        genesis_validators_root: "0x${std.enc.hex_str(guard.leaves.network)}"
+    }
+    std.json.encode(LeavesFile { metadata, data })
+}
+
+/// Adds what another program says has been used, and never less than was used here. All of it, or
+/// nothing.
+pub fn Guard.import_leaves(mut guard: Guard, text: [u8]) needs { std.sys.Fs } fails { BadLeaves } {
+    if guard.leaves.has_stopped { fail .Disk { trouble: .Stopped } }
+    let file: LeavesFile = try { std.json.decode_bytes(text)? } catch { _ => fail .Unreadable }
+    if file.metadata.interchange_format_version != LEAVES_VERSION { fail .Unreadable }
+    let network = std.enc.hex_decode_vec(file.metadata.genesis_validators_root.strip_prefix("0x") ?? "") catch { _ => fail .Unreadable }
+    if !std.slice.eq(network, guard.leaves.network) { fail .OtherNetwork }
+    let counts = guard.leaves.counts.clone()
+    for entry in file.data {
+        let bytes = std.enc.hex_decode_vec(entry.pubkey.strip_prefix("0x") ?? "") catch { _ => fail .Unreadable }
+        let (size, used) = (std.num.parse_u64(entry.leaves) ?? 0, std.num.parse_u64(entry.next_leaf_index) ?? KEY_LEAVES + 1)
+        if bytes.len() != 40 || size == 0 || size > KEY_LEAVES || used > size { fail .Unreadable }
+        let key: [u8; 40] = [0; 40]
+        let _ = std.slice.copy_bytes(mut key, bytes)
+        let is_new = true
+        for i in 0..counts.len() {
+            if counts[i].key == key {
+                if counts[i].leaves != size { fail .OtherSize }
+                counts[i].next = std.num.max<u64>(counts[i].next, used)
+                counts[i].kept = std.num.max<u64>(counts[i].kept, used)
+                is_new = false
+            }
+        }
+        if is_new { counts.push(Count { key, leaves: size, next: used, kept: used }) }
+    }
+    guard.leaves.counts = counts
+    try { guard.leaves.write()? } catch { trouble => fail .Disk { trouble } }
+}
