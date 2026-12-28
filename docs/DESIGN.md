@@ -138,6 +138,16 @@ The state has one type, so an upgrade changes it in place and says only what is 
 
 `transition.upgrade_to` only goes to the next fork. If several start at once, `process_slots` goes through them one by one.
 
+With a million validators, on one thread of a busy machine (more programs than threads), best and worst of two runs:
+
+| Upgrade to | Time |
+|---|---|
+| Electra | 0.23 to 0.31 s |
+| Gloas, without the builders in the queue of deposits | 0.46 to 0.68 s |
+| Izar, with a registered key for everyone | 2.1 to 2.6 s |
+
+The root after it is not in there. Izar changes every validator, so its whole registry has to be hashed anew.
+
 ## Signatures
 
 BLS is [blst](https://github.com/supranational/blst), called through a narrow binding of our own. Blood's own package `bls` refuses every point at infinity and has no batches with random factors, and Ethereum needs both.
