@@ -1,0 +1,255 @@
+/// Requests, as they come in pieces over a connection.
+namespace web
+
+/// What a client wants with a path.
+@derive(Copy, Eq, Show)
+pub enum Method {
+    Get
+    /// Like `Get`, but only the head of the answer is sent.
+    Head
+    Post
+    Put
+    Patch
+    Delete
+    Options
+    /// One that nobody here knows.
+    Other
+}
+
+/// What stands before the body of a request.
+pub struct Head {
+    pub method: Method
+    /// The path as it came, without what is behind the question mark. Signs with a percent are
+    /// not resolved.
+    pub path: str
+    /// What is behind the question mark.
+    pub query: str
+    pub fields: Vec<Field>
+    /// The length of the body, if it was said. Chunks don't say it.
+    pub length: Option<u64>
+    /// Whether there is a body.
+    pub has_body: bool
+    /// Whether the client can get an answer in chunks.
+    priv takes_chunks: bool
+    /// Whether the client may send another request after this one.
+    priv stays: bool
+    /// Whether it waits for a word before it sends the body.
+    priv waits: bool
+}
+
+/// The first field with this name, which has to be in small letters.
+pub fn Head.field(h: Head, name: str) -> Option<view str> from { h } { find_field(h.fields, name) }
+
+pub struct Request {
+    pub head: Head
+    pub body: std.bytes.Bytes
+}
+
+priv fn method_of(name: str) -> Method {
+    match name {
+        "GET" => .Get,
+        "HEAD" => .Head,
+        "POST" => .Post,
+        "PUT" => .Put,
+        "PATCH" => .Patch,
+        "DELETE" => .Delete,
+        "OPTIONS" => .Options,
+        _ => .Other,
+    }
+}
+
+/// Reads a head with its empty line at the end.
+priv fn read_head(bytes: [u8]) -> Head fails { Refusal } {
+    let text = try { std.bytes.to_str(bytes)? } catch { _ => fail bad("the head isn't text") }
+    let end = std.text.find_sub_in(text, 0, text.len(), "\r\n") ?? text.len()
+    let line = text[..end].clone()
+    let parts = line.split(" ")
+    if parts.len() != 3 || !is_token(parts[0]) { fail bad("the first line isn't one of a request") }
+    let is_old = match parts[2] {
+        "HTTP/1.1" => false,
+        "HTTP/1.0" => true,
+        other if other.starts_with("HTTP/") => fail Refusal { status: 505, why: "only HTTP/1.1 is spoken here" },
+        _ => fail bad("the first line isn't one of a request"),
+    }
+
+    // The empty line belongs to no field.
+    let fields = read_fields(text[std.num.min(end + 2, text.len())..text.len() - 2])?
+    let host = single(fields, "host")?
+    if host.is_none() && !is_old { fail bad("no host was said") }
+
+    // A target can also name the host. It then counts instead of the field.
+    let target: view str = parts[1]
+    let signs: [u8] = target
+    for b in signs {
+        if b <= 32 || b >= 127 || b == '#' { fail bad("the path has a character that has to be written with a percent sign") }
+    }
+    let from: u64 = 0
+    if target.starts_with("http://") {
+        from = std.text.find_sub_in(target, 7, target.len(), "/") ?? target.len()
+        for i in 0..fields.len() {
+            if fields[i].name == "host" { fields[i].value = target[7..from].clone() }
+        }
+    } else if !target.starts_with("/") && target != "*" {
+        fail bad("the path doesn't begin with a slash")
+    }
+    let whole: view str = target[from..]
+    let mark = std.text.find_sub_in(whole, 0, whole.len(), "?") ?? whole.len()
+
+    let length: Option<u64> = .None
+    let has_body = false
+    match extent_of(fields)? {
+        .Unsaid => {}
+        .Sized(size) => {
+            length = .Some(size)
+            has_body = size > 0
+        }
+        .Chunked if is_old => fail bad("chunks came with HTTP/1.0"),
+        .Chunked => { has_body = true }
+        .Strange => fail Refusal { status: 501, why: "the body comes in an encoding that isn't known here" },
+    }
+    let waits = false
+    if single(fields, "expect")? is .Some(what) {
+        if !what.eq_ignore_ascii_case("100-continue") {
+            fail Refusal { status: 417, why: "only 100-continue can be expected" }
+        }
+        waits = has_body && !is_old
+    }
+    Head {
+        method: method_of(parts[0]),
+        path: if mark == 0 { "/" } else { whole[..mark].clone() },
+        query: whole[std.num.min(mark + 1, whole.len())..].clone(),
+        length,
+        has_body,
+        takes_chunks: !is_old,
+        stays: !is_old && !lists(fields, "connection", "close"),
+        waits,
+        fields: move fields,
+    }
+}
+
+/// Where an intake is.
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    /// Nothing came since the last request.
+    Idle
+    /// A part of a head came.
+    InHead
+    /// The head is there, and somebody has to say whether the body is wanted.
+    Asks
+    /// A part of the body came.
+    InBody
+    /// A whole request is there.
+    Whole
+}
+
+/// Makes requests of what comes over one connection, in whatever pieces it comes.
+pub struct Intake {
+    /// What came and wasn't used yet, from `at` on.
+    priv input: std.bytes.Bytes
+    priv at: u64
+    /// How far the search for the end of the head has come, counted from `at`.
+    priv seen: u64
+    priv stage: Stage
+    priv head: Option<Head>
+    priv body: Body
+    priv most_head: u64
+}
+
+pub fn Intake.new(most_head: u64) -> Intake {
+    Intake {
+        input: std.bytes.Bytes.new(),
+        at: 0,
+        seen: 0,
+        stage: .Idle,
+        head: .None,
+        body: Body { bytes: std.bytes.Bytes.new(), next: .Nothing, most: 0 },
+        most_head,
+    }
+}
+
+pub fn Intake.stage(i: Intake) -> Stage { i.stage }
+
+/// The head of the request that comes now.
+pub fn Intake.head(i: Intake) -> Option<view Head> from { i } {
+    if i.head is .Some(head) { .Some(head) } else { .None }
+}
+
+/// How many bytes of the body came so far.
+pub fn Intake.came(i: Intake) -> u64 { i.body.bytes.len() }
+
+/// Adds what came next.
+pub fn Intake.add(mut i: Intake, bytes: [u8]) { i.input.push_bytes(bytes) }
+
+/// Goes on with what is there, until a request is whole, the head asks for an answer, or more has
+/// to come.
+pub fn Intake.step(mut i: Intake) -> Stage fails { Refusal } {
+    if i.stage is .Idle {
+        // A client may end its last request with an empty line too much.
+        while i.input.len() - i.at >= 2 && i.input.byte(i.at) == '\r' && i.input.byte(i.at + 1) == '\n' { i.at += 2 }
+        i.tidy()
+        let left = i.input.len() - i.at
+        if left == 0 || (left == 1 && i.input.byte(i.at) == '\r') { return .Idle }
+        i.stage = .InHead
+        i.seen = 0
+    }
+    if i.stage is .InHead {
+        let rest = i.input.view_of()[i.at..]
+        let looked = std.num.min(rest.len(), i.most_head)
+        let end = find_end(rest[..looked], mut i.seen)?
+        let .Some(size) = end else {
+            if looked == i.most_head { fail Refusal { status: 431, why: "the head is too long" } }
+            return .InHead
+        }
+        i.head = .Some(read_head(rest[..size])?)
+        i.at += size
+        i.stage = .Asks
+    }
+    if i.stage is .InBody {
+        if take_body(mut i.body, i.input.view_of(), mut i.at)? { i.stage = .Whole }
+        i.tidy()
+    }
+    i.stage
+}
+
+/// Takes the body, if it isn't longer than this.
+pub fn Intake.allow(mut i: Intake, most: u64) fails { Refusal } {
+    let .Some(head) = i.head else { return }
+    if (head.length ?? 0) > most { fail Refusal { status: 413, why: "the body is too long" } }
+    let next: Next = if !head.has_body { .Nothing } else if head.length is .Some(size) { .Bytes(size) } else { .Size }
+    // Only so much space at first: a length costs nothing to claim.
+    let space = std.num.min(head.length ?? 0, 65_536)
+    i.body = Body { bytes: std.bytes.Bytes.with_capacity(space), next, most }
+    i.stage = .InBody
+}
+
+/// Whether the client waits for a word before it sends the body, and hasn't sent any of it.
+pub fn Intake.is_awaited(i: Intake) -> bool {
+    let .Some(head) = i.head else { return false }
+    head.waits && i.input.len() == i.at
+}
+
+/// Gives the request that is there as a whole, and goes on with the next.
+pub fn Intake.take(mut i: Intake) -> Option<Request> {
+    if !(i.stage is .Whole) { return .None }
+    let head = std.mem.replace(mut i.head, .None)
+    let body = std.mem.replace(mut i.body.bytes, std.bytes.Bytes.new())
+    i.stage = .Idle
+    let .Some(first) = move head else { return .None }
+    .Some(Request { head: move first, body: move body })
+}
+
+/// Drops what was used, if that is cheap.
+priv fn Intake.tidy(mut i: Intake) {
+    if i.at == i.input.len() {
+        i.input.clear()
+        i.at = 0
+    } else if i.at > 65_536 {
+        i.input.consume(i.at)
+        i.at = 0
+    }
+}
+
+/// How many bytes of the body may be read straight into it.
+priv fn wanted_bytes(i: Intake) -> Option<u64> {
+    if i.stage is .InBody && i.input.len() == i.at && i.body.next is .Bytes(left) && left > 0 { .Some(left) } else { .None }
+}

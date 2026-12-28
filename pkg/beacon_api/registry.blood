@@ -1,0 +1,325 @@
+/// The validators and builders in a state.
+namespace beacon_api
+
+/// How many validators are looked at before it is seen whether some of the answer can be sent.
+priv const AT_ONCE: u64 = 512
+
+priv const STATUSES: [str; 9] = [
+    "pending_initialized", "pending_queued", "active_ongoing", "active_exiting", "active_slashed",
+    "exited_unslashed", "exited_slashed", "withdrawal_possible", "withdrawal_done",
+]
+
+/// How a validator is doing in an epoch, as its place in `STATUSES`.
+priv fn status_in(validator: types.Validator, epoch: u64) -> u64 {
+    if validator.activation_epoch > epoch {
+        return if validator.activation_eligibility_epoch == spec.FAR_FUTURE { 0 } else { 1 }
+    }
+    if validator.exit_epoch > epoch {
+        return if validator.exit_epoch == spec.FAR_FUTURE { 2 } else if validator.slashed { 4 } else { 3 }
+    }
+    if validator.withdrawable_epoch > epoch { return if validator.slashed { 6 } else { 5 } }
+    // The effective balance decides, as with Lighthouse and Nimbus.
+    if validator.effective_balance != 0 { 7 } else { 8 }
+}
+
+/// The statuses that a text stands for, a bit for each.
+priv fn statuses_of(text: str) -> u64 fails { web.Refusal } {
+    let found: u64 = 0
+    for i in 0..STATUSES.len() {
+        let status = STATUSES[i].clone()
+        let is_in_group = text.len() < status.len() && status.starts_with(text) && status.byte(text.len()) == '_'
+        // A group is one word, so no part of one and nothing with a line in it.
+        if status == text || (is_in_group && !text.contains("_")) { found |= 1u64 << i }
+    }
+    if found == 0 { fail bad("Invalid validator status: ${short(text)}") }
+    found
+}
+
+/// All statuses that some texts stand for, or all if there are no texts.
+priv fn wanted_statuses(texts: Vec<str>) -> u64 fails { web.Refusal } {
+    if texts.len() == 0 { return std.u64.MAX }
+    let found: u64 = 0
+    for text in texts { found |= statuses_of(text)? }
+    found
+}
+
+/// A key as it is compared here. Those of Izar are shorter.
+priv fn wide_key(bytes: [u8]) -> [u8; 48] {
+    let key: [u8; 48] = [0; 48]
+    let _ = std.slice.copy_bytes(mut key[..bytes.len()], bytes)
+    key
+}
+
+priv fn key_of(validator: types.Validator, s: spec.Spec) -> [u8; 48] { if s.has(.Izar) { wide_key(validator.pq_pubkey) } else { validator.pubkey } }
+
+/// Writes a key as it is in this fork.
+priv fn put_key(mut out: std.bytes.Bytes, validator: types.Validator, s: spec.Spec) {
+    if s.has(.Izar) { put_hex(mut out, "pubkey", validator.pq_pubkey) } else { put_hex(mut out, "pubkey", validator.pubkey) }
+}
+
+/// Finds keys among some others, so that all validators can be looked through once for many keys.
+priv struct Finder {
+    /// Eight bytes of each key and its place, in order.
+    marks: Vec<(u64, u64)>
+    /// Which ends of marks there are at all.
+    ends: Vec<bool>
+    keys: Vec<[u8; 48]>
+}
+
+/// Eight bytes that differ, unlike the first ones of a key.
+@inline
+priv fn mark_of(key: [u8]) -> u64 { std.bytes.load_u64_le(key, 8) }
+
+priv fn new_finder(move keys: Vec<[u8; 48]>) -> Finder {
+    let marks: Vec<(u64, u64)> = Vec.with_capacity(keys.len())
+    let ends: Vec<bool> = Vec.filled(65_536, false)
+    for i in 0..keys.len() {
+        let mark = mark_of(keys[i])
+        marks.push((mark, i))
+        ends[mark & 0xffff] = true
+    }
+    std.slice.sort(mut marks)
+    Finder { marks, ends, keys }
+}
+
+/// Calls `each` with the places of the keys that are the same as this one.
+priv fn find_key(finder: Finder, key: [u8], each: |u64| -> ()) {
+    let mark = mark_of(key)
+    if !finder.ends[mark & 0xffff] { return }
+    let low: u64 = 0
+    let high = finder.marks.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if finder.marks[middle].0 < mark { low = middle + 1 } else { high = middle }
+    }
+    let i = low
+    while i < finder.marks.len() && finder.marks[i].0 == mark {
+        let place = finder.marks[i].1
+        if finder.keys[place] == wide_key(key) { each(place) }
+        i += 1
+    }
+}
+
+/// Those whom a request names.
+priv struct Who {
+    indices: Vec<u64>
+    keys: Vec<[u8; 48]>
+}
+
+/// Reads how a request names validators or builders: by their number or by their key.
+priv fn read_who(texts: Vec<str>) -> Who fails { web.Refusal } {
+    let who = Who { indices: [], keys: [] }
+    for text in texts {
+        if !text.starts_with("0x") {
+            let .Some(index) = number(text) else { fail bad("Invalid validator ID: ${short(text)}") }
+            who.indices.push(index)
+            continue
+        }
+        // 48 bytes, or 40 from Izar on.
+        let bytes: Option<Vec<u8>> = .None
+        if text.len() == 98 || text.len() == 82 { bytes = ssz.digits_to_bytes(text) }
+        let .Some(bytes) = bytes else { fail bad("Invalid validator ID: ${short(text)}") }
+        who.keys.push(wide_key(bytes))
+    }
+    who
+}
+
+/// Puts numbers in order, each once.
+priv fn sort_once(mut numbers: Vec<u64>) {
+    std.slice.sort_u64(mut numbers)
+    let kept: u64 = 0
+    for i in 0..numbers.len() {
+        if kept > 0 && numbers[i] == numbers[kept - 1] { continue }
+        numbers[kept] = numbers[i]
+        kept += 1
+    }
+    numbers.truncate(kept)
+}
+
+/// The places of the validators that a request names, in order and each once. Nothing if it names
+/// nobody, which means everybody. Those that the state doesn't know are left out.
+priv fn places_of(known: Known, move who: Who) -> Option<Vec<u64>> {
+    let Who { indices, keys } = move who
+    if indices.len() == 0 && keys.len() == 0 { return .None }
+    let count = known.state.validators.len()
+    let places: Vec<u64> = []
+    for index in indices { if index < count { places.push(index) } }
+    if keys.len() > 0 {
+        let is_late = known.s.has(.Izar)
+        let finder = new_finder(move keys)
+        known.state.validators.each { i, validator =>
+            if is_late { find_key(finder, validator.pq_pubkey) { _ => places.push(i) } } else { find_key(finder, validator.pubkey) { _ => places.push(i) } }
+        }
+    }
+    sort_once(mut places)
+    .Some(places)
+}
+
+/// What is told of each validator.
+@derive(Copy, Eq)
+priv enum Told { Everything, Balance, Identity }
+
+/// Writes what is wanted of each validator in `places`, or of all if there are no places. Only
+/// those with one of `statuses` count.
+priv fn write_validators(call: Call, mut a: web.Answer, known: Known, places: Option<Vec<u64>>, statuses: u64, told: Told) needs { web.Out } {
+    let s = known.s
+    let epoch = known.place.slot / s.slots_per_epoch
+    let is_first = true
+    let count = match places {
+        .Some(some) => some.len(),
+        .None => known.state.validators.len(),
+    }
+    let balances: Vec<u64> = Vec.with_capacity(AT_ONCE)
+    let at: u64 = 0
+    while at < count {
+        let to = std.num.min(at + AT_ONCE, count)
+        // All of them are one run, and those with a place are runs of one.
+        let runs = if places.is_some() { to - at } else { 1 }
+        for run in 0..runs {
+            let (from, end) = match places {
+                .Some(some) => (some[at + run], some[at + run] + 1),
+                .None => (at, to),
+            }
+            balances.clear()
+            known.state.balances.each_in(from, end) { _, balance => balances.push(balance) }
+            known.state.validators.each_in(from, end) { i, validator =>
+                let status = status_in(validator, epoch)
+                if (statuses >> status) & 1 == 1 {
+                    if !is_first && call.form == .Json { a.body.push_byte(',') }
+                    is_first = false
+                    if call.form == .Ssz {
+                        push_raw(mut a.body, told, i, validator, balances[i - from], s)
+                    } else {
+                        push_told(mut a.body, told, i, validator, balances[i - from], status, s)
+                    }
+                }
+            }
+        }
+        if !web.Out.flow(mut a) { return }
+        at = to
+    }
+}
+
+/// The SSZ of what is told of a validator. All are equally long, so a list of them is one after
+/// the other.
+priv fn push_raw(mut out: std.bytes.Bytes, told: Told, index: u64, validator: types.Validator, balance: u64, s: spec.Spec) {
+    out.push_u64_le(index)
+    if told == .Balance {
+        out.push_u64_le(balance)
+    } else {
+        if s.has(.Izar) { out.push_bytes(validator.pq_pubkey) } else { out.push_bytes(validator.pubkey) }
+        out.push_u64_le(validator.activation_epoch)
+    }
+}
+
+/// The same in JSON.
+priv fn push_told(mut out: std.bytes.Bytes, told: Told, index: u64, validator: types.Validator, balance: u64, status: u64, s: spec.Spec) {
+    out.push_str("{\"index\":")
+    ssz.push_number(mut out, index)
+    match told {
+        .Identity => {
+            put_key(mut out, validator, s)
+            put_number(mut out, "activation_epoch", validator.activation_epoch)
+        }
+        _ => {
+            out.push_str(",\"balance\":")
+            ssz.push_number(mut out, balance)
+            if told == .Everything {
+                out.push_str(",\"status\":\"")
+                out.push_str(STATUSES[status])
+                out.push_str("\",\"validator\":")
+                ssz.Ssz.json(validator, s, mut out)
+            }
+        }
+    }
+    out.push_byte('}')
+}
+
+/// The validators that a request names and that have one of some statuses.
+priv fn tell_validators(call: Call, mut a: web.Answer) needs { Chain, web.Out } fails { web.Refusal } {
+    let is_post = call.body.len() > 0
+    let who = read_who(if is_post { listed_as(call, "ids")? } else { all_of(call, "id") })?
+    let statuses = wanted_statuses(if is_post { listed_as(call, "statuses")? } else { all_of(call, "status") })?
+    tell_all(call, mut a, move who, statuses, .Everything)?
+}
+
+/// Answers with a list of what is wanted of some validators.
+priv fn tell_all(call: Call, mut a: web.Answer, move who: Who, statuses: u64, told: Told) needs { Chain, web.Out } fails { web.Refusal } {
+    let known = move take_state(call, find_state(call)?)?
+    defer release_known(move known)
+    let places = places_of(known, move who)
+    if call.form == .Ssz { a.kind(SSZ) } else {
+        open_of_state(mut a, known.place)
+        a.body.push_byte('[')
+    }
+    write_validators(call, mut a, known, places, statuses, told)
+    if call.form == .Json { a.body.push_str("]}") }
+}
+
+priv fn tell_validator(call: Call, mut a: web.Answer) needs { Chain } fails { web.Refusal } {
+    let who = read_who([call.places[1].clone()])?
+    let known = move take_state(call, find_state(call)?)?
+    defer release_known(move known)
+    let places = places_of(known, move who) ?? []
+    if places.len() == 0 { fail unknown("Validator not found") }
+    let validator = known.state.validators.at(places[0])
+    open_of_state(mut a, known.place)
+    push_told(mut a.body, .Everything, places[0], validator, known.state.balances.at(places[0]), status_in(validator, known.place.slot / known.s.slots_per_epoch), known.s)
+    a.body.push_byte('}')
+}
+
+priv fn tell_balances(call: Call, mut a: web.Answer) needs { Chain, web.Out } fails { web.Refusal } {
+    let who = read_who(if call.body.len() > 0 { listed(call)? } else { all_of(call, "id") })?
+    tell_all(call, mut a, move who, std.u64.MAX, .Balance)?
+}
+
+/// The keys of validators, and since when they are active.
+priv fn tell_identities(call: Call, mut a: web.Answer) needs { Chain, web.Out } fails { web.Refusal } {
+    tell_all(call, mut a, read_who(listed(call)?)?, std.u64.MAX, .Identity)?
+}
+
+priv const BUILDER_STATUSES: [str; 3] = ["pending", "active", "exited"]
+
+/// The builders that a request names and that have one of some statuses.
+priv fn tell_builders(call: Call, mut a: web.Answer) needs { Chain } fails { web.Refusal } {
+    let who = read_who(listed_as(call, "ids")?)?
+    let statuses: u64 = 0
+    let texts = listed_as(call, "statuses")?
+    for text in texts {
+        let found: u64 = 0
+        for i in 0..3u64 { if BUILDER_STATUSES[i] == text { found = 1u64 << i } }
+        if found == 0 { fail bad("Invalid builder status: ${short(text)}") }
+        statuses |= found
+    }
+    if texts.len() == 0 { statuses = 7 }
+    let known = move take_state(call, find_state(call)?)?
+    defer release_known(move known)
+    let s = known.s
+    if !s.has(.Gloas) { fail bad("the state is from before gloas") }
+    let Who { indices, keys } = move who
+    let is_everyone = indices.len() == 0 && keys.len() == 0
+    let finder = new_finder(move keys)
+    sort_once(mut indices)
+    let finalized = known.state.finalized_checkpoint.epoch
+    open_of_state(mut a, known.place)
+    a.body.push_byte('[')
+    let is_first = true
+    let next: u64 = 0
+    known.state.builders.each { index, builder =>
+        // The indices are in order, as the builders are.
+        while next < indices.len() && indices[next] < index { next += 1 }
+        let is_wanted = is_everyone || (next < indices.len() && indices[next] == index)
+        if s.has(.Izar) { find_key(finder, builder.pq_pubkey) { _ => is_wanted = true } } else { find_key(finder, builder.pubkey) { _ => is_wanted = true } }
+        let status: u64 = if builder.withdrawable_epoch != spec.FAR_FUTURE { 2 } else if builder.deposit_epoch < finalized { 1 } else { 0 }
+        if is_wanted && (statuses >> status) & 1 == 1 {
+            if !is_first { a.body.push_byte(',') }
+            is_first = false
+            a.body.push_byte('{')
+            put_number(mut a.body, "index", index)
+            put_text(mut a.body, "status", BUILDER_STATUSES[status])
+            put_value(mut a.body, "builder", builder, s)
+            a.body.push_byte('}')
+        }
+    }
+    a.body.push_str("]}")
+}

@@ -1,0 +1,413 @@
+/// The Beacon API of a node that has the official tests' blocks and states. Whatever it answers has
+/// to agree with the files: their bytes, who made the blocks and how many voted in each committee.
+namespace conformance
+
+/// Something that an answer should say, but doesn't.
+priv struct WrongAnswer { why: str }
+
+priv struct StoredBlock {
+    place: beacon_api.BlockPlace
+    parent: [u8; 32]
+    bytes: Vec<u8>
+}
+
+priv struct StoredState {
+    place: beacon_api.StatePlace
+    bytes: Vec<u8>
+}
+
+/// A chain from a state through some blocks to another state.
+priv struct ShortChain {
+    s: spec.Spec
+    blocks: Vec<StoredBlock>
+    /// The state before the blocks and the one after them.
+    states: Vec<StoredState>
+}
+
+priv fn last_block(chain: ShortChain) -> beacon_api.BlockPlace { chain.blocks[chain.blocks.len() - 1].place }
+
+priv layer ShortNode(chain: ShortChain): beacon_api.Chain {
+    fn settings() -> spec.Spec { chain.s.clone() }
+
+    fn version() -> beacon_api.ClientVersion { beacon_api.ClientVersion { code: "", name: "conformance", version: "1", commit: "0x00000000" } }
+
+    fn identity() -> beacon_api.Identity {
+        beacon_api.Identity {
+            peer_id: "", enr: "", p2p_addresses: [], discovery_addresses: [], sequence_number: 0,
+            attestation_subnets: [0; 8], sync_subnets: 0, custody_group_count: 0,
+        }
+    }
+
+    fn peers() -> Vec<beacon_api.Peer> { [] }
+
+    fn syncing() -> beacon_api.Syncing {
+        beacon_api.Syncing { head_slot: last_block(chain).slot, distance: 0, is_syncing: false, is_optimistic: false, is_execution_offline: false }
+    }
+
+    fn genesis() -> Option<beacon_api.Genesis> { .None }
+
+    fn find_block(id: beacon_api.Id) -> Option<beacon_api.BlockPlace> {
+        if id == .Head { return .Some(last_block(chain)) }
+        // The files don't say what the first block was, and no answer that is looked at depends on it.
+        if id == .Genesis { return .Some(beacon_api.BlockPlace { root: [0; 32], slot: 0, is_canonical: true, is_finalized: true, is_optimistic: false }) }
+        for block in chain.blocks {
+            if id == .Root(block.place.root) || id == .Slot(block.place.slot) { return .Some(block.place) }
+        }
+        .None
+    }
+
+    fn find_blocks(slot: Option<u64>, parent: Option<[u8; 32]>) -> Vec<beacon_api.BlockPlace> {
+        let found: Vec<beacon_api.BlockPlace> = []
+        for block in chain.blocks {
+            if (slot ?? block.place.slot) == block.place.slot && (parent ?? block.parent) == block.parent { found.push(block.place) }
+        }
+        found
+    }
+
+    fn block(root: [u8; 32]) -> Option<Vec<u8>> {
+        for block in chain.blocks { if block.place.root == root { return .Some(block.bytes.clone()) } }
+        .None
+    }
+
+    fn find_state(id: beacon_api.Id) -> Option<beacon_api.StatePlace> {
+        if id == .Head { return .Some(chain.states[1].place) }
+        for state in chain.states {
+            if id == .Root(state.place.root) || id == .Slot(state.place.slot) { return .Some(state.place) }
+        }
+        .None
+    }
+
+    fn state(place: beacon_api.StatePlace) -> Option<types.BeaconState> {
+        for state in chain.states {
+            if state.place != place { continue }
+            let rules = chain.s.at(chain.s.fork_at(place.slot / chain.s.slots_per_epoch))
+            return try { .Some(move ssz.Live.read<types.BeaconState>(rules, state.bytes)?) } catch { ssz.Fault { .. } => .None }
+        }
+        .None
+    }
+
+    fn state_in(epoch: u64, is_exact: bool) -> beacon_api.StatePlace fails { web.Refusal } {
+        for state in chain.states {
+            let own = state.place.slot / chain.s.slots_per_epoch
+            if own == epoch || (!is_exact && own + 1 >= epoch && own <= epoch + 1) { return state.place }
+        }
+        fail web.Refusal { status: 404, why: "no state of that epoch" }
+    }
+}
+
+priv fn expect_answer(is_right: bool, move why: str) fails { WrongAnswer } { if !is_right { fail WrongAnswer { why } } }
+
+/// What the node answers with success.
+priv fn answer_of(chain: ShortChain, method: str, target: str, accept: str, body: str) -> web.Reply fails { WrongAnswer } {
+    let desk = move beacon_api.Memory.new()
+    defer desk.release_mutex()
+    let fields = if body.len() > 0 { "Accept: $accept\r\nContent-Type: application/json\r\n" } else { "Accept: $accept\r\n" }
+    let reply = try {
+        provide { beacon_api.Chain = ShortNode(chain), web.Out = web.Out.Kept, beacon_api.Work = beacon_api.Work.None, beacon_api.Records = beacon_api.Records.None, web.Handler = beacon_api.Api(desk) } { web.ask(method, target, fields, body)? }
+    } catch { web.Refusal { status, why } => fail WrongAnswer { why: "$target can't be asked: $status $why" } }
+    if reply.status != 200 { fail WrongAnswer { why: "$target: ${reply.status} ${std.text.from_utf8_lossy(reply.body.view_of())}" } }
+    reply
+}
+
+priv fn json_of(chain: ShortChain, target: str) -> web.Reply fails { WrongAnswer } { answer_of(chain, "GET", target, "application/json", "")? }
+
+priv fn ssz_of(chain: ShortChain, target: str) -> web.Reply fails { WrongAnswer } { answer_of(chain, "GET", target, "application/octet-stream", "")? }
+
+/// The number in an answer.
+priv fn number_said(item: std.json.Cursor, key: str) -> u64 fails { std.json.Bad, WrongAnswer } {
+    let .Some(number) = digits_of(item.field(key)?.as_str()?) else { fail WrongAnswer { why: "$key is no number" } }
+    number
+}
+
+/// The value that an answer has as JSON.
+priv fn value_in<T: ssz.Ssz>(s: spec.Spec, item: std.json.Cursor) -> T fails { std.json.Bad, WrongAnswer } {
+    let own = item.raw()?
+    try { ssz.of_json<T>(s, own)? } catch { ssz.Misread { path } => fail WrongAnswer { why: "$path doesn't read" } }
+}
+
+/// The chain of a case. Nothing if its blocks are refused, or if it has none.
+priv fn read_short_chain(network: spec.Spec, place: str) -> Option<ShortChain>
+    needs { std.sys.Fs } fails { std.sys.IoError, snappy.Error, ssz.Fault, yaml.Error, BadInput } {
+    if !std.sys.Fs.exists("$place/post.ssz_snappy")? { return .None }
+    let s = read_network(network, place)?
+    let chain = ShortChain { s: s.clone(), blocks: [], states: [] }
+    let Yaml { doc, top } = read_yaml(place, "meta.yaml")?
+    let last_root: [u8; 32] = [0; 32]
+    for i in 0..number_at(doc, top, "blocks_count")? {
+        let bytes = read_packed(place, "blocks_$i")?
+        let block = ssz.Ssz.read<types.SignedBeaconBlock>(s, bytes)?
+        last_root = block.message.state_root
+        let own = beacon_api.BlockPlace { root: ssz.Ssz.root(block.message, s), slot: block.message.slot, is_canonical: true, is_finalized: false, is_optimistic: false }
+        chain.blocks.push(StoredBlock { place: own, parent: block.message.parent_root, bytes })
+    }
+    if chain.blocks.len() == 0 { return .None }
+    let first_root = ssz.Ssz.read<types.SignedBeaconBlock>(s, chain.blocks[0].bytes)?.message.parent_root
+    // Nobody asks for the state before the blocks by its root, so any other will do.
+    for (name, root) in [("pre", first_root), ("post", last_root)] {
+        let bytes = read_packed(place, name)?
+        let slot = std.bytes.load_u64_le(bytes, 40)
+        chain.states.push(StoredState { place: beacon_api.StatePlace { root, slot, is_finalized: false, is_optimistic: false }, bytes })
+    }
+    .Some(chain)
+}
+
+/// The blocks and their headers, whole and in JSON.
+priv fn check_block_answers(chain: ShortChain) fails { WrongAnswer, std.json.Bad, ssz.Fault } {
+    let s = chain.s
+    for i in 0..chain.blocks.len() {
+        let own = chain.blocks[i]
+        let name = "0x${std.enc.hex_str(own.place.root)}"
+        let whole = ssz_of(chain, "/eth/v2/beacon/blocks/$name")?
+        expect_answer(whole.body.view_of() == own.bytes[..], "block $i has other bytes")?
+        expect_answer(whole.field("eth-consensus-version") == .Some(s.fork.name()), "block $i has no version")?
+        let text = json_of(chain, "/eth/v2/beacon/blocks/${own.place.slot}")?
+        let answer = std.json.Cursor.new(text.body.view_of())
+        expect_answer(answer.field("version")?.as_str()? == s.fork.name(), "block $i has another version")?
+        let block = value_in<types.SignedBeaconBlock>(s, answer.field("data")?)?
+        expect_answer(ssz.encode(block, s) == own.bytes, "block $i is another one in JSON")?
+
+        if s.has(.Bellatrix) && !s.has(.Gloas) {
+            // Without its payload, the block has the same root and signature.
+            let short = ssz_of(chain, "/eth/v1/beacon/blinded_blocks/$name")?
+            let blinded = ssz.Ssz.read<types.SignedBlindedBeaconBlock>(s, short.body.view_of())?
+            expect_answer(ssz.Ssz.root(blinded.message, s) == own.place.root && blinded.signature == block.signature, "block $i has another root without its payload")?
+            let text = json_of(chain, "/eth/v1/beacon/blinded_blocks/$name")?
+            let read = value_in<types.SignedBlindedBeaconBlock>(s, std.json.Cursor.new(text.body.view_of()).field("data")?)?
+            expect_answer(ssz.encode(read, s) == ssz.encode(blinded, s), "block $i is another one in JSON without its payload")?
+        }
+
+        // The next block says what this one's root is, and the header has to hash to that.
+        if i + 1 == chain.blocks.len() { continue }
+        let reply = json_of(chain, "/eth/v1/beacon/headers/${own.place.slot}")?
+        let data = std.json.Cursor.new(reply.body.view_of()).field("data")?
+        let next = chain.blocks[i + 1].parent
+        expect_answer(data.field("root")?.as_str()? == "0x${std.enc.hex_str(next)}", "block $i has another root")?
+        let header = value_in<types.SignedBeaconBlockHeader>(s, data.field("header")?)?
+        expect_answer(ssz.Ssz.root(header.message, s) == next, "the header of block $i has another root")?
+    }
+}
+
+/// The states, whole and in parts.
+priv fn check_state_answers(chain: ShortChain) fails { WrongAnswer, std.json.Bad, ssz.Fault } {
+    let s = chain.s
+    for state in chain.states {
+        let base = "/eth/v1/beacon/states/${state.place.slot}"
+        let whole = ssz_of(chain, "/eth/v2/debug/beacon/states/${state.place.slot}")?
+        expect_answer(whole.body.view_of() == state.bytes[..], "the state has other bytes")?
+        let held = move ssz.Live.read<types.BeaconState>(s, state.bytes)?
+        defer ssz.Live.release(move held)
+
+        let reply = json_of(chain, "$base/validators")?
+        let list = std.json.Cursor.new(reply.body.view_of()).field("data")?
+        let count: u64 = 0
+        while list.next_elem()? is .Some(item) {
+            if count >= held.validators.len() { break }
+            let read = value_in<types.Validator>(s, item.field("validator")?)?
+            expect_answer(ssz.encode(read, s) == ssz.encode(held.validators.at(count), s), "validator $count is another one")?
+            expect_answer(number_said(item, "index")? == count && number_said(item, "balance")? == held.balances.at(count), "validator $count has another balance or index")?
+            count += 1
+        }
+        expect_answer(count == held.validators.len(), "$count validators for ${held.validators.len()}")?
+
+        let raw = ssz_of(chain, "$base/validator_balances")?
+        let wanted = std.bytes.Bytes.new()
+        for i in 0..held.balances.len() {
+            wanted.push_u64_le(i)
+            wanted.push_u64_le(held.balances.at(i))
+        }
+        expect_answer(raw.body.view_of() == wanted.view_of(), "other balances")?
+
+        let reply = json_of(chain, "$base/finality_checkpoints")?
+        let data = std.json.Cursor.new(reply.body.view_of()).field("data")?
+        let is_right = value_in<types.Checkpoint>(s, data.field("finalized")?)? == held.finalized_checkpoint
+            && value_in<types.Checkpoint>(s, data.field("current_justified")?)? == held.current_justified_checkpoint
+            && value_in<types.Checkpoint>(s, data.field("previous_justified")?)? == held.previous_justified_checkpoint
+        expect_answer(is_right, "other checkpoints")?
+        let reply = json_of(chain, "$base/fork")?
+        let fork = value_in<types.Fork>(s, std.json.Cursor.new(reply.body.view_of()).field("data")?)?
+        expect_answer(fork == held.fork, "another fork")?
+        for epoch in [state.place.slot / s.slots_per_epoch, (state.place.slot / s.slots_per_epoch).saturating_sub(1)] {
+            let reply = json_of(chain, "$base/randao?epoch=$epoch")?
+            let said = std.json.Cursor.new(reply.body.view_of()).field("data")?.field("randao")?.as_str()?
+            let mix = held.randao_mixes.at(epoch % s.epochs_per_historical_vector)
+            expect_answer(said == "0x${std.enc.hex_str(mix)}", "other randomness")?
+        }
+    }
+}
+
+/// Compares the block that duties depend on with the last one before a slot, if the chain has it.
+priv fn check_decision(chain: ShortChain, answer: web.Reply, before: u64, title: str) fails { WrongAnswer, std.json.Bad } {
+    let root: Option<[u8; 32]> = .None
+    for own in chain.blocks { if own.place.slot < before { root = .Some(own.place.root) } }
+    let .Some(root) = root else { return }
+    let said = std.json.Cursor.new(answer.body.view_of()).field("dependent_root")?.as_str()?
+    expect_answer(said == "0x${std.enc.hex_str(root)}", "$title depend on another block")?
+}
+
+/// Who had to make the blocks.
+priv fn check_proposers(chain: ShortChain) fails { WrongAnswer, std.json.Bad, ssz.Fault } {
+    let s = chain.s
+    let head = chain.states[1].place.slot / s.slots_per_epoch
+    for own in chain.blocks {
+        let epoch = own.place.slot / s.slots_per_epoch
+        // Only the states before and after all blocks are there.
+        if epoch != head && epoch != chain.states[0].place.slot / s.slots_per_epoch { continue }
+        // The API doesn't tell what is over for longer.
+        if epoch + 1 < head { continue }
+        let block = ssz.Ssz.read<types.SignedBeaconBlock>(s, own.bytes)?
+        for version in ["v1", "v2"] {
+            let reply = json_of(chain, "/eth/$version/validator/duties/proposer/$epoch")?
+            // The first version tells a later block before Fulu, whose epochs are 0 here if it has begun.
+            let ahead = if version == "v1" && (epoch == 0 || !s.has(.Fulu)) { 0 } else { s.min_seed_lookahead }
+            check_decision(chain, reply, epoch.saturating_sub(ahead) * s.slots_per_epoch, "blocks")?
+            let list = std.json.Cursor.new(reply.body.view_of()).field("data")?
+            let is_there = false
+            while list.next_elem()? is .Some(item) {
+                if number_said(item, "slot")? != own.place.slot { continue }
+                is_there = true
+                expect_answer(number_said(item, "validator_index")? == block.message.proposer_index, "slot ${own.place.slot} has another proposer")?
+            }
+            expect_answer(is_there, "slot ${own.place.slot} has no proposer")?
+        }
+    }
+}
+
+/// How long the committees are that voted, which the blocks know.
+priv fn check_voters(chain: ShortChain) fails { WrongAnswer, std.json.Bad, ssz.Fault } {
+    let s = chain.s
+    let head = chain.states[1].place.slot / s.slots_per_epoch
+    let count = std.bytes.load_u64_le(chain.states[1].bytes, 40)
+    let held = move ssz.Live.read<types.BeaconState>(s, chain.states[1].bytes)?
+    count = held.validators.len()
+    ssz.Live.release(move held)
+    let everyone = "["
+    for i in 0..count { everyone.push(if i == 0 { "\"$i\"" } else { ",\"$i\"" }) }
+    everyone.push("]")
+    for epoch in [head.saturating_sub(1), head] {
+        let reply = answer_of(chain, "POST", "/eth/v1/validator/duties/attester/$epoch", "application/json", everyone)?
+        check_decision(chain, reply, epoch.saturating_sub(s.min_seed_lookahead) * s.slots_per_epoch, "votes")?
+        let list = std.json.Cursor.new(reply.body.view_of()).field("data")?
+        // Who has which place in which committee, by the duties.
+        let places: std.Map<str, u64> = std.Map.new()
+        let lengths: std.Map<str, u64> = std.Map.new()
+        while list.next_elem()? is .Some(item) {
+            let committee = "${number_said(item, "slot")?} ${number_said(item, "committee_index")?}"
+            let _ = places.insert("$committee ${number_said(item, "validator_committee_index")?}", number_said(item, "validator_index")?)
+            let _ = lengths.insert(committee, number_said(item, "committee_length")?)
+        }
+        // The committees say the same.
+        let reply = json_of(chain, "/eth/v1/beacon/states/head/committees?epoch=$epoch")?
+        let list = std.json.Cursor.new(reply.body.view_of()).field("data")?
+        let members: u64 = 0
+        let committees: u64 = 0
+        while list.next_elem()? is .Some(item) {
+            let committee = "${number_said(item, "slot")?} ${number_said(item, "index")?}"
+            let position: u64 = 0
+            let own = item.field("validators")?
+            while own.next_elem()? is .Some(member) {
+                expect_answer((places.get("$committee $position") ?? count) == (digits_of(member.as_str()?) ?? count + 1), "committee $committee has another member $position")?
+                position += 1
+            }
+            expect_answer((lengths.get(committee) ?? 0) == position, "committee $committee has another length")?
+            members += position
+            committees += 1
+        }
+        expect_answer(members == places.len() && committees == lengths.len(), "the duties of epoch $epoch are others than the committees")?
+
+        for own in chain.blocks {
+            let block = ssz.Ssz.read<types.SignedBeaconBlock>(s, own.bytes)?
+            for vote in block.message.body.attestations.items {
+                if vote.data.slot / s.slots_per_epoch != epoch { continue }
+                let length: u64 = 0
+                if s.has(.Electra) {
+                    for i in 0..vote.committee_bits.len {
+                        if vote.committee_bits.get(i) { length += lengths.get("${vote.data.slot} $i") ?? 0 }
+                    }
+                } else {
+                    length = lengths.get("${vote.data.slot} ${vote.data.index}") ?? 0
+                }
+                expect_answer(vote.aggregation_bits.len == length, "a vote for slot ${vote.data.slot} has ${vote.aggregation_bits.len} places, and the committees $length")?
+            }
+        }
+    }
+}
+
+/// Who is in the sync committees, which the state only has the keys of.
+priv fn check_sync_members(chain: ShortChain) fails { WrongAnswer, std.json.Bad, ssz.Fault } {
+    let s = chain.s
+    if !s.has(.Altair) || s.has(.Izar) { return }
+    let state = chain.states[1]
+    let held = move ssz.Live.read<types.BeaconState>(s, state.bytes)?
+    defer ssz.Live.release(move held)
+    let everyone = "["
+    for i in 0..held.validators.len() { everyone.push(if i == 0 { "\"$i\"" } else { ",\"$i\"" }) }
+    everyone.push("]")
+    let epoch = state.place.slot / s.slots_per_epoch
+    let period = s.epochs_per_sync_committee_period
+    for (asked, keys) in [(epoch, held.current_sync_committee.with { c => c.pubkeys.items.clone() }), (epoch + period, held.next_sync_committee.with { c => c.pubkeys.items.clone() })] {
+        let reply = json_of(chain, "/eth/v1/beacon/states/head/sync_committees?epoch=$asked")?
+        let list = std.json.Cursor.new(reply.body.view_of()).field("data")?.field("validators")?
+        let count: u64 = 0
+        while list.next_elem()? is .Some(item) {
+            let index = digits_of(item.as_str()?) ?? 0
+            expect_answer(count < keys.len() && held.validators.at(index).pubkey == keys[count], "place $count of the sync committee has another member")?
+            count += 1
+        }
+        expect_answer(count == keys.len(), "the sync committee has $count members")?
+        let reply = answer_of(chain, "POST", "/eth/v1/validator/duties/sync/$asked", "application/json", everyone)?
+        let list = std.json.Cursor.new(reply.body.view_of()).field("data")?
+        let count: u64 = 0
+        while list.next_elem()? is .Some(item) {
+            let seats = item.field("validator_sync_committee_indices")?
+            while seats.next_elem()? is .Some(seat) {
+                let seat = digits_of(seat.as_str()?) ?? keys.len()
+                expect_answer(seat < keys.len() && item.field("pubkey")?.as_str()? == "0x${std.enc.hex_str(keys[seat])}", "seat $seat belongs to someone else")?
+                count += 1
+            }
+        }
+        expect_answer(count == keys.len(), "the duties have $count seats")?
+    }
+}
+
+/// One case: nothing if it has no chain, or else what is wrong, if anything.
+priv fn check_routes(network: spec.Spec, place: str) -> Option<Option<str>>
+    needs { std.sys.Fs } fails { std.sys.IoError, snappy.Error, ssz.Fault, yaml.Error, BadInput } {
+    let .Some(chain) = read_short_chain(network, place)? else { return .None }
+    try {
+        check_block_answers(chain)?
+        check_state_answers(chain)?
+        check_proposers(chain)?
+        check_voters(chain)?
+        check_sync_members(chain)?
+        .Some(.None)
+    } catch {
+        WrongAnswer { why } => .Some(.Some(why)),
+        std.json.Bad { .. } => .Some(.Some("an answer isn't what it should be")),
+        ssz.Fault { at } => .Some(.Some("a file doesn't decode at $at")),
+    }
+}
+
+/// Asks for everything in the chains of `sanity`, `finality` and `random`.
+pub fn run_api(args: Vec<str>) -> Tally needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let tests = args[1].clone()
+    let sum = Tally {}
+    for preset in wanted(tests, args, 2)? {
+        for name in wanted("$tests/$preset", args, 3)? {
+            let .Some(fork) = spec.Fork.from_name(name) else { continue }
+            let s = if preset == "mainnet" { spec.Spec.mainnet(fork) } else { spec.Spec.minimal(fork) }
+            for runner in ["sanity/blocks", "finality/finality", "random/random"] {
+                let folder = "$tests/$preset/$name/$runner/pyspec_tests"
+                if !std.sys.Fs.exists(folder)? { continue }
+                let tally = Tally {}
+                for case in std.sys.Fs.list(folder)? {
+                    let place = "$folder/${case.name}"
+                    let outcome: Option<Option<str>> = try { check_routes(s, place)? } catch { _ => .Some(.Some("one of its files doesn't read")) }
+                    if outcome is .Some(wrong) { tally.note(place, wrong)? }
+                }
+                std.sys.Stdio.write_out("$preset $name $runner: passed ${tally.passed}, failed ${tally.failed}\n")?
+                sum.add(tally)
+            }
+        }
+    }
+    sum
+}
