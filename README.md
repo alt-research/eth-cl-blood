@@ -8,6 +8,8 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 
 ## What works
 
+All 97,952 published cases that eth-cl-rattle is tested with pass here too.
+
 | Part | Published tests (Ethereum's own are v1.7.3, minimal and mainnet) |
 |---|---|
 | Encoding, decoding and hash tree roots of all containers, Phase 0 to Izar | 66,312 of 66,312 cases of `ssz_static` |
@@ -26,6 +28,7 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | Signatures and key agreement on secp256k1, on top of [libsecp256k1](https://github.com/bitcoin-core/secp256k1) | 959 of 1,215 cases of [Project Wycheproof](https://github.com/C2SP/wycheproof), 256 not run |
 | Node records and discovery v5.1 | 8 of 8 vectors on [its page](https://github.com/ethereum/devp2p/blob/master/discovery/discv5/discv5-wire-test-vectors.md) |
 | Fork choice of all forks, with late payloads and optimistic sync | 980 of 980 cases of `fork_choice`, 10 of 10 of `sync`, and 10,304 of 10,304 of the specs' compliance tests (minimal, Altair to Gloas) |
+| Fast confirmation of all forks: which block can no longer be replaced if the network is well | 1,686 of 1,686 cases of `fast_confirmation` (minimal, Altair to Izar) |
 | Which messages from the gossip network a node passes on, of all forks | 3,629 of 3,629 `gossip_*` cases of `networking` |
 | What a validator must not sign (EIP-3076), with a record on disk | 38 of 38 cases |
 | Blocks, payloads, blobs, columns and states on disk, which survive a stop at any write | The blocks, states and sidecars of 1,888 of these tests come back as they were |
@@ -93,6 +96,7 @@ The program names each case that fails, and counts those that it can't run yet.
 | `pkg/discv5` | Node records and node discovery v5.1, without a socket |
 | `pkg/discv5_udp` | The socket and the clock for it |
 | `pkg/fork_choice` | Blocks, votes and payloads as a node learns of them, and the head that follows |
+| `pkg/fast_confirmation` | The last block that is sure to stay if votes arrive in time, long before it is final |
 | `pkg/pools` | What waits for a block: votes, sync committees, slashings, exits, payload votes and bids |
 | `pkg/produce` | Blocks and blinded blocks, their sidecars, and the deposits that they need |
 | `pkg/network_config` | Reads the files that describe a network, and knows mainnet, Sepolia and Hoodi without |
