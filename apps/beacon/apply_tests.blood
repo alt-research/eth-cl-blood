@@ -1,0 +1,276 @@
+/// Tests of the commands on a small chain with real signatures and payloads.
+namespace beacon
+
+/// A network that started with Capella.
+priv const CONFIG: str = """
+    PRESET_BASE: 'minimal'
+    CONFIG_NAME: 'small'
+    GENESIS_FORK_VERSION: 0x000000aa
+    ALTAIR_FORK_VERSION: 0x010000aa
+    ALTAIR_FORK_EPOCH: 0
+    BELLATRIX_FORK_VERSION: 0x020000aa
+    BELLATRIX_FORK_EPOCH: 0
+    CAPELLA_FORK_VERSION: 0x030000aa
+    CAPELLA_FORK_EPOCH: 0
+    DENEB_FORK_EPOCH: 18446744073709551615
+    TERMINAL_TOTAL_DIFFICULTY: 256
+    DEPOSIT_CONTRACT_ADDRESS: 0x1234567890123456789012345678901234567890
+    BLOB_SCHEDULE:
+      - EPOCH: 7
+        MAX_BLOBS_PER_BLOCK: 15
+    SOMETHING_ELSE: 5
+
+    """
+
+/// The key of validator `index` has the next number as its secret.
+priv fn secret_of(index: u64) -> [u8; 32] {
+    let secret: [u8; 32] = [0; 32]
+    secret[31] = (index + 1).to_u8()
+    secret
+}
+
+priv fn public_key(index: u64) -> [u8; 48] needs { bls.Blst } {
+    let bytes: [u8; 48] = [0; 48]
+    if move bls.SecretKey.read(secret_of(index)) is .Some(key) {
+        bytes = key.public_key().write()
+        bls.SecretKey.wipe(move key)
+    }
+    bytes
+}
+
+priv fn signed_by(index: u64, message: [u8; 32]) -> [u8; 96] needs { bls.Blst } {
+    let bytes: [u8; 96] = [0; 96]
+    if move bls.SecretKey.read(secret_of(index)) is .Some(key) {
+        bytes = key.sign(message).write()
+        bls.SecretKey.wipe(move key)
+    }
+    bytes
+}
+
+priv fn small_context() -> transition.Context { transition.Context.new(std.crypto.SipKey.from_bytes([3; 16])) }
+
+/// The state from which the chain goes on, three slots into an epoch.
+priv fn small_state(s: spec.Spec) -> types.BeaconState needs { bls.Blst } {
+    let state = ssz.Live.zero<types.BeaconState>(s)
+    let version = s.version_of(s.fork)
+    state.fork = types.Fork { previous_version: version, current_version: version, epoch: 0 }
+    state.genesis_validators_root = [9; 32]
+    state.slot = 5 * s.slots_per_epoch + 3
+    for i in 0..s.slots_per_historical_root { state.block_roots.set(i, ssz.number_chunk(i + 1)) }
+    for i in 0..s.epochs_per_historical_vector { state.randao_mixes.set(i, ssz.number_chunk(1000 + i)) }
+    let committee = ssz.Ssz.zero<types.SyncCommittee>(s)
+    committee.pubkeys.items = []
+    for i in 0..64u64 {
+        let validator = ssz.Ssz.zero<types.Validator>(s)
+        validator.pubkey = public_key(i)
+        validator.effective_balance = s.max_effective_balance
+        validator.exit_epoch = spec.FAR_FUTURE
+        validator.withdrawable_epoch = spec.FAR_FUTURE
+        if i < s.sync_committee_size { committee.pubkeys.items.push(validator.pubkey) }
+        state.validators.push(validator)
+        state.balances.push(s.max_effective_balance)
+        state.previous_epoch_participation.push(0)
+        state.current_epoch_participation.push(0)
+        state.inactivity_scores.push(0)
+    }
+    state.current_sync_committee.set(move committee)
+    state
+}
+
+/// What is wrong with a block of the chain.
+@derive(Copy, Eq)
+priv enum Flaw { Nothing, StateRoot, Proposer, Randao, Payload }
+
+/// An empty block for a slot, applied to the state.
+priv fn add_block(mut state: types.BeaconState, s: spec.Spec, slot: u64, flaw: Flaw) -> types.SignedBeaconBlock
+    needs { bls.Blst } fails { transition.Invalid } {
+    let c = small_context()
+    let rules = s.clone()
+    transition.process_slots(mut state, mut rules, mut c, slot)?
+    let epoch = slot / s.slots_per_epoch
+    let block = ssz.Ssz.zero<types.BeaconBlock>(s)
+    block.slot = slot
+    block.proposer_index = c.proposer(state, s)?
+    block.parent_root = ssz.Ssz.root(state.latest_block_header, s)
+    let randao = transition.compute_signing_root(epoch, transition.get_domain(state, s, transition.DOMAIN_RANDAO, epoch), s)
+    block.body.randao_reveal = signed_by(block.proposer_index + (if flaw == .Randao { 1 } else { 0 }), randao)
+    block.body.sync_aggregate.sync_committee_signature = transition.INFINITY_SIGNATURE
+    let payload = block.body.execution_payload.clone()
+    payload.parent_hash = state.latest_execution_payload_header.block_hash
+    payload.prev_randao = transition.get_randao_mix(state, s, epoch)
+    payload.timestamp = transition.compute_time_at_slot(state.genesis_time, slot, s)?
+    payload.block_hash = payload_hash.block_hash(s, payload, block.parent_root, block.body.execution_requests)
+    if flaw == .Payload { payload.gas_used = 1 }
+    block.body.execution_payload = payload
+    transition.process_block(mut state, s, mut c, block)?
+    block.state_root = ssz.Live.root(mut state, s)
+    if flaw == .StateRoot { block.state_root = [1; 32] }
+    let domain = transition.get_domain(state, s, transition.DOMAIN_BEACON_PROPOSER, epoch)
+    let signature = signed_by(block.proposer_index + (if flaw == .Proposer { 1 } else { 0 }), transition.compute_signing_root(block, domain, s))
+    types.SignedBeaconBlock { message: block, signature, pq_signature: ssz.Seq { items: [] } }
+}
+
+/// Writes the network's files: the state, and blocks for the slots 44, 45 and 49, of which the last
+/// begins an epoch and has the flaw.
+priv fn write_chain(flaw: Flaw) needs { bls.Blst, std.sys.Fs } fails { transition.Invalid, std.sys.IoError, Trouble } {
+    std.sys.Fs.make_dir_all("/net/blocks")?
+    std.sys.Fs.write("/net/config.yaml", std.bytes.of_str(CONFIG))?
+    let s = read_network("/net/config.yaml")?.at(.Capella)
+    let state = small_state(s)
+    let bytes: Vec<u8> = []
+    ssz.Live.write(state, s, mut bytes)
+    let blocks: Vec<(u64, Vec<u8>)> = []
+    let trouble: Option<str> = .None
+    for slot in [44u64, 45, 49] {
+        try {
+            let signed = add_block(mut state, s, slot, if slot == 49 { flaw } else { .Nothing })?
+            let encoded: Vec<u8> = []
+            ssz.Ssz.write(signed, s, mut encoded)
+            blocks.push((slot, encoded))
+        } catch { transition.Invalid { why } => { trouble = .Some(why) } }
+    }
+    ssz.Live.release(move state)
+    if trouble is .Some(why) { fail transition.Invalid { why } }
+    std.sys.Fs.write("/net/state.ssz", bytes)?
+    for (slot, encoded) in blocks { std.sys.Fs.write("/net/blocks/$slot.ssz", encoded)? }
+}
+
+/// Why `beacon apply` stops, or nothing.
+priv fn trouble_of_apply() -> str needs { bls.Blst, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } {
+    try {
+        apply("/net/config.yaml", "/net/state.ssz", "/net/blocks")?
+        ""
+    } catch { Trouble { text } => text }
+}
+
+test "a chain of right blocks is applied, across the end of an epoch" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live, std.tasks.PoolTasks, bls.Blst } {
+        write_chain(.Nothing)?
+        // Other files don't matter.
+        std.sys.Fs.write("/net/blocks/readme.txt", b"no block".to_vec())?
+        std.sys.Fs.write("/net/blocks/x.ssz", b"no block".to_vec())?
+        assert trouble_of_apply() == ""
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("state of slot 43, capella, 64 validators")
+        assert text.contains("\n44: ") && text.contains("\n45: ") && text.contains("\n49: ")
+        assert text.contains("\n3 blocks, all valid, ")
+    }
+}
+
+/// The first block with a flaw that is applied all the same, or that is refused for another reason.
+priv fn unnoticed_flaw() -> str needs { bls.Blst, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.tasks.Tasks }
+    fails { transition.Invalid, std.sys.IoError, Trouble } {
+    for (flaw, why) in [
+        (Flaw.StateRoot, "a block has the wrong state root"),
+        (.Proposer, "a signature is wrong"),
+        (.Randao, "a signature is wrong"),
+        (.Payload, "the payload doesn't have the hash that it says"),
+    ] {
+        write_chain(flaw)?
+        let found = trouble_of_apply()
+        if found != "block 49 isn't valid: $why" { return "$found, not $why" }
+    }
+    ""
+}
+
+test "a block with a flaw is refused, whatever it is" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live, std.tasks.PoolTasks, bls.Blst } {
+        assert unnoticed_flaw()? == ""
+        assert !std.sys.Stdio.Capture.stdout_text()?.contains("all valid")
+    }
+    // On one thread, nothing is done side by side.
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live, std.tasks.Tasks.Deterministic, bls.Blst } {
+        assert unnoticed_flaw()? == ""
+        write_chain(.Nothing)?
+        assert trouble_of_apply() == ""
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("there are 1 threads")
+    }
+}
+
+test "blocks in a wrong order or cut off are refused" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live, std.tasks.PoolTasks, bls.Blst } {
+        write_chain(.Nothing)?
+        let block = std.sys.Fs.read("/net/blocks/45.ssz")?
+        std.sys.Fs.write("/net/blocks/45.ssz", block[..block.len() - 1].to_vec())?
+        assert trouble_of_apply().starts_with("block 45 isn't valid: ")
+        std.sys.Fs.write("/net/blocks/45.ssz", block[..50].to_vec())?
+        assert trouble_of_apply() == "block 45 isn't valid: the file is too short for a block"
+        std.sys.Fs.write("/net/blocks/45.ssz", [])?
+        assert trouble_of_apply() == "block 45 isn't valid: the file is too short for a block"
+        // Without the block before it, the next one has another parent.
+        std.sys.Fs.write("/net/blocks/45.ssz", block)?
+        std.sys.Fs.remove("/net/blocks/44.ssz")?
+        assert trouble_of_apply() == "block 45 isn't valid: a block has another parent"
+    }
+}
+
+test "the root of a state" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, bls.Blst } {
+        write_chain(.Nothing)?
+        let network = read_network("/net/config.yaml")?
+        let s = network.at(.Capella)
+        let state = small_state(s)
+        let digits = ""
+        std.enc.push_hex(mut digits, ssz.Live.root(mut state, s), 32)
+        ssz.Live.release(move state)
+        show_root(network, "/net/state.ssz")?
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("root 0x$digits\n")
+        // The rules of another fork don't fit the state.
+        let trouble = try { show_root(spec.Spec.mainnet(.Phase0), "/net/state.ssz")?; "" } catch { Trouble { text } => text }
+        assert trouble.starts_with("/net/state.ssz isn't a state of phase0")
+        std.sys.Fs.write("/net/short.ssz", b"short".to_vec())?
+        trouble = try { show_root(network, "/net/short.ssz")?; "" } catch { Trouble { text } => text }
+        assert trouble == "/net/short.ssz is too short for a state"
+        trouble = try { show_root(network, "/net/none.ssz")?; "" } catch { Trouble { text } => text }
+        assert trouble == "can't read /net/none.ssz"
+    }
+}
+
+/// Why a config file isn't accepted, or nothing.
+priv fn trouble_with_config(text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("/config.yaml", std.bytes.of_str(text))?
+    try { let _ = read_network("/config.yaml")?; "" } catch { Trouble { text } => text }
+}
+
+test "the settings of a network" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/config.yaml", std.bytes.of_str(CONFIG))?
+        let s = read_network("/config.yaml")?
+        assert s.slots_per_epoch == 8
+        assert s.start_of(.Altair) == 0 && s.start_of(.Capella) == 0 && s.start_of(.Deneb) == spec.FAR_FUTURE
+        assert s.version_of(.Phase0) == [0, 0, 0, 0xaa] && s.version_of(.Capella) == [3, 0, 0, 0xaa]
+        assert s.terminal_total_difficulty[0] == 0 && s.terminal_total_difficulty[1] == 1 && s.terminal_total_difficulty[2] == 0
+        assert s.deposit_contract_address[0] == 0x12 && s.deposit_contract_address[19] == 0x90
+        assert s.blob_schedule == [(7u64, 15u64)]
+        assert s.fork_at(3) == .Capella
+
+        std.sys.Fs.write("/config.yaml", b"SECONDS_PER_SLOT: 5\nMIN_GENESIS_TIME: 77\n".to_vec())?
+        let mainnet = read_network("/config.yaml")?
+        assert mainnet.slots_per_epoch == 32 && mainnet.min_genesis_time == 77
+    }
+}
+
+test "settings that make no sense are named" {
+    provide { std.sys.MemFs } {
+        for (line, name) in [
+            ("ALTAIR_FORK_EPOCH: soon", "ALTAIR_FORK_EPOCH"),
+            ("ALTAIR_FORK_VERSION: 0x0102", "ALTAIR_FORK_VERSION"),
+            ("ALTAIR_FORK_VERSION: 0x0102030q", "ALTAIR_FORK_VERSION"),
+            ("GENESIS_FORK_VERSION: 5", "GENESIS_FORK_VERSION"),
+            ("DEPOSIT_CONTRACT_ADDRESS: 0x12", "DEPOSIT_CONTRACT_ADDRESS"),
+            ("TERMINAL_BLOCK_HASH: 0x12", "TERMINAL_BLOCK_HASH"),
+            ("TERMINAL_TOTAL_DIFFICULTY: 12a", "TERMINAL_TOTAL_DIFFICULTY"),
+            ("TERMINAL_TOTAL_DIFFICULTY: 115792089237316195423570985008687907853269984665640564039457584007913129639936", "TERMINAL_TOTAL_DIFFICULTY"),
+            ("BLOB_SCHEDULE:\n  - EPOCH: 5", "BLOB_SCHEDULE"),
+        ] {
+            assert trouble_with_config("$line\n")? == "/config.yaml has no valid value for $name"
+        }
+        assert trouble_with_config("TERMINAL_TOTAL_DIFFICULTY: 115792089237316195423570985008687907853269984665640564039457584007913129639935\n")? == ""
+        assert trouble_with_config("")? == "/config.yaml has no settings"
+    }
+}
+
+test "times are told with one decimal" {
+    assert ms(0) == "0.0" && ms(49_999) == "0.0" && ms(50_000) == "0.1" && ms(1_949_999) == "1.9" && ms(12_340_000_000) == "12340.0"
+    assert spread([]) == "none" && spread([3_000_000u64, 1_000_000, 2_000_000]) == "median 2.0 ms, from 1.0 to 3.0 ms"
+}

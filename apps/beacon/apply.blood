@@ -4,6 +4,8 @@ namespace beacon
 /// How long each part of a block took, in ns.
 @derive(Copy)
 priv struct Laps {
+    /// The whole block. With several threads, it's less than its parts together.
+    all: u64
     /// Reading the block's bytes.
     read: u64
     /// The slots up to the block's, with the end of an epoch if there is one between.
@@ -15,12 +17,10 @@ priv struct Laps {
     /// The root of the state after the block.
     root: u64
     /// The points of all signatures and of the keys that signed, and the sums of those.
-    points: u64
+    keys: u64
     /// Checking the signatures.
     checks: u64
 }
-
-priv fn Laps.sum(l: Laps) -> u64 { l.read + l.slots + l.block + l.payload + l.root + l.points + l.checks }
 
 /// A time in ms, with one decimal.
 priv fn ms(ns: u64) -> str {
@@ -54,9 +54,9 @@ pub fn rules_of_block(network: spec.Spec, bytes: [u8]) -> Option<spec.Spec> {
 }
 
 /// `beacon root`.
-pub fn show_root(config: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+pub fn show_root(network: spec.Spec, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { Trouble } {
     let start = std.perf.now_ns()
-    let (state, s) = read_state(read_network(config)?, path)?
+    let (state, s) = read_state(network, path)?
     let read = std.perf.now_ns() - start
     start = std.perf.now_ns()
     let root = ssz.Live.root(mut state, s)
@@ -85,17 +85,18 @@ priv fn block_files(folder: str) -> Vec<(u64, str)> needs { std.sys.Fs } fails {
     files
 }
 
-/// Applies one block, with all of its checks.
+/// Applies one block, with all of its checks. The state's root is worked out beside the signatures
+/// if there is a second thread. If the block isn't valid, the state is of no more use.
 priv fn apply_block(
     mut state: types.BeaconState,
     mut s: spec.Spec,
     mut c: transition.Context,
-    mut keys: Keys,
     network: spec.Spec,
     bytes: [u8],
 ) -> Laps needs { bls.Blst, std.tasks.Tasks, std.sys.Random } fails { transition.Invalid } {
-    let laps = Laps { read: 0, slots: 0, block: 0, payload: 0, root: 0, points: 0, checks: 0 }
-    let last = std.perf.now_ns()
+    let laps = Laps { all: 0, read: 0, slots: 0, block: 0, payload: 0, root: 0, keys: 0, checks: 0 }
+    let start = std.perf.now_ns()
+    let last = start
     let .Some(rules) = rules_of_block(network, bytes) else { fail transition.Invalid { why: "the file is too short for a block" } }
     let signed = try { ssz.Ssz.read<types.SignedBeaconBlock>(rules, bytes)? } catch {
         ssz.Fault { at } => fail transition.Invalid { why: "the file isn't a block: it doesn't read at $at" },
@@ -109,19 +110,87 @@ priv fn apply_block(
     if transition.make_payload_request(signed.message, s) is .Some(request) && !s.has(.Gloas) {
         try {
             payload_hash.check(s, request.execution_payload, request.versioned_hashes.items, request.parent_beacon_block_root, request.execution_requests)?
-        } catch { wrong => fail transition.Invalid { why: "the payload is wrong: $wrong" } }
+        } catch { wrong => fail transition.Invalid { why: flaw_of_payload(wrong) } }
     }
     lap(mut last, mut laps.payload)
-    let is_right = ssz.Live.root(mut state, s) == signed.message.state_root
-    transition.check(is_right, "a block has the wrong state root")?
-    lap(mut last, mut laps.root)
-    let claims = std.mem.take(mut c.claims)
-    keys.follow(state, claims)?
-    let sets = keys.sets(claims)?
-    lap(mut last, mut laps.points)
-    transition.check(bls.verify_batch_parallel(sets, new_seed()?), "a signature is wrong")?
-    lap(mut last, mut laps.checks)
+    let seed = new_seed()?
+    let root = ssz.ZERO_ROOT
+    let signatures = Signatures { keys: 0, checks: 0, trouble: "" }
+    if std.tasks.Tasks.width() > 1 {
+        // The other thread takes its own handle on the state, which is the one that then knows the
+        // hashes, so it takes the place of the first.
+        scope {
+            let task = fork { hash_state(ssz.Live.share(state), s) }
+            signatures = check_signatures(mut c, state, seed)
+            let Hashed { state: hashed, root: found, time } = std.tasks.Task.join_ok(move task)
+            ssz.Live.release(move std.mem.replace(mut state, move hashed))
+            root = found
+            laps.root = time
+        }
+    } else {
+        root = ssz.Live.root(mut state, s)
+        lap(mut last, mut laps.root)
+        signatures = check_signatures(mut c, state, seed)
+    }
+    transition.check(root == signed.message.state_root, "a block has the wrong state root")?
+    transition.check(signatures.trouble == "", signatures.trouble)?
+    laps.keys = signatures.keys
+    laps.checks = signatures.checks
+    laps.all = std.perf.now_ns() - start
     laps
+}
+
+priv fn flaw_of_payload(wrong: payload_hash.Wrong) -> str {
+    match wrong {
+        .EmptyTransaction(i) => "transaction $i of the payload is empty",
+        .BlockHash => "the payload doesn't have the hash that it says",
+        .BlobTransaction(i) => "transaction $i of the payload has blobs, but isn't well formed",
+        .BlobHashes => "the payload's transactions name other blobs than the block",
+    }
+}
+
+/// A state that knows its hashes, its root, and how long that took in ns.
+priv linear struct Hashed {
+    state: types.BeaconState
+    root: [u8; 32]
+    time: u64
+}
+
+priv fn hash_state(move state: types.BeaconState, s: spec.Spec) -> Hashed {
+    let start = std.perf.now_ns()
+    let root = ssz.Live.root(mut state, s)
+    Hashed { state: move state, root, time: std.perf.now_ns() - start }
+}
+
+/// What came of a block's signatures.
+priv struct Signatures {
+    /// How long the points of keys and signatures took, and how long the checks, in ns.
+    keys: u64
+    checks: u64
+    /// Why they aren't right, or nothing.
+    trouble: str
+}
+
+/// Checks all signatures that a block left in the context.
+priv fn check_signatures(mut c: transition.Context, state: types.BeaconState, seed: [u8; 32]) -> Signatures needs { bls.Blst, std.tasks.Tasks } {
+    let found = Signatures { keys: 0, checks: 0, trouble: "" }
+    let last = std.perf.now_ns()
+    if !c.pq_claims.is_empty() {
+        // From Izar on, few signatures are still BLS.
+        try { c.verify_claims(state, seed)? } catch { transition.Invalid { why } => { found.trouble = why.clone() } }
+        lap(mut last, mut found.checks)
+        return found
+    }
+    let sets: Vec<bls.SignatureSet> = try { c.take_sets(state)? } catch {
+        transition.Invalid { why } => {
+            found.trouble = why.clone()
+            return found
+        }
+    }
+    lap(mut last, mut found.keys)
+    if !sets.is_empty() && !bls.verify_batch_parallel(sets, seed) { found.trouble = "a signature is wrong" }
+    lap(mut last, mut found.checks)
+    found
 }
 
 priv fn lap(mut last: u64, mut into: u64) {
@@ -159,10 +228,7 @@ pub fn apply(config: str, path: str, folder: str)
     let _ = ssz.Live.root(mut state, s)
     say("its root took ${ms(std.perf.now_ns() - start)} ms, and there are ${std.tasks.Tasks.width()} threads")
     let c = transition.Context.new(key)
-    start = std.perf.now_ns()
-    let keys = Keys.of(state, s)
-    say("the public keys took ${ms(std.perf.now_ns() - start)} ms")
-    // After the first epoch, whose blocks have to make the points of most keys.
+    // The first blocks make the points of most keys, so they are counted apart.
     let first: Vec<u64> = []
     let others: Vec<u64> = []
     let parts: Vec<Vec<u64>> = [[], [], [], [], [], [], []]
@@ -178,23 +244,23 @@ pub fn apply(config: str, path: str, folder: str)
                 break
             }
         }
-        let laps = try { apply_block(mut state, mut s, mut c, mut keys, network, bytes)? } catch {
+        let laps = try { apply_block(mut state, mut s, mut c, network, bytes)? } catch {
             transition.Invalid { why } => {
                 trouble = .Some("block $slot isn't valid: $why")
                 break
             }
         }
         count += 1
-        let time = laps.sum()
+        let time = laps.all
         all += time
-        say("$slot: ${ms(time)} ms (read ${ms(laps.read)}, slots ${ms(laps.slots)}, block ${ms(laps.block)}, payload ${ms(laps.payload)}, root ${ms(laps.root)}, points ${ms(laps.points)}, checks ${ms(laps.checks)})")
+        say("$slot: ${ms(time)} ms (read ${ms(laps.read)}, slots ${ms(laps.slots)}, block ${ms(laps.block)}, payload ${ms(laps.payload)}, root ${ms(laps.root)}, keys ${ms(laps.keys)}, checks ${ms(laps.checks)})")
         if count <= 32 {
             early += time
         } else if before / s.slots_per_epoch != state.slot / s.slots_per_epoch {
             first.push(time)
         } else {
             others.push(time)
-            let one: [u64; 7] = [laps.read, laps.slots, laps.block, laps.payload, laps.root, laps.points, laps.checks]
+            let one: [u64; 7] = [laps.read, laps.slots, laps.block, laps.payload, laps.root, laps.keys, laps.checks]
             for i in 0..7 { parts[i].push(one[i]) }
         }
     }
@@ -203,6 +269,6 @@ pub fn apply(config: str, path: str, folder: str)
     say("$count blocks, all valid, in ${ms(all)} ms. The first 32 took ${ms(early)} ms.")
     say("after those, the ${first.len()} that begin an epoch: ${spread(first)}")
     say("after those, the ${others.len()} others: ${spread(others)}")
-    let names: [str; 7] = ["read", "slots", "block", "payload", "root", "points", "checks"]
+    let names: [str; 7] = ["read", "slots", "block", "payload", "root", "keys", "checks"]
     for i in 0..7 { say("    ${names[i]}: ${spread(parts[i])}") }
 }
