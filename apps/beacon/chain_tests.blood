@@ -100,8 +100,8 @@ priv fn watch(chain: Chain, is_over: Atomic<bool>) -> str needs { std.tasks.Task
 }
 
 /// Opens the folder, runs the chain with all tasks around it, and closes it.
-priv fn run_chain(folder: str, w: World, last: u64, client: Shared<Mutex<Client>>, plan: Plan) -> Outcome
-    needs { bls.Blst, kzg.Ckzg, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn run_chain(folder: str, w: World, last: u64, plan: Plan) -> Outcome
+    needs { Execution, bls.Blst, kzg.Ckzg, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let outcome = Outcome { trouble: "", end_ms: 0, took_ms: 0, is_done: false, lines: [] }
     let anchor = Anchor { state: share_state(w.made[0].state), block: w.made[0].signed.clone() }
     let begun = clock_ms()
@@ -118,7 +118,7 @@ priv fn run_chain(folder: str, w: World, last: u64, client: Shared<Mutex<Client>
     let parcels = w.parcels()
     let is_over: Atomic<bool> = Atomic.new(false)
     scope {
-        let run = fork { provide { Moody(client) } { chain.run() } }
+        let run = fork { chain.run() }
         let helper = fork { help(chain, parcels) }
         let watcher = fork { watch(chain, is_over) }
         let sender = fork { send_all(chain, parcels, plan.seed) }
@@ -169,10 +169,10 @@ test "the chain with its tasks finds the head, whatever the execution client doe
             let client = Shared.new_mutex(a_client(if is_silent { .Silent } else { .Well }, 3))
             defer Shared.release_mutex(move client)
             Shared.with_mutex(client) { mut one => one.slow_ms = 10 }
-            let outcome = run_chain(folder.join("node")?, w, last, client, Plan { stop_ms: .None, seed: 1, is_optimistic: is_silent })
+            let outcome = provide { Moody(client) } { run_chain(folder.join("node")?, w, last, Plan { stop_ms: .None, seed: 1, is_optimistic: is_silent }) }
             std.r#test.assert_eq_str("$fork, silent: $is_silent", outcome.trouble, "")
             // Once more: all is there without anybody sending it.
-            let again = run_chain(folder.join("node")?, w, last, client, Plan { stop_ms: .Some(0), seed: 2, is_optimistic: is_silent })
+            let again = provide { Moody(client) } { run_chain(folder.join("node")?, w, last, Plan { stop_ms: .Some(0), seed: 2, is_optimistic: is_silent }) }
             std.r#test.assert_eq_str("$fork, silent: $is_silent, once more", "${again.trouble}${std.text.join(again.lines, "; ")}", "")
             assert again.is_done
         }
@@ -194,11 +194,67 @@ test "a stop at any moment ends soon, and the next start goes on" {
                 Shared.with_mutex(client) { mut one => one.slow_ms = 10 }
                 let dice = seed + 9
                 for turn in 0..6 {
-                    let outcome = run_chain(folder.join("node")?, w, last, client, Plan { stop_ms: .Some(20 + roll_with(mut dice, 300)), seed: turn, is_optimistic: false })
+                    let outcome = provide { Moody(client) } { run_chain(folder.join("node")?, w, last, Plan { stop_ms: .Some(20 + roll_with(mut dice, 300)), seed: turn, is_optimistic: false }) }
                     std.r#test.assert_eq_str("$fork, seed $seed, turn $turn", "${outcome.trouble}${std.text.join(outcome.lines, "; ")}", "")
                 }
-                let outcome = run_chain(folder.join("node")?, w, last, client, Plan { stop_ms: .None, seed: 77, is_optimistic: false })
+                let outcome = provide { Moody(client) } { run_chain(folder.join("node")?, w, last, Plan { stop_ms: .None, seed: 77, is_optimistic: false }) }
                 std.r#test.assert_eq_str("$fork, seed $seed, the last time", "${outcome.trouble}${std.text.join(outcome.lines, "; ")}", "")
+            }
+        }
+    }
+}
+
+// ── A real connection to a client ──
+
+/// An execution client that says that all is valid, one connection after the other. While it is
+/// silent, it reads what comes and says nothing. Gives how many calls it has answered.
+priv fn play_client(listener: std.os.Fd, is_silent: bool) -> u64 needs { std.sys.Net } {
+    let count: u64 = 0
+    loop {
+        let fd = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => return count }
+        defer std.sys.Net.close_quiet(move fd)
+        let got = std.bytes.Bytes.new()
+        while !(got.to_str() ?? "").ends_with("]}") {
+            if (std.sys.Net.recv_upto(fd, mut got, 1 << 20) ?? 0) == 0 { break }
+        }
+        if is_silent {
+            // Until the other side has had enough.
+            let _ = std.sys.Net.recv_upto(fd, mut got, 1) ?? 0
+            continue
+        }
+        let asked = got.to_str() ?? ""
+        let parts = asked.split("\"id\":")
+        if parts.len() < 2 { continue }
+        let id = ""
+        for c in parts[1].chars() { if c >= '0' && c <= '9' { id.push(c) } else { break } }
+        let status = "{\"status\":\"VALID\",\"latestValidHash\":null,\"validationError\":null}"
+        let result = if asked.contains("engine_forkchoiceUpdated") { "{\"payloadStatus\":$status,\"payloadId\":null}" } else { status }
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+        let text = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+        if (try std.sys.Net.send(fd, std.bytes.of_str(text))) is .Ok(_) { count += 1 }
+    }
+}
+
+test "the chain talks to an execution client over a socket, and one that never answers doesn't hold it up" {
+    provide {
+        bls.Blst, kzg.Ckzg, std.sys.Host, std.sys.Stdio.Null, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(engine_link.client_config())
+    } {
+        for (fork, is_silent) in [(spec.Fork.Electra, false), (.Gloas, false), (.Electra, true), (.Gloas, true)] {
+            let (w, last) = long_world(fork, 20)?
+            defer World.release(move w)
+            let folder = std.r#test.TempDir.with_prefix("chain")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let opened = engine_link.Link.open("http://127.0.0.1:$port", "0x${"5a".repeat(32)}")?
+            let link = Shared.new_mutex(move opened)
+            defer Shared.release_mutex_with(move link) { move one => engine_link.Link.close(move one) }
+            scope {
+                let client = fork { play_client(listener, is_silent) }
+                let outcome = provide { Linked(link) } { run_chain(folder.join("node")?, w, last, Plan { stop_ms: .None, seed: 1, is_optimistic: is_silent }) }
+                std.tasks.Task.cancel(move client)
+                std.r#test.assert_eq_str("$fork, silent: $is_silent", outcome.trouble, "")
             }
         }
     }
