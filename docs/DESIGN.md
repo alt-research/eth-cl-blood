@@ -273,6 +273,24 @@ The link makes a new connection for each call. Blood's client with connections t
 
 Both payloads have a block access list of 64 KiB. The machine was busy with other work.
 
+## The validator client
+
+`pkg/validator_core` has everything that needs neither a network nor a clock: duties, times, signing roots, the checks of what a node gives, and the way to a signature. `apps/validator` adds the nodes, the clock, the files and the tasks.
+
+**One way to a signature.** A key signs only a `Permit`. The module of signing roots gives blocks and votes as `Slashable` and everything else as `Harmless`. A `Harmless` becomes a `Permit` at once. A `Slashable` does only in `Guard.approve`, which needs an `Approved` of `slashing_protection`, and that is made when the disk has the message. So a program that signs a vote before it has written it down doesn't compile. If the disk refuses a write, the program ends, since nobody knows then what the disk has.
+
+**Nothing from a node is believed.** The slot comes from our own clock. A vote has to be of the duty's slot and committee, its target has to be the epoch of the slot, and its source an earlier one. A block has to be of the slot, the proposer and the reveal that were asked for, on an earlier parent, and must pay whom the options say. From Gloas on, its payload has to be the one that it promises.
+
+**Never twice.** What was done in the last 64 slots is remembered for each kind of duty, slot and validator. Slashing protection outlasts a restart. After one, the program starts with the next slot, as nobody knows what was done in the one that is running. If the record's last write was cut off, no blocks and votes are signed until the next epoch. A second program is refused by locks on the folder of the record and on that of the keys.
+
+**Nobody waits for the slow one.** Each kind of duty has a task of its own, and each node two. A question goes to the best node. The next one is asked too once it has failed, or after 400 ms, and for blocks after 1.5 s. The first answer that passes the checks counts. What was signed goes to all nodes at the same time.
+
+**Doppelgangers.** With `--doppelganger-detection`, a key signs nothing until the network was silent about it for the whole epoch after the one in which the program began. Only an answer of a node counts for that. If somebody else is heard of, the program ends, whichever of its keys it is.
+
+**Izar.** `pkg/xmss` makes keys and signs with them, `pkg/vrf` has the secrets that take the place of the RANDAO signature, and `Guard.take_leaves` hands out the leaves, each of which may sign only once. The disk has each as used before. The program itself doesn't use them yet, and does nothing in the epochs from Izar on.
+
+**Tests.** The program's effects are services, so a test gives it a made-up network, a disk in memory and a clock that jumps. Six seconds take no time then, and each test runs through many slots: nodes that are slow, hang, lie, contradict each other or are on another branch, a disk that refuses a write, a program that is stopped between writing and sending, and a fork in between. One test runs the whole program over real connections with real signatures. `conformance validators` compares the signing roots and duties with the messages in the official tests of blocks and gossip.
+
 ## Keys of the network
 
 Node records, discovery and libp2p use the curve secp256k1. `pkg/secp256k1` binds [libsecp256k1](https://github.com/bitcoin-core/secp256k1) for that, since secret keys are used on data that others choose, and that library is built and tested to take the same time for all of them. Its own test for this (`ctime_tests.c`, under MemorySanitizer) reports nothing for the build that `tools/get_secp256k1.sh` makes, except that this test has no assembly.

@@ -28,6 +28,8 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | Fork choice of all forks, with late payloads and optimistic sync | 980 of 980 cases of `fork_choice`, 10 of 10 of `sync`, and 10,304 of 10,304 of the specs' compliance tests (minimal, Altair to Gloas) |
 | What a validator must not sign (EIP-3076), with a record on disk | 38 of 38 cases |
 | Keystores and keys from seeds (EIP-2333, 2334, 2335 and BIP-39) | the examples in these EIPs |
+| A validator client: duties, checks, slashing protection, several nodes, from Electra to Heze | 1,601 of 1,601 tests of blocks and gossip have messages that it would have signed the same way (minimal, all forks). No tests with real nodes yet |
+| Izar's keys that sign, and their secrets for RANDAO | 630 of 636 values that the specs' code gave: keys and signatures, secrets and their tree, signing roots. The other six are bids, which only builders sign. The validator client doesn't use them yet |
 | Everything else | Not there yet |
 
 ## Try it
@@ -52,6 +54,8 @@ blood build conformance.main -o conformance
 tools/get_discv5_vectors.sh
 ./conformance discv5 .native/discv5/discv5-wire-test-vectors.md
 ./conformance slashing PATH/TO/SLASHING-PROTECTION-TESTS
+./conformance validators PATH/TO/TESTS minimal
+./conformance keys PATH/TO/ETH-CL-RATTLE/crates
 ```
 
 The program names each case that fails, and counts those that it can't run yet.
@@ -77,6 +81,10 @@ The program names each case that fails, and counts those that it can't run yet.
 | `pkg/sidecars` | Which columns a node keeps, and whether blobs and columns are those of their block |
 | `pkg/slashing_protection` | What a validator has signed, on disk before it signs again |
 | `pkg/keystore` | Files with secret keys, and keys from seeds and mnemonics |
+| `pkg/xmss` | The signatures from Izar on: checks, and keys that sign |
+| `pkg/vrf` | The secrets that a validator reveals in its blocks from Izar on |
+| `pkg/validator_core` | What validators do in a slot and what they may sign, without a network |
+| `apps/validator` | The validator client |
 | `apps/conformance` | Runs the official tests |
 | `apps/speed` | Times the parts that take most of the time |
 | `apps/discover` | Finds nodes and prints their records |
