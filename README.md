@@ -27,8 +27,8 @@ All 97,952 published cases that eth-cl-rattle is tested with pass here too.
 | Block hashes of execution payloads, Bellatrix to Izar | 55,403 of 55,403 payloads that have their real hash |
 | Signatures and key agreement on secp256k1, on top of [libsecp256k1](https://github.com/bitcoin-core/secp256k1) | 959 of 1,215 cases of [Project Wycheproof](https://github.com/C2SP/wycheproof), 256 not run |
 | Node records and discovery v5.1 | 8 of 8 vectors on [its page](https://github.com/ethereum/devp2p/blob/master/discovery/discv5/discv5-wire-test-vectors.md) |
-| The same connections over QUIC, on top of [ngtcp2](https://github.com/ngtcp2/ngtcp2) and [OpenSSL](https://github.com/openssl/openssl) | 4 of 4 certificates in [libp2p's specs](https://github.com/libp2p/specs/blob/master/tls/tls.md) and 15 of 15 in the tests of rust-libp2p, and handshakes in both directions with eth-cl-rattle v0.5.1. Nodes don't use it yet |
 | Connections (Noise, yamux), gossipsub and the requests between nodes | the vectors of cacophony and snow for Noise, those of RFC 7748 and RFC 8439 for its ciphers, and messages from the tests of Lodestar and Lighthouse. Not tested with another libp2p yet |
+| The same connections over QUIC, on top of [ngtcp2](https://github.com/ngtcp2/ngtcp2) and [OpenSSL](https://github.com/openssl/openssl) | 4 of 4 certificates in [libp2p's specs](https://github.com/libp2p/specs/blob/master/tls/tls.md) and 15 of 15 in the tests of rust-libp2p, and handshakes in both directions with eth-cl-rattle v0.5.1 |
 | Fork choice of all forks, with late payloads and optimistic sync | 980 of 980 cases of `fork_choice`, 10 of 10 of `sync`, and 10,304 of 10,304 of the specs' compliance tests (minimal, Altair to Gloas) |
 | Fast confirmation of all forks: which block can no longer be replaced if the network is well | 1,686 of 1,686 cases of `fast_confirmation` (minimal, Altair to Izar) |
 | Which messages from the gossip network a node passes on, of all forks | 3,629 of 3,629 `gossip_*` cases of `networking` |
@@ -102,8 +102,9 @@ The program names each case that fails, and counts those that it can't run yet. 
 | `pkg/libp2p` | One connection of libp2p, without a socket: Noise, yamux, identify, ping |
 | `pkg/libp2p_gossip` | Gossipsub 1.2, without a socket |
 | `pkg/libp2p_reqresp` | Requests and responses between nodes as bytes, and their limits |
-| `pkg/libp2p_node` | All connections of a node with their sockets |
+| `pkg/libp2p_node` | All connections of a node with their sockets, over TCP and QUIC |
 | `pkg/libp2p_quic` | The same connections over QUIC: certificates, packets without a socket, and the one socket for all of them |
+| `pkg/libp2p_ngtcp2` | The C code for it. Programs without QUIC don't contain it |
 | `pkg/fork_choice` | Blocks, votes and payloads as a node learns of them, and the head that follows |
 | `pkg/fast_confirmation` | The last block that is sure to stay if votes arrive in time, long before it is final |
 | `pkg/pools` | What waits for a block: votes, sync committees, slashings, exits, payload votes and bids |
@@ -130,4 +131,4 @@ The program names each case that fails, and counts those that it can't run yet. 
 
 ## Licenses
 
-GPL-3.0-only, see [LICENSE](LICENSE). The folder `.claude/skills/blood` holds the instructions for coding agents from the [Blood repository](https://github.com/anomalyco/blood) at v0.0.25, under its MIT license. The text in `pkg/kzg/trusted_setup.blood` is the file `src/trusted_setup.txt` of c-kzg-4844 v2.1.8, under the Apache License 2.0. `pkg/libp2p_quic/shim.c` learns from the C layer of the package `quic` of the Blood repository, and has its notice (MIT). Programs that speak QUIC contain ngtcp2 (MIT) and OpenSSL (Apache License 2.0), whose licenses `tools/get_quic.sh` leaves beside the libraries. `pkg/engine/examples.jsonl` has the examples of the [Engine API](https://github.com/ethereum/execution-apis), and `pkg/engine/calls.jsonl` has calls from the tests of the [execution specs](https://github.com/ethereum/execution-specs), both CC0.
+GPL-3.0-only, see [LICENSE](LICENSE). The folder `.claude/skills/blood` holds the instructions for coding agents from the [Blood repository](https://github.com/anomalyco/blood) at v0.0.25, under its MIT license. The text in `pkg/kzg/trusted_setup.blood` is the file `src/trusted_setup.txt` of c-kzg-4844 v2.1.8, under the Apache License 2.0. `pkg/libp2p_ngtcp2/shim.c` learns from the C layer of the package `quic` of the Blood repository, and has its notice (MIT). Programs that speak QUIC contain ngtcp2 (MIT) and OpenSSL (Apache License 2.0), whose licenses `tools/get_quic.sh` leaves beside the libraries. `pkg/engine/examples.jsonl` has the examples of the [Engine API](https://github.com/ethereum/execution-apis), and `pkg/engine/calls.jsonl` has calls from the tests of the [execution specs](https://github.com/ethereum/execution-specs), both CC0.

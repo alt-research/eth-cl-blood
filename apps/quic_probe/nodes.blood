@@ -1,0 +1,125 @@
+/// How fast a response gets from one whole node to another, over QUIC or over TCP.
+namespace quic_probe
+
+priv const DIGEST: [u8; 4] = [1, 2, 3, 4]
+
+/// A node that runs as a service, and where the other one finds it.
+linear struct Runner {
+    service: libp2p.node.Service
+    id: libp2p.PeerId
+    tcp: Option<std.sys.SocketAddr>
+    quic: Option<std.sys.SocketAddr>
+}
+
+priv fn node_of(number: u8) -> libp2p.node.Host needs { std.sys.Clock, secp256k1.Native } {
+    let secret = secret_of(number)
+    let settings = libp2p.node.Settings { agent: "quic_probe", served: [.BlocksByRange] }
+    let host = libp2p.node.Host.new(
+        secret, [number; 32], settings, spec.Spec.mainnet(.Fulu), libp2p.gossip.Config.new(libp2p.gossip.Pace {}),
+        libp2p.node.clock(),
+    )
+    secret.wipe()
+    host.gossip.digests = [DIGEST]
+    host
+}
+
+priv fn run_node(number: u8) -> Runner
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, libp2p.quic.Engine, secp256k1.Native }
+    fails { std.sys.IoError } {
+    let host = node_of(number)
+    let id = host.id
+    let node = libp2p.node.Node.open(host, .Some(std.sys.SocketAddr.localhost(0)))?
+    let secret = secret_of(number)
+    let opened = try node.open_quic(secret, std.sys.SocketAddr.localhost(0))
+    secret.wipe()
+    if opened is .Err(why) {
+        node.close()
+        fail why
+    }
+    let tcp = std.sys.SocketAddr.localhost(node.port() ?? 0)
+    let quic = std.sys.SocketAddr.localhost(node.quic_port() ?? 0)
+    Runner { service: libp2p.node.Service.new(move node)?, id, tcp: .Some(tcp), quic: .Some(quic) }
+}
+
+/// Answers every request with so many chunks of the same bytes, until the peer has gone.
+priv fn answer_all(s: libp2p.node.Service, chunk: [u8], count: u64) {
+    let frames = snappy.compress_frame(chunk)
+    loop {
+        let .Some(events) = s.next() else { return }
+        for event in events {
+            if event is .Asked { conn, stream, .. } {
+                for _ in 0..count {
+                    let _ = s.tell(.RespondFramed { conn, stream, digest: DIGEST, length: chunk.len(), frames: frames.clone() })
+                }
+                let _ = s.tell(.EndResponse { conn, stream })
+            }
+            if event is .Disconnected { .. } {
+                let _ = s.tell(.Stop)
+            }
+        }
+    }
+}
+
+/// Nanoseconds until a node has a response with so many chunks, the best of five.
+priv fn ask_often(s: libp2p.node.Service, dial: libp2p.node.Command, size: u64, count: u64) -> u64 {
+    let _ = s.tell(dial.clone())
+    let best = std.u64.MAX
+    let start: u64 = 0
+    let request: u64 = 0
+    let chunks: u64 = 0
+    loop {
+        let .Some(events) = s.next() else { return best }
+        for event in events {
+            let peer: Option<libp2p.node.Conn> = .None
+            if event is .Connected { conn, .. } { peer = .Some(conn) }
+            if event is .Chunk { .. } { chunks += 1 }
+            if event is .Answered { conn, .. } {
+                if chunks == count { best = std.num.min<u64>(best, std.perf.now_ns() - start) }
+                peer = .Some(conn)
+            }
+            if event is .Failed { .. } | .Disconnected { .. } { let _ = s.tell(.Stop) }
+            let .Some(conn) = peer else { continue }
+            if request == 5 {
+                let _ = s.tell(.Stop)
+                continue
+            }
+            request += 1
+            chunks = 0
+            start = std.perf.now_ns()
+            let limits = libp2p.reqresp.Limits { least: 1, most: size }
+            let rules: Vec<libp2p.reqresp.Rule> = [libp2p.reqresp.Rule { digest: DIGEST, limits }]
+            let what = libp2p.node.Ask { protocol: .BlocksByRange, ssz: Vec.filled(24, 1u8), most: count, rules }
+            let _ = s.tell(.Ask { conn, request, asks: [what] })
+        }
+    }
+}
+
+fn node_response(over_quic: bool, chunk: [u8], count: u64) -> u64
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, libp2p.node.Ends, libp2p.quic.Engine, secp256k1.Native,
+        std.tasks.Tasks,
+    } fails { std.sys.IoError } {
+    let Runner { service: first, .. } = run_node(1)?
+    let other = match move try run_node(2) {
+        .Ok(other) => move other,
+        .Err(why) => {
+            first.release()
+            fail why
+        }
+    }
+    let Runner { service: second, id, tcp, quic } = move other
+    let dial: libp2p.node.Command = if over_quic { .Dial { tcp: .None, quic, id: .Some(id) } } else { .Dial { tcp, quic: .None, id: .Some(id) } }
+    let time = scope {
+        let one = fork { first.run()? }
+        let two = fork { second.run()? }
+        let three = fork { answer_all(second, chunk, count) }
+        let time = ask_often(first, dial, chunk.len(), count)
+        let _ = one.join()
+        three.join_ok()
+        let _ = two.join()
+        time
+    }
+    first.release()
+    second.release()
+    time
+}

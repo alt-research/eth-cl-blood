@@ -1,5 +1,5 @@
 #!/bin/sh
-# Fetches OpenSSL 3.5.10 and ngtcp2 1.27.1 and builds what pkg/libp2p_quic needs of them into its
+# Fetches OpenSSL 3.5.10 and ngtcp2 1.27.1 and builds what pkg/libp2p_ngtcp2 needs of them into its
 # own folder .native, or into the folder that is given. Blood takes headers only from inside a
 # package, so the libraries are there too, and LIBRARY_PATH stays as it is.
 #
@@ -7,7 +7,7 @@
 # openssl-3.5.10.tar.gz.sha256, and checksums.txt of ngtcp2 v1.27.1.
 set -eu
 cd "$(dirname "$0")/.."
-folder=${1:-pkg/libp2p_quic/.native}
+folder=${1:-pkg/libp2p_ngtcp2/.native}
 openssl=openssl-3.5.10
 openssl_hash=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 ngtcp2=ngtcp2-1.27.1
