@@ -91,7 +91,9 @@ def make(options):
         net.make(settings, options.lead)
         net.start()
     except BaseException:
-        net.stop()
+        # If its folder was never made, nothing runs, and the reason is what counts.
+        if os.path.isdir(net.folder):
+            net.stop()
         raise
     return net
 
