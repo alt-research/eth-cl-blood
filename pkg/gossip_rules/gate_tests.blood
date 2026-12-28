@@ -123,6 +123,9 @@ priv fn try_many(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> ne
     }
     let is_signed = which_are_signed(left, [7; 32])
     for i in 0..voters.len() { if is_signed[i] != (i != 10) { return .Some("the signature of vote $i is taken wrong") } }
+    let (indexed, own_subnet) = vote_of(gate, store, 1, 0, voters[0])
+    indexed.data.index = 1
+    if refusal_of(try gate.single_attestation(mut store, indexed, own_subnet)) != .Some(Refusal.Reject("an attestation's index is too large")) { return .Some("a vote has an index") }
     let (elsewhere, _) = vote_of(gate, store, 1, 2, voters[0])
     if refusal_of(try gate.single_attestation(mut store, elsewhere, 4)) != .Some(Refusal.Reject("there is no such committee")) { return .Some("a third committee is there") }
     let i: u64 = 0
@@ -199,6 +202,12 @@ priv fn try_aggregates(mut gate: Gate, mut store: fork_choice.Store) -> Option<s
     wait_until(mut gate, mut store, 6000)
     let signed = aggregate_of(gate, mut store, 1)?
     let members = members_of(mut store, 1, 0)?
+    let strange = signed.clone()
+    transition.set_bit(mut strange.message.aggregate.committee_bits, 1, true)
+    if refusal_of(try gate.aggregate(mut store, strange)) != .Some(Refusal.Reject("an aggregate isn't from one committee")) { return .Some("an aggregate has two committees") }
+    strange = signed.clone()
+    strange.message.aggregate.aggregation_bits.len = 5
+    if refusal_of(try gate.aggregate(mut store, strange)) != .Some(Refusal.Reject("an aggregate's bits don't fit its committee")) { return .Some("an aggregate has a fifth bit") }
     // Every member of so small a committee is an aggregator, whatever its proof says.
     let unproved = signed.clone()
     unproved.message.selection_proof = sign_as(members[0], [1; 32])
@@ -296,12 +305,30 @@ priv fn try_blob_subnets(mut gate: Gate, mut store: fork_choice.Store, setup: kz
     .None
 }
 
-test "blobs have nine subnets in Electra" {
+/// What a block's columns come with has to stay the same.
+priv fn try_partial_header(mut gate: Gate, mut store: fork_choice.Store, setup: kzg.Setup) -> Option<str> needs { bls.Blst, kzg.Ckzg } {
+    let s = rules_at(gate, 0)
+    let part = ssz.Ssz.zero<types.PartialDataColumnSidecar>(s)
+    let header = ssz.Ssz.zero<types.PartialDataColumnHeader>(s)
+    let root = ssz.Ssz.root(header.signed_block_header.message, s)
+    let group = types.PartialDataColumnGroupId { beacon_block_root: root, slot: 0 }
+    part.header.items.push(header.clone())
+    header.signed_block_header.signature[0] = 1
+    gate.on_partial_header(root, header)
+    if refusal_of(try gate.partial_column(mut store, part, group, 0, setup)) != .Some(Refusal.Reject("a block has two headers for its columns")) { return .Some("a header changes") }
+    part.header.items[0] = header
+    if refusal_of(try gate.partial_column(mut store, part, group, 0, setup)) != .Some(Refusal.Reject("a block has no columns, or too many blobs")) { return .Some("a header can't come twice") }
+    .None
+}
+
+test "blobs have nine subnets in Electra, and columns one header in Fulu" {
     provide { bls.Blst, kzg.Ckzg } {
         let setup = kzg.Setup.load(0)?
         let answer = try with_node(.Electra) { mut gate, mut store => .Ok(try_blob_subnets(mut gate, mut store, setup)) }
+        let other = try with_node(.Fulu) { mut gate, mut store => .Ok(try_partial_header(mut gate, mut store, setup)) }
         setup.free()
         assert answer is .Ok(.None)
+        assert other is .Ok(.None)
     }
 }
 
@@ -724,4 +751,65 @@ test "nobody asks builders for anything before Gloas" {
     provide { bls.Blst } {
         assert with_node(.Fulu) { mut gate, mut store => .Ok(try_early_preferences(mut gate, mut store)) }? == .None
     }
+}
+
+/// Votes as they were until Deneb, with the bits of their committee.
+priv fn try_bits(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> needs { bls.Blst } fails { Refusal } {
+    wait_until(mut gate, mut store, 6000)
+    let members = members_of(mut store, 1, 1)?
+    let (single, subnet) = vote_of(gate, store, 1, 1, members[2])
+    let vote = ssz.Ssz.zero<types.Attestation>(rules_at(gate, 0))
+    vote.data = single.data
+    vote.data.index = 1
+    vote.signature = sign_as(members[2], message_for(gate, store, vote.data, transition.DOMAIN_BEACON_ATTESTER, 0))
+    vote.aggregation_bits.len = 4
+    let unfit = Refusal.Reject("an attestation's bits don't fit its committee")
+    let not_one = Refusal.Reject("an attestation isn't from one validator")
+    let cases: Vec<(u64, u8, Option<Refusal>)> = [(5, 0b0100, .Some(unfit.clone())), (3, 0b0100, .Some(unfit)), (4, 0b0110, .Some(not_one.clone())), (4, 0, .Some(not_one)), (4, 0b0100, .None)]
+    for (len, bits, expected) in cases {
+        vote.aggregation_bits.len = len
+        vote.aggregation_bits.bytes = [bits]
+        match (try gate.attestation(mut store, vote, subnet)) {
+            .Ok(left) => {
+                let found = gate.settle_alone(move left)?
+                if expected != .None || found.places != [2] || found.validators != [members[2]] { return .Some("the voter is wrong") }
+            }
+            .Err(refusal) => if expected != .Some(refusal) { return .Some("the bits $bits of $len are taken wrong") },
+        }
+    }
+    .None
+}
+
+test "an attestation has one bit of its committee" {
+    provide { bls.Blst } {
+        assert with_node(.Deneb) { mut gate, mut store => try try_bits(mut gate, mut store) }? == .None
+    }
+}
+
+priv fn try_early_column(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> needs { bls.Blst } fails { Refusal } {
+    wait_until(mut gate, mut store, 6000)
+    let column = ssz.Ssz.zero<types.DataColumnSidecar>(rules_at(gate, 0))
+    column.beacon_block_root = [7; 32]
+    for (slot, why) in [(2u64, "a column is from the future"), (1, "a message's block isn't known")] {
+        column.slot = slot
+        if refusal_of(try gate.column(mut store, column, 0)) != .Some(Refusal.Ignore(why.clone())) { return .Some("a column of slot $slot is refused for another reason") }
+    }
+    .None
+}
+
+test "a column doesn't come before its slot" {
+    provide { bls.Blst } {
+        assert with_node(.Gloas) { mut gate, mut store => try try_early_column(mut gate, mut store) }? == .None
+    }
+}
+
+test "about sixteen of a committee put its votes together" {
+    let count: u64 = 0
+    for i in 0..250 {
+        let proof: [u8; 96] = [i.to_u8(); 96]
+        assert is_picked(proof, 31, 16) && is_picked(proof, 0, 16)
+        if is_picked(proof, 160, 16) { count += 1 }
+    }
+    // One in ten.
+    assert count > 12 && count < 40
 }
