@@ -1,0 +1,147 @@
+/// Tests of the table of public keys, with several branches that have other validators.
+namespace transition
+
+/// The first validator who isn't the same on all branches, and how many there are.
+priv const FIRST_OWN: u64 = 40
+priv const ALL: u64 = 64
+
+/// Where the key of a validator on some branch is among all keys.
+priv fn key_on(branch: u64, index: u64) -> u64 {
+    if index < FIRST_OWN { index } else { FIRST_OWN + (index - FIRST_OWN + 5 * branch) % (ALL - FIRST_OWN) }
+}
+
+/// A state of a branch. All of them part at slot 20. Whoever joined after that is active from epoch 5
+/// on, and has another key on each branch.
+priv fn state_of_branch(s: spec.Spec, keys: Vec<[u8; 48]>, branch: u64) -> types.BeaconState {
+    let state = example_state(s, ALL)
+    for i in 0..ALL {
+        state.validators.edit(i) { mut validator =>
+            validator.pubkey = keys[key_on(branch, i)]
+            if i >= FIRST_OWN { validator.activation_epoch = 5 }
+        }
+    }
+    for slot in 20..state.slot { state.block_roots.set(slot, [(100 + 50 * branch + slot - 20).to_u8(); 32]) }
+    state
+}
+
+/// What the keys of some validators have to add up to.
+priv fn right_sum(points: Vec<bls.PublicKey>, branch: u64, members: [u32]) -> Option<bls.PublicKey> needs { bls.Blst } {
+    let some: Vec<bls.PublicKey> = []
+    for index in members { some.push(points[key_on(branch, index.to_u64())]) }
+    bls.PublicKey.sum(some)
+}
+
+/// Votes of a committee of an epoch, in which about `percent` of a hundred signed.
+priv fn some_part(state: types.BeaconState, s: spec.Spec, mut c: Context, epoch: u64, percent: u64, mut d: Dice) -> Part fails { Invalid } {
+    let at = c.find_committees(state, s, epoch)?
+    let place = d.draw(c.committees[at].per_slot * s.slots_per_epoch)
+    let slot = place / c.committees[at].per_slot
+    let (from, to) = committee_span(c.committees[at], slot, place % c.committees[at].per_slot, s)
+    let signed: Vec<u32> = []
+    let others: Vec<u32> = []
+    for i in from..to {
+        let index = c.committees[at].members[i]
+        if signed.is_empty() || d.is_lucky(percent) { signed.push(index) } else { others.push(index) }
+    }
+    Part { epoch, decision: c.committees[at].decision, place, signed, others }
+}
+
+/// Goes through many steps on many branches with one context, and says what is wrong first.
+priv fn wander(s: spec.Spec, seed: u64, steps: u64) -> str needs { bls.Blst, std.tasks.Tasks } {
+    let keys = some_keys(ALL)
+    let points: Vec<bls.PublicKey> = []
+    for key in keys { if bls.PublicKey.read(key) is .Some(point) { points.push(point) } }
+    let states: Vec<types.BeaconState> = Vec.new_linear()
+    for branch in 0..3u64 { states.push_linear(state_of_branch(s, keys, branch)) }
+    let d = Dice { last: seed }
+    let c = example_context()
+    let why = try {
+        for step in 0..steps {
+            let branch = d.draw(3)
+            match d.draw(12) {
+                0 => c.learn_keys_parallel(states[branch], s),
+                1 => c.learn_committees_parallel(states[branch], s, 32 + d.draw(24))?,
+                2 => {
+                    let index = d.draw(ALL)
+                    check(c.point_of(states[branch], index)? == .Some(points[key_on(branch, index)]), "step $step: someone has another key")?
+                }
+                3 => c.committees.clear(),
+                _ => {
+                    let claims: Vec<Claim> = []
+                    let expected: Vec<Option<bls.PublicKey>> = []
+                    for _ in 0..1 + d.draw(4) {
+                        let members: Vec<u32> = []
+                        let signers = if d.is_lucky(20) {
+                            let indices: Vec<u64> = []
+                            for _ in 0..1 + d.draw(6) { indices.push(d.draw(ALL)) }
+                            for index in indices { members.push(index.to_u32()) }
+                            Signers.Validators { indices }
+                        } else if d.is_lucky(10) {
+                            let index = d.draw(ALL)
+                            members.push(index.to_u32())
+                            Signers.Keys { pubkeys: [keys[key_on(branch, index)]] }
+                        } else {
+                            let parts: Vec<Part> = []
+                            let epoch = 4 + d.draw(3)
+                            for _ in 0..1 + d.draw(4) {
+                                let part = some_part(states[branch], s, mut c, epoch, if d.is_lucky(50) { 90 } else { 40 }, mut d)?
+                                members.append_copy(part.signed)
+                                parts.push(move part)
+                            }
+                            Signers.Committees { parts: move parts }
+                        }
+                        claims.push(Claim { signers: move signers, message: [1; 32], signature: [2; 96] })
+                        expected.push(right_sum(points, branch, members))
+                    }
+                    // Their committees can be forgotten before the claims are checked.
+                    if d.is_lucky(10) { c.committees.clear() }
+                    check(keys_of(mut c, states[branch], claims)? == expected, "step $step: a sum is wrong")?
+                }
+            }
+            for at in 0..c.committees.len() {
+                for place in 0..c.committees[at].sums.len() {
+                    let .Some(sum) = c.committees[at].sums[place] else { continue }
+                    let mark = Mark { slot: c.committees[at].decided_at, root: c.committees[at].decision }
+                    let (from, to) = committee_span(c.committees[at], place / c.committees[at].per_slot, place % c.committees[at].per_slot, s)
+                    for b in 0..3u64 {
+                        if !comes_after(states[b], mark) { continue }
+                        check(right_sum(points, b, c.committees[at].members[from..to]) == .Some(sum), "step $step: the sum of a whole committee is wrong")?
+                    }
+                }
+            }
+        }
+        ""
+    } catch { Invalid { why } => why }
+    Vec.drain_with(move states) { move state => ssz.Live.release(move state) }
+    why
+}
+
+test "keys are those of a claim's own branch, whatever was read before" {
+    provide { bls.Blst, std.tasks.PoolTasks } {
+        let s = started_with(.Electra)
+        for seed in 0..12u64 { assert wander(s, seed, 60) == "" }
+    }
+}
+
+test "what one thread adds up is the same" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } { assert wander(started_with(.Electra), 77, 60) == "" }
+}
+
+test "a state only comes after blocks that it knows" {
+    let s = started_with(.Electra)
+    let state = example_state(s, 1)
+    let length = s.slots_per_historical_root
+    state.slot = 2 * length + 5
+
+    assert comes_after(state, mark_at(s, state.slot - 1)) && comes_after(state, mark_at(s, state.slot - length))
+    // One that is too old has given its place to another one, and a slot to come has no block.
+    assert !comes_after(state, mark_at(s, state.slot - length - 1)) && !comes_after(state, mark_at(s, state.slot))
+    let other = mark_at(s, state.slot - 1)
+    other.root[31] ^= 1
+    assert !comes_after(state, other)
+    assert comes_after(state, Mark { slot: .None, root: [9; 32] }) && !comes_after(state, Mark { slot: .None, root: [8; 32] })
+    ssz.Live.release(move state)
+}
+
+/// What `example_state` has at a slot.
+priv fn mark_at(s: spec.Spec, slot: u64) -> Mark { Mark { slot: .Some(slot), root: ssz.number_chunk(slot % s.slots_per_historical_root + 1) } }
