@@ -1,69 +1,182 @@
 /// The secret keys of our validators, until Izar.
 ///
-/// They are never shown, copied or given out. They only sign permits, and are wiped at the end,
-/// which the compiler makes sure of.
+/// They are never shown, copied or given out. They only sign permits, and are wiped when they are
+/// removed or at the end, which the compiler makes sure of. Keys may come and go while others sign.
 namespace validator_core
 
-pub linear struct Keys {
+pub fn is_among(pubkey: [u8; 48], pubkeys: [[u8; 48]]) -> bool {
+    for one in pubkeys { if one == pubkey { return true } }
+    false
+}
+
+/// A place for a key, which stays while somebody still has a handle to it. The key may be gone.
+priv linear struct Place { secret: Option<bls.SecretKey> }
+
+priv linear struct Ring {
     /// Each has a lock of its own, so that several tasks can sign at once with different keys.
-    priv secrets: Vec<std.sync.Mutex<bls.SecretKey>>
-    priv pubkeys: Vec<[u8; 48]>
+    places: Vec<std.sync.Shared<std.sync.Mutex<Place>>>
+    pubkeys: Vec<[u8; 48]>
     /// Where a public key's place in both lists is written: at its own number or behind it, as in
-    /// every hash table. Each is one more than the place, and 0 stands for nothing. (A `Map` can't
-    /// be read by several tasks at once.)
-    priv table: Vec<u64>
+    /// every hash table. Each is one more than the place, and 0 stands for nothing.
+    table: Vec<u64>
+}
+
+pub linear struct Keys {
+    /// Held only to find a key or to change the set, never while one signs.
+    priv ring: std.sync.Mutex<Ring>
 }
 
 pub fn Keys.new() -> Keys {
-    Keys { secrets: Vec.new_linear<std.sync.Mutex<bls.SecretKey>>(), pubkeys: [], table: Vec.filled(16, 0u64) }
+    let ring = Ring { places: Vec.new_linear<std.sync.Shared<std.sync.Mutex<Place>>>(), pubkeys: [], table: Vec.filled(16, 0u64) }
+    Keys { ring: std.sync.Mutex.new(move ring) }
 }
 
 /// Where in the table a public key is, or would be. A quarter of the table is always free. Our own
 /// keys are no choice of a stranger, so some of their bytes do for a number.
-priv fn slot_of(keys: Keys, pubkey: [u8; 48]) -> u64 {
-    let last = keys.table.len() - 1
+priv fn slot_of(ring: Ring, pubkey: [u8; 48]) -> u64 {
+    let last = ring.table.len() - 1
     let slot = std.bytes.load_u64_le(pubkey, 8) & last
-    while keys.table[slot] != 0 && keys.pubkeys[keys.table[slot] - 1] != pubkey { slot = (slot + 1) & last }
+    while ring.table[slot] != 0 && ring.pubkeys[ring.table[slot] - 1] != pubkey { slot = (slot + 1) & last }
     slot
 }
 
-priv fn place_of_key(keys: Keys, pubkey: [u8; 48]) -> Option<u64> {
-    let place = keys.table[slot_of(keys, pubkey)]
+priv fn place_of_key(ring: Ring, pubkey: [u8; 48]) -> Option<u64> {
+    let place = ring.table[slot_of(ring, pubkey)]
     if place == 0 { .None } else { .Some(place - 1) }
 }
 
-/// Adds a key. False if it's here already: the one that is given is wiped in any case.
-pub fn Keys.add(mut keys: Keys, move secret: bls.SecretKey) -> bool needs { bls.Blst } {
-    let pubkey = secret.public_key().write()
-    if keys.has(pubkey) {
-        bls.SecretKey.wipe(move secret)
-        return false
-    }
-    keys.pubkeys.push(pubkey)
-    keys.secrets.push_linear(std.sync.Mutex.new(move secret))
-    if keys.pubkeys.len() * 4 > keys.table.len() * 3 {
-        keys.table = Vec.filled(keys.table.len() * 2, 0u64)
-        for i in 0..keys.pubkeys.len() - 1 { keys.table[slot_of(keys, keys.pubkeys[i])] = i + 1 }
-    }
-    keys.table[slot_of(keys, pubkey)] = keys.pubkeys.len()
-    true
+/// Writes the table anew.
+priv fn fill_table(mut ring: Ring, size: u64) {
+    ring.table = Vec.filled(size, 0u64)
+    for i in 0..ring.pubkeys.len() { ring.table[slot_of(ring, ring.pubkeys[i])] = i + 1 }
 }
 
-pub fn Keys.len(keys: Keys) -> u64 { keys.pubkeys.len() }
+/// Adds the key of a handle, unless there is none or it's here already. Whatever isn't added is wiped.
+priv fn Keys.put(keys: Keys, pubkey: [u8; 48], move from: Vec<std.sync.Shared<std.sync.Mutex<Place>>>) -> bool {
+    let is_new = keys.ring.with { mut ring =>
+        if from.is_empty_linear() || place_of_key(ring, pubkey) is .Some(_) { return false }
+        while move from.try_pop() is .Some(place) { ring.places.push_linear(move place) }
+        ring.pubkeys.push(pubkey)
+        if ring.pubkeys.len() * 4 > ring.table.len() * 3 {
+            let size = ring.table.len() * 2
+            fill_table(mut ring, size)
+        } else {
+            let slot = slot_of(ring, pubkey)
+            ring.table[slot] = ring.pubkeys.len()
+        }
+        true
+    }
+    from.drain_with { move place => let_go(move place) }
+    is_new
+}
 
-pub fn Keys.pubkeys(keys: Keys) -> Vec<[u8; 48]> { keys.pubkeys.clone() }
+/// Adds a key. False if it's here already: the one that is given is wiped in any case.
+pub fn Keys.add(keys: Keys, move secret: bls.SecretKey) -> bool needs { bls.Blst } {
+    let pubkey = secret.public_key().write()
+    let place = Vec.new_linear<std.sync.Shared<std.sync.Mutex<Place>>>()
+    place.push_linear(std.sync.Shared.new_mutex(Place { secret: .Some(move secret) }))
+    keys.put(pubkey, move place)
+}
 
-pub fn Keys.has(keys: Keys, pubkey: [u8; 48]) -> bool { place_of_key(keys, pubkey) is .Some(_) }
+/// Gives a handle back. The last one wipes the key.
+priv fn let_go(move place: std.sync.Shared<std.sync.Mutex<Place>>) {
+    std.sync.Shared.release_mutex_with(move place) { move inner =>
+        let Place { secret } = move inner
+        if move secret is .Some(some) { bls.SecretKey.wipe(move some) }
+    }
+}
+
+/// Takes keys out, and says for each whether it was here.
+priv fn take_out(keys: Keys, pubkeys: [[u8; 48]], mut taken: Vec<std.sync.Shared<std.sync.Mutex<Place>>>) -> Vec<bool> {
+    keys.ring.with { mut ring =>
+        let were_here: Vec<bool> = []
+        let places: Vec<u64> = []
+        for pubkey in pubkeys {
+            let is_here = false
+            if place_of_key(ring, pubkey) is .Some(at) && !places.contains(at) { places.push(at); is_here = true }
+            were_here.push(is_here)
+        }
+        // From the last one on, so that the others keep their places until it's their turn.
+        places.sort()
+        for i in 0..places.len() {
+            let at = places[places.len() - 1 - i]
+            if move ring.places.try_remove(at) is .Some(gone) { taken.push_linear(move gone) }
+            let _ = ring.pubkeys.try_remove(at)
+        }
+        let size = ring.table.len()
+        fill_table(mut ring, size)
+        were_here
+    }
+}
+
+/// Takes a key over from others, where it isn't any more then. False if it's here already, or isn't
+/// there.
+pub fn Keys.take_over(keys: Keys, from: Keys, pubkey: [u8; 48]) -> bool {
+    if keys.has(pubkey) { return false }
+    let taken = Vec.new_linear<std.sync.Shared<std.sync.Mutex<Place>>>()
+    let _ = take_out(from, [pubkey], mut taken)
+    keys.put(pubkey, move taken)
+}
+
+/// Keys that sign nothing here any more. Only `Keys.remove` makes one, and `Guard.export_of` wants it:
+/// what a key has signed may be given out only once nothing can come after it.
+pub struct Removed {
+    priv pubkeys: Vec<[u8; 48]>
+    /// For each key whether it was here.
+    pub were_here: Vec<bool>
+}
+
+/// Takes keys away and wipes them, whether or not they were here. When this returns, no
+/// task signs with them any more, not even one that was about to. Whatever they have signed until
+/// then was written down before.
+pub fn Keys.remove(keys: Keys, pubkeys: [[u8; 48]]) -> Removed {
+    let taken = Vec.new_linear<std.sync.Shared<std.sync.Mutex<Place>>>()
+    let were_here = take_out(keys, pubkeys, mut taken)
+    taken.drain_with { move place =>
+        // This waits for a task that signs with it now. A later one finds nothing.
+        std.sync.Shared.with_mutex(place) { mut inner =>
+            if move std.mem.replace(mut inner.secret, .None) is .Some(secret) { bls.SecretKey.wipe(move secret) }
+        }
+        let_go(move place)
+    }
+    Removed { pubkeys: pubkeys.to_vec(), were_here }
+}
+
+pub fn Keys.len(keys: Keys) -> u64 { keys.ring.with { ring => ring.pubkeys.len() } }
+
+pub fn Keys.pubkeys(keys: Keys) -> Vec<[u8; 48]> { keys.ring.with { ring => ring.pubkeys.clone() } }
+
+pub fn Keys.has(keys: Keys, pubkey: [u8; 48]) -> bool { keys.ring.with { ring => place_of_key(ring, pubkey) is .Some(_) } }
+
+/// The place of a key, for whoever wants to sign with it. The key may go before that happens.
+priv fn find(keys: Keys, pubkey: [u8; 48]) -> Option<std.sync.Shared<std.sync.Mutex<Place>>> {
+    keys.ring.with { ring =>
+        match place_of_key(ring, pubkey) {
+            .Some(at) => Option<std.sync.Shared<std.sync.Mutex<Place>>>.Some(ring.places.view_linear()[at].share()),
+            .None => Option<std.sync.Shared<std.sync.Mutex<Place>>>.None,
+        }
+    }
+}
+
+/// Signs with the key in a place, if it's still there.
+priv fn sign_at(place: std.sync.Shared<std.sync.Mutex<Place>>, root: [u8; 32]) -> Option<[u8; 96]> needs { bls.Blst } {
+    std.sync.Shared.with_mutex(place) { inner =>
+        match inner.secret { .Some(secret) => Option<[u8; 96]>.Some(secret.sign(root).write()), .None => Option<[u8; 96]>.None }
+    }
+}
 
 /// Signs what is permitted. Nothing if the key isn't here, or isn't the kind that signs then.
 pub fn Keys.sign(keys: Keys, permit: Permit) -> Option<[u8; 96]> needs { bls.Blst } {
     if permit.kind != .Bls { return .None }
-    let .Some(place) = place_of_key(keys, permit.pubkey) else { return .None }
-    .Some(keys.secrets[place].with { secret => secret.sign(permit.root).write() })
+    let .Some(place) = move find(keys, permit.pubkey) else { return .None }
+    let signature = sign_at(place, permit.root)
+    let_go(move place)
+    signature
 }
 
 /// Wipes all keys.
 pub fn Keys.close(move keys: Keys) {
-    let Keys { secrets, .. } = keys
-    secrets.drain_with { move lock => bls.SecretKey.wipe(std.sync.Mutex.into_inner(move lock)) }
+    let Keys { ring } = move keys
+    let Ring { places, .. } = std.sync.Mutex.into_inner(move ring)
+    places.drain_with { move place => let_go(move place) }
 }
