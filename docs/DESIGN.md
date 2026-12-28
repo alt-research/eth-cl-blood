@@ -283,7 +283,9 @@ A peer can write any number into a message. The program compares such numbers wi
 
 A wrong signature says nothing about a block's root, since anyone can put one there. Such a block only goes, and the right one may still come. A block that breaks another rule is remembered as wrong, with all that build on it. A second block of a proposer for the same slot isn't taken from the network, but it is once votes name it.
 
-Votes for a block's payload wait until the execution client has called that payload valid. Without a client they are lost after a slot. Then only the votes in blocks count for payloads.
+Votes for a block's payload wait until the execution client has called that payload valid. Without a client, or while it catches up, nobody can say so. Then these votes count for this node's own head, since that goes on with such payloads, too, but they aren't passed on. Until December 28, 2026 they were lost after a slot. On a test network, a node without a client then had another head than all others at the end of one slot in 133.
+
+Votes that come before their block wait for it, at most 4,096 of them for two slots. The verdict on 1,024 of these stays open, so the network passes them on once the block is there. For those beyond that it is `Ignore` at once. Before, all early votes were ignored: of the messages of a slot whose block came after 3.4 seconds, this node passed on one in five.
 
 ### What the other parts see
 
@@ -372,6 +374,26 @@ On Hoodi, with TCP and QUIC, a target of 40 peers and no execution client, on an
 | Most memory in twelve minutes | 2.9 GB |
 
 Payloads are unchecked in these runs, since there was no execution client. Nobody has measured yet how it does beside other clients on the same machine at the same time.
+
+On orb-devnet-1, a public test network with all forks up to Izar from the start, whose blocks and votes have post-quantum signatures, it ran for 67 minutes on December 28, 2026. It had TCP and QUIC, a target of 40 peers, neither an execution client nor validators, and ten threads at the lowest priority on the same kind of machine, beside other programs that made a load of 13 to 53, 26 in the middle:
+
+| | |
+|---|---|
+| First start: the state of 10 MiB comes / the node runs | 3.5 s / 5.3 s |
+| From 73 slots behind to the head | two slots |
+| Blocks that the network has and this node refused | none of 323 |
+| Heads that were those of a node of eth-cl-rattle on the same machine, at the end of the slot | 328 of 329 |
+| Heads that were those of the network's public node, at the end of every second slot | 164 of 165 |
+| From the arrival of a block to the event that names it as the new head | half within 30 ms, 90% within 73, 99% within 170, the first one 1.9 s |
+| Single votes | 79,034 right, none wrong. 1,258 of them waited for their block |
+| Votes on payloads by their committee | 9,648 right, none wrong. 61 of them waited for their block |
+| Peers at the end of ten epochs, on average | 10 of Prysm, 10 of Lighthouse, 9 of Silver, 9 of Lodestar, 8 of Teku, 2 of Erigon, 1 each of Nimbus, Grandine, ethlambda and eth-cl-rattle, and 1 that didn't say |
+| Processor time | 13% of one core |
+| Most memory | 331 MiB. It was 245 after six minutes and still rose at the end |
+
+An equal head means an equal state, since a block names the root of its state and the node checks it. In one of the two slots with another head, the public node stayed on the block before one that later lost. In the other, the slot was over between the two looks, and both nodes went back to the block before when the slot's votes counted, this one 27 ms into the next slot and the other one 29.
+
+The line about a slot is written when the next one begins, before the votes of the slot count. So the node also says when the head goes to another branch, and when that was. In a second run of 23 minutes, 113 of 115 heads were those of the other node. The two others are blocks that came after 2.94 and 2.85 seconds here, and that the other node named after 3.29 and 3.37. Three seconds are the limit for the bonus of a block that comes on time, so for the rest of those slots this node had them as the head and the other one didn't. Both blocks lost.
 
 ### Saved blocks through the queues
 
@@ -1050,9 +1072,10 @@ All but `Node` and `Service` are values that get bytes and the time and give byt
 - A stream has a window of 256 KiB, or 1 MiB for a response, and all streams of a connection may hold 32 MiB. A window grows again only when the caller has used the bytes. With yamux, a peer that sends more than its window loses the connection.
 - 128 KiB are encrypted ahead for each connection. The rest waits as it is, so a small message can pass a large response, because the streams take turns.
 - A peer may have two requests of a kind open, and as many of ours. After ten seconds without progress a request has failed.
-- At most 32 MiB of responses wait for a slow reader, and one more chunk, however many it has asked for, and 512 MiB for all peers together. 128 MiB of these go to whoever comes first, and each of 200 peers has 2 MB for itself, which nobody else can use up. After each chunk a caller hears when there is room for the next ones, and one that doesn't wait for it may find none. A stream on which so much waits has to take 64 KiB in every ten seconds, or it is given up.
+- At most 32 MiB of responses wait for a slow reader, and one more chunk, however many it has asked for, and 512 MiB for all peers together. 128 MiB of these go to whoever comes first, and each of 200 peers has 2 MB for itself, which nobody else can use up. A caller hears of a request, and after each chunk of the next ones, once there is room for 1.5 MB of them or for one chunk of any size. What was promised to one stream counts as sent for the peer's others, so none of them can take the room of a chunk that was asked for, and they take turns. Who doesn't wait may find no room. A stream on which so much waits has to take 64 KiB in every ten seconds, or it is given up.
 - 200 connections over both transports together, 32 of them getting ready, and 8 from one address. If somebody new comes when 32 are getting ready, one that came over TCP has to go: the oldest one of the address that has the most of them. So silent sockets keep nobody out. A quarter of the 32 places is always there for QUIC.
 - A peer may begin an RPC of 12 MB, but what has come of all RPCs that aren't whole may have 128 MiB together. Every 700 ms this side looks at that, and as long as it is more, the peer whose RPC began first has to go.
+- 8,192 commands with 64 MiB may wait for a `Service`. Beyond that `tell` gives the command back, and `tell_in_turn` waits for room. `backlog` says how much waits. If nobody takes a node's events, it reads nothing from the network any more, but it still obeys commands: whoever takes the events may be waiting for room for one.
 - `libp2p.reqresp.Limiter` says how long an answer has to wait when a peer asks for more than its quota. The caller has to ask it, since only the caller knows how much an answer will be.
 - Gossip that waits for a peer is limited to 32 MiB and to two seconds, or five for our own messages. After that the peer has it from somebody else. Messages without a verdict and those that are kept for others have 128 MiB each, counted with all copies of them. One peer gets a quarter of the room for a verdict, and votes leave some of it to blocks, payloads and columns. After 30 seconds a message waits no longer.
 - What was announced as longer than its kind can be is refused before anything of it is unpacked.
