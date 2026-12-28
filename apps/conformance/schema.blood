@@ -1,0 +1,663 @@
+/// Types of SSZ that are known only at run time, for tests that give a type as data: which types
+/// there can be, how their values are encoded and hashed, and where their parts sit in the tree.
+///
+/// The client's own types don't need this. What a type doesn't change, the arrangement of chunks
+/// above all, comes from `ssz`.
+namespace conformance
+
+/// A rule of SSZ that something breaks, by its name in the tests.
+pub struct Refused { pub rule: str }
+
+pub struct Field {
+    pub name: str
+    pub of: Type
+}
+
+pub struct Choice {
+    pub selector: u64
+    pub of: Type
+}
+
+pub enum Type {
+    Boolean
+    /// The same as a number of one byte, but for its form in JSON.
+    Byte
+    /// A number of this many bytes.
+    Number(u64)
+    Bits(ssz.Kind)
+    Sequence { kind: ssz.Kind, item: Box<Type> }
+    Container(Vec<Field>)
+    /// `places` says which places of the tree have a field.
+    Progressive { places: Vec<bool>, fields: Vec<Field> }
+    Union(Vec<Choice>)
+}
+
+pub enum Value {
+    Boolean(bool)
+    /// The lowest byte comes first, and zeros fill up the end.
+    Number([u8; 32])
+    Bits { bytes: Vec<u8>, len: u64 }
+    /// The items of a sequence, or the fields of a container.
+    Items(Vec<Value>)
+    Choice { selector: u64, value: Box<Value> }
+}
+
+// ── Types ──
+
+/// Checks a type and everything in it. The functions below are for types that have passed.
+pub fn Type.check(t: Type) fails { Refused } {
+    match t {
+        .Boolean | .Byte => {}
+        .Number(1) | .Number(2) | .Number(4) | .Number(8) | .Number(16) | .Number(32) => {}
+        .Number(_) => fail Refused { rule: "UINT_WIDTH" },
+        .Bits(kind) => check_length(kind)?,
+        .Sequence { kind, item } => {
+            check_length(kind)?
+            item.view().check()?
+        }
+        .Container(fields) => {
+            if fields.is_empty() { fail Refused { rule: "CONTAINER_EMPTY" } }
+            for field in fields { field.of.check()? }
+        }
+        .Progressive { places, fields } => {
+            if places.is_empty() { fail Refused { rule: "LAYOUT_WIDTH" } }
+            if !places[places.len() - 1] { fail Refused { rule: "LAYOUT_TRAILING_GAP" } }
+            if places.len() > 256 { fail Refused { rule: "LAYOUT_TOO_WIDE" } }
+            let used: u64 = 0
+            for place in places { if place { used += 1 } }
+            if used != fields.len() {
+                fail Refused { rule: "LAYOUT_FIELD_COUNT" }
+            }
+            for field in fields { field.of.check()? }
+        }
+        .Union(choices) => {
+            if choices.is_empty() { fail Refused { rule: "UNION_EMPTY" } }
+            for choice in choices {
+                if choice.selector < 1 || choice.selector > 127 { fail Refused { rule: "UNION_SELECTOR_RANGE" } }
+                choice.of.check()?
+            }
+            if !choices_agree(choices, choices) { fail Refused { rule: "UNION_INCOMPATIBLE" } }
+        }
+    }
+}
+
+priv fn check_length(kind: ssz.Kind) fails { Refused } {
+    if kind is .Vector(0) { fail Refused { rule: "VECTOR_EMPTY" } }
+}
+
+/// The place of the field with this number, or the end if there are fewer.
+priv fn place_of(places: Vec<bool>, field: u64) -> u64 {
+    let seen: u64 = 0
+    for place in 0..places.len() {
+        if !places[place] { continue }
+        if seen == field { return place }
+        seen += 1
+    }
+    places.len()
+}
+
+/// Whether two types put the same things at the same places of their trees, so that one union can
+/// have both.
+priv fn agree(a: Type, b: Type) -> bool {
+    match a {
+        .Boolean => b is .Boolean,
+        .Byte | .Number(_) => b.is_number() && a.fixed_size() == b.fixed_size(),
+        .Bits(kind) => b is .Bits(other) && kinds_agree(kind, other),
+        .Sequence { kind, item } => {
+            b is .Sequence { kind: other, item: its } && kinds_agree(kind, other) && agree(item.view(), its.view())
+        }
+        .Container(fields) => {
+            let .Container(others) = b else { return false }
+            if fields.len() != others.len() { return false }
+            for i in 0..fields.len() {
+                if fields[i].name != others[i].name || !agree(fields[i].of, others[i].of) { return false }
+            }
+            true
+        }
+        // Fields with the same place have the same name, and the other way round.
+        .Progressive { places, fields } => {
+            let .Progressive { places: their_places, fields: others } = b else { return false }
+            for i in 0..fields.len() {
+                for j in 0..others.len() {
+                    let is_same = place_of(places, i) == place_of(their_places, j)
+                    if is_same != (fields[i].name == others[j].name) { return false }
+                    if is_same && !agree(fields[i].of, others[j].of) { return false }
+                }
+            }
+            true
+        }
+        .Union(choices) => b is .Union(others) && choices_agree(choices, others),
+    }
+}
+
+priv fn choices_agree(a: Vec<Choice>, b: Vec<Choice>) -> bool {
+    for x in a {
+        for y in b {
+            if !agree(x.of, y.of) { return false }
+        }
+    }
+    true
+}
+
+/// The limit of a progressive sequence doesn't change its tree.
+priv fn kinds_agree(a: ssz.Kind, b: ssz.Kind) -> bool {
+    a == b || a is .Progressive(_) && b is .Progressive(_)
+}
+
+priv fn Type.is_number(t: Type) -> bool { t is .Byte || t is .Number(_) }
+
+/// How many bytes a value takes in a chunk that it shares with others, or zero if it has a tree
+/// of its own.
+priv fn Type.packed(t: Type) -> u64 {
+    match t {
+        .Boolean | .Byte => 1,
+        .Number(width) => width,
+        _ => 0,
+    }
+}
+
+priv fn Type.per_chunk(t: Type) -> u64 {
+    let size = t.packed()
+    if size == 0 { 1 } else { 32 / size }
+}
+
+/// The size of an encoding, if all values have the same.
+priv fn Type.fixed_size(t: Type) -> Option<u64> {
+    match t {
+        .Boolean | .Byte => .Some(1),
+        .Number(width) => .Some(width),
+        .Bits(.Vector(length)) => .Some(length / 8 + (if length % 8 == 0 { 0 } else { 1 })),
+        .Sequence { kind: .Vector(length), item } => {
+            let size = item.view().fixed_size()?
+            .Some(size.saturating_mul(length))
+        }
+        .Container(fields) | .Progressive { fields, .. } => {
+            let sum: u64 = 0
+            for field in fields { sum += field.of.fixed_size()? }
+            .Some(sum)
+        }
+        _ => .None,
+    }
+}
+
+/// How a type is written in Rust, more or less: `{slot: u64, body: byte[..40]}`. The places of a
+/// progressive container come before it, as in `101{a: u16, b: bits[..]}`.
+pub fn Type.describe(t: Type) -> str {
+    match t {
+        .Boolean => "bool",
+        .Byte => "byte",
+        .Number(width) => "u${8 * width}",
+        .Bits(kind) => "bits${show_kind(kind)}",
+        .Sequence { kind, item } => "${item.view().describe()}${show_kind(kind)}",
+        .Container(fields) => show_fields(fields),
+        .Progressive { places, fields } => {
+            let text = ""
+            for place in places { text.push(if place { "1" } else { "0" }) }
+            "$text${show_fields(fields)}"
+        }
+        .Union(choices) => {
+            let parts = [ "${c.selector}: ${c.of.describe()}" for c in choices ]
+            let text = std.text.join(parts, " | ")
+            "<$text>"
+        }
+    }
+}
+
+priv fn show_kind(kind: ssz.Kind) -> str {
+    match kind {
+        .Vector(length) => "[$length]",
+        .List(limit) => "[..$limit]",
+        .Progressive(.Some(limit)) => "[...$limit]",
+        .Progressive(.None) => "[...]",
+    }
+}
+
+priv fn show_fields(fields: Vec<Field>) -> str {
+    let parts = [ "${f.name}: ${f.of.describe()}" for f in fields ]
+    let text = std.text.join(parts, ", ")
+    "{$text}"
+}
+
+// ── Encoding ──
+
+/// The number that an offset holds.
+priv fn offset_at(bytes: [u8], at: u64) -> u64 { std.bytes.load_u32_le(bytes, at).to_u64() }
+
+/// Checks that the bodies come one after the other, from the end of the fixed part on.
+priv fn check_offsets(starts: Vec<u64>, head: u64, size: u64) fails { Refused } {
+    for i in 0..starts.len() {
+        if i == 0 && starts[0] != head { fail Refused { rule: "FIRST_OFFSET" } }
+        if i > 0 && starts[i] < starts[i - 1] { fail Refused { rule: "OFFSET_UNORDERED" } }
+    }
+    if starts.len() > 0 && starts[starts.len() - 1] > size { fail Refused { rule: "OFFSET_PAST_SCOPE" } }
+}
+
+/// Where the body with this number ends.
+priv fn end_of(starts: Vec<u64>, i: u64, size: u64) -> u64 {
+    if i + 1 < starts.len() { starts[i + 1] } else { size }
+}
+
+/// Reads a value that takes up all of `bytes`.
+pub fn Type.read(t: Type, bytes: [u8]) -> Value fails { Refused } {
+    match t {
+        .Boolean => {
+            if bytes.len() != 1 { fail Refused { rule: "SCOPE" } }
+            if bytes[0] > 1 { fail Refused { rule: "NOT_A_BIT" } }
+            .Boolean(bytes[0] == 1)
+        }
+        .Byte | .Number(_) => {
+            if bytes.len() != t.packed() { fail Refused { rule: "SCOPE" } }
+            .Number(ssz.chunks_of(bytes)[0])
+        }
+        .Bits(kind) => read_bits(kind, bytes)?,
+        .Sequence { kind, item } => .Items(read_items(kind, item.view(), bytes)?),
+        .Container(fields) | .Progressive { fields, .. } => .Items(read_fields(fields, bytes)?),
+        .Union(choices) => {
+            if bytes.len() == 0 { fail Refused { rule: "NO_SELECTOR" } }
+            let selector = bytes[0].to_u64()
+            for choice in choices {
+                if choice.selector != selector { continue }
+                return .Choice { selector, value: Box.new(choice.of.read(bytes[1..])?) }
+            }
+            fail Refused { rule: "UNKNOWN_SELECTOR" }
+        }
+    }
+}
+
+priv fn read_bits(kind: ssz.Kind, bytes: [u8]) -> Value fails { Refused } {
+    let count = bytes.len()
+    let limit: Option<u64> = match kind {
+        .Vector(length) => {
+            if count != (length + 7) / 8 { fail Refused { rule: "SCOPE" } }
+            if length % 8 != 0 && bytes[count - 1] >> (length % 8).to_u8() != 0 {
+                fail Refused { rule: "PADDING_BITS" }
+            }
+            return .Bits { bytes: bytes.to_vec(), len: length }
+        }
+        .List(limit) => .Some(limit),
+        .Progressive(limit) => limit,
+    }
+    // The last bit that is set ends the list.
+    if count == 0 { fail Refused { rule: "EMPTY_ENCODING" } }
+    let last = bytes[count - 1]
+    if last == 0 {
+        for byte in bytes {
+            if byte != 0 { fail Refused { rule: "TRAILING_ZEROS" } }
+        }
+        fail Refused { rule: "NO_DELIMITER" }
+    }
+    let top = 7 - last.leading_zeros().to_u64()
+    let len = 8 * (count - 1) + top
+    if limit is .Some(most) && len > most { fail Refused { rule: "LIMIT" } }
+    let data = bytes[..count - 1].to_vec()
+    if top > 0 { data.push(last ^ (1u8 << top.to_u8())) }
+    .Bits { bytes: data, len }
+}
+
+priv fn read_items(kind: ssz.Kind, item: Type, bytes: [u8]) -> Vec<Value> fails { Refused } {
+    let items: Vec<Value> = []
+    let size = bytes.len()
+    let limit: Option<u64> = match kind {
+        .Vector(_) => .None,
+        .List(limit) => .Some(limit),
+        .Progressive(limit) => limit,
+    }
+    let is_list = !(kind is .Vector(_))
+    if is_list && size == 0 { return items }
+
+    if item.fixed_size() is .Some(width) {
+        let count = match kind {
+            .Vector(length) => {
+                if width.saturating_mul(length) != size { fail Refused { rule: "SCOPE" } }
+                length
+            }
+            _ => {
+                if size % width != 0 { fail Refused { rule: "SCOPE_UNDIVIDED" } }
+                size / width
+            }
+        }
+        if limit is .Some(most) && count > most { fail Refused { rule: "LIMIT" } }
+        for i in 0..count { items.push(item.read(bytes[i * width..(i + 1) * width])?) }
+        return items
+    }
+
+    let count = match kind {
+        .Vector(length) => length,
+        _ => {
+            // The first offset is also the end of the table, so it says how many there are.
+            if size < ssz.OFFSET { fail Refused { rule: "SCOPE_TOO_SMALL" } }
+            let first = offset_at(bytes, 0)
+            if first < ssz.OFFSET { fail Refused { rule: "OFFSET_BELOW_TABLE" } }
+            if first % ssz.OFFSET != 0 { fail Refused { rule: "OFFSET_UNALIGNED" } }
+            if first > size { fail Refused { rule: "OFFSET_PAST_SCOPE" } }
+            first / ssz.OFFSET
+        }
+    }
+    if limit is .Some(most) && count > most { fail Refused { rule: "LIMIT" } }
+    if size / ssz.OFFSET < count { fail Refused { rule: "SCOPE_TOO_SMALL" } }
+    let starts = [ offset_at(bytes, i * ssz.OFFSET) for i in 0..count ]
+    check_offsets(starts, count * ssz.OFFSET, size)?
+    for i in 0..count { items.push(item.read(bytes[starts[i]..end_of(starts, i, size)])?) }
+    items
+}
+
+priv fn read_fields(fields: Vec<Field>, bytes: [u8]) -> Vec<Value> fails { Refused } {
+    let size = bytes.len()
+    let head: u64 = 0
+    let bodies: u64 = 0
+    for field in fields {
+        if field.of.fixed_size() is .Some(width) {
+            head += width
+        } else {
+            head += ssz.OFFSET
+            bodies += 1
+        }
+    }
+    if bodies == 0 && size != head { fail Refused { rule: "SCOPE" } }
+    if size < head { fail Refused { rule: "SCOPE_TOO_SMALL" } }
+
+    // First all that has its place in the fixed part, then the offsets, and the bodies at last.
+    let fixed: Vec<Value> = []
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    for field in fields {
+        if field.of.fixed_size() is .Some(width) {
+            fixed.push(field.of.read(bytes[at..at + width])?)
+            at += width
+        } else {
+            starts.push(offset_at(bytes, at))
+            at += ssz.OFFSET
+        }
+    }
+    check_offsets(starts, head, size)?
+    let items: Vec<Value> = []
+    let (next_fixed, next_body): (u64, u64) = (0, 0)
+    for field in fields {
+        if field.of.fixed_size() is .Some(_) {
+            items.push(fixed[next_fixed].clone())
+            next_fixed += 1
+        } else {
+            items.push(field.of.read(bytes[starts[next_body]..end_of(starts, next_body, size)])?)
+            next_body += 1
+        }
+    }
+    items
+}
+
+/// Writes a value. Nothing is written for one of another type.
+pub fn Type.write(t: Type, v: Value, mut out: Vec<u8>) {
+    match t {
+        .Boolean => { if v is .Boolean(bit) { out.push(if bit { 1 } else { 0 }) } }
+        .Byte | .Number(_) => {
+            if v is .Number(number) {
+                for i in 0..t.packed() { out.push(number[i]) }
+            }
+        }
+        .Bits(kind) => {
+            let .Bits { bytes, len } = v else { return }
+            for byte in bytes { out.push(byte) }
+            if kind is .Vector(_) { return }
+            if len % 8 == 0 { out.push(0) }
+            out[out.len() - 1] |= 1u8 << (len % 8).to_u8()
+        }
+        .Sequence { item, .. } => {
+            let .Items(items) = v else { return }
+            let parts: Vec<Part> = []
+            for x in items { parts.push(part_of(item.view(), x)) }
+            write_parts(parts, mut out)
+        }
+        .Container(fields) | .Progressive { fields, .. } => {
+            let .Items(items) = v else { return }
+            let parts: Vec<Part> = []
+            for i in 0..fields.len() { parts.push(part_of(fields[i].of, items[i])) }
+            write_parts(parts, mut out)
+        }
+        .Union(choices) => {
+            let .Choice { selector, value } = v else { return }
+            for choice in choices {
+                if choice.selector != selector { continue }
+                out.push(selector.to_u8())
+                choice.of.write(value.view(), mut out)
+            }
+        }
+    }
+}
+
+/// The encoding of an item or a field.
+priv struct Part {
+    is_fixed: bool
+    bytes: Vec<u8>
+}
+
+priv fn part_of(t: Type, v: Value) -> Part {
+    let bytes: Vec<u8> = []
+    t.write(v, mut bytes)
+    Part { is_fixed: t.fixed_size().is_some(), bytes }
+}
+
+/// Writes the fixed parts, with offsets in the place of the others, and then those.
+priv fn write_parts(parts: Vec<Part>, mut out: Vec<u8>) {
+    let start: u64 = 0
+    for part in parts { start += if part.is_fixed { part.bytes.len() } else { ssz.OFFSET } }
+    for part in parts {
+        if part.is_fixed {
+            for byte in part.bytes { out.push(byte) }
+        } else {
+            for i in 0..ssz.OFFSET { out.push(((start >> (8 * i)) & 0xff).to_u8()) }
+            start += part.bytes.len()
+        }
+    }
+    for part in parts {
+        if part.is_fixed { continue }
+        for byte in part.bytes { out.push(byte) }
+    }
+}
+
+// ── The hash tree ──
+
+/// The top of a value's tree, like `ssz.Ssz.tree`.
+pub fn Type.tree(t: Type, v: Value) -> ssz.Tree {
+    let chunks: Vec<[u8; 32]> = []
+    match t {
+        .Boolean | .Byte | .Number(_) => {
+            let bytes: Vec<u8> = []
+            t.write(v, mut bytes)
+            ssz.Tree { chunks: ssz.chunks_of(bytes), form: .Full(1), word: .None }
+        }
+        .Bits(kind) => {
+            let .Bits { bytes, len } = v else { return empty_tree() }
+            ssz.sequence_tree(kind, ssz.chunks_of(bytes), len, 256)
+        }
+        .Sequence { kind, item } => {
+            let .Items(items) = v else { return empty_tree() }
+            if item.view().packed() > 0 {
+                let bytes: Vec<u8> = []
+                for x in items { item.view().write(x, mut bytes) }
+                chunks = ssz.chunks_of(bytes)
+            } else {
+                for x in items { chunks.push(item.view().root(x)) }
+            }
+            ssz.sequence_tree(kind, chunks, items.len(), item.view().per_chunk())
+        }
+        .Container(fields) => {
+            let .Items(items) = v else { return empty_tree() }
+            for i in 0..fields.len() { chunks.push(fields[i].of.root(items[i])) }
+            ssz.Tree { chunks, form: .Full(fields.len()), word: .None }
+        }
+        .Progressive { places, fields } => {
+            let .Items(items) = v else { return empty_tree() }
+            let used: [u8; 32] = [0; 32]
+            let field: u64 = 0
+            for place in 0..places.len() {
+                if places[place] {
+                    used[place / 8] |= 1u8 << (place % 8).to_u8()
+                    chunks.push(fields[field].of.root(items[field]))
+                    field += 1
+                } else {
+                    chunks.push(ssz.ZERO_ROOT)
+                }
+            }
+            ssz.Tree { chunks, form: .Progressive, word: .Some(used) }
+        }
+        .Union(choices) => {
+            let .Choice { selector, value } = v else { return empty_tree() }
+            for choice in choices {
+                if choice.selector == selector { chunks.push(choice.of.root(value.view())) }
+            }
+            ssz.Tree { chunks, form: .Full(1), word: .Some(ssz.number_chunk(selector)) }
+        }
+    }
+}
+
+/// What a value of another type has.
+priv fn empty_tree() -> ssz.Tree { ssz.Tree { chunks: [], form: .Full(1), word: .None } }
+
+pub fn Type.root(t: Type, v: Value) -> [u8; 32] { t.tree(v).root() }
+
+/// The nodes of a value's tree, like `ssz.Ssz.nodes`.
+pub fn Type.nodes(
+    t: Type,
+    v: Value,
+    wanted: Vec<ssz.Want>,
+    mut found: Vec<[u8; 32]>,
+) fails { ssz.NoNode } {
+    let below = t.tree(v).answer(wanted, mut found)?
+    while below.len() > 0 {
+        let place = below[0].place
+        let inside = ssz.take_place(mut below, place)
+        match t {
+            .Sequence { item, .. } if item.view().packed() == 0 => {
+                let .Items(items) = v else { return }
+                item.view().nodes(items[place], inside, mut found)?
+            }
+            .Container(fields) => {
+                let .Items(items) = v else { return }
+                fields[place].of.nodes(items[place], inside, mut found)?
+            }
+            .Progressive { places, fields } => {
+                let .Items(items) = v else { return }
+                if !places[place] { fail .IntoGap }
+                let field: u64 = 0
+                for i in 0..place { if places[i] { field += 1 } }
+                fields[field].of.nodes(items[field], inside, mut found)?
+            }
+            .Union(choices) => {
+                let .Choice { selector, value } = v else { return }
+                for choice in choices {
+                    if choice.selector == selector { choice.of.nodes(value.view(), inside, mut found)? }
+                }
+            }
+            _ => fail .IntoPacked,
+        }
+    }
+}
+
+/// How many chunks the top of the tree has room for. Nothing if it grows with the value.
+pub fn Type.chunk_count(t: Type) -> Option<u64> {
+    let form: ssz.Form = match t {
+        .Boolean | .Byte | .Number(_) | .Union(_) => .Full(1),
+        .Bits(kind) => ssz.form_of(kind, 256),
+        .Sequence { kind, item } => ssz.form_of(kind, item.view().per_chunk()),
+        .Container(fields) => .Full(fields.len()),
+        .Progressive { .. } => .Progressive,
+    }
+    if form is .Full(count) { .Some(count) } else { .None }
+}
+
+/// One step of the way from a type to a part of it, as the tests give it.
+pub enum Step {
+    Name(str)
+    /// An item, or the option of a union with this selector.
+    Position(i64)
+    Length
+    ActiveFields
+    Selector
+}
+
+/// The rule that a path breaks, by its name in the tests.
+pub fn rule_of_path(reason: ssz.NoPath) -> str {
+    match reason {
+        .NoField => "NO_SUCH_FIELD",
+        .NoItem => "NO_SUCH_POSITION",
+        .NotAnItem => "NOT_A_POSITION",
+        .NoWord => "NO_MIXIN",
+        .NoParts => "NO_PARTS",
+        .NoPartsOfWord => "NO_PARTS_MIXIN",
+        .TooDeep => "TOO_DEEP",
+    }
+}
+
+priv fn Type.has_word(t: Type, step: Step) -> bool {
+    match t {
+        .Bits(kind) | .Sequence { kind, .. } => step is .Length && !(kind is .Vector(_)),
+        .Progressive { .. } => step is .ActiveFields,
+        .Union(_) => step is .Selector,
+        _ => false,
+    }
+}
+
+/// The index of the part that a path leads to, like `ssz.Ssz.index`.
+pub fn Type.index(t: Type, path: [Step]) -> u64 fails { Refused } {
+    if path.len() == 0 { return 1 }
+    if t.packed() > 0 { fail Refused { rule: "NO_PARTS" } }
+    if path[0] is .Length | .ActiveFields | .Selector {
+        if !t.has_word(path[0]) { fail Refused { rule: "NO_MIXIN" } }
+        if path.len() > 1 { fail Refused { rule: "NO_PARTS_MIXIN" } }
+        return 3
+    }
+    match t {
+        .Bits(kind) => {
+            let bit: Type = .Boolean
+            join(item_at(kind, 256, path[0])?, bit.index(path[1..])?)?
+        }
+        .Sequence { kind, item } => {
+            join(item_at(kind, item.view().per_chunk(), path[0])?, item.view().index(path[1..])?)?
+        }
+        .Container(fields) => {
+            let field = field_at(fields, path[0])?
+            join(chunk_at(.Full(fields.len()), false, field)?, fields[field].of.index(path[1..])?)?
+        }
+        .Progressive { places, fields } => {
+            let field = field_at(fields, path[0])?
+            join(chunk_at(.Progressive, true, place_of(places, field))?, fields[field].of.index(path[1..])?)?
+        }
+        .Union(choices) => {
+            let .Position(selector) = path[0] else { fail Refused { rule: "NOT_A_POSITION" } }
+            for choice in choices {
+                if choice.selector.to_i64() == selector { return join(2, choice.of.index(path[1..])?)? }
+            }
+            fail Refused { rule: "NO_SUCH_OPTION" }
+        }
+        // These have no parts, as was said above.
+        .Boolean | .Byte | .Number(_) => fail Refused { rule: "NO_PARTS" },
+    }
+}
+
+priv fn join(outer: u64, inner: u64) -> u64 fails { Refused } {
+    let .Some(index) = ssz.join_index(outer, inner) else { fail Refused { rule: "TOO_DEEP" } }
+    index
+}
+
+priv fn chunk_at(form: ssz.Form, has_word: bool, place: u64) -> u64 fails { Refused } {
+    try { ssz.chunk_index(form, has_word, place)? } catch { reason => fail Refused { rule: rule_of_path(reason) } }
+}
+
+priv fn item_at(kind: ssz.Kind, per_chunk: u64, step: Step) -> u64 fails { Refused } {
+    let .Position(position) = step else { fail Refused { rule: "NOT_A_POSITION" } }
+    if position < 0 { fail Refused { rule: "NO_SUCH_POSITION" } }
+    try {
+        ssz.item_index(kind, per_chunk, [.Item(position.to_u64())])?
+    } catch {
+        reason => fail Refused { rule: rule_of_path(reason) },
+    }
+}
+
+/// The number of the field with this name.
+priv fn field_at(fields: Vec<Field>, step: Step) -> u64 fails { Refused } {
+    if step is .Name(name) {
+        for i in 0..fields.len() {
+            if fields[i].name == name { return i }
+        }
+    }
+    fail Refused { rule: "NO_SUCH_FIELD" }
+}

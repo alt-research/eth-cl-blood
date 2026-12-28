@@ -1,0 +1,202 @@
+/// The queue of deposits, from Electra on: who gets more balance, and who becomes a validator.
+namespace transition
+
+/// Adds a validator to the registry, to the columns and to the balances.
+priv fn enter(mut state: types.BeaconState, s: spec.Spec, mut c: Columns, mut balances: Vec<u64>, validator: types.Validator, balance: u64) {
+    state.validators.push(validator)
+    state.previous_epoch_participation.push(0)
+    state.current_epoch_participation.push(0)
+    state.inactivity_scores.push(0)
+    balances.push(balance)
+    c.marks.push(if has_compounding_withdrawal_credential(validator) { COMPOUNDS } else { 0 })
+    c.effective.push(validator.effective_balance)
+    if s.has(.Izar) { c.limits.push(validator.max_effective_balance) }
+}
+
+/// A validator without a key or balance, that isn't active.
+priv fn nobody(s: spec.Spec) -> types.Validator {
+    let v = ssz.Ssz.zero<types.Validator>(s)
+    v.activation_eligibility_epoch = spec.FAR_FUTURE
+    v.activation_epoch = spec.FAR_FUTURE
+    v.exit_epoch = spec.FAR_FUTURE
+    v.withdrawable_epoch = spec.FAR_FUTURE
+    v
+}
+
+/// The validator that a deposit makes, before Izar.
+priv fn validator_of(deposit: types.PendingDeposit, s: spec.Spec) -> types.Validator {
+    let v = nobody(s)
+    v.pubkey = deposit.pubkey
+    v.withdrawal_credentials = deposit.withdrawal_credentials
+    v.effective_balance = compute_effective_balance(v, deposit.amount, s)
+    v
+}
+
+/// The same from Izar on. The credentials say how much of its balance counts at most. A deposit
+/// with a BLS key is from before Izar, and its validator can only leave (EIP-8530).
+priv fn pq_validator_of(deposit: types.PendingDeposit, s: spec.Spec, epoch: u64) -> types.Validator fails { Invalid } {
+    let v = nobody(s)
+    let credentials = deposit.withdrawal_credentials
+    v.pq_pubkey = deposit_key(deposit)
+    v.execution_address = address_of(credentials)
+    let wanted = std.bytes.load_u16_le(credentials, 1).to_u64() * s.effective_balance_increment
+    v.max_effective_balance = if wanted < s.min_activation_balance {
+        s.max_effective_balance_izar
+    } else {
+        std.num.min<u64>(wanted, s.max_effective_balance_izar)
+    }
+    v.effective_balance = compute_effective_balance(v, deposit.amount, s)
+    if is_bls_key(deposit.pubkey) {
+        v.vrf_root = stand_in(deposit.pubkey, [], STANDS_FOR_VRF_ROOT)
+        v.exit_epoch = epoch
+        v.withdrawable_epoch = add(epoch, s.min_validator_withdrawability_delay)?
+    } else {
+        let _ = std.slice.copy_bytes(mut v.vrf_root, deposit.signature[..40])
+    }
+    v
+}
+
+// What tells apart the numbers that stand in for the keys of those who registered none.
+priv const STANDS_FOR_VRF_ROOT: u8 = 1
+priv const STANDS_FOR_DEPOSIT: u8 = 2
+
+/// Whether the key of a deposit isn't one of the new ones, which come after eight zeros.
+priv fn is_bls_key(pubkey: [u8; 48]) -> bool { std.bytes.load_u64_le(pubkey, 0) != 0 }
+
+/// The number that stands in for a key which nobody has.
+priv fn stand_in(pubkey: [u8; 48], more: [u8], kind: u8) -> [u8; 40] {
+    let message: Vec<u8> = pubkey.to_vec()
+    message.push_bytes(more)
+    message.push(kind)
+    let padded: [u8; 40] = [0; 40]
+    let _ = std.slice.copy_bytes(mut padded, std.crypto.keccak256(message))
+    padded
+}
+
+/// Whom a deposit is for from Izar on. One with a BLS key is bound to its withdrawal credentials.
+priv fn deposit_key(deposit: types.PendingDeposit) -> [u8; 40] {
+    if is_bls_key(deposit.pubkey) { return stand_in(deposit.pubkey, deposit.withdrawal_credentials, STANDS_FOR_DEPOSIT) }
+    let key: [u8; 40] = [0; 40]
+    let _ = std.slice.copy_bytes(mut key, deposit.pubkey[8..])
+    key
+}
+
+/// The key by which `Context` knows the validator of a deposit.
+priv fn depositor_of(deposit: types.PendingDeposit, s: spec.Spec) -> [u8; 48] {
+    if s.has(.Izar) { name_of_pq(deposit_key(deposit)) } else { deposit.pubkey }
+}
+
+/// Whether the owner of a key made a deposit. Deposits are valid on every fork.
+priv fn is_deposit_signed(deposit: types.PendingDeposit, s: spec.Spec) -> bool needs { bls.Blst } {
+    if !s.checks_signatures { return true }
+    let message = types.DepositMessage {
+        pubkey: deposit.pubkey
+        withdrawal_credentials: deposit.withdrawal_credentials
+        amount: deposit.amount
+    }
+    let domain = compute_domain(DOMAIN_DEPOSIT, s.version_of(.Phase0), ssz.ZERO_ROOT, s)
+    is_signed(deposit.pubkey, compute_signing_root(message, domain, s), deposit.signature)
+}
+
+/// Lets in what waits in the queue of deposits, as far as the churn allows.
+priv fn apply_deposits(mut state: types.BeaconState, s: spec.Spec, mut ctx: Context, mut c: Columns, mut balances: Vec<u64>) needs { bls.Blst } fails { Invalid } {
+    let next_epoch = c.epoch + 1
+    let available = add(state.deposit_balance_to_consume, get_activation_churn_limit(state, s, mut ctx)?)?
+    let finalized_slot = compute_start_slot_at_epoch(state.finalized_checkpoint.epoch, s)?
+    // Before Fulu, those from the old bridge come first.
+    let waits_for_bridge = !s.has(.Fulu) && state.eth1_deposit_index < state.deposit_requests_start_index
+
+    let deposits: Vec<types.PendingDeposit> = []
+    state.pending_deposits.each_in(0, std.num.min<u64>(state.pending_deposits.len(), s.max_pending_deposits_per_epoch)) { _, it => deposits.push(it) }
+    let keys: Vec<[u8; 48]> = []
+    for deposit in deposits { keys.push(depositor_of(deposit, s)) }
+    let places = find_all(mut ctx, state, s, keys)
+
+    let applied: u64 = 0
+    let is_full = false
+    let postponed: Vec<types.PendingDeposit> = []
+    let next: u64 = 0
+    while next < deposits.len() {
+        let deposit = deposits[next]
+        if (waits_for_bridge && deposit.slot > 0) || deposit.slot > finalized_slot { break }
+        let is_exited = false
+        let is_withdrawn = false
+        if places[next] is .Some(place) {
+            let v = state.validators.at(place)
+            is_exited = v.exit_epoch < spec.FAR_FUTURE
+            is_withdrawn = v.withdrawable_epoch < next_epoch
+        }
+        if is_exited && !is_withdrawn {
+            postponed.push(deposit)
+        } else {
+            // What is withdrawn again at once doesn't count.
+            if !is_withdrawn {
+                let sum = add(applied, deposit.amount)?
+                if sum > available {
+                    is_full = true
+                    break
+                }
+                applied = sum
+            }
+            if places[next] is .Some(place) {
+                balances[place] = add(balances[place], deposit.amount)?
+            } else if make_validator(deposit, s, c.epoch)? is .Some(v) {
+                let place = balances.len()
+                enter(mut state, s, mut c, mut balances, v, deposit.amount)
+                // More deposits for the same key can follow.
+                for i in next + 1..keys.len() { if keys[i] == keys[next] { places[i] = .Some(place) } }
+            }
+        }
+        next += 1
+    }
+    let left: Vec<types.PendingDeposit> = []
+    if next > 0 {
+        state.pending_deposits.each_in(next, state.pending_deposits.len()) { _, it => left.push(it) }
+        for deposit in postponed { left.push(deposit) }
+        state.pending_deposits.replace(left)
+    }
+    state.deposit_balance_to_consume = if is_full { available - applied } else { 0 }
+}
+
+/// The validator that a deposit makes, if it makes one.
+priv fn make_validator(deposit: types.PendingDeposit, s: spec.Spec, epoch: u64) -> Option<types.Validator> needs { bls.Blst } fails { Invalid } {
+    // EIP-8365 lets nobody new in without a withdrawal address.
+    if s.has(.Heze) && deposit.withdrawal_credentials[0] == BLS_WITHDRAWAL_PREFIX { return .None }
+    // From Izar on, nothing has to be signed.
+    if s.has(.Izar) { return .Some(pq_validator_of(deposit, s, epoch)?) }
+    if is_deposit_signed(deposit, s) { .Some(validator_of(deposit, s)) } else { .None }
+}
+
+/// Where the context found a key before, if that is still right.
+priv fn place_known_for(ctx: Context, state: types.BeaconState, s: spec.Spec, key: [u8; 48]) -> Option<u64> {
+    let .Some(place) = ctx.places.get_cloned(Name { bytes: key }) else { return .None }
+    if place >= state.validators.len() { return .None }
+    let is_right = state.validators.with(place) { v => name_of(v, s) == key }
+    if is_right { .Some(place) } else { .None }
+}
+
+/// The places of the validators with these keys. It goes through all validators once at most, and
+/// not at all if the context knows every one.
+priv fn find_all(mut ctx: Context, state: types.BeaconState, s: spec.Spec, keys: Vec<[u8; 48]>) -> Vec<Option<u64>> {
+    let places: Vec<Option<u64>> = []
+    let unknown: Vec<u64> = []
+    // Most validators have none of the keys, which shows in a few bits of their own.
+    let filter: [bool; 256] = [false; 256]
+    for i in 0..keys.len() {
+        let place = place_known_for(ctx, state, s, keys[i])
+        if place is .None {
+            unknown.push(i)
+            filter[keys[i][20].to_u64()] = true
+        }
+        places.push(place)
+    }
+    if unknown.len() == 0 { return places }
+    state.validators.each { place, v =>
+        let name = name_of(v, s)
+        if filter[name[20].to_u64()] {
+            for i in unknown { if keys[i] == name && places[i] is .None { places[i] = .Some(place) } }
+        }
+    }
+    for i in unknown { if places[i] is .Some(place) { ctx.places.insert(Name { bytes: keys[i] }, place) } }
+    places
+}
