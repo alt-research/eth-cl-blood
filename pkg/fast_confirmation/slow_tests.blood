@@ -334,6 +334,7 @@ priv fn slow_find_latest_confirmed_descendant(mut slow: Slow, mut store: fork_ch
     let confirmed = latest
     let previous_head = slow.previous_slot_head
     if slow_block_epoch(store, confirmed)? + 1 == epoch
+        && store.find(previous_head) is .Some(_)
         && slow_voting_source(store, previous_head)? + 2 >= epoch
         && (is_start || slow_will_no_conflicting_checkpoint_be_justified(mut slow, mut store)?
             && (slow_unrealized(store, previous_head)?.epoch + 1 >= epoch || slow_unrealized(store, head)?.epoch + 1 >= epoch)) {
@@ -363,6 +364,8 @@ priv fn slow_find_latest_confirmed_descendant(mut slow: Slow, mut store: fork_ch
 
 priv fn slow_get_latest_confirmed(mut slow: Slow, mut store: fork_choice.Store) -> [u8; 32] needs { bls.Blst } fails { transition.Invalid } {
     slow.committees.clear()
+    // It isn't in the chain of what is final.
+    if store.find(slow.confirmed_root) is .None { slow.confirmed_root = store.finalized.root }
     let confirmed = slow.confirmed_root
     let epoch = store.current_epoch()
     let head = store.blocks[store.head()?.place].root
@@ -443,15 +446,17 @@ priv fn run_random_chain(mut store: fork_choice.Store, mut dice: Dice, secrets: 
     needs { bls.Blst } fails { transition.Invalid } {
     let rule = FastConfirmation.new(store)
     let slow = slow_start(store, count)
-    let s = store.rules_of(store.blocks[0].fork).to_owned()
     let waiting: Vec<Ballot> = []
     let mood: u64 = 0
     for slot in 1..slots {
+        let s = store.rules_of(store.rules_of(.Phase0).fork_at(slot / SLOTS)).to_owned()
         if slot == 1 || happens(mut dice, 8) { mood = MOODS[roll(mut dice, 8)] }
+        if happens(mut dice, 10) { store.prune() }
         store.on_tick(slot * SLOT_MS)
         // Votes of the last slot, but for a few that are late.
         let late: Vec<Ballot> = []
         let known: Vec<types.Attestation> = []
+        let found: Vec<types.AttesterSlashing> = []
         for ballot in std.mem.replace(mut waiting, []) {
             if happens(mut dice, 3) { late.push(ballot.clone()); continue }
             let is_taken = try { store.on_checked_attestation(ballot.attestation)?; true } catch { transition.Invalid { .. } => false }
@@ -461,7 +466,9 @@ priv fn run_random_chain(mut store: fork_choice.Store, mut dice: Dice, secrets: 
             if happens(mut dice, 1) {
                 let few = ballot.clone()
                 few.voters.truncate(1 + roll(mut dice, 3))
-                store.on_attester_slashing(slashing_of(few, s))?
+                let proof = slashing_of(few, s)
+                store.on_attester_slashing(proof)?
+                if happens(mut dice, 50) { found.push(move proof) }
                 for i in few.voters { slow.equivocating[i] = true }
                 seen.excluded += few.voters.len()
             }
@@ -494,10 +501,10 @@ priv fn run_random_chain(mut store: fork_choice.Store, mut dice: Dice, secrets: 
         // A block on the head, or elsewhere, or both, or none.
         let trouble = roll(mut dice, 100)
         let wishes: Vec<Wish> = []
-        if trouble < 88 { wishes.push(Wish { parent: head, slot, is_full: false, attestations: known, mark: 0 }) }
+        if trouble < 88 { wishes.push(Wish { parent: head, slot, is_full: false, attestations: known, slashings: move found, mark: 0 }) }
         if trouble >= 80 && trouble < 94 {
             let other = store.blocks.len() - 1 - roll(mut dice, std.num.min<u64>(store.blocks.len(), 5))
-            wishes.push(Wish { parent: other, slot, is_full: false, attestations: [], mark: 1 })
+            wishes.push(Wish { parent: other, slot, is_full: false, attestations: [], slashings: [], mark: 1 })
         }
         for wish in mut wishes {
             wish.is_full = wish.parent > 0 && store.blocks[wish.parent].has_late_payload() && store.has_payload(wish.parent) && happens(mut dice, 75)
@@ -524,10 +531,10 @@ priv fn run_random_chain(mut store: fork_choice.Store, mut dice: Dice, secrets: 
     .None
 }
 
-priv fn compare_random_chain(fork: spec.Fork, seed: u64, count: u64, slots: u64, mut seen: Seen) -> Option<str> needs { bls.Blst } {
-    let dice = Dice { state: seed * 1_000_003 + fork.index() }
+priv fn compare_random_chain(s: spec.Spec, seed: u64, count: u64, slots: u64, mut seen: Seen) -> Option<str> needs { bls.Blst } {
+    let dice = Dice { state: seed * 1_000_003 + s.fork.index() }
     let secrets = make_secrets()
-    match (try first_store(fork, count, true, mut dice, secrets)) {
+    match (try first_store(s, count, true, mut dice, secrets)) {
         .Err(transition.Invalid { why }) => .Some("no start: $why"),
         .Ok(store) => {
             let wrong = try { run_random_chain(mut store, mut dice, secrets, count, slots, mut seen)? } catch { transition.Invalid { why } => .Some("failed: $why") }
@@ -537,27 +544,45 @@ priv fn compare_random_chain(fork: spec.Fork, seed: u64, count: u64, slots: u64,
     }
 }
 
-priv fn compare_random_chains(fork: spec.Fork, from: u64, seeds: u64) needs { bls.Blst } {
+priv fn compare_random_chains(s: spec.Spec, from: u64, seeds: u64) needs { bls.Blst } {
     let seen = Seen {}
     for seed in from..from + seeds {
-        let wrong = compare_random_chain(fork, seed, 96, 48, mut seen)
-        dbg("$fork $seed: ${wrong ?? "ok"} $seen")
+        let wrong = compare_random_chain(s, seed, 96, 48, mut seen)
+        if wrong is .Some(why) { dbg("seed $seed: $why") }
         assert wrong == .None
     }
+    // Chains with enough of everything.
+    assert seen.moved > 5 * seeds && seen.in_epoch > 2 * seeds && seen.distance > seen.moved
+    assert seen.lost > 0 && seen.restarted > 0 && seen.behind > 0 && seen.excluded > 0
+}
+
+/// A network on which another fork starts after some epochs.
+priv fn with_upgrade(from: spec.Fork, to: spec.Fork, epoch: u64) -> spec.Spec {
+    let s = network(from)
+    s.epochs[to.index()] = epoch
+    s
 }
 
 test "Altair: random chains are confirmed as the specs say" {
-    provide { bls.Blst } { compare_random_chains(.Altair, 1, 3) }
+    provide { bls.Blst } { compare_random_chains(network(.Altair), 1, 10) }
 }
 
 test "Electra: random chains are confirmed as the specs say" {
-    provide { bls.Blst } { compare_random_chains(.Electra, 1, 3) }
+    provide { bls.Blst } { compare_random_chains(network(.Electra), 1, 10) }
 }
 
 test "Gloas: random chains are confirmed as the specs say" {
-    provide { bls.Blst } { compare_random_chains(.Gloas, 1, 3) }
+    provide { bls.Blst } { compare_random_chains(network(.Gloas), 1, 10) }
 }
 
 test "Izar: random chains are confirmed as the specs say" {
-    provide { bls.Blst } { compare_random_chains(.Izar, 1, 3) }
+    provide { bls.Blst } { compare_random_chains(network(.Izar), 1, 10) }
+}
+
+test "from Fulu to Gloas: random chains are confirmed as the specs say" {
+    provide { bls.Blst } { compare_random_chains(with_upgrade(.Fulu, .Gloas, 3), 1, 10) }
+}
+
+test "from Heze to Izar: random chains are confirmed as the specs say" {
+    provide { bls.Blst } { compare_random_chains(with_upgrade(.Heze, .Izar, 3), 1, 10) }
 }
