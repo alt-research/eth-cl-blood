@@ -1,0 +1,215 @@
+/// Packets that this package makes, and packets that it must refuse. The published packets run in
+/// `apps/conformance`.
+namespace discv5
+
+priv const HERE: NodeId = NodeId { bytes: [0xbb; 32] }
+priv const THERE: NodeId = NodeId { bytes: [0xaa; 32] }
+priv const START: Start = Start { iv: [3; 16], nonce: [5; 12] }
+
+priv fn why_not(packet: [u8]) -> Option<Refused> {
+    try {
+        let _ = Packet.read(mask_for(HERE), packet)?
+        .None
+    } catch {
+        why => .Some(why),
+    }
+}
+
+/// The same packet with other bytes under the mask, from `at` on.
+priv fn patched(packet: [u8], at: u64, bytes: [u8]) -> Vec<u8> {
+    let out = packet.to_vec()
+    let mask = mask_for(HERE)
+    let iv: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut iv, out[..16])
+    let end = out.len()
+    put_mask(mask, iv, 0, mut out[16..end])
+    let _ = std.slice.copy_bytes(mut out[at..], bytes)
+    put_mask(mask, iv, 0, mut out[16..end])
+    out
+}
+
+test "a message packet" {
+    let key = std.crypto.AesGcmKey.new([9u8; 16])?
+    let packet = write_message(mask_for(HERE), START, THERE, key, b"a message")
+    assert packet.len() == 16 + 23 + 32 + 9 + 16
+    let read = Packet.read(mask_for(HERE), packet)?
+    assert read.kind == .Message { source: THERE }
+    assert read.nonce == START.nonce
+    assert read.open(key)?.view_of() == b"a message"[..]
+    assert read.record().len() == 0
+    let other = std.crypto.AesGcmKey.new([8u8; 16])?
+    assert (try read.open(other)).is_err()
+    // For another node it is noise.
+    assert (try Packet.read(mask_for(THERE), packet)).is_err()
+    // Each bit counts: under the mask for the header, and in the message for the tag.
+    for i in 0..packet.len() {
+        for bit in 0..8 {
+            let changed = packet.clone()
+            changed[i] = changed[i] ^ 1u8 << bit.to_u8()
+            let is_right = try {
+                let _ = Packet.read(mask_for(HERE), changed)?.open(key)?
+                true
+            } catch { _ => false }
+            assert !is_right
+        }
+    }
+    for len in 0..packet.len() {
+        let is_right = try {
+            let _ = Packet.read(mask_for(HERE), packet[..len])?.open(key)?
+            true
+        } catch { _ => false }
+        assert !is_right
+    }
+}
+
+test "packets of the wrong size" {
+    let key = std.crypto.AesGcmKey.new([9u8; 16])?
+    let head: u64 = 16 + 23 + 32 + 16
+    let longest = write_message(mask_for(HERE), START, THERE, key, Vec.filled(MAX_PACKET - head, 1u8))
+    assert longest.len() == MAX_PACKET && why_not(longest) == .None
+    longest.push(1)
+    assert why_not(longest) == .Some(.Size)
+    assert why_not([]) == .Some(.Size)
+    assert why_not(Vec.filled(MIN_PACKET - 1, 0u8)) == .Some(.Size)
+    assert why_not(Vec.filled(MIN_PACKET, 0u8)) == .Some(.Header)
+    // A message needs its tag.
+    let short = write_random(mask_for(HERE), START, THERE, [1; 15])
+    assert why_not(short) == .Some(.Header)
+    assert why_not(write_random(mask_for(HERE), START, THERE, [1; 16])) == .None
+}
+
+test "a challenge" {
+    let made = write_challenge(mask_for(HERE), START, [7; 16], 0x0102030405060708)
+    assert made.packet.len() == MIN_PACKET && made.data.len() == MIN_PACKET
+    let read = Packet.read(mask_for(HERE), made.packet)?
+    assert read.kind == .WhoAreYou { id_nonce: [7; 16], sequence: 0x0102030405060708 }
+    assert read.nonce == START.nonce
+    assert read.header() == made.data[..]
+    // It has no message.
+    let longer = made.packet.clone()
+    longer.push(0)
+    assert why_not(longer) == .Some(.Header)
+    assert why_not(made.packet[..62]) == .Some(.Size)
+}
+
+test "headers that aren't of this protocol" {
+    let key = std.crypto.AesGcmKey.new([9u8; 16])?
+    let packet = write_message(mask_for(HERE), START, THERE, key, b"a message")
+    assert why_not(patched(packet, 16, b"discv5")) == .None
+    assert why_not(patched(packet, 16, b"discv4")) == .Some(.Header)
+    assert why_not(patched(packet, 22, [0, 2])) == .Some(.Header)
+    assert why_not(patched(packet, 22, [1, 1])) == .Some(.Header)
+    for flag in 0..256 {
+        assert why_not(patched(packet, 24, [flag.to_u8()])) == if flag == 0 { .None } else { .Some(.Header) }
+    }
+    for size in 0..300 {
+        let bytes: [u8; 2] = [(size >> 8).to_u8(), (size & 255).to_u8()]
+        assert why_not(patched(packet, 37, bytes)) == if size == 32 { .None } else { .Some(.Header) }
+    }
+    assert why_not(patched(packet, 37, [255, 255])) == .Some(.Header)
+}
+
+test "a handshake packet" {
+    provide { secp256k1.Native } {
+        let .Some(secret) = move secp256k1.SecretKey.read([1u8; 32]) else { assert false }
+        defer secret.wipe()
+        let key = std.crypto.AesGcmKey.new([9u8; 16])?
+        let signature: [u8; 64] = [4; 64]
+        let public = secret.public_key()
+        for len in [0u64, 1, 300] {
+            let record: Vec<u8> = Vec.filled(len, 6u8)
+            let packet = write_handshake(mask_for(HERE), START, THERE, signature, public, record, key, b"ping")
+            let read = Packet.read(mask_for(HERE), packet)?
+            assert read.kind == .Handshake { source: THERE, signature, key: public.write() }
+            assert read.record() == record[..]
+            assert read.open(key)?.view_of() == b"ping"[..]
+            assert packet.len() == 16 + 23 + 131 + len + 4 + 16
+            // Other sizes of the signature and the key.
+            for size in 0..256 {
+                assert why_not(patched(packet, 71, [size.to_u8()])).is_some() == (size != 64)
+                assert why_not(patched(packet, 72, [size.to_u8()])).is_some() == (size != 33)
+            }
+            // No room for the tag.
+            assert why_not(packet[..packet.len() - 5]) == .Some(.Header)
+            assert why_not(packet[..packet.len() - 4]) == .None
+        }
+        let long = write_handshake(mask_for(HERE), START, THERE, signature, public, Vec.filled(301, 6u8), key, b"ping")
+        assert why_not(long) == .Some(.Header)
+        let short = write_handshake(mask_for(HERE), START, THERE, signature, public, [], key, b"ping")
+        assert why_not(patched(short, 37, [0, 130])) == .Some(.Header)
+    }
+}
+
+/// A message's bytes, if reading them gives the same message again.
+priv fn there_and_back(message: Message) -> Vec<u8> fails { Refused, std.NotFound } {
+    let bytes = message.write()
+    if Message.read(bytes)? != message { fail std.NotFound {} }
+    bytes
+}
+
+test "messages in RLP" {
+    let id = RequestId.of(1)
+    let .Some(short) = RequestId.read([5]) else { assert false }
+    let .Some(none) = RequestId.read([]) else { assert false }
+    assert RequestId.read([1; 9]) == .None
+    assert there_and_back(.Ping { id: short, sequence: 2 })? == unhex("01c20502")
+    assert there_and_back(.Ping { id: none, sequence: 0 })? == unhex("01c28080")
+    assert there_and_back(.Ping { id, sequence: 300 })? == unhex("01cc88000000000000000182012c")
+    let v4 = std.sys.SocketAddr.parse("127.0.0.1:5000")?
+    assert there_and_back(.Pong { id: short, sequence: 1, at: v4 })? == unhex("02ca0501847f000001821388")
+    let v6 = std.sys.SocketAddr.parse("[2001::1]:80")?
+    assert there_and_back(.Pong { id: short, sequence: 1, at: v6 })?
+        == unhex("02d40501902001000000000000000000000000000150")
+}
+
+test "longer messages" {
+    let id = RequestId.of(77)
+    assert there_and_back(.FindNode { id, distances: [] })?.len() > 0
+    assert there_and_back(.FindNode { id, distances: [0, 1, 255, 256] })?.len() > 0
+    let record: Vec<u8> = unhex("c20102")
+    assert there_and_back(.Nodes { id, total: 1, records: [] })?.len() > 0
+    assert there_and_back(.Nodes { id, total: 3, records: [record.clone(), record] })?.len() > 0
+    assert there_and_back(.TalkRequest { id, protocol: b"eth".to_vec(), request: Vec.filled(900, 1u8) })?.len() > 0
+    assert there_and_back(.TalkResponse { id, response: [] })?.len() > 0
+    for message in [
+        Message.FindNode { id, distances: [0, 1, 255, 256] },
+        Message.Nodes { id, total: 3, records: [unhex("c20102"), unhex("c20102")] },
+        Message.TalkRequest { id, protocol: b"eth".to_vec(), request: Vec.filled(60, 1u8) },
+        Message.TalkResponse { id, response: Vec.filled(300, 1u8) },
+        Message.Ping { id, sequence: 1 },
+        Message.Pong { id, sequence: 1, at: std.sys.SocketAddr.parse("1.2.3.4:5")? },
+    ] {
+        let bytes = message.write()
+        for len in 0..bytes.len() { assert (try Message.read(bytes[..len])).is_err() }
+        let longer = bytes.clone()
+        longer.push(0)
+        assert (try Message.read(longer)).is_err()
+        for kind in 0..256 {
+            let changed = bytes.clone()
+            changed[0] = kind.to_u8()
+            if kind == 0 || kind > 6 { assert (try Message.read(changed)).is_err() }
+        }
+    }
+}
+
+priv fn is_no_message(hex: str) -> bool { (try Message.read(unhex(hex))).is_err() }
+
+test "messages that break the rules" {
+    assert !is_no_message("01c20502")
+    // A number with a zero in front, a byte with a head that it doesn't need, one item too many,
+    // one too few, a request ID of nine bytes, and one that is a list.
+    assert is_no_message("01c405820001")
+    assert is_no_message("01c3058102")
+    assert is_no_message("01c3050201")
+    assert is_no_message("01c105")
+    assert is_no_message("01cb8901020304050607080902")
+    assert is_no_message("01c2c002")
+    // A distance over 256, an address of five bytes, a port over 65535.
+    assert !is_no_message("03c505c3820100")
+    assert is_no_message("03c505c3820101")
+    assert is_no_message("02cb0501850102030405821388")
+    assert is_no_message("02cb0501847f00000183010000")
+    // A record that isn't a list.
+    assert !is_no_message("04c40501c1c0")
+    assert is_no_message("04c40501c105")
+}
