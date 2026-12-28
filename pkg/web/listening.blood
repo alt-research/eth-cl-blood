@@ -1,0 +1,112 @@
+/// The client's side of server-sent events.
+namespace web
+
+/// One of the news that a server tells.
+@derive(Eq, Show)
+pub struct Word {
+    pub name: str
+    pub data: str
+}
+
+/// A connection on which a server tells news. It has to be closed.
+pub linear struct Listening {
+    priv link: Link
+    priv hearing: Hearing
+    /// How much of the body was read already.
+    priv at: u64
+    priv name: str
+    priv data: str
+    priv has_data: bool
+}
+
+/// Asks for news on a connection of its own, and waits `time` milliseconds for the server to agree.
+pub fn Client.listen(c: Client, target: str, time: u64) -> Listening
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { Failure } {
+    let end = deadline(time)
+    let head = write_head(c, "GET", target, [Field { name: "Accept", value: "text/event-stream" }], .None)?
+    let link = move connect(c.name, c.port, end)?
+    let hearing = new_hearing(false, c.limits.most_head, c.limits.most_body)
+    let result: Result<(), Failure> = try begin_hearing(mut link, head, mut hearing, end)
+    if result is .Err(why) {
+        close_link(move link)
+        fail why
+    }
+    Listening { link: move link, hearing: move hearing, at: 0, name: "", data: "", has_data: false }
+}
+
+priv fn begin_hearing(mut link: Link, head: std.bytes.Bytes, mut hearing: Hearing, end: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure } {
+    let sent: u64 = 0
+    while true {
+        let is_sending = send_parts(link.fd, head.view_of(), "", mut sent) is .Some
+        let is_over = hear(link, mut hearing)?
+        if hearing.status != 0 {
+            if hearing.status != 200 { fail .Refused { status: hearing.status } }
+            return
+        }
+        if is_over { fail .Broken }
+        wait_for(mut link, is_sending, end)?
+    }
+}
+
+pub fn Listening.close(move l: Listening) needs { std.sys.Net, std.sys.Poll } {
+    let Listening { link, .. } = move l
+    close_link(move link)
+}
+
+/// Gives what the server tells next, or nothing if it is silent for `time` milliseconds. Fails
+/// when the server has closed the connection.
+pub fn Listening.next(mut l: Listening, time: u64) -> Option<Word>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure } {
+    let end = deadline(time)
+    while true {
+        if l.read_word() is .Some(word) { return .Some(word) }
+        if l.data.len() > l.hearing.body.most { fail .TooLong }
+        if hear(l.link, mut l.hearing)? && l.at == l.hearing.body.bytes.len() { fail .Broken }
+        if l.at < l.hearing.body.bytes.len() {
+            if l.read_word() is .Some(word) { return .Some(word) }
+        }
+        try { wait_for(mut l.link, false, end)? } catch {
+            Failure.TooLate => return .None,
+            why => fail why,
+        }
+    }
+    .None
+}
+
+/// Reads lines until an empty one ends something with data.
+priv fn Listening.read_word(mut l: Listening) -> Option<Word> {
+    while true {
+        let bytes = l.hearing.body.bytes.view_of()
+        let feed = std.bytes.find_byte(bytes, l.at, bytes.len(), '\n')
+        if feed == bytes.len() {
+            // Only the start of a line is left.
+            if l.at > 0 {
+                l.hearing.body.bytes.consume(l.at)
+                l.at = 0
+            }
+            return .None
+        }
+        let end = if feed > l.at && bytes[feed - 1] == '\r' { feed - 1 } else { feed }
+        let line = std.text.from_utf8_lossy(bytes[l.at..end])
+        l.at = feed + 1
+        if line.len() == 0 {
+            let word = Word { name: std.mem.replace(mut l.name, ""), data: std.mem.replace(mut l.data, "") }
+            if std.mem.replace(mut l.has_data, false) { return .Some(move word) }
+            continue
+        }
+        let colon = std.text.find_sub_in(line, 0, line.len(), ":") ?? line.len()
+        let from = if colon + 1 < line.len() && line.byte(colon + 1) == ' ' { colon + 2 } else { std.num.min(colon + 1, line.len()) }
+        match line[..colon] {
+            "event" => { l.name = line[from..].clone() }
+            "data" => {
+                if l.has_data { l.data.push("\n") }
+                l.data.push(line[from..])
+                l.has_data = true
+            }
+            // Comments have nothing before the colon.
+            _ => {}
+        }
+    }
+    .None
+}

@@ -26,10 +26,12 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | Signatures and key agreement on secp256k1, on top of [libsecp256k1](https://github.com/bitcoin-core/secp256k1) | 959 of 1,215 cases of [Project Wycheproof](https://github.com/C2SP/wycheproof), 256 not run |
 | Node records and discovery v5.1 | 8 of 8 vectors on [its page](https://github.com/ethereum/devp2p/blob/master/discovery/discv5/discv5-wire-test-vectors.md) |
 | Fork choice of all forks, with late payloads and optimistic sync | 980 of 980 cases of `fork_choice`, 10 of 10 of `sync`, and 10,304 of 10,304 of the specs' compliance tests (minimal, Altair to Gloas) |
+| Which messages from the gossip network a node passes on, of all forks | 3,629 of 3,629 `gossip_*` cases of `networking` |
 | What a validator must not sign (EIP-3076), with a record on disk | 38 of 38 cases |
 | Who breaks the rules: two blocks for a slot, two votes for a target, votes that surround others | There are none for this. In 268,800 random histories, it found the same as a slow search |
 | Blocks, payloads, blobs, columns and states on disk, which survive a stop at any write | The blocks, states and sidecars of 1,888 of these tests come back as they were |
 | Keystores and keys from seeds (EIP-2333, 2334, 2335 and BIP-39) | the examples in these EIPs |
+| The Beacon API for validators, explorers and light clients, on an HTTP server of its own. No node stands behind it yet | 751 of 751 chains of `sanity`, `finality` and `random` (minimal) are answered as the files say, and the JSON of all containers agrees with the values of 63,482 of 63,482 cases of `ssz_static` (minimal) |
 | Everything else | Not there yet |
 
 ## Try it
@@ -45,6 +47,7 @@ blood check
 blood test
 blood build conformance.main -o conformance
 ./conformance consensus PATH/TO/TESTS minimal fulu ssz_static
+./conformance consensus PATH/TO/TESTS minimal fulu networking
 ./conformance bls PATH/TO/BLS-TESTS
 ./conformance kzg PATH/TO/KZG-TESTS
 ./conformance payloads PATH/TO/TESTS
@@ -55,6 +58,11 @@ tools/get_discv5_vectors.sh
 ./conformance discv5 .native/discv5/discv5-wire-test-vectors.md
 ./conformance slashing PATH/TO/SLASHING-PROTECTION-TESTS
 ./conformance storage PATH/TO/TESTS NEW-FOLDER
+./conformance api PATH/TO/TESTS minimal
+./conformance api-speed PATH/TO/NETWORK STATE.ssz
+blood build beacon.main -o beacon
+./beacon apply CONFIG.yaml STATE.ssz PATH/TO/BLOCKS
+./beacon root CONFIG.yaml STATE.ssz
 ```
 
 The program names each case that fails, and counts those that it can't run yet.
@@ -77,11 +85,15 @@ The program names each case that fails, and counts those that it can't run yet.
 | `pkg/discv5` | Node records and node discovery v5.1, without a socket |
 | `pkg/discv5_udp` | The socket and the clock for it |
 | `pkg/fork_choice` | Blocks, votes and payloads as a node learns of them, and the head that follows |
+| `pkg/gossip_rules` | Which messages from other nodes are right and new, so that a node passes them on |
 | `pkg/sidecars` | Which columns a node keeps, and whether blobs and columns are those of their block |
 | `pkg/slashing_protection` | What a validator has signed, on disk before it signs again |
 | `pkg/slasher` | Finds validators that break the rules, and makes the slashings that prove it |
 | `pkg/storage` | What a node keeps on disk |
 | `pkg/keystore` | Files with secret keys, and keys from seeds and mnemonics |
+| `pkg/web` | A server and a small client for HTTP/1.1 |
+| `pkg/beacon_api` | What the Beacon API answers, whatever keeps the blocks and states |
+| `apps/beacon` | The program. So far it applies saved blocks of a network, and gives the root of a state |
 | `apps/conformance` | Runs the official tests |
 | `apps/speed` | Times the parts that take most of the time |
 | `apps/discover` | Finds nodes and prints their records |

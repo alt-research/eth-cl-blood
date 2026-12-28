@@ -1,0 +1,254 @@
+/// What validators get to sign: blocks, votes, and what others signed put together.
+namespace beacon_api
+
+/// A root that the query must have.
+priv fn needed_root(call: Call, title: str) -> [u8; 32] fails { web.Refusal } {
+    let .Some(text) = first_of(call, title) else { fail bad("$title is missing") }
+    root(text) ?? { fail bad("Invalid $title: ${short(text)}") }
+}
+
+/// The rules at a slot, which has to be in Gloas or later.
+priv fn late_rules(call: Call, slot: u64) -> spec.Spec fails { web.Refusal } {
+    let s = rules_at(call, slot)
+    if !s.has(.Gloas) { fail bad(NOT_APART.clone()) }
+    s
+}
+
+priv const NOT_APART: str = "payloads only come apart from their blocks since Gloas"
+
+/// Answers with a value, and with its fork if it looks different in others.
+priv fn give_made<T: ssz.Ssz>(mut a: web.Answer, call: Call, s: spec.Spec, value: T, has_version: bool) {
+    if call.form == .Ssz {
+        give_ssz(mut a, if has_version { .Some(s.fork) } else { .None }, ssz.encode(value, s))
+        return
+    }
+    a.kind(JSON)
+    a.body.push_byte('{')
+    if has_version { put_version(mut a, s.fork) }
+    put_value(mut a.body, "data", value, s)
+    a.body.push_byte('}')
+}
+
+/// Says the fork in the head and in the body.
+priv fn put_version(mut a: web.Answer, fork: spec.Fork) {
+    a.field("Eth-Consensus-Version", fork.name())
+    put_text(mut a.body, "version", fork.name())
+}
+
+priv fn tell_vote_data(call: Call, mut a: web.Answer) needs { Work } fails { web.Refusal } {
+    let slot = needed(call, "slot")?
+    // From Electra on, all committees vote for the same, and some clients don't name one.
+    let committee = maybe(call, "committee_index")? ?? 0
+    give_made(mut a, call, rules_at(call, slot), Work.vote_data(slot, committee)?, false)
+}
+
+priv fn tell_aggregate(call: Call, mut a: web.Answer) needs { Work } fails { web.Refusal } {
+    let data_root = needed_root(call, "attestation_data_root")?
+    let slot = needed(call, "slot")?
+    let committee = needed(call, "committee_index")?
+    give_made(mut a, call, rules_at(call, slot), Work.aggregate(data_root, slot, committee)?, true)
+}
+
+priv fn tell_contribution(call: Call, mut a: web.Answer) needs { Work } fails { web.Refusal } {
+    let slot = needed(call, "slot")?
+    let subcommittee = needed(call, "subcommittee_index")?
+    let block_root = needed_root(call, "beacon_block_root")?
+    give_made(mut a, call, rules_at(call, slot), Work.contribution(slot, subcommittee, block_root)?, false)
+}
+
+priv fn tell_payload_data(call: Call, mut a: web.Answer) needs { Work } fails { web.Refusal } {
+    let slot = needed(call, "slot")?
+    let s = late_rules(call, slot)?
+    match Work.payload_data(slot)? {
+        .Some(data) => give_made(mut a, call, s, data, true),
+        .None => { a.status = 204 }
+    }
+}
+
+priv fn asked_slot(call: Call) -> u64 fails { web.Refusal } {
+    let text = call.places[0]
+    let .Some(slot) = number(text) else { fail bad("Invalid slot: ${short(text)}") }
+    slot
+}
+
+priv fn tell_new_envelope(call: Call, mut a: web.Answer) needs { Work } fails { web.Refusal } {
+    let slot = asked_slot(call)?
+    let text = call.places[1]
+    let .Some(block_root) = root(text) else { fail bad("Invalid block root: ${short(text)}") }
+    let s = late_rules(call, slot)?
+    give_made(mut a, call, s, Work.new_envelope(slot, block_root)?, true)
+}
+
+/// The randao reveal in the query. Whether it is the proposer's isn't checked here. The signature
+/// at infinity says that there is none, which the client has to mean.
+priv fn asked_reveal(call: Call, s: spec.Spec) -> Reveal fails { web.Refusal } {
+    let .Some(text) = first_of(call, "randao_reveal") else { fail bad("randao_reveal is missing") }
+    let bytes = ssz.digits_to_bytes(text) ?? { fail bad("Invalid randao_reveal") }
+    let is_skipped = first_of(call, "skip_randao_verification").is_some()
+    if s.has(.Izar) {
+        let proof = try { ssz.Ssz.read<ssz.Seq<[u8; 40], types.shape.VrfProof>>(s, bytes)? } catch { ssz.Fault { .. } => fail bad("Invalid randao_reveal") }
+        if is_skipped { fail bad("randao_reveal can't be skipped from Izar on") }
+        return .Secret(proof.items)
+    }
+    if bytes.len() != 96 { fail bad("Invalid randao_reveal") }
+    let signature: [u8; 96] = [0; 96]
+    let _ = std.slice.copy_bytes(mut signature, bytes)
+    let is_none = signature == transition.INFINITY_SIGNATURE
+    if is_none && !is_skipped { fail bad("randao_reveal is no signature, and skip_randao_verification isn't set") }
+    if !is_none && is_skipped { fail bad("With skip_randao_verification, randao_reveal has to be the point at infinity") }
+    .Signature(signature)
+}
+
+/// Asks for a block. Nothing of what the node said is written before all of it is right.
+priv fn new_block(call: Call, s: spec.Spec, slot: u64, move wishes: Wishes) -> NewBlock needs { Work } fails { web.Refusal } {
+    let reveal = asked_reveal(call, s)?
+    let graffiti = if first_of(call, "graffiti").is_some() { needed_root(call, "graffiti")? } else { ssz.ZERO_ROOT }
+    Work.new_block(slot, move reveal, graffiti, move wishes)?
+}
+
+/// Gwei as wei in 256 bits, with the lowest byte first.
+priv fn wei_of(gwei: u64) -> [u8; 32] {
+    let wei: [u8; 32] = [0; 32]
+    let carry: u64 = 0
+    for i in 0..13u64 {
+        let part = (if i < 8 { (gwei >> (8 * i)) & 255 } else { 0 }) * 1_000_000_000 + carry
+        wei[i] = (part & 255).to_u8()
+        carry = part >> 8
+    }
+    wei
+}
+
+/// Writes what a block is worth into the head, and into the body if that is JSON.
+priv fn put_values(mut a: web.Answer, form: Form, new: NewBlock) {
+    let payload = std.bytes.Bytes.new()
+    ssz.push_wide(mut payload, new.payload_value)
+    let reward = std.bytes.Bytes.new()
+    ssz.push_wide(mut reward, wei_of(new.reward))
+    // Both have quotation marks, which only JSON needs.
+    a.field("Eth-Execution-Payload-Value", std.text.from_utf8_lossy(payload.view_of()[1..payload.len() - 1]))
+    a.field("Eth-Consensus-Block-Value", std.text.from_utf8_lossy(reward.view_of()[1..reward.len() - 1]))
+    if form == .Ssz { return }
+    name(mut a.body, "execution_payload_value")
+    a.body.push_bytes(payload.view_of())
+    name(mut a.body, "consensus_block_value")
+    a.body.push_bytes(reward.view_of())
+}
+
+/// Writes a value as the data, which is all in SSZ.
+priv fn put_data<T: ssz.Ssz>(mut a: web.Answer, form: Form, s: spec.Spec, value: T) {
+    if form == .Ssz {
+        a.kind(SSZ)
+        a.body = std.bytes.Bytes.from_vec(ssz.encode(value, s))
+        return
+    }
+    a.kind(JSON)
+    put_value(mut a.body, "data", value, s)
+    a.body.push_byte('}')
+}
+
+/// Whether a block's blobs come with it. Before Deneb there are none, and from Gloas on they go
+/// with the payload.
+priv fn has_blobs(s: spec.Spec) -> bool { s.has(.Deneb) && !s.has(.Gloas) }
+
+/// A block to sign, before Gloas. If a builder's payload is better, it is blinded.
+priv fn tell_new_block(call: Call, mut a: web.Answer) needs { Work } fails { web.Refusal } {
+    let slot = asked_slot(call)?
+    let s = rules_at(call, slot)
+    if s.has(.Gloas) { fail bad("blocks since Gloas are made with version 4") }
+    let wishes = Wishes { boost_factor: maybe(call, "builder_boost_factor")? ?? 100, min_bid: 0, builders: [] }
+    let new = new_block(call, s, slot, move wishes)?
+    let is_blinded = new.block is .Blinded { .. }
+    a.field("Eth-Execution-Payload-Blinded", if is_blinded { "true" } else { "false" })
+    if call.form == .Ssz {
+        a.field("Eth-Consensus-Version", s.fork.name())
+    } else {
+        a.body.push_byte('{')
+        put_version(mut a, s.fork)
+        put_flag(mut a.body, "execution_payload_blinded", is_blinded)
+    }
+    put_values(mut a, call.form, new)
+    match move new.block {
+        .Blinded { block } => put_data(mut a, call.form, s, block),
+        .Whole { block, blobs, .. } => {
+            if has_blobs(s) {
+                let Blobs { proofs, blobs } = blobs
+                put_data(mut a, call.form, s, types.BlockContents { block, kzg_proofs: ssz.Seq { items: proofs }, blobs: ssz.Seq { items: blobs } })
+            } else {
+                put_data(mut a, call.form, s, block)
+            }
+        }
+    }
+}
+
+/// What the body says of builders, as it has to: the least bid, the boost factor and which builders
+/// to ask. A builder that can't be read isn't asked, but the block is made all the same.
+priv fn asked_wishes(call: Call, s: spec.Spec) -> Wishes fails { web.Refusal } {
+    let why = "the body doesn't say which builders to ask"
+    if call.body_form == .Ssz {
+        // Two numbers, and where the list starts.
+        let bytes = call.body.view_of()
+        if bytes.len() < 20 || std.bytes.load_u32_le(bytes, 16) != 20 { fail bad(why) }
+        let builders = try { ssz.Ssz.read<types.BuilderConfig>(s, bytes)?.builders.items } catch { ssz.Fault { .. } => [] }
+        return Wishes { min_bid: std.bytes.load_u64_le(bytes, 0), boost_factor: std.bytes.load_u64_le(bytes, 8), builders }
+    }
+    let whole = document(call.body)?
+    let .Some(min_bid) = member_number(whole, "min_bid") else { fail bad(why) }
+    let .Some(boost_factor) = member_number(whole, "builder_boost_factor") else { fail bad(why) }
+    let .Some(list) = member(whole, "builders") else { fail bad(why) }
+    if !is_a(list, .Array) { fail bad(why) }
+    let builders: Vec<types.BuilderEntry> = []
+    while next_of(mut list)? is .Some(item) {
+        if builders.len() == MOST_ASKED { break }
+        let entry: Option<types.BuilderEntry> = try { .Some(ssz.Ssz.from_json<types.BuilderEntry>(s, item)?) } catch { ssz.Misread { .. } => .None }
+        if entry is .Some(entry) { builders.push(entry) }
+    }
+    Wishes { min_bid, boost_factor, builders }
+}
+
+/// The most builders that are asked for one block.
+priv const MOST_ASKED: u64 = 64
+
+/// A block to sign from Gloas on, with its payload if that is asked for and the node made it. A
+/// builder's payload is the builder's to publish.
+priv fn tell_late_block(call: Call, mut a: web.Answer) needs { Work } fails { web.Refusal } {
+    let slot = asked_slot(call)?
+    let named = version_of(call)?
+    let wants_payload = match first_of(call, "include_payload") {
+        .Some("true") => true,
+        .Some("false") => false,
+        .Some(text) => fail bad("Invalid include_payload: ${short(text)}"),
+        .None => fail bad("include_payload is missing"),
+    }
+    let s = late_rules(call, slot)?
+    if named != s.fork { fail bad("the slot isn't in the fork of the header") }
+    let new = new_block(call, s, slot, asked_wishes(call, s)?)?
+    let .Whole { envelope, .. } = new.block else { fail broken("the block is blinded") }
+    let has_payload = wants_payload && envelope.is_some()
+    a.field("Eth-Execution-Payload-Included", if has_payload { "true" } else { "false" })
+    if new.builder_url is .Some(url) {
+        if is_plain(url) { a.field("Eth-Builder-Url", url) }
+    }
+    if call.form == .Ssz {
+        a.field("Eth-Consensus-Version", s.fork.name())
+    } else {
+        a.body.push_byte('{')
+        put_version(mut a, s.fork)
+        put_flag(mut a.body, "execution_payload_included", has_payload)
+    }
+    put_values(mut a, call.form, new)
+    let .Whole { block, blobs, envelope } = move new.block else { return }
+    match envelope {
+        .Some(envelope) if has_payload => {
+            let Blobs { proofs, blobs } = blobs
+            let contents = types.LateBlockContents { block, execution_payload_envelope: envelope, kzg_proofs: ssz.Seq { items: proofs }, blobs: ssz.Seq { items: blobs } }
+            put_data(mut a, call.form, s, contents)
+        }
+        _ => put_data(mut a, call.form, s, block),
+    }
+}
+
+/// Whether a text can stand in the head of an answer: neither spaces nor the ends of lines.
+priv fn is_plain(text: str) -> bool {
+    for byte in std.bytes.of_str(text).view_of() { if byte <= ' ' || byte >= 127 { return false } }
+    true
+}
