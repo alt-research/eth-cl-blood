@@ -20,6 +20,7 @@ layer web.Handler.Beacon(world: std.sync.Shared<std.sync.Mutex<World>>): web.Han
         let now = now_ms()
         let said = std.sync.Shared.with_mutex(world) { mut w =>
             if asked.method == "POST" { for one in signed_in(w, 0, now, asked) { w.sent.push(one) } }
+            note_exit(mut w, 0, now, asked)
             let node = w.nodes[0].clone()
             answer_of(mut w, node, now, asked)
         }
@@ -56,6 +57,17 @@ priv fn run_until(options: Options, end: u64) -> str
     match ended { .Ok(why) => why, .Err(why) => why }
 }
 
+/// Puts four validators with real keys into a made-up network, and their keystores into the folders.
+priv fn settle(mut w: World) needs { std.sys.Fs, std.sys.Random, bls.Blst, std.test.Asserts } fails { std.sys.IoError, std.os.Errno, keystore.BadKeystore } {
+    for i in 0..4u8 {
+        add_keystore("/keys", "key$i.json", "key$i", i + 1, "password $i")?
+        let .Some(secret) = bls.SecretKey.read(secret_bytes(i + 1)) else { continue }
+        defer secret.wipe()
+        w.pubkeys.push(secret.public_key().write())
+    }
+    assert w.pubkeys.len() == 4
+}
+
 /// Whether a signature is good. Everything here is made up, so a key that can't be read is a fault.
 priv fn is_signed(pubkey: [u8; 48], root: [u8; 32], signature: [u8; 96]) -> bool needs { bls.Blst } {
     let .Some(key) = bls.PublicKey.read(pubkey) else { return false }
@@ -71,13 +83,7 @@ test "over real connections and with real signatures" {
         s.slot_duration_ms = 1_000
         let start = new_world(s, 4, [Manner { head_at: 150 }])
         start.genesis = now_ms() / 1000 + 2
-        for i in 0..4u8 {
-            add_keystore("/keys", "key$i.json", "key$i", i + 1, "password $i")?
-            let .Some(secret) = bls.SecretKey.read(secret_bytes(i + 1)) else { continue }
-            defer secret.wipe()
-            start.pubkeys.push(secret.public_key().write())
-        }
-        assert start.pubkeys.len() == 4
+        settle(mut start)?
         let world = made(start)
         defer std.sync.Shared.release_mutex(move world)
         let end = start.start_of(11) + 900
@@ -119,5 +125,42 @@ test "over real connections and with real signatures" {
         }
         // No line shows a password.
         hold(!has_line(w, "password"), "nothing secret in the lines", w)
+    }
+}
+
+test "one leaves over a real connection, with its keystore and a real signature" {
+    provide {
+        std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.tasks.PoolTasks, bls.Blst
+        std.sys.Stdio.Capture
+    } {
+        let s = small_spec([(.Fulu, 0)])
+        s.slot_duration_ms = 1_000
+        let start = new_world(s, 4, [Manner {}])
+        start.genesis = now_ms() / 1000 - 100 * EPOCH
+        settle(mut start)?
+        let world = made(start)
+        defer std.sync.Shared.release_mutex(move world)
+        let server = move web.Server.open(0, web.Settings { farewell: 500 })?
+        let remote = server.remote()
+        defer remote.release()
+        std.sys.Stdio.CaptureControl.feed_text("Exit my validator\n")
+        let ending = provide { Nodes.Web(["http://127.0.0.1:${server.port()}"]), Diary.Kept(world), validator_core.Signer.Local, web.Out.Socket, web.Handler.Beacon(world) } {
+            scope {
+                let program = fork {
+                    let ending = try { leave(world_options(), ["key2"])?; "" } catch { Ending { why } => why.clone() }
+                    remote.stop()
+                    ending
+                }
+                server.run()
+                program.join_ok()
+            }
+        }
+        let w = std.sync.Shared.with_mutex(world) { w => w.clone() }
+        hold(ending == "" && w.exits.len() == 1, "it ends with $ending", w)
+        let exit = w.exits[0]
+        let message = types.VoluntaryExit { epoch: exit.epoch, validator_index: 2 }
+        let .Some(harmless) = chain_of(s).exit(message, exit.epoch) else { return }
+        hold(exit.who == 2 && is_signed(w.key(2), harmless.root(), exit.signature), "a good exit", w)
+        hold(has_line(w, "leaves in epoch") && !has_line(w, "password"), "what the user reads", w)
     }
 }
