@@ -84,9 +84,16 @@ priv fn plan_forward<T: std.Storable>(mut f: Forward<T>, mut d: Desk, mut parts:
         if f.batches[i].state != .Here { continue }
         let child = child_of(f, i)
         set_needs(mut f.batches[i], d, child)
-        if f.batches[i].doubts >= MOST_DOUBTS {
-            give_back(mut f, mut d, i)
-            break
+        let witness = next_source(f, i) ?? f.batches[i].source
+        f.batches[i].witness = .Some(witness)
+        let is_doubtful = (f.batches[i].doubts >= MOST_DOUBTS || f.batches[i].takes_half) && !are_whole(f.batches[i])
+        if is_doubtful && is_no_help(f.batches[i], d, witness) {
+            if take_half(mut f.batches[i], d, witness) {
+                set_needs(mut f.batches[i], d, child)
+            } else {
+                give_back(mut f, mut d, i)
+                break
+            }
         }
         fill(mut f.batches[i], mut d, .Forward, MOST_OPEN, i == 0)
     }
@@ -112,7 +119,7 @@ priv fn begin<T: std.Storable>(mut f: Forward<T>, mut d: Desk) {
     // When it began again from the final block, heads that aren't ahead of ours matter too.
     let (target, is_other) = look_ahead(d, if f.is_on && f.is_rewound { f.base } else { d.chain.head_slot + 1 })
     if target is .Some(slot) {
-        f.target = std.num.max<u64>(slot, d.chain.head_slot)
+        f.target = slot
         if !f.is_on {
             f.is_on = true
             f.is_rewound = false
@@ -183,7 +190,7 @@ priv fn can_give<T: std.Storable>(b: Batch<T>, d: Desk, peer: Peer) -> bool {
 /// Asks for the blocks of all batches that have none, and of late ones once more.
 priv fn ask_for_bodies<T: std.Storable>(mut f: Forward<T>, mut d: Desk) {
     for i in 0..f.batches.len() {
-        if f.batches[i].state != .Wanted || f.batches[i].bodies > 0 || !has_room(d) || !fits(mut d, .Forward, MOST_ANSWER, i == 0) { continue }
+        if f.batches[i].state != .Wanted || is_open(d, f.batches[i].id, .Body) || !has_room(d) || !fits(mut d, .Forward, MOST_ANSWER, i == 0) { continue }
         let (id, from, to) = (f.batches[i].id, f.batches[i].from, f.batches[i].to)
         // When it looks for another branch, someone whose head is here already would only seem to say that there
         // is none. So those aren't asked as long as there are others.
@@ -196,7 +203,6 @@ priv fn ask_for_bodies<T: std.Storable>(mut f: Forward<T>, mut d: Desk) {
             }
         }
         if place is .Some(at) {
-            f.batches[i].bodies += 1
             ask(mut d, at, .Blocks, .Forward, id, .Body, from, to, std.BitSet128.empty(), [], MOST_ANSWER)
         } else {
             wait_for_peers(f.batches[i], mut d)
@@ -226,7 +232,6 @@ priv fn put_bodies<T: std.Storable>(mut f: Forward<T>, mut d: Desk, open: Open, 
     let end = real_end(end, is_run(blocks, open.from, open.to), count)
     settle(mut d, open, end, count)
     let .Some(i) = place_of_batch(f.batches, open.batch) else { return }
-    if !open.is_late { f.batches[i].bodies = f.batches[i].bodies.saturating_sub(1) }
     // It may have turned out in the meantime that the peer is on another chain.
     let is_strange = place_of(d.peers, open.peer) is .Some(place) && is_apart(d.peers.list[place], d.now)
     if is_strange || end == .Broken || (count == 0 && end != .Done) || has_bad(blocks, mut d, open.peer) {
@@ -246,7 +251,6 @@ priv fn put_bodies<T: std.Storable>(mut f: Forward<T>, mut d: Desk, open: Open, 
         for block in blocks { has_head = has_head || block.facts.root == status.head_root }
     }
     stop_all(mut d, .Forward, open.batch)
-    f.batches[i].bodies = 0
     f.batches[i].units = units_of(move blocks, open.peer)
     f.batches[i].state = .Here
     f.batches[i].source = open.peer
@@ -314,6 +318,16 @@ priv fn link<T: std.Storable>(mut f: Forward<T>, mut d: Desk) {
     }
 }
 
+/// Whether a block isn't after the one that it builds on. Then it is invalid, and whoever gave it is blamed.
+priv fn is_backwards<T: std.Storable>(mut f: Forward<T>, mut d: Desk, i: u64, first: Facts, parent: Facts) -> bool {
+    if first.slot > parent.slot { return false }
+    let source = f.batches[i].source
+    condemn(mut d.chain, first.root, d.now)
+    d.peers.blame(source, .Wrong, d.now)
+    drop_answers(mut f, mut d, source)
+    true
+}
+
 /// Finds the parent of a batch's first block. False if it isn't known yet. `slot` is that of the
 /// last block before the batch.
 priv fn join<T: std.Storable>(mut f: Forward<T>, mut d: Desk, i: u64, slot: u64) -> bool {
@@ -330,6 +344,8 @@ priv fn join<T: std.Storable>(mut f: Forward<T>, mut d: Desk, i: u64, slot: u64)
     while k > 0 {
         k -= 1
         if find_in(f.batches[k], first.parent) is .Some(place) {
+            let parent_facts = if f.batches[k].state == .Here { f.batches[k].units[place].facts } else { f.batches[k].kept[place].facts }
+            if is_backwards(mut f, mut d, i, first, parent_facts) { return false }
             if f.batches[k].state == .Here {
                 if builds_on_payload(first, f.batches[k].units[place].facts) { f.batches[k].units[place].envelope_need = .Yes }
                 return linked(mut f, i)
@@ -340,6 +356,7 @@ priv fn join<T: std.Storable>(mut f: Forward<T>, mut d: Desk, i: u64, slot: u64)
         }
     }
     if find_known(d.chain, first.parent) is .Some(parent) {
+        if is_backwards(mut f, mut d, i, first, parent.facts) { return false }
         if builds_on_payload(first, parent.facts) && !parent.has_payload { add_payload_before(mut f, d, i, parent.facts) }
         return linked(mut f, i)
     }
@@ -376,7 +393,7 @@ priv fn add_payload_before<T: std.Storable>(mut f: Forward<T>, d: Desk, i: u64, 
 
 /// Asks who gave a batch for the blocks before it.
 priv fn look_before<T: std.Storable>(mut f: Forward<T>, mut d: Desk, i: u64, slot: u64) {
-    if f.batches[i].is_before_open { return }
+    if is_open(d, f.batches[i].id, .Before) { return }
     let source = f.batches[i].source
     let .Some(place) = place_of(d.peers, source) else {
         drop_answers(mut f, mut d, source)
@@ -391,7 +408,15 @@ priv fn look_before<T: std.Storable>(mut f: Forward<T>, mut d: Desk, i: u64, slo
         drop_answers(mut f, mut d, source)
         return
     }
-    let is_long = to <= floor || f.batches[i].units.len() >= MOST_BRANCH || f.batches.count() { batch => batch.is_extra } >= MOST_BATCHES
+    // How many blocks this branch has by now, and how many of branches have found their place. Large blocks and
+    // short answers make many small batches, so those aren't counted.
+    let loose = f.batches[i].units.len()
+    let placed: u64 = 0
+    for batch in f.batches {
+        if !batch.is_extra || batch.id == f.batches[i].id { continue }
+        if batch.is_linked { placed += batch.units.len() + batch.kept.len() } else if batch.source == source { loose += batch.units.len() }
+    }
+    let is_long = to <= floor || loose >= MOST_BRANCH
     // What comes later has to wait for this, and so it makes room.
     let k = f.batches.len()
     while !is_long && !fits(mut d, .Forward, MOST_ANSWER, false) && d.asked[0] == 0 && k > i + 1 {
@@ -400,8 +425,12 @@ priv fn look_before<T: std.Storable>(mut f: Forward<T>, mut d: Desk, i: u64, slo
         d.held[0] -= std.num.min<u64>(bytes_of(f.batches[k]), d.held[0])
         restart(mut f, mut d, k)
     }
-    let is_alone = d.asked[0] == 0 && f.batches.all() { batch => batch.state != .Out }
-    if is_long || (is_alone && !fits(mut d, .Forward, MOST_ANSWER, false)) {
+    // Whatever is before it and has its place goes to the program first, and makes room.
+    let is_alone = d.asked[0] == 0 && !f.batches.any() { batch => batch.state == .Out || (batch.state == .Here && batch.is_linked && batch.units.len() > 0) }
+    // Older blocks may take the room too. They are let go of when that shows, see `make_room`.
+    let own: u64 = 0
+    if is_alone { for batch in f.batches { own += bytes_of(batch) } }
+    if is_long || own + MOST_ANSWER > MOST_BYTES {
         // Its blocks don't lead to the final one, or not soon.
         if to <= floor { d.peers.blame(source, .Wrong, d.now) }
         set_apart(mut d.peers, source, d.now)
@@ -410,7 +439,9 @@ priv fn look_before<T: std.Storable>(mut f: Forward<T>, mut d: Desk, i: u64, slo
         return
     }
     let line = d.peers.list[place].lines[index_of(.Blocks)]
-    if line.open >= MOST_OPEN || d.now < line.rests_until || !has_room(d) || !fits(mut d, .Forward, MOST_ANSWER, false) {
+    // Those that have their place go to the program soon.
+    let is_full = loose + placed >= MOST_BRANCH || !has_room(d) || !fits(mut d, .Forward, MOST_ANSWER, false)
+    if is_full || line.open >= MOST_OPEN || d.now < line.rests_until {
         wake_at(mut d, d.now + LONGEST_SLEEP_MS / 2)
         return
     }
@@ -420,7 +451,6 @@ priv fn look_before<T: std.Storable>(mut f: Forward<T>, mut d: Desk, i: u64, slo
     }
     from = std.num.max<u64>(std.num.max<u64>(from, std.num.max<u64>(floor, earliest)), to.saturating_sub(MOST_RANGE))
     f.batches[i].depth += 1
-    f.batches[i].is_before_open = true
     ask(mut d, place, .Blocks, .Forward, f.batches[i].id, .Before, from, to, std.BitSet128.empty(), [], MOST_ANSWER)
 }
 
@@ -428,6 +458,8 @@ priv fn look_before<T: std.Storable>(mut f: Forward<T>, mut d: Desk, i: u64, slo
 /// again then.
 priv fn restart<T: std.Storable>(mut f: Forward<T>, mut d: Desk, i: u64) {
     start_over(mut f.batches[i], mut d, .Forward)
+    // Its slots are its own now, even if they were a part of a branch before another batch.
+    f.batches[i].is_extra = false
     // A branch before it may have made it long.
     let k = i
     while f.batches[k].to - f.batches[k].from > MOST_RANGE {
@@ -438,6 +470,30 @@ priv fn restart<T: std.Storable>(mut f: Forward<T>, mut d: Desk, i: u64) {
     for k in i + 1..f.batches.len() { f.batches[k].is_linked = false }
 }
 
+/// Who gave a later batch that builds on a block of this one, if only that says that this block's payload is in the chain.
+priv fn next_source<T: std.Storable>(f: Forward<T>, i: u64) -> Option<u64> {
+    let .Some(last) = last_of(f.batches[i]) else { return .None }
+    let count = f.batches[i].units.len()
+    if !is_whole(f.batches[i].units[count - 1]) {
+        for k in i + 1..f.batches.len() {
+            let .Some(next) = first_of(f.batches[k]) else { continue }
+            if builds_on_payload(next, last) { return .Some(f.batches[k].source) }
+            break
+        }
+    }
+    // A branch may also leave before the last block. That is only looked for when somebody didn't have something.
+    if f.batches[i].doubts == 0 { return .None }
+    for k in i + 1..f.batches.len() {
+        let .Some(next) = first_of(f.batches[k]) else { continue }
+        let .Some(place) = find_unit(f.batches[i], next.parent) else { continue }
+        let parent = f.batches[i].units[place].facts
+        if is_whole(f.batches[i].units[place]) || !builds_on_payload(next, parent) { continue }
+        let is_own = place + 1 < count && builds_on_payload(f.batches[i].units[place + 1].facts, parent)
+        if !is_own { return .Some(f.batches[k].source) }
+    }
+    .None
+}
+
 /// Lets go of a batch if nobody has what belongs to its blocks: perhaps there are no such blocks.
 ///
 /// Perhaps the block after them is the wrong one: only that says that the last payload is in the chain. So
@@ -445,14 +501,7 @@ priv fn restart<T: std.Storable>(mut f: Forward<T>, mut d: Desk, i: u64) {
 /// be in the way for ever.
 priv fn give_back<T: std.Storable>(mut f: Forward<T>, mut d: Desk, i: u64) {
     let source = f.batches[i].source
-    let other: Option<u64> = .None
-    if last_of(f.batches[i]) is .Some(last) && !is_whole(f.batches[i].units[f.batches[i].units.len() - 1]) {
-        for k in i + 1..f.batches.len() {
-            let .Some(next) = first_of(f.batches[k]) else { continue }
-            if builds_on_payload(next, last) { other = .Some(f.batches[k].source) }
-            break
-        }
-    }
+    let other = next_source(f, i)
     avoid_for(mut f.batches[i], source, d.now)
     restart(mut f, mut d, i)
     if other is .Some(peer) { drop_answers(mut f, mut d, peer) }
@@ -494,7 +543,6 @@ priv fn put_before<T: std.Storable>(mut f: Forward<T>, mut d: Desk, open: Open, 
     let place = place_of_batch(f.batches, open.batch)
     let i = place ?? 0
     let is_mine = place.is_some() && f.batches[i].state == .Here && !f.batches[i].is_linked && f.batches[i].units.len() > 0
-    if is_mine { f.batches[i].is_before_open = false }
     if !is_mine || end == .Broken || has_bad(blocks, mut d, open.peer) {
         settle(mut d, open, end, count)
         if is_mine { drop_answers(mut f, mut d, open.peer) }
@@ -627,7 +675,6 @@ priv fn end_forward<T: std.Storable>(mut f: Forward<T>, mut d: Desk, id: u64, do
     if why == .Unready { f.waits_until = d.now + PAUSE_MS }
     if take_back(mut f.batches[i], mut d, done, why, move rest) {
         let from = if is_side { std.num.max<u64>(slot + 1, f.batches[i].from) } else { slot }
-        f.batches[i].is_extra = false
         f.batches[i].from = std.num.min<u64>(from, f.batches[i].to)
         restart(mut f, mut d, i)
     }
