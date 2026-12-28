@@ -77,6 +77,7 @@ tools/get_discv5_vectors.sh
 blood build beacon.main -o beacon
 ./beacon apply CONFIG.yaml STATE.ssz PATH/TO/BLOCKS
 ./beacon root CONFIG.yaml STATE.ssz
+./beacon replay live CONFIG.yaml STATE.ssz PATH/TO/BLOCKS NEW_FOLDER
 ```
 
 The program names each case that fails, and counts those that it can't run yet. `replay` and the tests of blocks use as many threads as `BLOOD_THREADS` says, or one for each CPU that they may run on.
@@ -120,7 +121,7 @@ The program names each case that fails, and counts those that it can't run yet. 
 | `apps/validator` | The validator client |
 | `pkg/web` | A server and a small client for HTTP/1.1 |
 | `pkg/beacon_api` | What the Beacon API answers, whatever keeps the blocks and states |
-| `apps/beacon` | The program. So far it applies saved blocks of a network, and gives the root of a state |
+| `apps/beacon` | The program. So far it applies saved blocks of a network, by themselves or through the queues, tasks and files of a node, and gives the root of a state |
 | `apps/conformance` | Runs the official tests |
 | `apps/speed` | Times the parts that take most of the time |
 | `apps/discover` | Finds nodes and prints their records |
