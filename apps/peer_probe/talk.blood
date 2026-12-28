@@ -1,4 +1,4 @@
-/// A conversation with one peer. It asks for a few things, follows two topics, answers what it is
+/// A conversation with one peer. It asks for a few things, follows the topics of now, answers what it is
 /// asked itself, and notes what worked and what didn't.
 namespace peer_probe
 
@@ -7,6 +7,14 @@ priv const METADATA: u64 = 2
 priv const PING: u64 = 3
 priv const BLOCKS: u64 = 4
 priv const GOODBYE: u64 = 5
+priv const PAYLOADS: u64 = 6
+priv const BY_ROOT: u64 = 7
+priv const BY_HEAD: u64 = 8
+priv const PAYLOAD_BY_ROOT: u64 = 9
+priv const COLUMNS: u64 = 10
+
+/// The column that is asked for.
+priv const ONE_COLUMN: u64 = 64
 
 /// How many slots before a peer's head it is asked for.
 priv const RANGE: u64 = 5
@@ -24,15 +32,18 @@ priv const PINGED_AFTER: u64 = 36_000
 priv const SEQUENCE: u64 = 1
 
 /// The requests that this program answers.
-const SERVED: [libp2p.reqresp.Protocol; 9] = [
+const SERVED: [libp2p.reqresp.Protocol; 12] = [
     .StatusV1, .StatusV2, .Goodbye, .Ping, .MetaDataV2, .MetaDataV3, .MetaDataV4, .BlocksByRange, .BlocksByRoot,
+    .BlocksByHead, .PayloadsByRange, .PayloadsByRoot,
 ]
 
 /// The messages of one topic.
 struct Heard {
+    kind: str
     count: u64 = 0
     /// How long after the start of their slot they came, in milliseconds.
     delays: Vec<u64> = []
+    bad: u64 = 0
 }
 
 struct Talk {
@@ -46,11 +57,25 @@ struct Talk {
     /// The first slot and the number of slots that were asked for, and what came.
     range: (u64, u64)
     blocks: Vec<Summary> = []
+    /// The roots of the blocks whose payloads came.
+    payloads: Vec<[u8; 32]> = []
+    /// How many of the two requests for them were answered.
+    ranges: u64 = 0
+    /// How many groups of columns it keeps.
+    custody: u64 = 0
+    /// The requests that come after those, and the blocks that answered them, with their parents.
+    is_deeper: bool = false
+    found: Vec<(u64, [u8; 32], [u8; 32])> = []
+    /// Requests that it doesn't know.
+    lacks: Vec<str> = []
     /// The last block that came as gossip.
     last: Option<Summary> = .None
     links: u64 = 0
-    heard_blocks: Heard = Heard {}
-    heard_votes: Heard = Heard {}
+    heard: Vec<Heard> = []
+    /// How many votes came for each slot, and how many of them before the next slot began.
+    votes: Vec<(u64, u64, u64)> = []
+    /// All that it has sent, if that is wanted.
+    tape: Option<Vec<u8>> = .None
     /// What the peer has asked for.
     asked: Vec<str> = []
     /// The requests that it has answered with an error.
@@ -130,12 +155,11 @@ priv fn read_status(bytes: [u8], s: spec.Spec) -> Option<libp2p.reqresp.StatusV2
     })
 }
 
-/// This program's metadata: it follows no subnets, and has no more columns than everybody has to.
+/// This program's metadata: it follows no subnets but those of everybody, and has no more columns than everybody has to.
 priv fn metadata(protocol: libp2p.reqresp.Protocol, s: spec.Spec) -> Vec<u8> {
-    let bits: [u8; 8] = [0; 8]
     let out: Vec<u8> = []
     out.push_bytes(number(SEQUENCE))
-    out.push_bytes(bits)
+    out.push_bytes(vote_bits(s))
     if protocol != .MetaDataV4 { out.push(0) }
     if protocol != .MetaDataV2 { out.push_bytes(number(s.custody_requirement)) }
     out
@@ -158,6 +182,7 @@ priv fn Talk.go_on(mut t: Talk, mut h: libp2p.node.Host, c: Chain, now: u64) {
     let count = status.head_slot - start + 1
     t.range = (start, count)
     h.ask(t.conn, BLOCKS, [ask_of(c, .BlocksByRange, ssz.encode(libp2p.reqresp.BlocksByRange { start_slot: start, count, step: 1 }, c.s))], now)
+    if c.s.has(.Gloas) { h.ask(t.conn, PAYLOADS, [ask_of(c, .PayloadsByRange, ssz.encode(libp2p.reqresp.SlotRange { start_slot: start, count }, c.s))], now) }
 }
 
 /// Notes the peer's status, whoever has asked first.
@@ -175,16 +200,83 @@ priv fn Talk.learn(mut t: Talk, bytes: [u8], c: Chain, time: u64) {
 priv fn Talk.take_chunk(mut t: Talk, request: u64, digest: [u8; 4], bytes: [u8], c: Chain, time: u64) {
     match request {
         STATUS => t.learn(bytes, c, time),
-        METADATA => t.say("its metadata has ${bytes.len()} bytes: ${hex(bytes)}"),
+        METADATA => {
+            if bytes.len() == 24 || bytes.len() == 25 { t.custody = std.bytes.load_u64_le(bytes, bytes.len() - 8) }
+            t.say("its metadata has ${bytes.len()} bytes: ${hex(bytes)}")
+        }
         PING => if bytes.len() != 8 { t.blame("its ping has ${bytes.len()} bytes") },
         BLOCKS => {
             let slot = t.range.0 + t.range.1 - 1
             let .Some(block) = summary_of(bytes, c.rules_at(slot)) else { return t.blame("a block of ${bytes.len()} bytes can't be read") }
             if digest != c.digest_at(block.slot) { t.blame("the block of slot ${block.slot} has the digest ${hex(digest)}") }
             t.say("block of slot ${block.slot}, ${bytes.len()} bytes, root ${hex(block.root)}")
+            t.keep(time, .AskedBlock, bytes)
             t.blocks.push(block)
         }
+        PAYLOADS => {
+            let read: Result<types.SignedExecutionPayloadEnvelope, Unreadable> = try read_exactly(bytes, c.rules_at(t.range.0 + t.range.1 - 1))
+            let .Ok(signed) = read else { return t.blame("a payload of ${bytes.len()} bytes can't be read") }
+            let slot = signed.message.payload.slot_number
+            if digest != c.digest_at(slot) { t.blame("the payload of slot $slot has the digest ${hex(digest)}") }
+            if slot < t.range.0 || slot >= t.range.0 + t.range.1 { t.blame("the payload of slot $slot wasn't asked for") }
+            t.payloads.push(signed.message.beacon_block_root)
+            t.keep(time, .AskedPayload, bytes)
+        }
+        BY_ROOT | BY_HEAD => {
+            let .Some(block) = summary_of(bytes, c.s) else { return t.blame("${name_of(request)}: a block of ${bytes.len()} bytes can't be read") }
+            t.found.push((request, block.root, block.parent))
+        }
+        PAYLOAD_BY_ROOT => {
+            let read: Result<types.SignedExecutionPayloadEnvelope, Unreadable> = try read_exactly(bytes, c.s)
+            let .Ok(signed) = read else { return t.blame("${name_of(request)}: a payload of ${bytes.len()} bytes can't be read") }
+            t.found.push((request, signed.message.beacon_block_root, [0; 32]))
+        }
+        COLUMNS => {
+            let read: Result<types.DataColumnSidecar, Unreadable> = try read_exactly(bytes, c.s)
+            let .Ok(column) = read else { return t.blame("${name_of(request)}: a column of ${bytes.len()} bytes can't be read") }
+            if column.index != ONE_COLUMN { t.blame("the column ${column.index} wasn't asked for") }
+            t.found.push((request, column.beacon_block_root, [0; 32]))
+        }
         _ => {}
+    }
+}
+
+/// Asks for some of the same again in the other ways that there are, once the ranges are there.
+priv fn Talk.go_deeper(mut t: Talk, mut h: libp2p.node.Host, c: Chain, now: u64) {
+    if t.is_deeper || t.ranges < (if c.s.has(.Gloas) { 2u64 } else { 1 }) || t.blocks.len() == 0 { return }
+    t.is_deeper = true
+    let last = t.blocks[t.blocks.len() - 1].root
+    h.ask(t.conn, BY_ROOT, [ask_of(c, .BlocksByRoot, last.to_vec())], now)
+    h.ask(t.conn, BY_HEAD, [ask_of(c, .BlocksByHead, ssz.encode(libp2p.reqresp.BlocksByHead { beacon_root: last, count: 2 }, c.s))], now)
+    if t.payloads.len() > 0 { h.ask(t.conn, PAYLOAD_BY_ROOT, [ask_of(c, .PayloadsByRoot, t.payloads[t.payloads.len() - 1].to_vec())], now) }
+    // Only who keeps all columns has to have some given one.
+    if t.custody < c.s.number_of_custody_groups || !c.s.has(.Gloas) { return }
+    let columns = ssz.Ssz.zero<libp2p.reqresp.ColumnsByRange>(c.s)
+    columns.start_slot = t.range.0
+    columns.count = t.range.1
+    columns.columns.items.push(ONE_COLUMN)
+    h.ask(t.conn, COLUMNS, [ask_of(c, .ColumnsByRange, ssz.encode(columns, c.s))], now)
+}
+
+/// Checks the answer to one of these requests.
+fn Talk.end_found(mut t: Talk, request: u64) {
+    let found = t.found.filter({ one => one.0 == request })
+    let wanted = if request == PAYLOAD_BY_ROOT { t.payloads[t.payloads.len() - 1] } else { t.blocks[t.blocks.len() - 1].root }
+    let is_right = match request {
+        BY_ROOT | PAYLOAD_BY_ROOT => found.len() == 1 && found[0].1 == wanted,
+        // From the newest on, each is the parent of the one before. There may be no more than one.
+        BY_HEAD => found.len() > 0 && found.len() < 3 && found[0].1 == wanted && (found.len() == 1 || found[1].1 == found[0].2),
+        // A block without blobs has no columns.
+        _ => found.all({ one => t.blocks.any({ block => block.root == one.1 }) }),
+    }
+    if is_right { t.praise("${name_of(request)} (${found.len()})") } else { t.blame("${name_of(request)}: ${found.len()} came, and not the right ones") }
+}
+
+/// Puts something onto the tape, if there is one.
+priv fn Talk.keep(mut t: Talk, time: u64, way: Way, bytes: [u8]) {
+    if move std.mem.take(mut t.tape) is .Some(tape) {
+        record(mut tape, time, way, bytes)
+        t.tape = .Some(move tape)
     }
 }
 
@@ -194,13 +286,25 @@ priv fn name_of(request: u64) -> str {
         METADATA => "metadata",
         PING => "consensus ping",
         BLOCKS => "blocks by range",
+        PAYLOADS => "payloads by range",
+        BY_ROOT => "blocks by root",
+        BY_HEAD => "blocks by head",
+        PAYLOAD_BY_ROOT => "payloads by root",
+        COLUMNS => "columns by range",
         _ => "goodbye",
     }
 }
 
 priv fn Talk.end_answer(mut t: Talk, request: u64) {
     if request == GOODBYE || t.refused.contains(request) { return }
+    if request >= BY_ROOT { return t.end_found(request) }
     if request == STATUS && t.status.is_none() { return t.blame("it has answered nothing when asked for its status") }
+    if request == BLOCKS || request == PAYLOADS {
+        t.ranges += 1
+        // Either can come first.
+        let lost = t.payloads.count({ root => t.blocks.all({ block => block.root != root }) })
+        if t.ranges == 2 && lost > 0 { t.blame("$lost payloads belong to blocks that it hasn't sent") }
+    }
     if request == BLOCKS {
         let .Some(status) = t.status else { return }
         let faults = check_range(t.blocks, t.range.0, t.range.1, (status.head_slot, status.head_root))
@@ -208,37 +312,44 @@ priv fn Talk.end_answer(mut t: Talk, request: u64) {
         if faults.len() > 0 { return }
         return t.praise("${name_of(request)} (${t.blocks.len()})")
     }
+    if request == PAYLOADS {
+        return t.praise("${name_of(request)} (${t.payloads.len()})")
+    }
     t.praise(name_of(request))
+}
+
+priv fn Talk.count_vote(mut t: Talk, slot: u64, is_in_time: bool) {
+    let place = t.votes.find_index({ v => v.0 == slot }) ?? t.votes.len()
+    if place == t.votes.len() { t.votes.push((slot, 0, 0)) }
+    t.votes[place].1 += 1
+    if is_in_time { t.votes[place].2 += 1 }
 }
 
 /// Takes a message of gossip. It isn't passed on, since nobody has checked its signatures.
 priv fn Talk.take_message(mut t: Talk, topic: libp2p.gossip.Topic, bytes: [u8], c: Chain, time: u64) {
     let now = c.slot(time)
-    let slot = match topic {
-        .Block => {
-            let .Some(block) = summary_of(bytes, c.s) else { return t.blame("a block of ${bytes.len()} bytes from gossip can't be read") }
-            if t.last is .Some(last) { if last.root == block.parent { t.links += 1 } }
-            t.last = .Some(block)
-            block.slot
-        }
-        _ => {
-            let read: Result<types.SignedAggregateAndProof, ssz.Fault> = try ssz.Ssz.read(c.s, bytes)
-            let .Ok(vote) = read else { return t.blame("an aggregate of ${bytes.len()} bytes can't be read") }
-            vote.message.aggregate.data.slot
-        }
+    t.keep(time, .Gossip(c.digest(), topic), bytes)
+    let place = t.heard.find_index({ h => h.kind == kind_of(topic) }) ?? t.heard.len()
+    if place == t.heard.len() { t.heard.push(Heard { kind: kind_of(topic) }) }
+    t.heard[place].count += 1
+    let .Ok(about) = try slot_of(topic, bytes, c.s) else {
+        t.heard[place].bad += 1
+        // One of them is enough to say it.
+        return if t.heard[place].bad == 1 { t.blame("one of the ${kind_of(topic)} from gossip, of ${bytes.len()} bytes, can't be read") }
     }
-    // Votes are passed on for up to two epochs, and blocks as soon as they are there.
-    if slot > now + 1 { t.blame("a ${topic.word()} is of slot $slot, but now it's slot $now") }
+    let .Some(slot) = about else { return }
+    // Proposers say in the epoch before what they want.
+    let latest = if topic == .Preferences { now + 2 * c.s.slots_per_epoch } else { now + 1 }
+    if slot > latest { t.blame("one of the ${kind_of(topic)} is of slot $slot, but now it's slot $now") }
     let start = (c.genesis.time * 1000) + slot * c.s.slot_duration_ms
     let delay = if time < start { 0 } else { time - start }
-    if topic == .Block {
-        t.say("block of slot $slot, ${bytes.len()} bytes, $delay ms after the slot began")
-        t.heard_blocks.count += 1
-        t.heard_blocks.delays.push(delay)
-    } else {
-        t.heard_votes.count += 1
-        t.heard_votes.delays.push(delay)
-    }
+    t.heard[place].delays.push(delay)
+    if topic is .Vote(_) { t.count_vote(slot, delay < c.s.slot_duration_ms) }
+    if topic != .Block { return }
+    t.say("block of slot $slot, ${bytes.len()} bytes, $delay ms after the slot began")
+    let .Some(block) = summary_of(bytes, c.s) else { return }
+    if t.last is .Some(last) { if last.root == block.parent { t.links += 1 } }
+    t.last = .Some(block)
 }
 
 /// Answers a request.
@@ -281,6 +392,22 @@ priv fn Talk.answer(mut t: Talk, mut h: libp2p.node.Host, c: Chain, stream: u32,
                 if !h.respond(t.conn, stream, c.digest_at(held.block.slot), held.ssz) { return h.cut_response(t.conn, stream) }
             }
         }
+        .BlocksByHead => {
+            let read: Result<libp2p.reqresp.BlocksByHead, ssz.Fault> = try ssz.Ssz.read(c.s, bytes)
+            let .Ok(wanted) = read else { return h.refuse(t.conn, stream, .InvalidRequest, []) }
+            t.say("it wants ${wanted.count} blocks up to one that it names")
+            // All blocks here are in a row, so those before one are its ancestors.
+            let before = match c.blocks.find_index({ held => held.block.root == wanted.beacon_root }) {
+                .Some(place) => place + 1,
+                .None => 0,
+            }
+            for i in 0..std.num.min<u64>(std.num.min<u64>(wanted.count, before), MOST_SERVED) {
+                let held = c.blocks[before - 1 - i]
+                if !h.respond(t.conn, stream, c.digest_at(held.block.slot), held.ssz) { return h.cut_response(t.conn, stream) }
+            }
+        }
+        // This program keeps blocks at most, so it has none of these.
+        .PayloadsByRange | .PayloadsByRoot => t.say("it wants payloads"),
         _ => return h.refuse(t.conn, stream, .ResourceUnavailable, []),
     }
     h.end_response(t.conn, stream)
@@ -329,12 +456,13 @@ fn Talk.hear(mut t: Talk, mut h: libp2p.node.Host, c: Chain, event: libp2p.node.
         },
         .Answered { request, .. } => {
             t.end_answer(request)
-            if request == STATUS { t.go_on(mut h, c, now) }
+            if request == STATUS { t.go_on(mut h, c, now) } else { t.go_deeper(mut h, c, now) }
         }
         .Failed { request, failure, .. } => {
             if t.ending.is_some() || t.leaving.is_some() || t.is_fair() { return }
+            if request >= BY_HEAD && failure == .Unknown { return t.lacks.push(name_of(request)) }
             t.blame("${name_of(request)}: $failure")
-            if request == STATUS { t.go_on(mut h, c, now) }
+            if request == STATUS { t.go_on(mut h, c, now) } else { t.go_deeper(mut h, c, now) }
         }
         _ => {}
     }
@@ -366,18 +494,24 @@ fn Talk.close_in_time(mut t: Talk, mut h: libp2p.node.Host, now: u64) {
 }
 
 priv fn Heard.text(h: Heard) -> str {
-    if h.count == 0 { return "none" }
     let sorted = h.delays.clone()
     sorted.sort_by { a, b => a.cmp(b) }
-    "${h.count}, half of them within ${sorted[sorted.len() / 2]} ms after their slot began"
+    let bad = if h.bad == 0 { "" } else { ", ${h.bad} of them can't be read" }
+    let middle = if sorted.len() == 0 { return "${h.count}$bad" } else { sorted[sorted.len() / 2] }
+    "${h.count}$bad, half of them within $middle ms after their slot began"
 }
 
 /// All of it in a few lines.
 fn Talk.report(t: Talk) -> Vec<str> {
     let report = ["== ${t.name}: ${t.agent}, ${t.way()}", "   worked: ${std.text.join(t.worked, ", ")}"]
-    report.push("   blocks from gossip: ${t.heard_blocks.text()}; ${t.links} are children of the one before")
-    report.push("   aggregates from gossip: ${t.heard_votes.text()}")
+    for h in t.heard { report.push("   ${h.kind} from gossip: ${h.text()}") }
+    if t.votes.len() > 0 {
+        let counts = t.votes.map({ v => if v.1 == v.2 { "slot ${v.0}: ${v.1}" } else { "slot ${v.0}: ${v.1}, but only ${v.2} before the next" } })
+        report.push("   votes for ${std.text.join(counts, "; ")}")
+    }
+    report.push("   ${t.links} blocks from gossip are children of the one before")
     report.push("   it asked for: ${std.text.join(t.asked, ", ")}")
+    if t.lacks.len() > 0 { report.push("   it doesn't know: ${std.text.join(t.lacks, ", ")}") }
     for fault in t.faults { report.push("   wrong: $fault") }
     report
 }

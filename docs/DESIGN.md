@@ -899,6 +899,19 @@ What keeps others from using or stopping a node:
 
 A node sends the same packet again after a second without an answer. If that was a handshake, the message follows it in the new session, since the handshake may have come and only its answer may be lost.
 
+**Two addresses.** A record can name an IPv4 and an IPv6 address. A node that calls gets into the table if its packet came from the address of that kind in its record. A node with both is asked over IPv4 first, since a socket for both says nothing about whether the network behind it has IPv6 too. If it is silent there, the same question goes to its other address, and the table keeps the one that answered. So a question to a node that is gone takes four seconds and not two if it has both. The second address counts as named by the node at the first one: a record with a public and a private address doesn't make anybody send into their own network. The limits for networks also hold when a node gets another address, by a new record or by being silent.
+
+**Checks.** The table pings a node ten seconds after it answered a ping, then after 20, and so on up to five minutes. Only a pong puts that off, because only a pong says which record the node has: in a small network the nodes answer each other's lookups all the time. The ping carries the number of the own record. So a node whose record has changed is due to ping all others at once, four with each tick and none twice within ten seconds, and they then ask for the record. In simulated networks, this is the time until all others have a changed record, for ten changes, and the number of checks in an hour without changes, of all nodes together:
+
+| Nodes | Time, mean | Time, longest | Checks in an hour |
+|--:|--:|--:|--:|
+| 2 | 1.1 s | 9.1 s | 24 |
+| 5 | 1.1 s | 9.1 s | 240 |
+| 12 | 1.3 s | 9.1 s | 1,584 |
+| 24 | 1.5 s | 9.1 s | 6,624 |
+
+The longest times are those of changes that came within ten seconds of a check.
+
 The mask over the header isn't a secret, because everybody knows the node ID that is its key. So that part of AES uses a table. The messages are encrypted with `std.crypto`'s AES-GCM.
 
 Times, the best of five runs while other programs kept the machine busy (`speed discovery`):
@@ -936,10 +949,13 @@ All but `Node` and `Service` are values that get bytes and the time and give byt
 - A stream has a window of 256 KiB, or 1 MiB for a response, and all streams of a connection may hold 32 MiB. A window grows again only when the caller has used the bytes. With yamux, a peer that sends more than its window loses the connection.
 - 128 KiB are encrypted ahead for each connection. The rest waits as it is, so a small message can pass a large response, because the streams take turns.
 - A peer may have two requests of a kind open, and as many of ours. After ten seconds without progress a request has failed.
-- At most 32 MiB of responses wait for a slow reader, however many it has asked for, and 512 MiB for all peers together. Then a caller hears that there is no room, and later that some of it was taken. A stream on which so much waits has to take 64 KiB in every ten seconds, or it is given up.
+- At most 32 MiB of responses wait for a slow reader, and one more chunk, however many it has asked for, and 512 MiB for all peers together. 128 MiB of these go to whoever comes first, and each of 200 peers has 2 MB for itself, which nobody else can use up. After each chunk a caller hears when there is room for the next ones, and one that doesn't wait for it may find none. A stream on which so much waits has to take 64 KiB in every ten seconds, or it is given up.
+- 200 connections over both transports together, 32 of them getting ready, and 8 from one address. If somebody new comes when 32 are getting ready, one that came over TCP has to go: the oldest one of the address that has the most of them. So silent sockets keep nobody out. A quarter of the 32 places is always there for QUIC.
+- A peer may begin an RPC of 12 MB, but what has come of all RPCs that aren't whole may have 128 MiB together. Every 700 ms this side looks at that, and as long as it is more, the peer whose RPC began first has to go.
 - `libp2p.reqresp.Limiter` says how long an answer has to wait when a peer asks for more than its quota. The caller has to ask it, since only the caller knows how much an answer will be.
 - Gossip that waits for a peer is limited to 32 MiB and to two seconds, or five for our own messages. After that the peer has it from somebody else. Messages without a verdict and those that are kept for others have 128 MiB each, counted with all copies of them. One peer gets a quarter of the room for a verdict, and votes leave some of it to blocks, payloads and columns. After 30 seconds a message waits no longer.
 - What was announced as longer than its kind can be is refused before anything of it is unpacked.
+- If a peer cuts off the stream for this side's gossip, it gets another one and hears again what this side follows. After the fifth time the connection ends.
 
 **One connection for each peer.** If two nodes dial each other at the same time, both keep the one that was dialed by the node with the smaller name. So they agree without a word. A peer that comes a second time in the same direction is turned away, unless it comes over QUIC and was there over TCP.
 
@@ -964,7 +980,7 @@ The times for gossip leave out encryption and the checks of the consensus layer.
 
 Not written: exchange of peers through gossipsub, which the consensus layer doesn't use.
 
-**With others.** `apps/peer_probe` talked with eth-cl-rattle, Lighthouse, Prysm, Teku and Nimbus; [the table](../README.md#with-other-clients) says what worked. Two things came out of it: nodes without yamux, which had no way to speak with this one, and peers that name the first slot of which they have blocks. A request for blocks before that slot is refused, so the probe asks for none. Before a peer lets another one stay, it looks at the status: the digest has to be the same, the head may be at most a slot ahead of the clock, and what is final has to be on the same chain. The probe's status is true: its head is the last block that it has been given, however old. All peers took it. It passes no gossip on, because it can't check any signature, and says goodbye before it goes.
+**With others.** `apps/peer_probe` talked with eth-cl-rattle and eight other clients; [the table](../README.md#with-other-clients) says what worked. Four things came out of it: nodes without yamux, which had no way to speak with this one, peers that name the first slot of which they have blocks, a peer that cut off the stream for gossip, which ended the connection here, and calls over TCP that nobody took, which looked like connections that broke. A request for blocks before that slot is refused, so the probe asks for none. Before a peer lets another one stay, it looks at the status: the digest has to be the same, the head may be at most a slot ahead of the clock, and what is final has to be on the same chain. The probe's status is true: its head is the last block that it has been given, however old. All peers took it. It passes no gossip on, because it can't check any signature, and says goodbye before it goes.
 
 ## Connections over QUIC
 
