@@ -11,9 +11,11 @@ priv const JOURNAL: str = "journal"
 /// Which way of writing this is.
 priv const JOURNAL_VERSION: u8 = 1
 
-/// The most bytes that the journal takes for votes. All named values of the store together may have
-/// a megabyte.
+/// The most bytes that the journal takes for votes, for blocks with their payloads and verdicts, and
+/// for slashings. All named values of the store together may have a megabyte.
 priv const MOST_VOTE_BYTES: u64 = 512 << 10
+priv const MOST_BLOCK_BYTES: u64 = 256 << 10
+priv const MOST_SLASHING_BYTES: u64 = 128 << 10
 
 pub enum Entry {
     Block { root: [u8; 32], slot: u64 }
@@ -42,45 +44,109 @@ priv struct Head {
 
 pub struct Journal {
     list: Vec<Noted>
+    /// Of all blocks up to this slot, those on disk count, and before all that the list has. It
+    /// grows if nothing gets final for so long that the list would be too long.
+    base: u64
     vote_bytes: u64
+    block_bytes: u64
+    slashing_bytes: u64
     /// Whether it is on disk as it is.
     is_saved: bool
+    /// Whether what isn't on disk is more than votes.
+    is_urgent: bool
 }
 
-pub fn Journal.new() -> Journal { Journal { list: [], vote_bytes: 0, is_saved: true } }
+pub fn Journal.new() -> Journal {
+    Journal { list: [], base: 0, vote_bytes: 0, block_bytes: 0, slashing_bytes: 0, is_saved: true, is_urgent: false }
+}
 
-pub fn Entry.vote_size(entry: Entry) -> u64 { if entry is .Votes(group) { 180 + group.bits.len() } else { 0 } }
+/// How many bytes an entry takes at most, with its time, and in which of the three sums it is.
+pub fn Entry.size(entry: Entry) -> (u64, u64) {
+    match entry {
+        .Votes(group) => (0, 177 + group.bits.len()),
+        .PayloadVotes { validators, .. } => (0, 59 + 8 * validators.len()),
+        .Block { .. } | .Payload { .. } => (1, 49),
+        .Verdict { .. } => (1, 74),
+        .Slashing { bytes, .. } => (2, 25 + bytes.len()),
+    }
+}
 
+priv fn Journal.weigh(mut j: Journal) {
+    let sums: [u64; 3] = [0; 3]
+    for noted in j.list {
+        let (kind, size) = noted.entry.size()
+        sums[kind] += size
+    }
+    j.vote_bytes = sums[0]
+    j.block_bytes = sums[1]
+    j.slashing_bytes = sums[2]
+}
+
+/// Notes something that has counted. A slashing that is too large isn't noted: a block will bring it.
 pub fn Journal.add(mut j: Journal, time_ms: u64, move entry: Entry) {
+    let (kind, size) = entry.size()
+    if kind == 2 && j.slashing_bytes + size > MOST_SLASHING_BYTES { return }
     j.is_saved = false
-    j.vote_bytes += entry.vote_size()
+    if kind != 0 { j.is_urgent = true }
+    match kind {
+        0 => { j.vote_bytes += size }
+        1 => { j.block_bytes += size }
+        _ => { j.slashing_bytes += size }
+    }
     j.list.push(Noted { time_ms, entry: move entry })
-    if j.vote_bytes <= MOST_VOTE_BYTES { return }
-    // The oldest votes go, a quarter at once.
+    if j.vote_bytes > MOST_VOTE_BYTES { j.forget_votes() }
+    if j.block_bytes > MOST_BLOCK_BYTES { j.shorten() }
+}
+
+/// Drops the oldest votes, a quarter at once.
+priv fn Journal.forget_votes(mut j: Journal) {
     let too_many = j.vote_bytes - MOST_VOTE_BYTES / 4 * 3
     let gone: u64 = 0
     j.list.retain { noted =>
-        let size = noted.entry.vote_size()
-        if size == 0 || gone >= too_many { true } else {
-            gone += size
-            false
-        }
+        let (kind, size) = noted.entry.size()
+        let stays = kind != 0 || gone >= too_many
+        if !stays { gone += size }
+        stays
     }
-    j.vote_bytes -= gone
+    j.weigh()
 }
 
-/// Adds the votes of a payload committee. Those of the same time and block share an entry.
-pub fn Journal.add_payload_vote(mut j: Journal, time_ms: u64, data: types.PayloadAttestationData, validator: u64) {
-    if !j.list.is_empty() {
-        let last = j.list.len() - 1
-        if j.list[last].entry is .PayloadVotes { data: before, .. } && is_same_vote(before, data) && j.list[last].time_ms == time_ms {
-            j.is_saved = false
-            let more: Vec<u64> = if j.list[last].entry is .PayloadVotes { validators, .. } { validators.clone() } else { [] }
-            more.push(validator)
-            j.list[last].entry = .PayloadVotes { data, validators: more }
-            return
-        }
+/// Drops the older half of the blocks, with all that came between them. Only what is invalid is
+/// still said of them, since the disk doesn't know that.
+priv fn Journal.shorten(mut j: Journal) {
+    let gone: u64 = 0
+    let base = j.base
+    let cut: u64 = 0
+    while cut < j.list.len() && gone < MOST_BLOCK_BYTES / 2 {
+        let (kind, size) = j.list[cut].entry.size()
+        if kind == 1 { gone += size }
+        if j.list[cut].entry is .Block { slot, .. } { base = std.num.max<u64>(base, slot) }
+        cut += 1
     }
+    j.base = base
+    let at: u64 = 0
+    j.list.retain { noted =>
+        at += 1
+        at > cut || noted.entry is .Slashing { .. } | .Verdict { verdict: .Invalid(_), .. }
+    }
+    j.weigh()
+}
+
+/// Adds a vote of a payload committee. Those that say the same share an entry. They only matter
+/// until the next slot's block, so older ones go.
+pub fn Journal.add_payload_vote(mut j: Journal, time_ms: u64, data: types.PayloadAttestationData, validator: u64) {
+    let i = j.list.len()
+    while i > 0 && j.list.len() - i < 256 {
+        i -= 1
+        let more: Vec<u64> = if j.list[i].entry is .PayloadVotes { data: before, validators } && is_same_vote(before, data) { validators.clone() } else { continue }
+        if more.contains(validator) { return }
+        more.push(validator)
+        j.list[i].entry = .PayloadVotes { data, validators: more }
+        j.vote_bytes += 8
+        j.is_saved = false
+        return
+    }
+    j.trim() { entry => if entry is .PayloadVotes { data: old, .. } { old.slot + 2 > data.slot } else { true } }
     j.add(time_ms, .PayloadVotes { data, validators: [validator] })
 }
 
@@ -94,9 +160,7 @@ pub fn Journal.trim(mut j: Journal, keep: |Entry| -> bool) {
     j.list.retain { noted => keep(noted.entry) }
     if j.list.len() == before { return }
     j.is_saved = false
-    let sum: u64 = 0
-    for noted in j.list { sum += noted.entry.vote_size() }
-    j.vote_bytes = sum
+    j.weigh()
 }
 
 // ── On disk ──
@@ -117,10 +181,11 @@ priv fn push_verdict(mut out: Vec<u8>, verdict: fork_choice.Verdict) {
 
 /// The journal in bytes, with the head that it leads to.
 pub fn Journal.encode(j: Journal, head: Head) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(j.vote_bytes + 64 * j.list.len() + 64)
+    let out: Vec<u8> = Vec.with_capacity(j.vote_bytes + j.block_bytes + j.slashing_bytes + 64)
     out.push(JOURNAL_VERSION)
     out.push_bytes(head.root)
     push_u64(mut out, head.status)
+    push_u64(mut out, j.base)
     for noted in j.list {
         push_u64(mut out, noted.time_ms)
         match noted.entry {
@@ -223,6 +288,7 @@ priv fn read_journal(bytes: [u8]) -> (Journal, Head) fails { Unreadable } {
     if pen.byte()? != JOURNAL_VERSION { fail Unreadable {} }
     let head = Head { root: pen.root()?, status: pen.number()? }
     let journal = Journal.new()
+    journal.base = pen.number()?
     while pen.at < bytes.len() {
         let time_ms = pen.number()?
         let entry: Entry = match pen.byte()? {
@@ -241,6 +307,7 @@ priv fn read_journal(bytes: [u8]) -> (Journal, Head) fails { Unreadable } {
         journal.add(time_ms, move entry)
     }
     journal.is_saved = true
+    journal.is_urgent = false
     (journal, head)
 }
 
