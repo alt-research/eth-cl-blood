@@ -116,3 +116,206 @@ test "the payload committee decides whether a payload counts, also after a resta
         }
     }
 }
+
+/// The first block of a network that is in a fork from its start, with keys of both kinds and one
+/// place in the sets of attesters for each validator if the fork has them.
+priv fn first_of(fork: spec.Fork) -> (spec.Spec, types.BeaconState, types.BeaconBlock) needs { bls.Blst } {
+    let s = spec.Spec.minimal(fork)
+    for known in spec.FORKS { if s.has(known) { s.epochs[known.index()] = 0 } }
+    let version = s.version_of(s.fork)
+    let state = ssz.Live.zero<types.BeaconState>(s)
+    state.genesis_time = 1_700_000_000
+    state.genesis_validators_root = [9; 32]
+    state.fork = types.Fork { previous_version: version, current_version: version, epoch: 0 }
+    let v = ssz.Ssz.zero<types.Validator>(s)
+    v.exit_epoch = spec.FAR_FUTURE
+    v.withdrawable_epoch = spec.FAR_FUTURE
+    v.effective_balance = 32_000_000_000
+    for i in 0..64 {
+        v.pubkey = key_with(i + 1)
+        v.pq_pubkey = [i.to_u8() + 1; 40]
+        state.validators.push(v)
+        state.balances.push(v.effective_balance)
+        state.previous_epoch_participation.push(0)
+        state.current_epoch_participation.push(0)
+        state.inactivity_scores.push(0)
+    }
+    if s.has(.Izar) {
+        for epoch in 0..2 {
+            let set = types.AttestingSet { epoch, core: ssz.Seq { items: numbers(0, 48) }, orbit: ssz.Seq { items: numbers(48, 64) }, orbit_candidate_count: 16 }
+            state.attesting_sets.set(epoch, move set)
+        }
+    }
+    let block = ssz.Ssz.zero<types.BeaconBlock>(s)
+    state.latest_block_header.body_root = ssz.Ssz.root(block.body, s)
+    block.state_root = ssz.Live.root(mut state, s)
+    (s, move state, block)
+}
+
+/// The single votes of all who attest in the first slot after the first block, for that block.
+priv fn first_votes(mut d: Desk) -> Vec<Message> needs { bls.Blst } fails { transition.Invalid } {
+    let root = d.store.blocks[0].root
+    d.store.at_epoch(0, 0) { state, s, mut c =>
+        let at = c.find_committees(state, s, 0)?
+        let per_slot = c.committees_per_slot(at)
+        let data = types.AttestationData { slot: 1, index: 0, beacon_block_root: root, source: types.Checkpoint { epoch: 0, root: ssz.ZERO_ROOT }, target: types.Checkpoint { epoch: 0, root } }
+        let all: Vec<Message> = []
+        let subnets = if s.has(.Izar) { s.attestation_subnet_count_izar } else { s.attestation_subnet_count }
+        for committee in 0..per_slot {
+            let members: Vec<u64> = []
+            c.add_committee(at, 1, committee, s, mut members)
+            for member in members {
+                let attestation = ssz.Ssz.zero<types.SingleAttestation>(s)
+                attestation.committee_index = committee
+                attestation.attester_index = member
+                attestation.data = data
+                if s.has(.Izar) { attestation.pq_signature.items = Vec.filled(2_264, member.to_u8()) } else { attestation.signature = signed_with(member + 1, root) }
+                all.push(.Vote { attestation, subnet: (per_slot + committee) % subnets })
+            }
+        }
+        all
+    }?
+}
+
+/// How much the first block weighs, as fork choice sees it now.
+priv fn first_weight(mut d: Desk) -> u64 needs { bls.Blst } fails { transition.Invalid } {
+    let most: u64 = 0
+    for leaf in d.store.leaves()? { most = std.num.max<u64>(most, leaf.weight) }
+    most
+}
+
+/// Sends single votes, which no block and no aggregate ever has, and says what is wrong with the
+/// weight of their block after their slot. The signatures are of something else, and called right.
+priv fn count_alone(mut d: Desk, inbox: Inbox, origin: Origin) -> str needs { bls.Blst, std.tasks.Tasks } fails { transition.Invalid } {
+    let start = 1_700_000_000_000 + d.network.slot_duration_ms
+    d.tick(start + 3_000)
+    let votes = first_votes(mut d)?
+    if votes.len() < 4 { return "nobody attests" }
+    let counted: u64 = 0
+    for i in 0..votes.len() {
+        // Only the core decides from Izar on: here the first 48 validators.
+        if votes[i] is .Vote { attestation, .. } && (attestation.attester_index < 48 || !(d.network.fork >= .Izar)) { counted += 32_000_000_000 }
+        if inbox.tell_at(News { ticket: i + 1, origin, message: votes[i].clone(), size: 1000 }, 0) != .Taken { return "a queue is full" }
+    }
+    let accepted: u64 = 0
+    for _ in 0..1_000 {
+        let was_busy = d.step(inbox)
+        let Out { events, checks, .. } = std.mem.replace(mut d.out, Out.new())
+        for event in events { if event is .Judged { judgement, .. } { if judgement == .Accept { accepted += 1 } else { return "a vote is judged $judgement" } } }
+        let is_idle = !was_busy && checks.is_empty()
+        for check in move checks {
+            if move check is .Votes { letters, unsettled, .. } {
+                let are_signed: Vec<bool> = Vec.filled(letters.len(), true)
+                d.take_answer(.Votes { letters, unsettled, are_signed })
+            }
+        }
+        if is_idle { break }
+    }
+    if accepted != votes.len() { return "$accepted of ${votes.len()} votes were accepted" }
+    let early = first_weight(mut d)?
+    if early != 0 { return "votes count in their own slot: $early" }
+    // The slot is over, and nothing else happens.
+    d.tick(start + d.network.slot_duration_ms)
+    let weight = first_weight(mut d)?
+    if weight != counted { "the block weighs $weight, not $counted" } else { "" }
+}
+
+test "votes that come alone count from the next slot on, without any block that has them" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Electra, .Gloas, .Izar] {
+            for origin in [Origin.Gossip, .Own] {
+                let (s, state, block) = first_of(fork)
+                let store = fork_choice.Store.new(s, move state, block, [7; 32])?
+                let settings = Settings { network: s, columns: std.BitSet128.empty(), has_execution: false, state_epochs: 1, believes_payloads: true }
+                let d = Desk.new(move store, Journal.new(), settings, [5; 32], 0)
+                defer Desk.release(move d)
+                let inbox = Inbox.new()
+                defer Inbox.release(move inbox)
+                std.r#test.assert_eq_str("$fork, $origin", count_alone(mut d, inbox, origin)?, "")
+            }
+        }
+    }
+}
+
+test "votes that come before their block count once it is there" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Deneb, .Electra, .Gloas] {
+            for seed in 0..3 {
+                let (w, last) = rival_world(fork)?
+                let stage = Stage.new(move w, seed, 29)?
+                defer Stage.release(move stage)
+                stage.crew.is_helpful = false
+                // Without an execution client, nothing but the block itself can let them go on.
+                if seed == 1 { stage.d.has_execution = false }
+                for i in 1..last + 1 { stage.all_of(i) }
+                assert stage.play() == ""
+                // Without votes, the one with the larger root is the head.
+                let without = if std.bytes.cmp(stage.w.made[last + 1].root, stage.w.made[last + 2].root) is .Greater { last + 1 } else { last + 2 }
+                let other = 2 * last + 3 - without
+                let tickets: Vec<u64> = []
+                for vote in stage.w.votes(other, 29, false)? { for place in 0..vote.members.len() { tickets.push(stage.crew.send(.Gossip, stage.w.alone(vote, place))) } }
+                assert stage.play() == ""
+                for ticket in tickets { std.r#test.assert_eq_str("$fork, seed $seed", stage.said_of(ticket), "Judgement.Ignore") }
+                assert stage.d.votes.len() == tickets.len()
+                stage.all_of(last + 1)
+                stage.all_of(last + 2)
+                assert stage.play() == ""
+                assert stage.d.votes.is_empty()
+                assert stage.go_to(30) == ""
+                std.r#test.assert_msg(stage.d.head.root == stage.w.made[other].root, "$fork, seed $seed: votes don't count, the head is ${stage.head()}")
+            }
+        }
+    }
+}
+
+/// The votes in the journal: how many there are, and the bits of each group.
+priv fn votes_in(journal: Journal) -> Vec<Vec<u8>> {
+    let all: Vec<Vec<u8>> = []
+    for noted in journal.list { if noted.entry is .Votes(group) { all.push(group.bits.clone()) } }
+    all
+}
+
+test "votes that a block brings leave the journal, and no others" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Deneb, .Electra, .Gloas] {
+            let stage = Stage.new(World.new(fork), 3, 8)?
+            defer Stage.release(move stage)
+            let first = stage.w.build(0, 8, plain_wish())?
+            stage.all_of(first)
+            assert stage.play() == ""
+            let vote = stage.w.votes(first, 8, false)?[0].clone()
+            assert vote.members.len() == 4
+            for place in 0..4 { let _ = stage.crew.send(.Gossip, stage.w.alone(vote, place)) }
+            assert stage.play() == ""
+            assert stage.go_to(9) == ""
+            std.r#test.assert_eq_str("$fork, before the block", "${votes_in(stage.d.journal)}", "[[15]]")
+            let some: Vec<types.Attestation> = [stage.w.together(vote, [0, 2])]
+            let next = stage.w.build(first, 9, Wish { votes: some, ..plain_wish() })?
+            stage.all_of(next)
+            assert stage.play() == ""
+            while stage.d.step_ahead() {}
+            std.r#test.assert_eq_str("$fork, after it", "${votes_in(stage.d.journal)}", "[[10]]")
+        }
+    }
+}
+
+test "votes for a payload wait until the execution client has said what it is worth" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for is_valid in [true, false] {
+            let stage = Stage.new(straight_world(.Gloas)?, 5, 10)?
+            defer Stage.release(move stage)
+            stage.crew.is_there = false
+            stage.all_of(1)
+            stage.all_of(2)
+            assert stage.play() == ""
+            let tickets: Vec<u64> = []
+            for vote in stage.w.votes(2, 10, true)? { for place in 0..vote.members.len() { tickets.push(stage.crew.send(.Gossip, stage.w.alone(vote, place))) } }
+            assert stage.play() == ""
+            for ticket in tickets { std.r#test.assert_eq_str("valid: $is_valid", stage.said_of(ticket), "Judgement.Ignore") }
+            assert stage.d.votes.len() == tickets.len() && stage.d.ballots.groups.is_empty()
+            for i in 1..3 { stage.crew.answers.push(.Verdict { hash: stage.w.made[i].hash, verdict: if is_valid || i == 1 { .Valid } else { .Invalid(.None) } }) }
+            assert stage.play() == ""
+            assert stage.d.ballots.groups.is_empty() != is_valid
+        }
+    }
+}

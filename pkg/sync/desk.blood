@@ -1,0 +1,338 @@
+/// What the three searches share: the peers, the chain, and the requests that are open.
+namespace sync
+
+/// What an open request is for.
+@derive(Copy, Eq, Show)
+priv enum Use {
+    /// The blocks of a batch.
+    Body
+    /// Blocks before those of a batch, to find out where they belong.
+    Before
+    /// What belongs to the blocks of a batch, or a block whose signature was wrong.
+    Sides
+}
+
+/// A request that isn't answered yet.
+priv struct Open {
+    id: u64
+    peer: u64
+    kind: Kind
+    goal: Goal
+    batch: u64
+    use: Use
+    /// The slots, for a range.
+    from: u64
+    to: u64
+    columns: std.BitSet128
+    wanted: Vec<Wanted>
+    asked_at: u64
+    /// When nobody waits for it any more.
+    until: u64
+    most_bytes: u64
+    /// Whether it takes so long that others are asked too.
+    is_late: bool
+}
+
+/// Someone said that slots are empty, or that the last of them has some block.
+@derive(Copy)
+priv struct Claim {
+    peer: u64
+    from: u64
+    to: u64
+    /// The block that they gave. Zeros if they said that there is none.
+    root: [u8; 32] = [0; 32]
+    /// Whether the answer had no block at all. One that only ends early may have been cut short,
+    /// which the specs allow.
+    is_bare: bool
+}
+
+/// Someone didn't have what belongs to a block.
+@derive(Copy)
+priv struct Lack {
+    peer: u64
+    root: [u8; 32]
+    /// Whether it is about a payload that comes apart from its block.
+    is_payload: bool
+}
+
+/// Someone denied a block that is in our chain, or what belongs to it. Whether it was on another
+/// branch then isn't known yet.
+@derive(Copy)
+priv struct Denial {
+    peer: u64
+    slot: u64
+    root: [u8; 32]
+    is_payload: bool
+    /// Whether it is before our final block.
+    is_final: bool
+}
+
+/// How long an answer may take, by the specs' `RESP_TIMEOUT`, and how long at most if more of it
+/// keeps coming.
+const ANSWER_MS: u64 = 10_000
+const LONGEST_ANSWER_MS: u64 = 30_000
+/// An answer is late after twice the peer's usual time and a bit. Then someone else is asked too.
+const LEEWAY_MS: u64 = 200
+const LATEST_MS: u64 = 4_000
+/// The most requests that are open at once, to all peers. More doesn't make anything faster, and
+/// each may have an answer of several megabytes.
+const MOST_REQUESTS: u64 = 96
+/// How many claims, and how many lacks, are remembered. They count until the blocks in question
+/// are applied, which are never more than a few hundred.
+const MOST_CLAIMS: u64 = 256
+/// How long the logic sleeps at most.
+const LONGEST_SLEEP_MS: u64 = 1_000
+
+priv struct Desk {
+    peers: Peers
+    chain: Chain
+    open: Vec<Open>
+    claims: Vec<Claim>
+    lacks: Vec<Lack>
+    denials: Vec<Denial>
+    /// The columns that the node keeps.
+    columns: std.BitSet128
+    window: Window
+    slots_per_epoch: u64
+    now: u64
+    /// The slot that it is now.
+    slot: u64
+    /// When there is something to do again.
+    wake: u64
+    next_id: u64
+    /// Whether peers have come, gone or moved on.
+    has_news: bool
+    asks: Vec<Request>
+    stops: Vec<(u64, u64)>
+    leaves: Vec<Leave>
+    given_up: Vec<[u8; 32]>
+    /// Whether the first batch of each purse had to wait for room.
+    is_short: [bool; 2]
+    /// The bytes that are here or at the program, and those that open requests may bring: for the chain, and
+    /// for single blocks.
+    held: [u64; 2]
+    asked: [u64; 2]
+}
+
+priv fn new_id(mut d: Desk) -> u64 {
+    d.next_id += 1
+    d.next_id
+}
+
+priv fn wake_at(mut d: Desk, time: u64) { if time > d.now && time < d.wake { d.wake = time } }
+
+// ── Requests ──
+
+/// Asks a peer. The program stops if there is none at this place.
+priv fn ask(
+    mut d: Desk, place: u64, kind: Kind, goal: Goal, batch: u64, use: Use, from: u64, to: u64,
+    columns: std.BitSet128, move wanted: Vec<Wanted>, most_bytes: u64,
+) {
+    let id = new_id(mut d)
+    let peer = d.peers.list[place].id
+    note_asked(mut d.peers, place, kind)
+    d.asks.push(Request { id, peer, kind, from, count: to - from, columns, wanted: wanted.clone(), most_bytes })
+    let late = d.now + std.num.min<u64>(2 * expected(d.peers, peer, kind) + LEEWAY_MS, LATEST_MS)
+    d.open.push(Open {
+        id, peer, kind, goal, batch, use, from, to, columns, wanted: move wanted, asked_at: d.now
+        until: d.now + ANSWER_MS, most_bytes, is_late: false
+    })
+    d.asked[purse(goal)] += most_bytes
+    wake_at(mut d, late)
+}
+
+/// Whether there may be one more request.
+priv fn has_room(d: Desk) -> bool { d.open.len() < MOST_REQUESTS }
+
+/// Whether someone is asked for the blocks of a batch, or for those before it, and may still answer in time. Who is
+/// late with the blocks before it is waited for, since nobody else is asked for them.
+priv fn is_open(d: Desk, batch: u64, use: Use) -> bool { d.open.any() { open => open.batch == batch && open.use == use && (use == .Before || !open.is_late) } }
+
+/// Takes out a request that is answered or over.
+priv fn take_open(mut d: Desk, id: u64) -> Option<Open> {
+    let .Some(i) = d.open.find_index() { open => open.id == id } else { return .None }
+    d.asked[purse(d.open[i].goal)] -= d.open[i].most_bytes
+    (try d.open.swap_remove(i)).ok()
+}
+
+/// Stops all requests for a batch.
+priv fn stop_all(mut d: Desk, goal: Goal, batch: u64) {
+    let i: u64 = 0
+    while i < d.open.len() {
+        if d.open[i].goal != goal || d.open[i].batch != batch {
+            i += 1
+            continue
+        }
+        stop_one(mut d, i)
+    }
+}
+
+/// Stops a request. If the program hasn't got it yet, it never will.
+priv fn stop_one(mut d: Desk, i: u64) {
+    let (id, peer, kind) = (d.open[i].id, d.open[i].peer, d.open[i].kind)
+    note_stopped(mut d.peers, peer, kind)
+    let place = d.asks.find_index() { request => request.id == id }
+    if place is .Some(k) { let _ = d.asks.try_remove(k) } else { d.stops.push((peer, id)) }
+    d.asked[purse(d.open[i].goal)] -= d.open[i].most_bytes
+    let _ = d.open.try_remove(i)
+}
+
+/// How an answer ended, given what is in it. No honest one is too long before its first block.
+priv fn real_end(end: End, is_right: bool, count: u64) -> End { if !is_right || (end == .Full && count == 0) { .Broken } else { end } }
+
+/// Notes how a peer did with a request. `count` is how much of it came.
+priv fn settle(mut d: Desk, open: Open, end: End, count: u64) {
+    let took = d.now - open.asked_at
+    match end {
+        .Done | .Full => {
+            note_ended(mut d.peers, open.peer, open.kind, if count == 0 { took + LACK_MS } else { took })
+            if count > 0 { note_good(mut d.peers, open.peer) }
+        }
+        .Busy => {
+            note_stopped(mut d.peers, open.peer, open.kind)
+            let_rest(mut d.peers, open.peer, open.kind, d.now)
+        }
+        .Broken => {
+            note_ended(mut d.peers, open.peer, open.kind, took + LACK_MS)
+            d.peers.blame(open.peer, .Wrong, d.now)
+        }
+        .Cut => {
+            note_ended(mut d.peers, open.peer, open.kind, took + LACK_MS)
+            d.peers.blame(open.peer, .Slow, d.now)
+        }
+        .Missing => {
+            note_ended(mut d.peers, open.peer, open.kind, took + LACK_MS)
+            d.peers.blame(open.peer, .Slow, d.now)
+        }
+        .Refused => {
+            note_ended(mut d.peers, open.peer, open.kind, took + LACK_MS)
+            let_rest(mut d.peers, open.peer, open.kind, d.now)
+            d.peers.blame(open.peer, .Slow, d.now)
+        }
+    }
+}
+
+/// Whether a block can't be: its slot hasn't come, but for one if a clock is behind, or it says to have more blobs
+/// than any fork plans. All sums over slots and bytes here count on both.
+priv fn is_made_up(d: Desk, facts: Facts) -> bool { facts.slot > d.slot + 1 || facts.blobs > MOST_BLOBS }
+
+// ── Who was right ──
+
+/// Notes that a peer said that slots are empty.
+priv fn note_claim(mut d: Desk, claim: Claim) {
+    if claim.from >= claim.to { return }
+    if d.claims.len() >= MOST_CLAIMS { let _ = d.claims.try_remove(0) }
+    d.claims.push(claim)
+}
+
+priv fn note_lack(mut d: Desk, lack: Lack) {
+    if d.lacks.len() >= MOST_CLAIMS { let _ = d.lacks.try_remove(0) }
+    d.lacks.push(lack)
+}
+
+/// Whether a peer said that some of these slots are empty.
+priv fn has_claimed(d: Desk, peer: u64, from: u64, to: u64) -> bool {
+    for claim in d.claims { if claim.peer == peer && claim.from < to && from < claim.to { return true } }
+    false
+}
+
+/// How far back to look for a block from a later one: about three hours of slots.
+const LONGEST_WALK: u64 = 1_024
+
+/// Whether a block builds on another one, or is the same. With `is_payload`, its payload has to be in
+/// the chain too. `None` if the first one isn't here.
+priv fn descends(chain: Chain, from: [u8; 32], denial: Denial) -> Option<bool> {
+    let at = from
+    let child: Option<Facts> = .None
+    for _ in 0..LONGEST_WALK {
+        let known = find_known(chain, at)
+        if at == denial.root {
+            if !denial.is_payload { return .Some(true) }
+            let .Some(own) = known else { return .None }
+            return .Some(child is .Some(next) && builds_on_payload(next, own.facts))
+        }
+        let .Some(one) = known else { return if at == from { .None } else { .Some(false) } }
+        if one.facts.slot <= denial.slot { return .Some(false) }
+        child = .Some(one.facts)
+        at = one.facts.parent
+    }
+    .Some(false)
+}
+
+priv fn final_slot_of(d: Desk, status: Status) -> u64 { status.finalized.epoch.saturating_mul(d.slots_per_epoch) }
+
+/// Whether a peer has to have what it denied. An honest one on another branch doesn't, nor one that
+/// is behind. `None` if that isn't known yet.
+priv fn must_have(d: Desk, denial: Denial) -> Option<bool> {
+    let .Some(place) = place_of(d.peers, denial.peer) else { return .Some(false) }
+    let status = d.peers.list[place].status
+    if status.head_slot < denial.slot { return .Some(false) }
+    descends(d.chain, if final_slot_of(d, status) >= denial.slot { status.finalized.root } else { status.head_root }, denial)
+}
+
+/// Blames everyone who denied a block that is right, or what belongs to it. Of those who may be on
+/// another branch, `judge_the_rest` finds out later. If the block is before our final one,
+/// everyone who is as far has it.
+priv fn judge(mut d: Desk, slot: u64, root: [u8; 32], is_final: bool) {
+    let i: u64 = 0
+    while i < d.claims.len() {
+        let claim = d.claims[i]
+        if slot < claim.from || slot >= claim.to || claim.root != ssz.ZERO_ROOT {
+            i += 1
+            continue
+        }
+        let _ = d.claims.try_remove(i)
+        if claim.is_bare { note_denial(mut d, Denial { peer: claim.peer, slot, root, is_payload: false, is_final }) } else { slow_down(mut d.peers, claim.peer, .Blocks) }
+    }
+    i = 0
+    while i < d.lacks.len() {
+        let lack = d.lacks[i]
+        if lack.root != root {
+            i += 1
+            continue
+        }
+        let _ = d.lacks.try_remove(i)
+        note_denial(mut d, Denial { peer: lack.peer, slot, root, is_payload: lack.is_payload, is_final })
+    }
+}
+
+priv fn note_denial(mut d: Desk, denial: Denial) {
+    let is_sure = denial.is_final && is_as_far(d, denial)
+    let is_known = if is_sure { Option.Some(true) } else { must_have(d, denial) }
+    match is_known {
+        .Some(true) => d.peers.blame(denial.peer, .Useless, d.now),
+        .Some(false) => {}
+        .None => {
+            if d.denials.len() >= MOST_CLAIMS { let _ = d.denials.try_remove(0) }
+            d.denials.push(denial)
+        }
+    }
+}
+
+/// Whether a block is before the final one of the peer too.
+priv fn is_as_far(d: Desk, denial: Denial) -> bool {
+    let .Some(place) = place_of(d.peers, denial.peer) else { return false }
+    final_slot_of(d, d.peers.list[place].status) >= denial.slot
+}
+
+/// Blames the others, as soon as the heads of the peers are here.
+priv fn judge_the_rest(mut d: Desk) {
+    for denial in move std.mem.replace(mut d.denials, []) {
+        if must_have(d, denial) == .Some(true) { d.peers.blame(denial.peer, .Useless, d.now) }
+    }
+}
+
+/// Blames those who denied a block that a new final one builds on. It is called while the blocks
+/// between are still known.
+priv fn judge_final(mut d: Desk, slot: u64, root: [u8; 32]) {
+    let i: u64 = 0
+    while i < d.denials.len() {
+        let denial = d.denials[i]
+        if denial.slot > slot {
+            i += 1
+            continue
+        }
+        let _ = d.denials.try_remove(i)
+        if is_as_far(d, denial) && descends(d.chain, root, denial) == .Some(true) { d.peers.blame(denial.peer, .Useless, d.now) }
+    }
+}

@@ -1,0 +1,459 @@
+/// From the oldest block back.
+///
+/// Each block names the root of the one before it. So as soon as the newest of some older blocks is
+/// the one that is named by the oldest known, they are all right for sure, but for the signatures.
+/// Whoever gave other blocks, or said that there are none, was wrong for sure too.
+namespace sync
+
+/// How far the older blocks are here: all that a program has to store, to go on later. It starts
+/// from the block of the checkpoint.
+@derive(Copy, Eq, Show)
+pub struct Record {
+    /// Nobody was asked yet for what is before this slot. Between it and the oldest block, nobody had
+    /// any so far.
+    pub from: u64
+    /// The oldest block. From here on, the node can serve all.
+    pub slot: u64
+    pub root: [u8; 32]
+    pub parent: [u8; 32]
+    /// The hash of the payload that it builds on. It tells whether its parent's payload counts.
+    pub parent_payload: [u8; 32]
+    /// Whether all is here that has to be kept.
+    pub is_done: bool
+}
+
+pub fn Record.start(first: Facts) -> Record {
+    Record { from: first.slot, slot: first.slot, root: first.root, parent: first.parent, parent_payload: first.parent_payload, is_done: first.slot == 0 }
+}
+
+/// How many bytes a record takes.
+const RECORD_SIZE: u64 = 121
+
+pub fn Record.write(record: Record) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(RECORD_SIZE)
+    bytes.push_u64_le(record.from)
+    bytes.push_u64_le(record.slot)
+    bytes.push_bytes(record.root)
+    bytes.push_bytes(record.parent)
+    bytes.push_bytes(record.parent_payload)
+    bytes.push(if record.is_done { 1 } else { 0 })
+    // So that a record with a new form is never taken for one with this form.
+    bytes.push_u64_le(1)
+    bytes
+}
+
+/// The record again, or nothing if these bytes aren't one.
+pub fn Record.read(bytes: [u8]) -> Option<Record> {
+    if bytes.len() != RECORD_SIZE || bytes[112] > 1 || std.bytes.load_u64_le(bytes, 113) != 1 { return .None }
+    if std.bytes.load_u64_le(bytes, 0) > std.bytes.load_u64_le(bytes, 8) { return .None }
+    .Some(Record {
+        from: std.bytes.load_u64_le(bytes, 0), slot: std.bytes.load_u64_le(bytes, 8)
+        root: root_at(bytes, 16), parent: root_at(bytes, 48), parent_payload: root_at(bytes, 80), is_done: bytes[112] == 1
+    })
+}
+
+priv fn root_at(bytes: [u8], at: u64) -> [u8; 32] {
+    let root: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut root, bytes[at..at + 32])
+    root
+}
+
+/// How many batches are under way. Older blocks have time, and the peers have others to serve.
+const MOST_BACK: u64 = 4
+/// How many requests of a kind for older blocks a peer has at once, so that there is always room for
+/// one that matters now.
+const MOST_OPEN_BACK: u64 = 1
+/// How many answers that may end too early are kept at once, while it is asked for what may be missing. After
+/// that, it is asked for all of it again.
+const MOST_GAPS: u64 = 8
+/// How long to look for someone who knows of older blocks than all others.
+const LAST_LOOK_MS: u64 = 60_000
+/// How many peers have to agree that there is nothing older. A few may lie.
+const AGREED: u64 = 4
+
+/// How often the older blocks of a peer may not fit before others are asked instead. Which side is wrong
+/// isn't known then, so nobody is blamed. But quick peers of another chain would answer first each time.
+const MOST_MISFITS: u64 = 4
+
+/// How often blocks of a peer didn't fit since some of them did.
+@derive(Copy)
+priv struct Misfit {
+    peer: u64
+    count: u64
+}
+
+priv struct Backward<T> {
+    record: Record
+    /// From new to old.
+    batches: Vec<Batch<T>>
+    /// The slots from this one on have a batch.
+    next: u64
+    /// The root of the first block of all, if the program knows it. Nobody has it as a block.
+    genesis: Option<[u8; 32]>
+    /// Who said that there is nothing older, and since when they are asked.
+    agree: Vec<u64>
+    last_look: u64
+    waits_until: u64
+    /// One for each peer at most.
+    misfits: Vec<Misfit>
+}
+
+priv fn new_backward<T: std.Storable>(record: Record, genesis: Option<[u8; 32]>) -> Backward<T> {
+    Backward { record, batches: [], next: record.from, genesis, agree: [], last_look: 0, waits_until: 0, misfits: [] }
+}
+
+/// Whether a peer gave so many blocks that didn't fit that others are asked first.
+priv fn is_misfit<T: std.Storable>(w: Backward<T>, peer: u64) -> bool { w.misfits.any() { one => one.peer == peer && one.count >= MOST_MISFITS } }
+
+priv fn note_misfit<T: std.Storable>(mut w: Backward<T>, peer: u64) {
+    for i in 0..w.misfits.len() {
+        if w.misfits[i].peer != peer { continue }
+        w.misfits[i].count += 1
+        return
+    }
+    // Some may be of peers that have gone.
+    if w.misfits.len() >= MOST_PEERS { let _ = w.misfits.try_remove(0) }
+    w.misfits.push(Misfit { peer, count: 1 })
+}
+
+/// What the next older block has to be.
+@derive(Copy)
+priv struct Awaited {
+    root: [u8; 32]
+    /// The block that names it.
+    slot: u64
+    parent_payload: [u8; 32]
+}
+
+priv fn plan_backward<T: std.Storable>(mut w: Backward<T>, mut d: Desk, mut parts: Vec<Part<T>>) {
+    if w.record.is_done { return }
+    // There is no block in slot 0 that could be asked for.
+    let floor = std.num.max<u64>(d.window.blocks, 1)
+    if finish(mut w, mut d, floor) { return }
+    // Whoever said that these slots are empty may have been wrong. Then the record goes on before them, and they
+    // are asked for again.
+    if w.batches.len() == 0 { w.next = w.record.from }
+    while w.next > floor && w.batches.len() < MOST_BACK {
+        let from = std.num.max<u64>(w.next.saturating_sub(BATCH_SLOTS), floor)
+        w.batches.push(new_batch(new_id(mut d), from, w.next))
+        w.next = from
+    }
+    link_back(mut w, mut d)
+    for i in 0..w.batches.len() { ask_for_older(mut w, mut d, i) }
+    for i in 0..w.batches.len() { if w.batches[i].state == .Here && w.batches[i].is_linked { fill(mut w.batches[i], mut d, .Backward, MOST_OPEN_BACK, i == 0) } }
+    hand_back(mut w, mut d, mut parts)
+    if w.batches.len() == 0 { let _ = finish(mut w, mut d, floor) }
+}
+
+/// Ends when all is here. The slots below the oldest block may still hide one, since nobody has to
+/// name it. So a few peers have to agree that they are empty.
+priv fn finish<T: std.Storable>(mut w: Backward<T>, mut d: Desk, floor: u64) -> bool {
+    if w.record.from > floor { return false }
+    let is_over = w.last_look > 0 && d.now >= w.last_look + LAST_LOOK_MS && w.agree.len() > 0
+    if w.batches.len() > 0 && !(is_over && w.batches.len() == 1 && w.batches[0].state == .Wanted) { return false }
+    let is_first = w.genesis is .Some(root) && root == w.record.parent
+    if w.record.slot <= floor || is_first || w.agree.len() >= AGREED || is_over {
+        if w.batches.len() > 0 { stop_all(mut d, .Backward, w.batches[0].id) }
+        w.batches = []
+        w.record.is_done = true
+        return true
+    }
+    if w.last_look == 0 { w.last_look = d.now }
+    wake_at(mut d, w.last_look + LAST_LOOK_MS)
+    wake_at(mut d, d.now + 1)
+    w.batches.push(new_batch(new_id(mut d), last_from(w, d), w.record.slot))
+    false
+}
+
+/// Where the last look begins: only who has nothing from here up to the oldest block says that there is
+/// nothing older. An answer about a few of these slots says nothing about the others.
+priv fn last_from<T: std.Storable>(w: Backward<T>, d: Desk) -> u64 { std.num.max<u64>(std.num.max<u64>(d.window.blocks, 1), w.record.slot.saturating_sub(MOST_RANGE)) }
+
+priv fn ask_for_older<T: std.Storable>(mut w: Backward<T>, mut d: Desk, i: u64) {
+    if w.batches[i].state != .Wanted || is_open(d, w.batches[i].id, .Body) || !has_room(d) || !fits(mut d, .Backward, MOST_ANSWER, i == 0) { return }
+    let (id, from, to) = (w.batches[i].id, w.batches[i].from, w.batches[i].to)
+    let is_last = w.last_look > 0 && to == w.record.slot && from <= last_from(w, d)
+    let place = choose(d.peers, .Blocks, MOST_OPEN_BACK, d.now) { peer =>
+        if peer.status.earliest_slot + 1 >= to || peer.status.head_slot + 1 < to || is_avoided(w.batches[i], peer.id, d.now)
+            || is_asked(d, peer.id, id) || (if is_last { w.agree.contains(peer.id) } else { is_misfit(w, peer.id) }) {
+            0
+        } else {
+            // Whoever was short there before may be so again.
+            (if peer.status.earliest_slot <= from { 16 } else { 4 }) / (if has_claimed(d, peer.id, from, to) { 4 } else { 1 })
+        }
+    }
+    let .Some(at) = place else {
+        // If that holds for all who have these slots, it says nothing. Who is avoided is no help now either, so
+        // then the others get another chance too.
+        let is_any = d.peers.list.any() { peer =>
+            peer.status.earliest_slot + 1 < to && peer.status.head_slot + 1 >= to && !is_misfit(w, peer.id) && !is_avoided(w.batches[i], peer.id, d.now)
+        }
+        if !is_any { w.misfits.clear() }
+        wait_for_peers(w.batches[i], mut d)
+        return
+    }
+    let start = d.peers.list[at].status.earliest_slot
+    if start > from {
+        // It has only a part of these slots.
+        let rest = new_batch(new_id(mut d), from, start)
+        w.batches[i].from = start
+        w.batches.insert(i + 1, move rest) ?? {}
+        from = start
+    }
+    ask(mut d, at, .Blocks, .Backward, id, .Body, from, to, std.BitSet128.empty(), [], MOST_ANSWER)
+}
+
+/// Takes the answer to a request for older blocks.
+priv fn put_older<T: std.Storable>(mut w: Backward<T>, mut d: Desk, open: Open, move blocks: Vec<BlockItem<T>>, end: End) {
+    let count = blocks.len()
+    let end = real_end(end, is_run(blocks, open.from, open.to), count)
+    settle(mut d, open, end, count)
+    let .Some(i) = place_of_batch(w.batches, open.batch) else { return }
+    if end == .Broken || (count == 0 && end != .Done) || has_bad(blocks, mut d, open.peer) {
+        avoid_for(mut w.batches[i], open.peer, d.now)
+        return
+    }
+    stop_all(mut d, .Backward, open.batch)
+    if end == .Done && count > 0 && blocks[count - 1].facts.slot + 1 < open.to {
+        // Either it has nothing above that, or it was cut short. What is missing will show.
+        note_claim(mut d, Claim { peer: open.peer, from: blocks[count - 1].facts.slot + 1, to: open.to, is_bare: false })
+    }
+    let bottom = if count > 0 { blocks[0].facts.slot } else { open.to }
+    note_claim(mut d, Claim { peer: open.peer, from: open.from, to: bottom, is_bare: true })
+    if count == 0 && w.last_look > 0 && open.to == w.record.slot && open.from <= last_from(w, d) && !w.agree.contains(open.peer) { w.agree.push(open.peer) }
+    w.batches[i].units = units_of(move blocks, open.peer)
+    w.batches[i].state = .Here
+    w.batches[i].source = open.peer
+    w.batches[i].is_linked = false
+    let last = if count > 0 { (last_of(w.batches[i]) ?? w.batches[i].units[0].facts).slot + 1 } else { open.to }
+    if end != .Done && last < open.to {
+        // The rest is asked for apart. Answers begin with the oldest block, but the newest is needed first, so
+        // it is halved each time.
+        w.batches[i].to = last
+        ask_range(mut w, mut d, i, last, open.to - (open.to - last + 1) / 2, open.to)
+    }
+    // Large ones make several batches, the newest first.
+    let .Some(i) = place_of_batch(w.batches, open.batch) else { return }
+    let k = i
+    loop {
+        let most = enough(w.batches[k].units, d, true)
+        if most == w.batches[k].units.len() { return }
+        split_back(mut w, mut d, k, most)
+        k += 1
+    }
+}
+
+/// Makes a batch of its own of the newest few units. The requests go on for the others.
+priv fn split_back<T: std.Storable>(mut w: Backward<T>, mut d: Desk, i: u64, count: u64) {
+    let older = take_first(mut w.batches[i].units, w.batches[i].units.len() - count)
+    let newer = std.mem.replace(mut w.batches[i].units, move older)
+    let part: Batch<T> = new_batch(new_id(mut d), newer[0].facts.slot, w.batches[i].to)
+    w.batches[i].to = part.from
+    part.units = move newer
+    part.state = .Here
+    part.source = w.batches[i].source
+    part.is_linked = w.batches[i].is_linked
+    part.is_gap_asked = std.mem.replace(mut w.batches[i].is_gap_asked, false)
+    w.batches.insert(i, move part) ?? {}
+}
+
+/// Finds out which batches go on from the oldest known block.
+priv fn link_back<T: std.Storable>(mut w: Backward<T>, mut d: Desk) {
+    let awaited = Awaited { root: w.record.parent, slot: w.record.slot, parent_payload: w.record.parent_payload }
+    let i: u64 = 0
+    while i < w.batches.len() {
+        if w.batches[i].state == .Wanted { return }
+        if w.batches[i].state == .Here && !w.batches[i].is_linked && w.batches[i].units.len() > 0 {
+            let .Some(last) = last_of(w.batches[i]) else { return }
+            if last.root != awaited.root {
+                if last.slot + 1 < awaited.slot && !w.batches[i].is_gap_asked && (w.batches.count() { batch => batch.is_gap_asked }) < MOST_GAPS {
+                    ask_between(mut w, mut d, i, last.slot + 1, awaited)
+                } else {
+                    ask_again(mut w, mut d, i, awaited)
+                }
+                return
+            }
+            w.batches[i].is_linked = true
+            let source = w.batches[i].source
+            w.misfits.retain() { one => one.peer != source }
+            for k in 0..w.batches[i].units.len() {
+                let facts = w.batches[i].units[k].facts
+                judge(mut d, facts.slot, facts.root, true)
+            }
+            judge_blocks(w.batches[i], mut d)
+            let child = Facts { slot: awaited.slot, root: [0; 32], parent: awaited.root, parent_payload: awaited.parent_payload }
+            set_needs(mut w.batches[i], d, .Some(child))
+        }
+        // The oldest one is the last that the program has got.
+        let oldest: Option<Kept> = if w.batches[i].state == .Out { w.batches[i].kept.get_cloned(w.batches[i].kept.len() - 1) } else { .None }
+        if oldest is .Some(kept) { awaited = Awaited { root: kept.facts.parent, slot: kept.facts.slot, parent_payload: kept.facts.parent_payload } }
+        if w.batches[i].state == .Here && w.batches[i].units.len() > 0 {
+            let facts = w.batches[i].units[0].facts
+            awaited = Awaited { root: facts.parent, slot: facts.slot, parent_payload: facts.parent_payload }
+        }
+        i += 1
+    }
+}
+
+/// Blames everyone who gave a block for a slot of a batch that isn't among the right ones.
+priv fn judge_blocks<T: std.Storable>(b: Batch<T>, mut d: Desk) {
+    let i: u64 = 0
+    while i < d.claims.len() {
+        let claim = d.claims[i]
+        if claim.root == ssz.ZERO_ROOT || claim.from < b.from || claim.from >= b.to {
+            i += 1
+            continue
+        }
+        // Below the oldest one here, nobody knows yet.
+        let is_known = b.units.len() > 0 && claim.from >= b.units[0].facts.slot
+        if is_known && find_unit(b, claim.root).is_none() { d.peers.blame(claim.peer, .Wrong, d.now) }
+        let _ = d.claims.try_remove(i)
+    }
+}
+
+/// Lets go of the batches without blocks before one, since their slots are asked for again. Gives the
+/// place of the one.
+priv fn drop_empty_before<T: std.Storable>(mut w: Backward<T>, mut d: Desk, i: u64) -> u64 {
+    let k = i
+    while k > 0 && w.batches[k - 1].state == .Here && w.batches[k - 1].units.len() == 0 {
+        k -= 1
+        stop_all(mut d, .Backward, w.batches[k].id)
+        let _ = w.batches.try_remove(k)
+    }
+    k
+}
+
+/// Tells the batch above one that the slots below its oldest block aren't its own any more, since they are
+/// asked for apart. Otherwise it would ask for them too when it starts over.
+priv fn give_slots<T: std.Storable>(mut w: Backward<T>, i: u64, to: u64) {
+    if i > 0 { w.batches[i - 1].from = std.num.max<u64>(w.batches[i - 1].from, to) }
+}
+
+/// Asks for what may be missing between a batch and the oldest known block, since an answer may be cut
+/// short. The blocks that are here stay, and show soon whether they are right.
+priv fn ask_between<T: std.Storable>(mut w: Backward<T>, mut d: Desk, i: u64, from: u64, awaited: Awaited) {
+    let i = drop_empty_before(mut w, mut d, i)
+    give_slots(mut w, i, awaited.slot)
+    w.batches[i].is_gap_asked = true
+    w.batches[i].to = from
+    ask_range(mut w, mut d, i, from, from, awaited.slot)
+}
+
+/// Puts two batches before one: for the slots up to `start`, and for those from there on. There may be
+/// nothing for the first of them.
+priv fn ask_range<T: std.Storable>(mut w: Backward<T>, mut d: Desk, i: u64, from: u64, start: u64, to: u64) {
+    let start = std.num.max<u64>(start, to.saturating_sub(MOST_RANGE))
+    if start > from { w.batches.insert(i, new_batch(new_id(mut d), from, start)) ?? {} }
+    w.batches.insert(i, new_batch(new_id(mut d), start, to)) ?? {}
+}
+
+/// The blocks of a batch aren't those that have to come next. Either they are wrong, or something
+/// is missing between. So all from there up to the oldest known block is asked for again, from
+/// someone else.
+priv fn ask_again<T: std.Storable>(mut w: Backward<T>, mut d: Desk, i: u64, awaited: Awaited) {
+    let i = drop_empty_before(mut w, mut d, i)
+    give_slots(mut w, i, awaited.slot)
+    let source = w.batches[i].source
+    note_misfit(mut w, source)
+    let from = w.batches[i].from
+    // Whether these blocks were right will show when the right ones are here.
+    if last_of(w.batches[i]) is .Some(last) { note_claim(mut d, Claim { peer: source, from: last.slot, to: last.slot + 1, root: last.root, is_bare: true }) }
+    avoid_for(mut w.batches[i], source, d.now)
+    start_over(mut w.batches[i], mut d, .Backward)
+    w.batches[i].to = awaited.slot
+    // If that doesn't help, fewer slots do: then all of them fit into an answer.
+    let least = if w.batches[i].fails > 2 { awaited.slot - (awaited.slot - from + 1) / 2 } else { from }
+    let start = std.num.max<u64>(least, awaited.slot.saturating_sub(MOST_RANGE))
+    if start > from {
+        let rest = new_batch(new_id(mut d), from, start)
+        w.batches[i].from = start
+        w.batches.insert(i + 1, move rest) ?? {}
+    }
+}
+
+priv fn hand_back<T: std.Storable>(mut w: Backward<T>, mut d: Desk, mut parts: Vec<Part<T>>) {
+    let out: u64 = 0
+    let i: u64 = 0
+    while i < w.batches.len() {
+        if w.batches[i].state == .Out {
+            out += 1
+            i += 1
+            continue
+        }
+        if w.batches[i].state == .Wanted { return }
+        if w.batches[i].units.len() == 0 {
+            // Only the first one says how far the blocks are here.
+            if i > 0 { return }
+            w.record.from = std.num.min<u64>(w.record.from, w.batches[0].from)
+            let _ = w.batches.try_remove(0)
+            // There is room for another one.
+            wake_at(mut d, d.now + 1)
+            continue
+        }
+        if !w.batches[i].is_linked || out >= MOST_OUT { return }
+        if d.now < w.waits_until {
+            wake_at(mut d, w.waits_until)
+            return
+        }
+        let count = w.batches[i].units.len()
+        let whole: u64 = 0
+        while whole < count && is_whole(w.batches[i].units[count - 1 - whole]) { whole += 1 }
+        if whole < count {
+            // Signatures are checked faster all at once. But if there is no more room, a part of them goes.
+            if whole == 0 || out > 0 || fits(mut d, .Backward, MOST_ANSWER, false) { return }
+            split_back(mut w, mut d, i, whole)
+        }
+        w.batches[i].units.reverse()
+        hand_out(mut w.batches[i], mut d, .Backward, mut parts)
+        out += 1
+        i += 1
+    }
+}
+
+/// Moves the record on by so many blocks of the first batch.
+priv fn go_on<T: std.Storable>(mut w: Backward<T>, count: u64) {
+    let oldest = w.batches[0].kept[count - 1].facts
+    w.record = Record {
+        from: if count == w.batches[0].kept.len() { w.batches[0].from } else { oldest.slot }
+        slot: oldest.slot, root: oldest.root, parent: oldest.parent, parent_payload: oldest.parent_payload, is_done: false
+    }
+    w.batches[0].to = oldest.slot
+    w.agree.clear()
+    w.last_look = 0
+}
+
+/// Takes the result of a part. False if there is no such part.
+priv fn end_backward<T: std.Storable>(mut w: Backward<T>, mut d: Desk, id: u64, done: u64, flaw: Option<Flaw>, move rest: Vec<Unit<T>>) -> bool {
+    let .Some(i) = place_of_batch(w.batches, id) else { return false }
+    if w.batches[i].state != .Out { return false }
+    let count = w.batches[i].kept.len()
+    let done = std.num.min<u64>(done, count)
+    for k in 0..done {
+        let facts = w.batches[i].kept[k].facts
+        judge(mut d, facts.slot, facts.root, true)
+    }
+    if done == count {
+        w.batches[i].is_applied = true
+        // The record only goes on in order.
+        while w.batches.len() > 0 && w.batches[0].is_applied {
+            let all = w.batches[0].kept.len()
+            go_on(mut w, all)
+            let _ = w.batches.try_remove(0)
+            // There is room for another one.
+            wake_at(mut d, d.now + 1)
+        }
+        return true
+    }
+    if i == 0 && done > 0 { go_on(mut w, done) }
+    // A block that has the right root is the right one, so only its signature can be wrong.
+    let why = flaw ?? .Unready
+    if why == .Block { why = .Signature }
+    if why == .Unready { w.waits_until = d.now + PAUSE_MS }
+    if i > 0 && done > 0 || take_back(mut w.batches[i], mut d, done, why, move rest) {
+        start_over(mut w.batches[i], mut d, .Backward)
+    } else {
+        w.batches[i].units.reverse()
+    }
+    for k in i + 1..w.batches.len() { w.batches[k].is_linked = false }
+    true
+}
