@@ -1,0 +1,223 @@
+/// What is worth keeping while states change: who is where in the registry, shuffled committees,
+/// sums over all validators, and the signatures that are still to be checked.
+///
+/// The specifications go through all validators for many small questions, which takes longer than
+/// the rest of a block. All that is kept here is either checked against the state when it is used,
+/// or belongs to a block's root, which commits to its content. So one context can serve states of
+/// several branches, in any order.
+namespace transition
+
+/// The balance and number of who attests in an epoch.
+@derive(Copy)
+pub struct Active {
+    /// At least one increment.
+    pub balance: u64
+    /// The balance of all active validators. The same as `balance` before Izar.
+    pub stake: u64
+    pub count: u64
+}
+
+/// An epoch as it is after some block, under the rules of a fork.
+@derive(Copy, Eq)
+pub struct Moment {
+    priv epoch: u64
+    priv decision: [u8; 32]
+    priv fork: spec.Fork
+}
+
+/// A public key in 48 bytes: compressed, or a post-quantum one after eight zeros.
+@derive(Eq)
+priv struct Name { bytes: [u8; 48] }
+
+impl std.SipHash for Name {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { std.crypto.SipKey.hash13(key, x.bytes) }
+}
+
+/// A validator's public key as a point.
+priv struct Point {
+    bytes: [u8; 48]
+    /// `None` if the bytes are no key.
+    key: Option<bls.PublicKey>
+}
+
+/// How many epochs' committees are kept.
+priv const COMMITTEES_KEPT: u64 = 6
+
+pub struct Context {
+    /// Where validators are. Each is checked when it is used.
+    priv places: std.SecureMap<Name, u64>
+    /// Public keys as points, by the index of their validator. Each is checked when it is used.
+    priv points: Vec<Option<Point>>
+    priv committees: Vec<Committees>
+    priv active: Option<(Moment, Active)>
+    priv proposer: Option<(u64, Moment, u64)>
+    /// Before Electra: the last epoch in which validators leave, and how many do.
+    priv exit_queue: Option<(u64, u64)>
+    /// The signatures that have to be right, of what was processed so far.
+    pub claims: Vec<Claim>
+    /// The same from Izar on.
+    pub pq_claims: Vec<PqClaim>
+}
+
+/// The key makes hash tables safe from public keys that were chosen to be in the same place. Take
+/// `std.crypto.SipKey.random()` where others choose the blocks.
+pub fn Context.new(key: std.crypto.SipKey) -> Context {
+    Context {
+        places: std.SecureMap.with_key(key)
+        points: []
+        committees: []
+        active: .None
+        proposer: .None
+        exit_queue: .None
+        claims: []
+        pq_claims: []
+    }
+}
+
+/// Forgets what only holds for one state while nobody else changes it. Whoever processes a block
+/// or the end of an epoch calls it first.
+pub fn Context.start(mut c: Context) { c.exit_queue = .None }
+
+/// The last block that had a say in an epoch's duties. States that have the same one have the same
+/// committees in that epoch. `None` if the epoch is too far away.
+priv fn decision_root(state: types.BeaconState, s: spec.Spec, epoch: u64) -> Option<[u8; 32]> {
+    // Izar draws the duties of its first epoch anew when it starts.
+    let is_drawn_late = s.has(.Izar) && epoch == s.start_of(.Izar)
+    root_before(state, s, epoch.saturating_sub(if is_drawn_late { 0 } else { s.min_seed_lookahead }))
+}
+
+/// The root of the last block before an epoch, or what names the chain if there is none.
+priv fn root_before(state: types.BeaconState, s: spec.Spec, epoch: u64) -> Option<[u8; 32]> {
+    let first = epoch.saturating_mul(s.slots_per_epoch)
+    if first == 0 { return .Some(state.genesis_validators_root) }
+    try { .Some(get_block_root_at_slot(state, s, first - 1)?) } catch { Invalid { .. } => .None }
+}
+
+/// The current epoch, as it was fixed when it started.
+priv fn moment_of(state: types.BeaconState, s: spec.Spec) -> Option<Moment> {
+    let epoch = get_current_epoch(state, s)
+    let .Some(decision) = root_before(state, s, epoch) else { return .None }
+    .Some(Moment { epoch, decision, fork: s.fork })
+}
+
+/// Who attests in the current epoch, in numbers. That is fixed when the epoch starts.
+pub fn Context.active(mut c: Context, state: types.BeaconState, s: spec.Spec) -> Active fails { Invalid } {
+    let moment = moment_of(state, s)
+    if moment is .Some(now) && c.active is .Some((then, known)) && then == now { return known }
+    let epoch = get_current_epoch(state, s)
+    let balance: u64 = 0
+    let count: u64 = 0
+    state.validators.each { _, validator =>
+        if is_active_validator(validator, epoch) {
+            balance = balance.saturating_add(validator.effective_balance)
+            count += 1
+        }
+    }
+    let stake = std.num.max<u64>(balance, s.effective_balance_increment)
+    let active = Active { balance: stake, stake, count }
+    if s.has(.Izar) {
+        let members = get_active_validator_indices(state, s, epoch)?
+        active.balance = get_total_balance(state, s, members)?
+        active.count = members.len()
+    }
+    if moment is .Some(now) { c.active = .Some((now, active)) }
+    active
+}
+
+/// The balance of who attests in the current epoch.
+pub fn Context.total_active_balance(mut c: Context, state: types.BeaconState, s: spec.Spec) -> u64 fails { Invalid } {
+    c.active(state, s)?.balance
+}
+
+/// The proposer of the state's slot.
+pub fn Context.proposer(mut c: Context, state: types.BeaconState, s: spec.Spec) -> u64 fails { Invalid } {
+    // From Fulu on, the state says it.
+    if s.has(.Fulu) { return get_beacon_proposer_index(state, s)? }
+    let moment = moment_of(state, s)
+    if moment is .Some(now) && c.proposer is .Some((slot, then, known)) && slot == state.slot && then == now {
+        return known
+    }
+    let proposer = get_beacon_proposer_index(state, s)?
+    if moment is .Some(now) { c.proposer = .Some((state.slot, now, proposer)) }
+    proposer
+}
+
+/// The place in `c.committees` of an epoch's committees: the current epoch or one next to it.
+/// `Context.committee` takes one from there.
+pub fn Context.find_committees(mut c: Context, state: types.BeaconState, s: spec.Spec, epoch: u64) -> u64 fails { Invalid } {
+    let .Some(decision) = decision_root(state, s, epoch) else {
+        fail Invalid { why: "the committees aren't known" }
+    }
+    for i in 0..c.committees.len() {
+        if are_of(c.committees[i], epoch, decision, s.has(.Izar)) { return i }
+    }
+    let committees = shuffle_committees(state, s, epoch, decision)?
+    if c.committees.len() >= COMMITTEES_KEPT { c.committees.drop_front(1) }
+    c.committees.push(move committees)
+    c.committees.len() - 1
+}
+
+/// Appends the members of a committee. `place` is from `find_committees`.
+pub fn Context.add_committee(c: Context, place: u64, slot: u64, index: u64, s: spec.Spec, mut members: Vec<u64>) {
+    c.committees[place].add_members(slot, index, s, mut members)
+}
+
+pub fn Context.committees_per_slot(c: Context, place: u64) -> u64 { c.committees[place].per_slot }
+
+/// A validator's public key in 48 bytes.
+priv fn name_of(validator: types.Validator, s: spec.Spec) -> [u8; 48] {
+    if s.has(.Izar) { name_of_pq(validator.pq_pubkey) } else { validator.pubkey }
+}
+
+/// A post-quantum key as deposits and requests name it. No compressed key starts with a zero.
+pub fn name_of_pq(key: [u8; 40]) -> [u8; 48] {
+    let name: [u8; 48] = [0; 48]
+    let _ = std.slice.copy_bytes(mut name[8..], key)
+    name
+}
+
+/// The index of the validator with a public key, which from Izar on is one of `name_of_pq`. The
+/// first look at a registry takes time, and so does each key that no validator has.
+pub fn Context.find_validator(mut c: Context, state: types.BeaconState, s: spec.Spec, key: [u8; 48]) -> Option<u64> {
+    if c.known_place(state, s, key) is .Some(place) { return .Some(place) }
+    let found: Option<u64> = .None
+    let is_pq = s.has(.Izar)
+    let pq_key: [u8; 40] = [0; 40]
+    let _ = std.slice.copy_bytes(mut pq_key, key[8..])
+    if is_pq && key != name_of_pq(pq_key) { return .None }
+    state.validators.each { i, validator =>
+        let is_it = if is_pq { validator.pq_pubkey == pq_key } else { validator.pubkey == key }
+        if is_it && found is .None { found = .Some(i) }
+    }
+    if found is .Some(place) { c.places.insert(Name { bytes: key }, place) }
+    found
+}
+
+/// Where a key was found before, if that is still right.
+priv fn Context.known_place(c: Context, state: types.BeaconState, s: spec.Spec, key: [u8; 48]) -> Option<u64> {
+    let .Some(place) = c.places.get_cloned(Name { bytes: key }) else { return .None }
+    if place >= state.validators.len() { return .None }
+    let is_right = state.validators.with(place) { validator => name_of(validator, s) == key }
+    if is_right { .Some(place) } else { .None }
+}
+
+/// Enters all validators from `from` on, so that `find_validator` finds each of them at once.
+pub fn Context.learn_places(mut c: Context, state: types.BeaconState, s: spec.Spec, from: u64) {
+    state.validators.each_in(from, state.validators.len()) { i, validator =>
+        let name = Name { bytes: name_of(validator, s) }
+        if !c.places.contains(name) { c.places.insert(move name, i) }
+    }
+}
+
+/// A validator's public key as a point, or `None` if it is none.
+pub fn Context.point_of(mut c: Context, state: types.BeaconState, index: u64) -> Option<bls.PublicKey> needs { bls.Blst } fails { Invalid } {
+    check(index < state.validators.len(), "there is no such validator")?
+    let bytes = state.validators.with(index) { validator => validator.pubkey }
+    if index < c.points.len() {
+        if c.points[index] is .Some(point) && point.bytes == bytes { return point.key }
+    }
+    let key = bls.PublicKey.read(bytes)
+    while c.points.len() <= index { c.points.push(.None) }
+    c.points[index] = .Some(Point { bytes, key })
+    key
+}

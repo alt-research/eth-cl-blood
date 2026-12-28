@@ -1,0 +1,188 @@
+/// Leaving: exits, slashings, and how many validators can come and go at once.
+namespace transition
+
+// ── How much can move in an epoch ──
+
+/// How many validators can leave in an epoch, before Electra.
+pub fn get_validator_churn_limit(state: types.BeaconState, s: spec.Spec, mut c: Context) -> u64 fails { Invalid } {
+    std.num.max<u64>(s.min_per_epoch_churn_limit, c.active(state, s)?.count / s.churn_limit_quotient)
+}
+
+/// How many can become active, before Electra.
+pub fn get_validator_activation_churn_limit(state: types.BeaconState, s: spec.Spec, mut c: Context) -> u64 fails { Invalid } {
+    let limit = get_validator_churn_limit(state, s, mut c)?
+    if s.has(.Deneb) { std.num.min<u64>(limit, s.max_per_epoch_activation_churn_limit) } else { limit }
+}
+
+/// A share of the active balance, in whole increments.
+priv fn balance_churn(state: types.BeaconState, s: spec.Spec, mut c: Context, quotient: u64, least: u64) -> u64 fails { Invalid } {
+    let churn = std.num.max<u64>(least, c.active(state, s)?.balance / quotient)
+    churn - churn % s.effective_balance_increment
+}
+
+/// The balance that can become active in an epoch, from Electra on.
+pub fn get_activation_churn_limit(state: types.BeaconState, s: spec.Spec, mut c: Context) -> u64 fails { Invalid } {
+    let least = s.min_per_epoch_churn_limit_electra
+    if s.has(.Gloas) {
+        let churn = balance_churn(state, s, mut c, s.churn_limit_quotient_gloas, least)?
+        return std.num.min<u64>(churn, s.max_per_epoch_activation_churn_limit_gloas)
+    }
+    let churn = balance_churn(state, s, mut c, s.churn_limit_quotient, least)?
+    std.num.min<u64>(churn, s.max_per_epoch_activation_exit_churn_limit)
+}
+
+/// The balance that can leave in an epoch, from Electra on. In Electra and Fulu, it is the same as
+/// what can become active.
+pub fn get_exit_churn_limit(state: types.BeaconState, s: spec.Spec, mut c: Context) -> u64 fails { Invalid } {
+    if !s.has(.Gloas) { return get_activation_churn_limit(state, s, mut c)? }
+    balance_churn(state, s, mut c, s.churn_limit_quotient_gloas, s.min_per_epoch_churn_limit_electra)?
+}
+
+/// The balance that can move between validators in an epoch.
+pub fn get_consolidation_churn_limit(state: types.BeaconState, s: spec.Spec, mut c: Context) -> u64 fails { Invalid } {
+    if s.has(.Gloas) { return balance_churn(state, s, mut c, s.consolidation_churn_limit_quotient, 0)? }
+    let churn = balance_churn(state, s, mut c, s.churn_limit_quotient, s.min_per_epoch_churn_limit_electra)?
+    churn - get_activation_churn_limit(state, s, mut c)?
+}
+
+/// Finds the epoch in which a balance can go, given the epoch that is filled now and what is left
+/// of it. Gives both anew.
+priv fn queue_balance(earliest: u64, balance: u64, filled: u64, left: u64, per_epoch: u64) -> (u64, u64) fails { Invalid } {
+    let epoch = earliest
+    let free = per_epoch
+    if filled >= earliest {
+        epoch = filled
+        free = left
+    }
+    if balance > free {
+        check(per_epoch > 0, "no balance can move")?
+        let more = (balance - free - 1) / per_epoch + 1
+        epoch = add(epoch, more)?
+        free = add(free, multiply(more, per_epoch)?)?
+    }
+    (epoch, free - balance)
+}
+
+pub fn compute_exit_epoch_and_update_churn(mut state: types.BeaconState, s: spec.Spec, mut c: Context, exit_balance: u64) -> u64 fails { Invalid } {
+    let earliest = compute_activation_exit_epoch(get_current_epoch(state, s), s)?
+    let per_epoch = get_exit_churn_limit(state, s, mut c)?
+    let (epoch, left) = queue_balance(earliest, exit_balance, state.earliest_exit_epoch, state.exit_balance_to_consume, per_epoch)?
+    state.earliest_exit_epoch = epoch
+    state.exit_balance_to_consume = left
+    epoch
+}
+
+pub fn compute_consolidation_epoch_and_update_churn(mut state: types.BeaconState, s: spec.Spec, mut c: Context, balance: u64) -> u64 fails { Invalid } {
+    let earliest = compute_activation_exit_epoch(get_current_epoch(state, s), s)?
+    let per_epoch = get_consolidation_churn_limit(state, s, mut c)?
+    let (epoch, left) =
+        queue_balance(earliest, balance, state.earliest_consolidation_epoch, state.consolidation_balance_to_consume, per_epoch)?
+    state.earliest_consolidation_epoch = epoch
+    state.consolidation_balance_to_consume = left
+    epoch
+}
+
+// ── Exits ──
+
+/// The next epoch that fewer than the allowed number of validators leave in, before Electra.
+priv fn queue_one_exit(state: types.BeaconState, s: spec.Spec, mut c: Context) -> u64 fails { Invalid } {
+    let last: u64 = 0
+    let count: u64 = 0
+    if c.exit_queue is .Some((epoch, leaving)) {
+        last = epoch
+        count = leaving
+    } else {
+        state.validators.each { _, validator =>
+            let epoch = validator.exit_epoch
+            if epoch != spec.FAR_FUTURE {
+                if epoch > last {
+                    last = epoch
+                    count = 0
+                }
+                if epoch == last { count += 1 }
+            }
+        }
+    }
+    let first = compute_activation_exit_epoch(get_current_epoch(state, s), s)?
+    if first > last {
+        last = first
+        count = 0
+    }
+    if count >= get_validator_churn_limit(state, s, mut c)? {
+        last = add(last, 1)?
+        count = 0
+    }
+    c.exit_queue = .Some((last, count + 1))
+    last
+}
+
+/// Makes a validator leave, if it isn't leaving yet.
+pub fn initiate_validator_exit(mut state: types.BeaconState, s: spec.Spec, mut c: Context, index: u64) fails { Invalid } {
+    let validator = get_validator(state, index)?
+    if validator.exit_epoch != spec.FAR_FUTURE { return }
+    let epoch = if s.has(.Electra) {
+        compute_exit_epoch_and_update_churn(mut state, s, mut c, validator.effective_balance)?
+    } else {
+        queue_one_exit(state, s, mut c)?
+    }
+    leave(mut state, s, index, epoch)?
+}
+
+priv fn leave(mut state: types.BeaconState, s: spec.Spec, index: u64, epoch: u64) fails { Invalid } {
+    let withdrawable_epoch = add(epoch, s.min_validator_withdrawability_delay)?
+    state.validators.edit(index) { mut validator =>
+        validator.exit_epoch = epoch
+        validator.withdrawable_epoch = withdrawable_epoch
+    }
+}
+
+/// Makes a validator's balance move to another one.
+pub fn initiate_validator_consolidation(mut state: types.BeaconState, s: spec.Spec, mut c: Context, source_index: u64, target_index: u64) fails { Invalid } {
+    let balance = get_validator(state, source_index)?.effective_balance
+    let epoch = compute_consolidation_epoch_and_update_churn(mut state, s, mut c, balance)?
+    leave(mut state, s, source_index, epoch)?
+    state.pending_consolidations.push(types.PendingConsolidation { source_index, target_index })
+}
+
+// ── Slashing ──
+
+/// What the proposer gets for the slashing of a validator with some effective balance.
+pub fn whistleblower_reward(balance: u64, s: spec.Spec) -> u64 {
+    balance / (if s.has(.Electra) { s.whistleblower_reward_quotient_electra } else { s.whistleblower_reward_quotient })
+}
+
+/// Punishes a validator for signing what nobody may. The proposer gets the reward for telling.
+pub fn slash_validator(mut state: types.BeaconState, s: spec.Spec, mut c: Context, index: u64) fails { Invalid } {
+    let epoch = get_current_epoch(state, s)
+    initiate_validator_exit(mut state, s, mut c, index)?
+    let balance = get_validator(state, index)?.effective_balance
+    let until = add(epoch, s.epochs_per_slashings_vector)?
+    state.validators.edit(index) { mut validator =>
+        validator.slashed = true
+        validator.withdrawable_epoch = std.num.max<u64>(validator.withdrawable_epoch, until)
+    }
+    let place = epoch % s.epochs_per_slashings_vector
+    state.slashings.set(place, add(state.slashings.at(place), balance)?)
+
+    let quotient = if s.has(.Electra) {
+        s.min_slashing_penalty_quotient_electra
+    } else if s.has(.Bellatrix) {
+        s.min_slashing_penalty_quotient_bellatrix
+    } else if s.has(.Altair) {
+        s.min_slashing_penalty_quotient_altair
+    } else {
+        s.min_slashing_penalty_quotient
+    }
+    decrease_balance(mut state, index, balance / quotient)?
+    // The proposer is the whistleblower, too, so it gets both parts of the reward.
+    let proposer = c.proposer(state, s)?
+    increase_balance(mut state, proposer, whistleblower_reward(balance, s))?
+    if s.has(.Gloas) { cancel_payments(mut state, s, index) }
+}
+
+/// A slashed proposer's builder doesn't have to pay.
+priv fn cancel_payments(mut state: types.BeaconState, s: spec.Spec, proposer: u64) {
+    let places: Vec<u64> = []
+    state.builder_pending_payments.each { i, payment => if payment.proposer_index == proposer { places.push(i) } }
+    for place in places { state.builder_pending_payments.set(place, ssz.Ssz.zero<types.BuilderPendingPayment>(s)) }
+}
