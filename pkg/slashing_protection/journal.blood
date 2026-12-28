@@ -1,0 +1,255 @@
+/// The bytes of the record on disk.
+///
+/// A file begins with a magic number, the network and the file's own number, with a hash of all
+/// that. Then come frames. The first one holds everything that had been signed when the file was
+/// made, and each later one holds the messages of one batch. A frame is
+///
+///     number 8 | length 4 | mark 8 | content | check 16
+///
+/// where the mark is a hash of the file's start, the number and the length, and the check is one
+/// of the mark and the content. A frame is on disk before the next one is written. So a crash can
+/// only spoil the last frame, and nothing in it has been signed yet. Anything else that is wrong
+/// is damage, and then this file can't say what has been signed.
+namespace slashing_protection
+
+priv const MAGIC: [u8; 8] = b"signed\x00\x01"
+priv const START_SIZE: u64 = 64
+priv const HEAD_SIZE: u64 = 20
+priv const CHECK_SIZE: u64 = 16
+/// What a disk writes whole or not at all.
+priv const SECTOR: u64 = 512
+
+/// What is wrong with a file.
+@derive(Copy, Eq, Show)
+pub enum Damage {
+    /// It isn't a record, or its start is broken.
+    Start
+    /// It is about another network.
+    OtherNetwork
+    /// The frame at this place is broken, and not by a crash while it was written.
+    Frame { at: u64 }
+}
+
+/// What a file says.
+priv struct Journal {
+    /// The file's number. Each new file has one more than the file that it replaces.
+    generation: u64
+    protection: Protection
+    /// Whether the last frame was cut off by a crash.
+    was_cut: bool
+}
+
+priv fn push_u64(mut out: Vec<u8>, number: u64) {
+    for i in 0..8 { out.push((number >> (8 * i) & 255).to_u8()) }
+}
+
+priv fn push_u32(mut out: Vec<u8>, number: u32) {
+    for i in 0..4 { out.push((number >> (8 * i.to_u32()) & 255).to_u8()) }
+}
+
+/// How each file begins.
+priv fn file_start(network: [u8; 32], generation: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(START_SIZE)
+    out.push_bytes(MAGIC)
+    out.push_bytes(network)
+    push_u64(mut out, generation)
+    let check = std.crypto.sha256(out)
+    out.push_bytes(check[0..CHECK_SIZE])
+    out
+}
+
+/// The mark of a frame. `start` is the file's, so frames of an older file, which a disk may
+/// still have in its free blocks, don't fit in.
+priv fn mark_of(start: [u8], number: u64, length: u32) -> [u8; 8] {
+    let text: Vec<u8> = []
+    text.push_bytes(start)
+    push_u64(mut text, number)
+    push_u32(mut text, length)
+    let hash = std.crypto.sha256(text)
+    let mark: [u8; 8] = [0; 8]
+    let _ = std.slice.copy_bytes(mut mark, hash[0..8])
+    mark
+}
+
+priv fn push_frame(mut out: Vec<u8>, start: [u8], number: u64, content: [u8]) {
+    let length = content.len().to_u32()
+    let mark = mark_of(start, number, length)
+    push_u64(mut out, number)
+    push_u32(mut out, length)
+    out.push_bytes(mark)
+    out.push_bytes(content)
+    let check = check_of(mark, content)
+    out.push_bytes(check)
+}
+
+priv fn check_of(mark: [u8; 8], content: [u8]) -> [u8; 16] {
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(mark)
+    hasher.update(content)
+    let hash = hasher.finish()
+    let check: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut check, hash[0..CHECK_SIZE])
+    check
+}
+
+/// What the newest messages of a key are kept as: a letter that says what it is and whether the
+/// root is known, the key, the numbers and the root.
+priv const BLOCK: u8 = 'b'
+priv const BLOCK_WITHOUT_ROOT: u8 = 'c'
+priv const VOTE: u8 = 'v'
+priv const VOTE_WITHOUT_ROOT: u8 = 'w'
+
+priv fn push_root(mut out: Vec<u8>, root: Option<[u8; 32]>) {
+    if root is .Some(bytes) { out.push_bytes(bytes) }
+}
+
+priv fn push_block(mut out: Vec<u8>, pubkey: [u8; 48], slot: u64, root: Option<[u8; 32]>) {
+    out.push(if root is .Some(_) { BLOCK } else { BLOCK_WITHOUT_ROOT })
+    out.push_bytes(pubkey)
+    push_u64(mut out, slot)
+    push_root(mut out, root)
+}
+
+priv fn push_vote(mut out: Vec<u8>, pubkey: [u8; 48], source: u64, target: u64, root: Option<[u8; 32]>) {
+    out.push(if root is .Some(_) { VOTE } else { VOTE_WITHOUT_ROOT })
+    out.push_bytes(pubkey)
+    push_u64(mut out, source)
+    push_u64(mut out, target)
+    push_root(mut out, root)
+}
+
+priv fn push_promise(mut out: Vec<u8>, promise: Promise) {
+    match promise.message {
+        .Block { slot, root } => push_block(mut out, promise.pubkey, slot, .Some(root))
+        .Vote { source, target, root } => push_vote(mut out, promise.pubkey, source, target, .Some(root))
+    }
+}
+
+/// Everything that has been signed, as the content of a file's first frame.
+priv fn write_all_signed(protection: Protection) -> Vec<u8> {
+    let out: Vec<u8> = []
+    protection.keys.for_each { key, signed =>
+        if signed.block is .Some(block) { push_block(mut out, key.bytes, block.number, block.root) }
+        if signed.target is .Some(target) {
+            push_vote(mut out, key.bytes, signed.source ?? 0, target.number, target.root)
+        }
+    }
+    out
+}
+
+/// Counts the messages of a frame. False if its content makes no sense.
+priv fn read_messages(content: [u8], mut protection: Protection) -> bool {
+    let at: u64 = 0
+    while at < content.len() {
+        let kind = content[at]
+        let numbers: u64 = match kind {
+            BLOCK | BLOCK_WITHOUT_ROOT => 1,
+            VOTE | VOTE_WITHOUT_ROOT => 2,
+            _ => return false,
+        }
+        let has_root = kind == BLOCK || kind == VOTE
+        let size = 49 + 8 * numbers + (if has_root { 32 } else { 0 })
+        if content.len() - at < size { return false }
+        let pubkey: [u8; 48] = [0; 48]
+        let _ = std.slice.copy_bytes(mut pubkey, content[at + 1..at + 49])
+        let root: Option<[u8; 32]> = .None
+        if has_root {
+            let bytes: [u8; 32] = [0; 32]
+            let _ = std.slice.copy_bytes(mut bytes, content[at + size - 32..at + size])
+            root = .Some(bytes)
+        }
+        let more = Signed {}
+        let number = std.bytes.load_u64_le(content, at + 49)
+        if numbers == 1 { more.add_block(number, root) } else {
+            more.add_vote(number, std.bytes.load_u64_le(content, at + 57), root)
+        }
+        protection.merge(pubkey, more)
+        at += size
+    }
+    true
+}
+
+/// The length of the content of the frame at `at`. Nothing if there is no whole head of a frame
+/// with this number.
+priv fn head_at(file: [u8], start: [u8], at: u64, number: u64) -> Option<u64> {
+    if file.len() - at < HEAD_SIZE || std.bytes.load_u64_le(file, at) != number { return .None }
+    let length = std.bytes.load_u32_le(file, at + 8)
+    let mark = mark_of(start, number, length)
+    if !std.slice.eq(mark, file[at + 12..at + 20]) { return .None }
+    .Some(length.to_u64())
+}
+
+/// Whether a frame after number `number` begins anywhere from `from` on.
+priv fn has_later_frame(file: [u8], start: [u8], from: u64, number: u64) -> bool {
+    if file.len() < HEAD_SIZE { return false }
+    for at in from..file.len() - HEAD_SIZE + 1 {
+        let found = std.bytes.load_u64_le(file, at)
+        // No file has more frames than bytes. That spares a hash at almost every place.
+        if found > number && found < file.len() && head_at(file, start, at, found) is .Some(_) { return true }
+    }
+    false
+}
+
+/// Whether the bytes from `from` to `to` have a gap, as a crash leaves it: a disk writes whole
+/// sectors in any order, and those that it didn't get to are zeros. The end of a sector is enough,
+/// for disks that stop in the middle of one.
+priv fn has_gap(file: [u8], from: u64, to: u64) -> bool {
+    let at = from
+    while at < to {
+        let end = std.num.min<u64>(to, (at / SECTOR + 1) * SECTOR)
+        let is_zero = true
+        for i in std.num.max<u64>(at, end.saturating_sub(8))..end {
+            if file[i] != 0 { is_zero = false }
+        }
+        if is_zero { return true }
+        at = end
+    }
+    false
+}
+
+/// Whether the broken frame at `at` looks as if a crash cut off its writing.
+priv fn is_cut(file: [u8], start: [u8], at: u64, number: u64) -> bool {
+    if file.len() - at < HEAD_SIZE { return true }
+    let .Some(length) = head_at(file, start, at, number) else { return has_gap(file, at, file.len()) }
+    let end = at + HEAD_SIZE + length + CHECK_SIZE
+    file.len() < end || has_gap(file, at, end)
+}
+
+/// Reads a file, all of it or nothing.
+priv fn read_journal(file: [u8], network: [u8; 32]) -> Journal fails { Damage } {
+    if file.len() < START_SIZE || !std.slice.eq(file[0..8], MAGIC) { fail .Start }
+    let start = file[0..START_SIZE]
+    let generation = std.bytes.load_u64_le(file, 40)
+    let written: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut written, file[8..40])
+    if !std.slice.eq(start, file_start(written, generation)) { fail .Start }
+    if written != network { fail .OtherNetwork }
+
+    let protection = Protection.new(network)
+    let at = START_SIZE
+    let number: u64 = 0
+    while at < file.len() {
+        if head_at(file, start, at, number) is .Some(length) {
+            let from = at + HEAD_SIZE
+            if file.len() - from >= length + CHECK_SIZE {
+                let content = file[from..from + length]
+                let mark: [u8; 8] = [0; 8]
+                let _ = std.slice.copy_bytes(mut mark, file[from - 8..from])
+                if std.slice.eq(check_of(mark, content), file[from + length..from + length + CHECK_SIZE]) {
+                    // What was written whole must make sense, or another program wrote it.
+                    if !read_messages(content, mut protection) { fail .Frame { at } }
+                    at = from + length + CHECK_SIZE
+                    number += 1
+                    continue
+                }
+            }
+        }
+        // The first frame was there before the file got its name.
+        if number == 0 || has_later_frame(file, start, at, number) || !is_cut(file, start, at, number) {
+            fail .Frame { at }
+        }
+        return Journal { generation, protection, was_cut: true }
+    }
+    if number == 0 { fail .Frame { at } }
+    Journal { generation, protection, was_cut: false }
+}

@@ -1,0 +1,305 @@
+/// Tests of the record on disk. A simulated disk is stopped at every step of the work, and then
+/// keeps only what a real one has to keep. Nothing that was approved may be forgotten.
+namespace slashing_protection
+
+/// What another client has signed.
+priv fn imported_promises() -> Vec<Promise> {
+    [
+        Promise { pubkey: [9; 48], message: .Block { slot: 77, root: root_of(77) } },
+        Promise { pubkey: KEY, message: .Vote { source: 20, target: 21, root: root_of(78) } },
+    ]
+}
+
+priv fn imported_file() -> str {
+    let other = Protection.new(NETWORK)
+    for promise in imported_promises() { assert (try other.sign(promise)).is_ok() }
+    other.export()
+}
+
+/// Notes the messages that were approved.
+priv fn approve_all(mut record: Record, promises: [Promise], mut approved: Vec<Promise>)
+    needs { std.sys.Fs } fails { Trouble } {
+    let answers = record.approve(promises)?
+    for i in 0..promises.len() {
+        assert answers[i].is_ok()
+        approved.push(promises[i])
+    }
+}
+
+/// What a validator client does in its life: a start with new keys, some batches, a file from
+/// another client, a file that got too long, an end and another start.
+priv fn work(mut approved: Vec<Promise>) needs { std.sys.Fs } fails { Trouble, BadImport } {
+    {
+        let record = Record.open("/data/record", NETWORK, .OldOrNew)?
+        defer Record.close(move record)
+        record.longest = 1500
+        for n in 1..4 { approve_all(mut record, sample_promises(n, 3), mut approved)? }
+        record.import(imported_file())?
+        for promise in imported_promises() { approved.push(promise) }
+        // More than a sector at once, and then a shorter file.
+        for n in 21..25 {
+            record.longest = std.num.min<u64>(record.longest, 1500)
+            approve_all(mut record, sample_promises(n, 4), mut approved)?
+        }
+    }
+    let record = Record.open("/data/record", NETWORK, .Old)?
+    defer Record.close(move record)
+    approve_all(mut record, sample_promises(30, 2), mut approved)?
+}
+
+/// Whether a key's history has a message in it, so that nothing against it can be signed.
+priv fn remembers(signed: Signed, promise: Promise) -> bool {
+    match promise.message {
+        .Block { slot, root } => {
+            let .Some(block) = signed.block else { return false }
+            signed.danger(.Block { slot, root: [0xee; 32] }) is .Some(_)
+                && (block.number > slot || block.root == .Some(root))
+        }
+        .Vote { source, target, root } => {
+            let .Some(newest) = signed.target else { return false }
+            signed.danger(.Vote { source, target, root: [0xee; 32] }) is .Some(_)
+                && signed.danger(.Vote { source: source - 1, target: target + 1, root: [0xee; 32] }) is .Some(_)
+                && (newest.number > target || newest.root == .Some(root))
+        }
+    }
+}
+
+/// Opens the record after a crash, and says what is wrong with it.
+priv fn recover(approved: Vec<Promise>) -> str needs { std.sys.Fs } {
+    recover_at("/data/record", approved)
+}
+
+priv fn recover_at(folder: str, approved: Vec<Promise>) -> str needs { std.sys.Fs } {
+    // If anything was approved, then there must be a record.
+    let start: Start = if approved.is_empty() { .OldOrNew } else { .Old }
+    try {
+        let record = Record.open(folder, NETWORK, start)?
+        defer Record.close(move record)
+        for promise in approved {
+            if !remembers(record.signed(promise.pubkey), promise) { return "forgot a message" }
+        }
+        // It works on, and what it has now is there the next time.
+        let more: Vec<Promise> = []
+        approve_all(mut record, sample_promises(40, 4), mut more)?
+        ""
+    } catch {
+        trouble => "$trouble",
+    }
+}
+
+/// Works until the disk stops at one of its steps, and says what the crash broke. The second
+/// answer is whether the disk did stop.
+priv fn stop_at(step: u64, before: bool, seed: u64) -> (str, bool)
+    needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sim.Disk.run(.Reset)?
+    let _ = std.sim.Disk.run(.Cut { at: step, before })?
+    let approved: Vec<Promise> = []
+    let end = try { work(mut approved)?; true } catch {
+        Trouble.Disk { .. } | Trouble.Stopped => false,
+        BadImport.Record { .. } => false,
+        _ => return ("the work went wrong", true),
+    }
+    let hit = match std.sim.Disk.run(.CutState)? { .Cut { hit, .. } => hit, _ => false }
+    if end == hit { return ("it didn't notice that the disk stopped", hit) }
+    let _ = std.sim.Disk.run(.CutCrash { seed })?
+    let wrong = recover(approved)
+    if wrong != "" { return (wrong, hit) }
+    // A second crash, with what the first one left.
+    let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+    let _ = std.sim.Disk.run(.CutCrash { seed: seed + 100 })?
+    for promise in sample_promises(40, 4) { approved.push(promise) }
+    (recover(approved), hit)
+}
+
+test "a crash at any step makes it forget nothing" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let steps: u64 = 1
+        loop {
+            let has_hit = false
+            for before in [true, false] {
+                for seed in 0..32 {
+                    let (wrong, hit) = stop_at(steps, before, seed)?
+                    std.test.assert_eq("step $steps, before: $before, seed $seed", wrong, "")
+                    if hit { has_hit = true }
+                }
+            }
+            if !has_hit { break }
+            steps += 1
+        }
+        // The work has several writes, syncs and renames.
+        assert steps > 40
+    }
+}
+
+/// Works on a disk that fails, and opens the record again with or without a crash before it.
+priv fn fail_at(faults: std.sim.SimFsFaults, crash: Option<u64>) -> (str, bool)
+    needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sim.Disk.run(.Reset)?
+    std.sim.Disk.faults(faults)
+    let approved: Vec<Promise> = []
+    let end = try { work(mut approved)?; true } catch {
+        Trouble.Disk { .. } | Trouble.Stopped => false,
+        BadImport.Record { .. } => false,
+        _ => return ("the work went wrong", true),
+    }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    if crash is .Some(seed) { std.sim.Disk.crash(seed) }
+    (recover(approved), !end)
+}
+
+test "a disk that refuses a write or a sync makes it forget nothing" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let step: u64 = 1
+        loop {
+            let has_failed = false
+            for forgets_pages in [true, false] {
+                let faults = std.sim.SimFsFaults { eio_at: step, space: 0, drop_dirty_on_sync_eio: forgets_pages }
+                let short = std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: step }
+                for given in [faults, short] {
+                    let (wrong, failed) = fail_at(given, .None)?
+                    std.test.assert_eq("step $step", wrong, "")
+                    if failed { has_failed = true }
+                    for seed in 0..8 {
+                        let (wrong, _) = fail_at(given, .Some(seed))?
+                        std.test.assert_eq("step $step, seed $seed", wrong, "")
+                    }
+                }
+            }
+            if !has_failed { break }
+            step += 1
+        }
+        assert step > 20
+    }
+}
+
+test "disks that stop in the middle of a sector" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        for step in 1..45 {
+            for seed in 0..32 {
+                let _ = std.sim.Disk.run(.Reset)?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, subsector_tear: true })
+                let _ = std.sim.Disk.run(.Cut { at: step, before: false })?
+                let approved: Vec<Promise> = []
+                let _: Option<()> = try work(mut approved)
+                let _ = std.sim.Disk.run(.CutCrash { seed })?
+                std.test.assert_eq("step $step, seed $seed", recover(approved), "")
+            }
+        }
+    }
+}
+
+/// The name of the trouble with opening a record. Nothing if it opens.
+priv fn trouble_with(folder: str, network: [u8; 32], start: Start) -> str needs { std.sys.Fs } {
+    try {
+        let record = Record.open(folder, network, start)?
+        Record.close(move record)
+        ""
+    } catch {
+        Trouble.Locked => "locked",
+        Trouble.Missing => "missing",
+        Trouble.Damaged { damage } => "$damage",
+        Trouble.Disk { .. } => "disk",
+        Trouble.Stopped => "stopped",
+    }
+}
+
+test "after a write that failed, nothing is approved until it is opened again" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let record = Record.open("/data/record", NETWORK, .OldOrNew)?
+        defer Record.close(move record)
+        let approved: Vec<Promise> = []
+        approve_all(mut record, sample_promises(1, 1), mut approved)?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1, space: 0 })
+        let _ = std.sim.Disk.run(.Write { path: "/other", bytes: [1] }) ?? .Done
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+        assert (try record.approve(sample_promises(2, 1))) is .Err(.Disk { .. })
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        assert (try record.approve(sample_promises(3, 1))) is .Err(.Stopped)
+        assert (try record.approve(sample_promises(1, 1))) is .Err(.Stopped)
+        assert (try record.import(imported_file())) is .Err(.Record { trouble: .Stopped })
+    }
+}
+
+test "answers to a batch" {
+    provide { std.sys.MemFs } {
+        let record = Record.open("/data/record", NETWORK, .OldOrNew)?
+        defer Record.close(move record)
+        let block: Promise = Promise { pubkey: KEY, message: .Block { slot: 5, root: root_of(1) } }
+        let other: Promise = Promise { pubkey: KEY, message: .Block { slot: 5, root: root_of(2) } }
+        let vote: Promise = Promise { pubkey: KEY, message: .Vote { source: 1, target: 2, root: root_of(3) } }
+        let answers = record.approve([block, other, vote, block])?
+        assert answers.len() == 4
+        assert answers[0] is .Ok(approved) && approved.root() == root_of(1) && approved.pubkey() == KEY
+        assert answers[1] is .Err(.DoubleBlock)
+        assert answers[2] is .Ok(approved) && approved.root() == root_of(3)
+        assert answers[3].is_ok()
+        // Nothing new is nothing to write.
+        let size = std.sys.Fs.read("/data/record/signed")?.len()
+        assert record.approve([block, vote, other])?[0].is_ok()
+        assert record.approve([])?.is_empty()
+        assert std.sys.Fs.read("/data/record/signed")?.len() == size
+        // A file that can't be read is no reason to stop.
+        assert (try record.import("{}")) is .Err(.File { .. })
+        assert record.approve([block])?[0].is_ok()
+        assert record.export() == record.protection.export()
+        assert !record.was_cut()
+    }
+}
+
+test "a record that is missing, damaged, or of another network" {
+    provide { std.sys.MemFs } {
+        assert trouble_with("/data/record", NETWORK, .Old) != ""
+        std.sys.Fs.make_dir_all("/data/record")?
+        assert trouble_with("/data/record", NETWORK, .Old) == "missing"
+        assert trouble_with("/data/record", NETWORK, .OldOrNew) == ""
+        assert trouble_with("/data/record", NETWORK, .Old) == ""
+        assert trouble_with("/data/record", [2; 32], .Old) == "Damage.OtherNetwork"
+        assert trouble_with("/data/record", [2; 32], .OldOrNew) == "Damage.OtherNetwork"
+        let whole = std.sys.Fs.read("/data/record/signed")?
+        for size in [0u64, 1, 63, 64, 70] {
+            std.sys.Fs.write("/data/record/signed", whole[..size].to_vec())?
+            assert trouble_with("/data/record", NETWORK, .OldOrNew) != ""
+            // What is damaged stays as it was, for people to look at.
+            assert std.sys.Fs.read("/data/record/signed")?.len() == size
+        }
+    }
+}
+
+test "a last frame that was cut off is told, once" {
+    provide { std.sys.MemFs } {
+        {
+            let record = Record.open("/r", NETWORK, .OldOrNew)?
+            defer Record.close(move record)
+            assert record.approve(sample_promises(1, 1))?[0].is_ok()
+        }
+        let bytes = std.sys.Fs.read("/r/signed")?
+        push_u64(mut bytes, 2)
+        std.sys.Fs.write("/r/signed", bytes)?
+        for was_cut in [true, false] {
+            let record = Record.open("/r", NETWORK, .Old)?
+            defer Record.close(move record)
+            assert record.was_cut() == was_cut
+            assert record.signed([1; 48]).block == .Some(Newest { number: 11, root: .Some(root_of(2)) })
+        }
+    }
+}
+
+test "on a real disk, for one program at a time" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let folder = std.r#test.TempDir.with_prefix("signed")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let place = folder.join("record")?
+        let approved: Vec<Promise> = []
+        {
+            let record = Record.open(place, NETWORK, .OldOrNew)?
+            defer Record.close(move record)
+            assert trouble_with(place, NETWORK, .Old) == "locked"
+            for n in 1..20 {
+                record.longest = 1500
+                approve_all(mut record, sample_promises(n, 3), mut approved)?
+            }
+        }
+        assert std.sys.Fs.read("$place/signed")?.len() < 3000
+        assert recover_at(place, approved) == ""
+    }
+}

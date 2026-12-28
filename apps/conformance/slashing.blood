@@ -1,0 +1,134 @@
+/// The official tests of what a validator must not sign (EIP-3076).
+namespace conformance
+
+priv fn slashing_member(value: std.json.Value, name: str) -> view std.json.Value fails { BadInput } {
+    let .Some(member) = value.get_view(name) else { fail BadInput { what: "no $name" } }
+    member
+}
+
+priv fn slashing_items(value: std.json.Value, name: str) -> Vec<std.json.Value> fails { BadInput } {
+    let std.json.Value.List { items } = slashing_member(value, name)? else {
+        fail BadInput { what: "$name is no list" }
+    }
+    items.view_of().to_vec()
+}
+
+priv fn slashing_text(value: std.json.Value, name: str) -> str fails { BadInput } {
+    let .Some(text) = slashing_member(value, name)?.as_str() else { fail BadInput { what: "$name is no text" } }
+    text
+}
+
+priv fn slashing_flag(value: std.json.Value, name: str) -> bool fails { BadInput } {
+    let std.json.Value.Bool { value: flag } = slashing_member(value, name)? else {
+        fail BadInput { what: "$name is neither true nor false" }
+    }
+    flag
+}
+
+priv fn slashing_number(value: std.json.Value, name: str) -> u64 fails { BadInput } {
+    let text = slashing_text(value, name)?
+    std.num.parse_u64(text) catch { _ => fail BadInput { what: "$name is no number" } }
+}
+
+priv fn slashing_root(value: std.json.Value, name: str) -> [u8; 32] fails { BadInput } {
+    let bytes = hex(slashing_text(value, name)?) ?? []
+    let .Some(root) = array_32(bytes) else { fail BadInput { what: "$name is no root" } }
+    root
+}
+
+/// A block or a vote that a test asks to sign. The tests leave out some roots.
+priv fn slashing_promise(asked: std.json.Value, is_block: bool) -> slashing_protection.Promise fails { BadInput } {
+    let .Some(pubkey) = array_48(hex(slashing_text(asked, "pubkey")?) ?? []) else {
+        fail BadInput { what: "pubkey is no key" }
+    }
+    let has_root = asked.get_view("signing_root") is .Some(_)
+    let root: [u8; 32] = if has_root { slashing_root(asked, "signing_root")? } else { [0; 32] }
+    let message: slashing_protection.Message = if is_block {
+        .Block { slot: slashing_number(asked, "slot")?, root }
+    } else {
+        .Vote {
+            source: slashing_number(asked, "source_epoch")?
+            target: slashing_number(asked, "target_epoch")?
+            root
+        }
+    }
+    slashing_protection.Promise { pubkey, message }
+}
+
+/// Asks to sign each message, and returns what is wrong with an answer.
+///
+/// Clients that keep only the newest messages may refuse more than those that keep all. This one
+/// is between them, since it signs the same message again. So what it signs must be harmless to a
+/// client that keeps all, and what it refuses must be something that the others may refuse too.
+priv fn sign_all(mut protection: slashing_protection.Protection, asked: [std.json.Value], is_block: bool) -> Option<str>
+    fails { BadInput } {
+    for i in 0..asked.len() {
+        let answer = try protection.sign(slashing_promise(asked[i], is_block)?)
+        let kind = if is_block { "block" } else { "vote" }
+        match answer {
+            .Ok(_) => {
+                if !slashing_flag(asked[i], "should_succeed_complete")? { return .Some("signs $kind $i") }
+            }
+            .Err(danger) => {
+                if slashing_flag(asked[i], "should_succeed")? { return .Some("refuses $kind $i: $danger") }
+            }
+        }
+    }
+    .None
+}
+
+/// What is wrong with one case.
+priv fn slashing_case(given: std.json.Value) -> Option<str> fails { BadInput } {
+    let network = slashing_root(given, "genesis_validators_root")?
+    let protection = slashing_protection.Protection.new(network)
+    for step in slashing_items(given, "steps")? {
+        let before = protection.export()
+        let text = slashing_member(step, "interchange")?.encode()
+        let is_read = (try protection.import(text)).is_ok()
+        if is_read != slashing_flag(step, "should_succeed")? { return .Some("reads a file: $is_read") }
+        if !is_read && protection.export() != before { return .Some("an unreadable file has an effect") }
+
+        if sign_all(mut protection, slashing_items(step, "blocks")?, true)? is .Some(wrong) { return .Some(wrong) }
+        if sign_all(mut protection, slashing_items(step, "attestations")?, false)? is .Some(wrong) { return .Some(wrong) }
+
+        // What one client writes, another has to understand.
+        let copy = slashing_protection.Protection.new(network)
+        let is_whole = (try copy.import(protection.export())).is_ok()
+        if !is_whole || copy.export() != protection.export() { return .Some("can't read its own file") }
+    }
+    .None
+}
+
+/// All JSON files in a folder and the folders in it.
+priv fn json_files(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = []
+    for entry in std.sys.Fs.list(folder)? {
+        let place = "$folder/${entry.name}"
+        if entry.kind is .Dir {
+            for file in json_files(place)? { files.push(file.clone()) }
+        } else if entry.name.ends_with(".json") {
+            files.push(place)
+        }
+    }
+    std.slice.sort(mut files)
+    files
+}
+
+/// The tests in a folder of a release of the slashing protection's tests.
+pub fn run_slashing(folder: str) -> Tally needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let tally = Tally {}
+    for file in json_files(folder)? {
+        let wrong: Option<str> = try {
+            let given = std.json.Value.parse_bytes(std.sys.Fs.read(file)?)?
+            // The folder has the format's schema too, which is no test.
+            if given.get_view("steps") is .None { continue }
+            slashing_case(given)?
+        } catch {
+            std.json.Bad { at, .. } => .Some("no JSON at byte $at"),
+            BadInput { what } => .Some(what),
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        }
+        tally.note(file, wrong)?
+    }
+    tally
+}
