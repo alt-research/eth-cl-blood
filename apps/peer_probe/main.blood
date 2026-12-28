@@ -1,11 +1,12 @@
 /// Tries libp2p with a node of any client.
 ///
 /// `peer_probe dial CHAIN SECONDS PEER...` talks with each peer for so many seconds, one after the
-/// other. A peer is an address such as `/ip4/127.0.0.1/tcp/9000/p2p/16Uiu2...` or a record
-/// (`enr:...`).
-/// `peer_probe knock PEER...` only shows how far a connection with each peer gets, and who it is.
-/// `peer_probe listen CHAIN SECONDS` waits for peers at a port of 127.0.0.1 that the system picks,
-/// and shows the address and the record that they need to dial it.
+/// other. A peer is an address such as `/ip4/127.0.0.1/tcp/9000/p2p/16Uiu2...` or one that ends with
+/// `/udp/9001/quic-v1/p2p/16Uiu2...`, or a record (`enr:...`). With a record it is QUIC first, and TCP
+/// if that takes too long, unless `tcp:` or `quic:` before it says which.
+/// `peer_probe knock PEER...` only shows how far a connection over TCP gets with each, and who it is.
+/// `peer_probe listen CHAIN SECONDS` waits for peers at two ports of 127.0.0.1 that the system picks,
+/// and shows the addresses and the record that they need to dial it.
 ///
 /// CHAIN is what this program says that it knows, and it has to be true: the folder of a network
 /// with its `config.yaml` and `genesis.ssz`, or `hoodi,FOLDER,EPOCH` with a folder of blocks
@@ -37,16 +38,38 @@ priv fn read_chain(text: str) -> Chain needs { std.sys.Fs, std.sys.Clock } fails
     from_blocks(n, parts[1], epoch, time())?
 }
 
-/// Where a peer is, and who.
-priv fn read_peer(text: str) -> Option<(std.sys.SocketAddr, Option<libp2p.PeerId>)> needs { secp256k1.Native } {
-    if text.starts_with("enr:") {
-        let .Ok(record) = try discv5.Record.from_text(text) else { return .None }
-        let .Some(address) = record.address_v4("tcp") else { return .None }
-        return .Some((address, .Some(libp2p.PublicKey { bytes: record.key().write() }.peer_id())))
+/// Where a peer is, and who. It has at least one of the two addresses.
+struct Place {
+    tcp: Option<std.sys.SocketAddr> = .None
+    quic: Option<std.sys.SocketAddr> = .None
+    id: Option<libp2p.PeerId>
+}
+
+/// Reads an address, or a record with all or one of its ports.
+fn read_place(text: str) -> Option<Place> needs { secp256k1.Native } {
+    let is_one = text.starts_with("tcp:") || text.starts_with("quic:")
+    let part = if is_one { text[(if text.starts_with("tcp:") { 4u64 } else { 5 })..] } else { text }
+    if part.starts_with("enr:") {
+        let .Ok(record) = try discv5.Record.from_text(part) else { return .None }
+        let place = Place { tcp: record.address_v4("tcp"), quic: record.address_v4("quic"), id: .Some(libp2p.PublicKey { bytes: record.key().write() }.peer_id()) }
+        if text.starts_with("tcp:") { place.quic = .None }
+        if text.starts_with("quic:") { place.tcp = .None }
+        return if place.tcp.is_none() && place.quic.is_none() { .None } else { .Some(place) }
     }
+    if is_one { return .None }
     let .Some(address) = libp2p.Multiaddr.parse(text) else { return .None }
-    let .Some(socket) = address.tcp_socket() else { return .None }
-    .Some((socket, address.peer()))
+    let place = Place { tcp: address.tcp_socket(), quic: libp2p.quic.quic_socket(address), id: address.peer() }
+    if place.tcp.is_none() && place.quic.is_none() { .None } else { .Some(place) }
+}
+
+/// Where this program's packets come from. Only peers on other machines need a socket that others can reach.
+fn own_socket(places: [Place]) -> std.sys.SocketAddr {
+    let is_far = places.any({ place => match place.quic {
+        .Some(.V4 { ip, .. }) => ip.octets()[0] != 127,
+        .Some(.V6 { .. }) => true,
+        .None => false,
+    } })
+    if is_far { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.localhost(0) }
 }
 
 /// What a record says of the network: its digest, and the version and the epoch of its next fork.
@@ -65,14 +88,15 @@ fn fork_entry(c: Chain) -> Vec<u8> {
     out
 }
 
-/// This program's record. It only names a port for TCP, so nobody tries QUIC.
-priv fn own_record(key: secp256k1.SecretKey, c: Chain, own: std.sys.SocketAddr) -> Option<str> needs { secp256k1.Native } {
+/// This program's record.
+priv fn own_record(key: secp256k1.SecretKey, c: Chain, tcp: std.sys.SocketAddr, quic: Option<std.sys.SocketAddr>) -> Option<str> needs { secp256k1.Native } {
     let entries = discv5.Entries.new()
     entries.set("eth2", fork_entry(c))
     entries.set("attnets", [0; 8])
     entries.set("syncnets", [0])
     entries.set_number("cgc", c.s.custody_requirement)
-    for name in ["udp", "tcp"] { entries.set_address(name, own) }
+    for name in ["udp", "tcp"] { entries.set_address(name, tcp) }
+    if quic is .Some(quic) { entries.set_address("quic", quic) }
     let .Some(record) = entries.sign(key, 1) else { return .None }
     .Some(record.text())
 }
@@ -81,7 +105,8 @@ priv fn own_record(key: secp256k1.SecretKey, c: Chain, own: std.sys.SocketAddr) 
 /// soon as all of them have gone, else it takes new ones.
 priv fn talk(mut n: libp2p.node.Node, c: Chain, mut talks: Vec<Talk>, until: u64, is_dialing: bool)
     needs {
-        std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, libp2p.node.Ends, secp256k1.Native,
+        std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, libp2p.node.Ends,
+        libp2p.quic.Engine, secp256k1.Native,
     } fails { std.sys.IoError } {
     while !(is_dialing && talks.all({ t => t.ending.is_some() })) {
         n.turn(200)?
@@ -103,34 +128,40 @@ priv fn talk(mut n: libp2p.node.Node, c: Chain, mut talks: Vec<Talk>, until: u64
 }
 
 /// The peers that some arguments name. Nothing if one of them can't be dialed.
-priv fn read_peers(args: [str]) -> Option<Vec<(std.sys.SocketAddr, Option<libp2p.PeerId>)>> needs { std.sys.Stdio, secp256k1.Native } {
-    let peers: Vec<(std.sys.SocketAddr, Option<libp2p.PeerId>)> = []
+priv fn read_places(args: [str]) -> Option<Vec<Place>> needs { std.sys.Stdio, secp256k1.Native } {
+    let places: Vec<Place> = []
     for i in 0..args.len() {
-        let .Some(peer) = read_peer(args[i]) else {
-            std.sys.Stdio.eprintln("peer ${i + 1} isn't an address or a record with a port for TCP")
+        let .Some(place) = read_place(args[i]) else {
+            std.sys.Stdio.eprintln("peer ${i + 1} isn't an address or a record with a port for TCP or QUIC")
             return .None
         }
-        peers.push(peer)
+        places.push(place)
     }
-    .Some(peers)
+    .Some(places)
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host, std.tasks.PoolTasks, libp2p.node.Ends, secp256k1.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, libp2p.node.Ends, libp2p.ngtcp2.Live, secp256k1.Native } {
         let args = std.os.args()
         let .Some(key) = move secp256k1.SecretKey.read(libp2p.node.entropy()?) else { return 1 }
         defer key.wipe()
         if args.len() > 1 && args[0] == "knock" {
-            let .Some(peers) = read_peers(args[1..]) else { return 2 }
+            let .Some(places) = read_places(args[1..]) else { return 2 }
             let count: u64 = 0
-            for i in 0..peers.len() { if knock(key, "peer ${i + 1}", peers[i].0, peers[i].1)? { count += 1 } }
-            return if count == peers.len() { 0 } else { 1 }
+            for i in 0..places.len() {
+                let .Some(at) = places[i].tcp else {
+                    say("peer ${i + 1} has no port for TCP")?
+                    continue
+                }
+                if knock(key, "peer ${i + 1}", at, places[i].id)? { count += 1 }
+            }
+            return if count == places.len() { 0 } else { 1 }
         }
         if args.len() < 3 || args[0] != "dial" && args[0] != "listen" { return usage() }
         let is_dialing = args[0] == "dial"
         if is_dialing != (args.len() > 3) { return usage() }
         let .Some(seconds) = (try std.num.parse_u64(args[2])).ok() else { return usage() }
-        let .Some(peers) = read_peers(args[3..]) else { return 2 }
+        let .Some(places) = read_places(args[3..]) else { return 2 }
         let chain = try read_chain(args[1])
         let .Ok(c) = chain else {
             if chain is .Err(e) { std.sys.Stdio.eprintln(e.text) }
@@ -149,21 +180,29 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         for topic in [libp2p.gossip.Topic.Block, .Aggregate] { let _ = host.gossip.subscribe(c.digest(), topic, topic.config(pace, 1.0), now) }
         let n = move libp2p.node.Node.open(move host, if is_dialing { .None } else { .Some(std.sys.SocketAddr.localhost(0)) })?
         defer n.close()
+        let at = if is_dialing { own_socket(places) } else { std.sys.SocketAddr.localhost(0) }
+        let opened = try n.open_quic(key, at)
+        if opened is .Err(e) { say("no QUIC: ${e.kind.message()}")? }
         let talks: Vec<Talk> = []
         let faults: u64 = 0
         if is_dialing {
-            for i in 0..peers.len() {
+            for i in 0..places.len() {
                 let start = libp2p.node.clock()
-                let one: Vec<Talk> = [Talk.new(n.dial(peers[i].0, peers[i].1)?, "peer ${i + 1}", start)]
+                let one: Vec<Talk> = [Talk.new(n.dial(places[i].tcp, places[i].quic, places[i].id)?, "peer ${i + 1}", start)]
                 talk(mut n, c, mut one, start + seconds * 1000, true)?
                 for line in one[0].report() { say(line)? }
                 faults += one[0].faults.len()
             }
             return if faults == 0 { 0 } else { 1 }
         }
-        let own = std.sys.SocketAddr.localhost(n.port() ?? 0)
-        say("${libp2p.Multiaddr.from_tcp(own).text()}/p2p/${id.text()}")?
-        if own_record(key, c, own) is .Some(record) { say(record)? }
+        let tcp = std.sys.SocketAddr.localhost(n.port() ?? 0)
+        say("${libp2p.Multiaddr.from_tcp(tcp).text()}/p2p/${id.text()}")?
+        let quic: Option<std.sys.SocketAddr> = match n.quic_port() {
+            .Some(port) => .Some(std.sys.SocketAddr.localhost(port)),
+            .None => .None,
+        }
+        if quic is .Some(at) { say("${libp2p.quic.quic_address(at).text()}/p2p/${id.text()}")? }
+        if own_record(key, c, tcp, quic) is .Some(record) { say(record)? }
         talk(mut n, c, mut talks, libp2p.node.clock() + seconds * 1000, false)?
         for t in talks {
             for line in t.report() { say(line)? }
