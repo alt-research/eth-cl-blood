@@ -11,17 +11,21 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | Part | Official tests (v1.7.3, minimal and mainnet) |
 |---|---|
 | Encoding, decoding and hash tree roots of all containers, Phase 0 to Izar | 66,312 of 66,312 cases of `ssz_static` |
+| BLS signatures, on top of [blst](https://github.com/supranational/blst) | 139 of 139 cases |
 | Everything else | Not there yet |
 
 ## Try it
 
-It needs Blood 0.0.25 and Clang on Linux.
+It needs Blood 0.0.25, Clang and Git on Linux.
 
 ```sh
+tools/get_blst.sh
+export LIBRARY_PATH="$PWD/.native/blst"
 blood check
 blood test
 blood build conformance.main -o conformance
-./conformance PATH/TO/consensus-spec-tests/tests minimal fulu ssz_static
+./conformance consensus PATH/TO/TESTS minimal fulu ssz_static
+./conformance bls PATH/TO/BLS-TESTS
 ```
 
 The program names each case that fails, and counts those that it can't run yet.
@@ -33,7 +37,9 @@ The program names each case that fails, and counts those that it can't run yet.
 | `pkg/spec` | Forks, presets and a network's settings |
 | `pkg/ssz` | Simple Serialize: encoding, hash trees, and the derive for containers |
 | `pkg/types` | All containers |
+| `pkg/bls` | Keys, signatures and their checks |
 | `apps/conformance` | Runs the official tests |
+| `apps/speed` | Times the parts that take most of the time |
 
 [docs/DESIGN.md](docs/DESIGN.md) says why it is built like this, with measurements. [docs/CLIENTS.md](docs/CLIENTS.md) says what was learned from which client.
 

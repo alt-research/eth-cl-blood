@@ -1,0 +1,118 @@
+/// Checks of signatures.
+namespace bls
+
+/// The scheme of the consensus layer, with proofs of possession.
+priv fn tag() -> [u8] { b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_" }
+
+/// One signature, with the sum of all keys that have signed the message.
+@derive(Copy)
+pub struct SignatureSet {
+    pub key: PublicKey
+    pub message: [u8; 32]
+    pub signature: Signature
+}
+
+/// The product of pairings that a check comes down to. blst keeps it in memory of its own format.
+priv struct Pairing { priv words: Vec<u64> }
+
+priv fn Pairing.start() -> Pairing needs { Blst } {
+    let words: Vec<u64> = Vec.filled((Blst.pairing_size().to_u64() + 7) / 8, 0u64)
+    Blst.pairing_start(mut words, 1, tag())
+    Pairing { words }
+}
+
+/// Multiplies a key's pairing in, and the signature if there is one. Points are already known to
+/// be in their groups. False if blst refuses them.
+priv fn Pairing.add(
+    mut pairing: Pairing, key: PublicKey, message: [u8], signature: Option<Signature>, factor: u64,
+) -> bool needs { Blst } {
+    let bytes: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut bytes, 0, factor)
+    let bits: u64 = if factor == 1 { 0 } else { 64 }
+    let no = std.ffi.CSize.from_u64(0)
+    let words: [u64; 24] = [0u64; 24]
+    let has_signature = false
+    if signature is .Some(point) {
+        words = point.point.words
+        has_signature = true
+    }
+    let part: Option<[u64]> = if has_signature { .Some(words) } else { .None }
+    Blst.pairing_add(
+        mut pairing.words, key.point, no, part, no, bytes, std.ffi.CSize.from_u64(bits), message, [],
+    ) == 0
+}
+
+priv fn Pairing.is_one(mut pairing: Pairing) -> bool needs { Blst } {
+    Blst.pairing_commit(mut pairing.words)
+    Blst.pairing_is_one(pairing.words, .None) != 0
+}
+
+pub fn verify(key: PublicKey, message: [u8], signature: Signature) -> bool needs { Blst } {
+    let pairing = Pairing.start()
+    pairing.add(key, message, .Some(signature), 1) && pairing.is_one()
+}
+
+/// Whether each key has signed the message at the same place. False if there are none.
+pub fn aggregate_verify(keys: [PublicKey], messages: [Vec<u8>], signature: Signature) -> bool needs { Blst } {
+    if keys.len() == 0 || keys.len() != messages.len() { return false }
+    let pairing = Pairing.start()
+    for i in 0..keys.len() {
+        let part: Option<Signature> = if i == 0 { .Some(signature) } else { .None }
+        if !pairing.add(keys[i], messages[i], part, 1) { return false }
+    }
+    pairing.is_one()
+}
+
+/// Whether all keys have signed the same message. False if there are none.
+pub fn fast_aggregate_verify(keys: [PublicKey], message: [u8], signature: Signature) -> bool needs { Blst } {
+    match PublicKey.sum(keys) {
+        .Some(key) => verify(key, message, signature),
+        .None => false,
+    }
+}
+
+/// The same, but no keys have signed any message with the point at infinity (from Altair on).
+pub fn eth_fast_aggregate_verify(keys: [PublicKey], message: [u8], signature: Signature) -> bool needs { Blst } {
+    if keys.len() == 0 { signature.is_infinity() } else { fast_aggregate_verify(keys, message, signature) }
+}
+
+/// Checks many signatures at once. Each is multiplied with a factor of its own, so that wrong ones
+/// can't cancel each other out. The factors come from `seed`, which nobody else may know before
+/// the signatures are fixed: take a new random one for each call.
+pub fn verify_batch(sets: [SignatureSet], seed: [u8; 32]) -> bool needs { Blst } {
+    if sets.len() == 0 { return true }
+    let pairing = Pairing.start()
+    for i in 0..sets.len() {
+        if !pairing.add(sets[i].key, sets[i].message, .Some(sets[i].signature), factor(seed, i)) { return false }
+    }
+    pairing.is_one()
+}
+
+/// A number of 64 bits, never 0 or 1.
+priv fn factor(seed: [u8; 32], i: u64) -> u64 {
+    let block: [u8; 40] = [0; 40]
+    let _ = std.slice.copy_bytes(mut block[..32], seed)
+    std.bytes.store_u64_le_slice(mut block, 32, i)
+    let hash = std.crypto.sha256(block)
+    std.bytes.load_u64_le(hash, 0) | 2
+}
+
+/// The same with the work split over all threads.
+pub fn verify_batch_parallel(sets: [SignatureSet], seed: [u8; 32]) -> bool needs { Blst, std.tasks.Tasks } {
+    let width = std.num.min<u64>(std.tasks.Tasks.width(), (sets.len() + 7) / 8)
+    if width <= 1 { return verify_batch(sets, seed) }
+    let size = (sets.len() + width - 1) / width
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at < sets.len() {
+        starts.push(at)
+        at += size
+    }
+    let parts = std.tasks.par_map_dynamic(starts, 1) { start =>
+        let block: [u8; 40] = [0; 40]
+        let _ = std.slice.copy_bytes(mut block[..32], seed)
+        std.bytes.store_u64_le_slice(mut block, 32, start)
+        verify_batch(sets[start..std.num.min<u64>(start + size, sets.len())], std.crypto.sha256(block))
+    }
+    parts.all() { part => part }
+}

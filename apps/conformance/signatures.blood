@@ -1,0 +1,233 @@
+/// The tests of ethereum/bls12-381-tests, and those of the two functions that the consensus layer
+/// adds.
+namespace conformance
+
+/// The tag in RFC 9380, section J.10.1.
+priv fn point_tag() -> [u8] { b"QUUX-V01-CS02-with-BLS12381G2_XMD:SHA-256_SSWU_RO_" }
+
+/// Runs all tests in a folder that has a folder for each function.
+pub fn run_bls(folder: str) -> Tally
+    needs { std.sys.Fs, std.sys.Stdio, bls.Blst, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tally = Tally {}
+    for handler in std.sys.Fs.list(folder)? {
+        for file in yaml_files("$folder/${handler.name}")? {
+            let text = std.sys.Fs.read(file)?
+            let doc = try {
+                yaml.parse_bytes(text)?
+            } catch {
+                yaml.Error { .. } => {
+                    tally.note(file, .Some("isn't YAML"))?
+                    continue
+                }
+            }
+            let wrong = try {
+                check_bls(handler.name, doc)?
+            } catch {
+                BadInput { what } => Outcome.Known(.Some("the test has no $what")),
+            }
+            match wrong {
+                .Known(outcome) => tally.note(file, outcome)?,
+                .Unknown => { tally.not_run += 1 }
+            }
+        }
+    }
+    tally
+}
+
+/// The outcome of a test, if this program knows how to run it.
+priv enum Outcome {
+    Known(Option<str>),
+    Unknown,
+}
+
+priv fn same(ours: Option<Vec<u8>>, expected: Option<Vec<u8>>) -> Outcome {
+    .Known(if ours == expected { .None } else { .Some("another result") })
+}
+
+priv fn answer(ours: bool, expected: Option<str>) -> Outcome {
+    let is_right = match expected {
+        .Some(text) => text == if ours { "true" } else { "false" },
+        .None => false,
+    }
+    .Known(if is_right { .None } else { .Some("answers $ours") })
+}
+
+priv fn check_bls(handler: str, doc: yaml.Doc) -> Outcome
+    needs { bls.Blst, std.tasks.Tasks } fails { BadInput } {
+    let .Some(root) = doc.root_id() else { fail BadInput { what: "content" } }
+    let .Some(input) = doc.get(root, "input") else { fail BadInput { what: "input" } }
+    match handler {
+        "deserialization_G1" => {
+            let ours = if bytes_at(doc, input, "pubkey") is .Some(bytes) { is_point_1(bytes) } else { false }
+            answer(ours, text_at(doc, root, "output"))
+        }
+        "deserialization_G2" => {
+            let ours = if bytes_at(doc, input, "signature") is .Some(bytes) {
+                read_signature(bytes).is_some()
+            } else {
+                false
+            }
+            answer(ours, text_at(doc, root, "output"))
+        }
+        "hash_to_G2" => check_hash(doc, root, input)?,
+        "sign" => check_sign(doc, root, input)?,
+        "aggregate" => {
+            let sum: Option<Vec<u8>> = match all_bytes(doc, input) {
+                .Some(list) if list.len() > 0 => match read_signatures(list) {
+                    .Some(signatures) => .Some(bls.Signature.sum(signatures).write().to_vec()),
+                    .None => .None,
+                },
+                _ => .None,
+            }
+            same(sum, bytes_at(doc, root, "output"))
+        }
+        "eth_aggregate_pubkeys" => {
+            let sum: Option<Vec<u8>> = match all_bytes(doc, input) {
+                .Some(list) => match read_keys(list) {
+                    .Some(keys) => match bls.PublicKey.sum(keys) {
+                        .Some(key) => .Some(key.write().to_vec()),
+                        .None => .None,
+                    },
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            same(sum, bytes_at(doc, root, "output"))
+        }
+        "verify" | "fast_aggregate_verify" | "eth_fast_aggregate_verify" | "aggregate_verify" | "batch_verify" => {
+            let ours = is_valid(handler, doc, input, false)? == .Some(true)
+            // Without keys, the point at infinity signs every message.
+            let has_keys = match doc.get(input, "pubkeys") {
+                .Some(list) => doc.child_count(list) > 0,
+                .None => true,
+            }
+            if ours && has_keys && is_valid(handler, doc, input, true)? != .Some(false) {
+                return .Known(.Some("another message is valid too"))
+            }
+            answer(ours, text_at(doc, root, "output"))
+        }
+        _ => .Unknown,
+    }
+}
+
+/// Infinity is a point, though not a key.
+priv fn is_point_1(bytes: [u8]) -> bool needs { bls.Blst } {
+    if array_48(bytes) is .Some(array) {
+        let is_infinity = array[0] == 0xc0
+        for i in 1..48 { is_infinity = is_infinity && array[i] == 0 }
+        is_infinity || bls.PublicKey.read(array).is_some()
+    } else {
+        false
+    }
+}
+
+priv fn read_signature(bytes: [u8]) -> Option<bls.Signature> needs { bls.Blst } {
+    if array_96(bytes) is .Some(array) { bls.Signature.read(array) } else { .None }
+}
+
+priv fn read_signatures(list: Vec<Vec<u8>>) -> Option<Vec<bls.Signature>> needs { bls.Blst } {
+    let all: Vec<bls.Signature> = []
+    for bytes in list {
+        let .Some(signature) = read_signature(bytes) else { return .None }
+        all.push(signature)
+    }
+    .Some(all)
+}
+
+priv fn read_keys(list: Vec<Vec<u8>>) -> Option<Vec<bls.PublicKey>> needs { bls.Blst } {
+    let all: Vec<bls.PublicKey> = []
+    for bytes in list {
+        let .Some(array) = array_48(bytes) else { return .None }
+        let .Some(key) = bls.PublicKey.read(array) else { return .None }
+        all.push(key)
+    }
+    .Some(all)
+}
+
+/// Nothing if a key or a signature can't be read.
+priv fn is_valid(handler: str, doc: yaml.Doc, input: yaml.NodeId, changes_message: bool) -> Option<bool>
+    needs { bls.Blst, std.tasks.Tasks } fails { BadInput } {
+    let messages: Vec<Vec<u8>> = []
+    if doc.get(input, "messages") is .Some(list) {
+        let .Some(all) = all_bytes(doc, list) else { fail BadInput { what: "messages in hexadecimal" } }
+        messages = all
+    } else {
+        let .Some(message) = bytes_at(doc, input, "message") else { fail BadInput { what: "message" } }
+        messages.push(message)
+    }
+    if changes_message && messages.len() > 0 && messages[0].len() > 0 { messages[0][0] = messages[0][0] ^ 1 }
+
+    let key_bytes: Vec<Vec<u8>> = []
+    if doc.get(input, "pubkeys") is .Some(list) {
+        let .Some(all) = all_bytes(doc, list) else { fail BadInput { what: "keys in hexadecimal" } }
+        key_bytes = all
+    } else {
+        let .Some(key) = bytes_at(doc, input, "pubkey") else { fail BadInput { what: "key" } }
+        key_bytes.push(key)
+    }
+    let .Some(keys) = read_keys(key_bytes) else { return .None }
+
+    if handler == "batch_verify" {
+        let .Some(list) = doc.get(input, "signatures") else { fail BadInput { what: "signatures" } }
+        let .Some(all) = all_bytes(doc, list) else { fail BadInput { what: "signatures in hexadecimal" } }
+        let .Some(signatures) = read_signatures(all) else { return .None }
+        let sets: Vec<bls.SignatureSet> = []
+        for i in 0..keys.len() {
+            let .Some(message) = array_32(messages[i]) else { fail BadInput { what: "message of 32 bytes" } }
+            sets.push(bls.SignatureSet { key: keys[i], message, signature: signatures[i] })
+        }
+        let ours = bls.verify_batch(sets, [7u8; 32])
+        // Many copies of the same sets, for the threads.
+        let many: Vec<bls.SignatureSet> = []
+        for _ in 0..40 { for i in 0..sets.len() { many.push(sets[i]) } }
+        if bls.verify_batch_parallel(many, [9u8; 32]) != ours { fail BadInput { what: "same answer on threads" } }
+        return .Some(ours)
+    }
+
+    let .Some(bytes) = bytes_at(doc, input, "signature") else { fail BadInput { what: "signature" } }
+    let .Some(signature) = read_signature(bytes) else { return .None }
+    .Some(match handler {
+        "verify" => bls.verify(keys[0], messages[0], signature),
+        "fast_aggregate_verify" => bls.fast_aggregate_verify(keys, messages[0], signature),
+        "eth_fast_aggregate_verify" => bls.eth_fast_aggregate_verify(keys, messages[0], signature),
+        _ => bls.aggregate_verify(keys, messages, signature),
+    })
+}
+
+priv fn check_sign(doc: yaml.Doc, root: yaml.NodeId, input: yaml.NodeId) -> Outcome
+    needs { bls.Blst } fails { BadInput } {
+    let .Some(message) = bytes_at(doc, input, "message") else { fail BadInput { what: "message" } }
+    let .Some(bytes) = bytes_at(doc, input, "privkey") else { fail BadInput { what: "secret key" } }
+    let expected = bytes_at(doc, root, "output")
+    match move bls.SecretKey.read(bytes) {
+        .None => same(.None, expected),
+        .Some(key) => {
+            let signature = key.sign(message)
+            let is_right = bls.verify(key.public_key(), message, signature)
+            key.wipe()
+            if is_right { same(.Some(signature.write().to_vec()), expected) } else { .Known(.Some("its own signature is wrong")) }
+        }
+    }
+}
+
+/// The bytes of a coordinate, which the file has as `real,imaginary`, with the imaginary part first.
+priv fn coordinate(text: Option<str>) -> Option<Vec<u8>> {
+    let .Some(both) = text else { return .None }
+    let parts = both.split(",")
+    if parts.len() != 2 { return .None }
+    let .Some(real) = hex(parts[0]) else { return .None }
+    let .Some(imaginary) = hex(parts[1]) else { return .None }
+    imaginary.push_bytes(real)
+    .Some(imaginary)
+}
+
+priv fn check_hash(doc: yaml.Doc, root: yaml.NodeId, input: yaml.NodeId) -> Outcome
+    needs { bls.Blst } fails { BadInput } {
+    // The message is text, unlike all others.
+    let message = text_at(doc, input, "msg") ?? ""
+    let .Some(output) = doc.get(root, "output") else { fail BadInput { what: "output" } }
+    let .Some(x) = coordinate(text_at(doc, output, "x")) else { fail BadInput { what: "x" } }
+    let .Some(y) = coordinate(text_at(doc, output, "y")) else { fail BadInput { what: "y" } }
+    x.push_bytes(y)
+    same(.Some(bls.hash_to_point(message, point_tag()).to_vec()), .Some(x))
+}

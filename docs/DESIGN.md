@@ -51,3 +51,17 @@ A type with a linear part is linear too, which would reach into every function t
 ## Signatures
 
 BLS is [blst](https://github.com/supranational/blst), called through a narrow binding of our own. Blood's own package `bls` refuses every point at infinity and has no batches with random factors, and Ethereum needs both.
+
+A `PublicKey` is always a point of the right group and never infinity, and a `Signature` is always in its group, since only the functions that check this can make one. So nothing has to be checked twice. A `SecretKey` is linear: the compiler refuses a program that doesn't wipe it.
+
+| `apps/speed` | Time |
+|---|---|
+| Read a public key | 69 µs |
+| Read a signature | 93 µs |
+| Sum of 512 keys | 313 µs |
+| Check a signature | 1.19 ms |
+| Check 64 signatures of 64 messages at once | 36.0 ms |
+| Check 1,024 at once | 566 ms |
+| The same on 8 threads | 72 ms |
+
+A batch multiplies each signature with a random factor of 64 bits. Without the factors, two wrong signatures whose sum is right would pass.
