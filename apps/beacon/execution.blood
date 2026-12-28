@@ -1,0 +1,246 @@
+/// The execution client, and the task that talks to it.
+///
+/// Nobody waits for this task. The chain leaves its questions in an `Office`, goes on, and hears the
+/// answers later. A client that is slow, silent or away only delays them.
+namespace beacon
+
+/// What the chain asks an execution client. `Linked` asks a real one, and tests use stand-ins. No
+/// failure says anything about a payload.
+pub shareable service Execution {
+    /// Whether a payload is valid. Its hash was checked before.
+    fn judge(s: spec.Spec, request: types.NewPayloadRequest) -> engine.PayloadStatus fails { engine.Error }
+
+    /// Makes a block the head. The answer is about its payload.
+    fn choose(s: spec.Spec, choice: engine.Forkchoice) -> engine.PayloadStatus fails { engine.Error }
+}
+
+/// For a fork whose payloads the client can't be asked about.
+priv fn unasked() -> engine.PayloadStatus {
+    engine.PayloadStatus { status: .Syncing, latest_valid_hash: .None, error: .None, has_listed: .None }
+}
+
+/// The execution client at the other end of a link. Only one task calls it, so nobody waits for the lock.
+pub layer Linked(link: Shared<Mutex<engine_link.Link>>): Execution needs { http.Client, std.sys.Clock } {
+    fn judge(s: spec.Spec, request: types.NewPayloadRequest) -> engine.PayloadStatus fails { engine.Error } {
+        let answer: Result<Option<engine.PayloadStatus>, engine.Error> = Shared.with_mutex(link) { mut one => try one.new_payload(s, request) }
+        answer? ?? unasked()
+    }
+    fn choose(s: spec.Spec, choice: engine.Forkchoice) -> engine.PayloadStatus fails { engine.Error } {
+        let answer: Result<Option<engine.ForkchoiceAnswer>, engine.Error> = Shared.with_mutex(link) { mut one => try one.forkchoice_updated(s, choice, .None, .None) }
+        match answer? {
+            .Some(found) => found.head,
+            .None => unasked(),
+        }
+    }
+}
+
+/// A payload that the execution client has to look at.
+priv struct Question {
+    slot: u64
+    hash: [u8; 32]
+    request: types.NewPayloadRequest
+    size: u64
+    tries: u64
+}
+
+/// A head that it has to take.
+priv struct Choice {
+    slot: u64
+    forkchoice: engine.Forkchoice
+}
+
+priv struct Orders {
+    questions: Vec<Question>
+    bytes: u64
+    /// Only the newest one matters.
+    choice: Option<Choice>
+    is_closed: bool
+    lost: u64
+}
+
+/// The most payloads that wait for the execution client. If there are more, the oldest goes: a
+/// verdict on a later one says as much about those before it.
+pub const MOST_QUESTIONS: u64 = 64
+pub const MOST_QUESTION_BYTES: u64 = 256 << 20
+
+/// How often a payload is asked about, if there is no answer to it.
+priv const TRIES: u64 = 3
+/// How long the task rests after a call that failed. It gets twice as long each time.
+priv const FIRST_REST_MS: u64 = 250
+priv const LONGEST_REST_MS: u64 = 8000
+
+pub struct Office {
+    priv shared: Shared<Mutex<Orders>>
+    priv bell: std.sync.Channel<bool>
+}
+
+pub fn Office.new() -> Office {
+    let orders = Orders { questions: [], bytes: 0, choice: .None, is_closed: false, lost: 0 }
+    Office { shared: Shared.new_mutex(move orders), bell: std.sync.Channel.new<bool>(1) }
+}
+
+pub fn Office.release(move office: Office) {
+    let Office { shared, bell } = move office
+    Shared.release_mutex(move shared)
+    std.sync.Channel.release<bool>(move bell)
+}
+
+pub fn Office.ask(office: Office, move question: Question) {
+    Shared.with_mutex(office.shared) { mut all =>
+        all.bytes += question.size
+        all.questions.push(move question)
+        while all.questions.len() > MOST_QUESTIONS || all.bytes > MOST_QUESTION_BYTES {
+            let .Some(old) = all.questions.try_remove(0) else { break }
+            all.bytes -= old.size
+            all.lost += 1
+        }
+    }
+    let _ = office.bell.try_send(true)
+}
+
+pub fn Office.choose(office: Office, move choice: Choice) {
+    Shared.with_mutex(office.shared) { mut all => all.choice = .Some(choice) }
+    let _ = office.bell.try_send(true)
+}
+
+pub fn Office.close(office: Office) {
+    Shared.with_mutex(office.shared) { mut all => all.is_closed = true }
+    let _ = office.bell.try_send(true)
+}
+
+/// How many questions wait.
+pub fn Office.len(office: Office) -> u64 { Shared.with_mutex(office.shared) { mut all => all.questions.len() } }
+
+priv enum Order {
+    Judge(Question)
+    Choose(Choice)
+    End
+}
+
+/// The next thing to do. Payloads come before heads, since a client that doesn't know a head looks
+/// for it elsewhere.
+pub fn Office.next(office: Office) -> Order {
+    loop {
+        let found: Option<Order> = Shared.with_mutex(office.shared) { mut all =>
+            if all.is_closed {
+                Option.Some(Order.End)
+            } else if all.questions.try_remove(0) is .Some(question) {
+                all.bytes -= question.size
+                Option.Some(Order.Judge(question))
+            } else if all.choice is .Some(choice) {
+                all.choice = .None
+                Option.Some(Order.Choose(choice))
+            } else {
+                Option.None
+            }
+        }
+        if found is .Some(order) { return order }
+        // In a scope that was cancelled this fails at once.
+        if (try office.bell.recv()) is .Err(_) { return .End }
+    }
+}
+
+/// Puts back what had no answer, unless something newer makes it needless.
+pub fn Office.put_back(office: Office, move order: Order) {
+    Shared.with_mutex(office.shared) { mut all =>
+        match move order {
+            .Judge(question) => {
+                all.bytes += question.size
+                let _ = try all.questions.insert(0, question)
+            }
+            .Choose(choice) => if all.choice is .None { all.choice = .Some(choice) },
+            .End => {}
+        }
+    }
+}
+
+/// What a status says for fork choice.
+priv fn verdict_of(status: engine.PayloadStatus) -> fork_choice.Verdict {
+    match status.status {
+        .Valid => .Valid,
+        .Invalid => .Invalid(status.latest_valid_hash),
+        .InvalidBlockHash => .Invalid(.None),
+        .Syncing | .Accepted => .Unknown,
+    }
+}
+
+/// Whether the client could answer another call, although it didn't answer this one.
+priv fn is_about_the_call(error: engine.Error) -> bool { error is .Refused { .. } | .TooLong { .. } }
+
+/// What went wrong, for whoever runs the node.
+priv fn words_of(error: engine.Error) -> str {
+    match error {
+        .Refused { code, message } => "it refused a call with $code: ${engine.one_line(message)}",
+        .BadAnswer { what } => "its answer isn't right at $what",
+        .TooLong { limit } => "its answer has more than $limit bytes",
+        .Http { status } => if status == 401 || status == 403 {
+            "it answered with $status, so the two programs have other secrets or clocks"
+        } else { "it answered with $status" },
+        .TooLate => "it didn't answer in time",
+        .Away { why } => why.clone(),
+    }
+}
+
+/// The task: asks the execution client one thing after the other until the office is closed or the
+/// task is cancelled.
+pub fn Office.run(office: Office, inbox: Inbox, network: spec.Spec) needs { Execution, std.tasks.Tasks } {
+    let is_there: Option<bool> = .None
+    let rest = FIRST_REST_MS
+    loop {
+        let order = office.next()
+        let slot: u64 = match order {
+            .Judge(question) => question.slot,
+            .Choose(choice) => choice.slot,
+            .End => return,
+        }
+        let s = network.at(network.fork_at(slot / network.slots_per_epoch))
+        let hash: [u8; 32] = match order {
+            .Judge(question) => question.hash,
+            .Choose(choice) => choice.forkchoice.head,
+            .End => return,
+        }
+        let answer: Result<engine.PayloadStatus, engine.Error> = match order {
+            .Judge(question) => try Execution.judge(s, question.request),
+            .Choose(choice) => try Execution.choose(s, choice.forkchoice),
+            .End => return,
+        }
+        match move answer {
+            .Ok(status) => {
+                rest = FIRST_REST_MS
+                if is_there != .Some(true) {
+                    is_there = .Some(true)
+                    inbox.answer(.Execution { is_there: true, why: "" })
+                }
+                inbox.answer(.Verdict { hash, verdict: verdict_of(status) })
+            }
+            .Err(error) => {
+                if std.tasks.scope_cancelled() { return }
+                if is_about_the_call(error) {
+                    // Nothing is gained from saying the same again.
+                    inbox.answer(.Warning { text: "the execution client: ${words_of(error)}" })
+                    continue
+                }
+                if is_there != .Some(false) {
+                    is_there = .Some(false)
+                    inbox.answer(.Execution { is_there: false, why: words_of(error) })
+                }
+                if again(move order) is .Some(kept) { office.put_back(move kept) }
+                if (try std.tasks.sleep(std.time.Duration { ns: rest.to_i64() * 1_000_000 })) is .Err(_) { return }
+                rest = std.num.min<u64>(2 * rest, LONGEST_REST_MS)
+            }
+        }
+    }
+}
+
+/// What is worth another try. A payload that a client never answers to may not keep the later ones
+/// waiting for ever.
+priv fn again(move order: Order) -> Option<Order> {
+    match move order {
+        .Judge(question) => {
+            if question.tries + 1 >= TRIES { return .None }
+            question.tries += 1
+            .Some(.Judge(question))
+        }
+        other => .Some(other),
+    }
+}

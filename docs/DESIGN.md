@@ -185,21 +185,129 @@ What is still slow:
 
 With more than one thread, the state's root is worked out beside the signatures. Neither needs the other, and the copy that is hashed shares its memory with the state that the signatures are looked up in.
 
-Medians in milliseconds, without the first 32 blocks, one number for each run. The programs ran one after the other on an EPYC 7B12 with 32 threads on 16 cores, at the lowest priority beside other programs. The load average was between 10 and 27 where it was noted, so runs differ a lot:
+Medians in milliseconds, without the first 32 blocks, one number for each run. The programs ran one after the other on an EPYC 7B12 with 32 threads on 16 cores, at the lowest priority beside other programs. The load average was between 10 and 27 where it was noted, so runs differ a lot. Those of `beacon apply` are newer than those of the Rattle client, one run each at a load of 14 to 16:
 
 | 403 blocks of Hoodi, 423 of Sepolia, all valid | Threads | Hoodi, a block | Hoodi, first of an epoch | Sepolia, a block | Sepolia, first of an epoch |
 |---|---|---|---|---|---|
-| `beacon apply` | 6 | 57, 82, 81 | 270, 387, 501 | 6, 8, 8 | 41, 49, 52 |
-| `beacon apply` | 1 | 66, 73 | 338, 407 | 6, 10 | 40, 61 |
+| `beacon apply` | 6 | 21 | 411 | 5 | 45 |
+| `beacon apply` | 1 | 41 | 374 | 8 | 45 |
 | Our Rattle client v0.5.1, `beacon blocks` | 1 | 66, 60 | 490, 461 | 11, 10 | 149, 125 |
 
-So the first block of an epoch is faster here. Other blocks take less time on Sepolia, but as long or longer on Hoodi, which has 1.74 million validators. The Rattle client's command applies each block on one thread, however many it may use, so there is no row for six.
+So on one thread, blocks take less time here on both networks. The first block of an epoch gains nothing from more threads. Hoodi has 1.74 million validators. The Rattle client's command applies each block on one thread, however many it may use, so there is no row for six.
 
-The first 32 blocks of Hoodi are much slower here: 81 to 108 seconds, where the Rattle client takes 43 to 44 on one thread, and 16 to 20 if six read the public keys. Ours reads each key when a block first needs it, on one thread.
+The first 32 blocks of Hoodi took 102 seconds on one thread, where the Rattle client takes 43 to 44, and 19 on six, where it takes 16 to 20. `beacon apply` reads each key when a block first needs it. A node reads all of them before its first block.
 
-Of a block of Hoodi on one thread, adding up public keys takes 48 to 51 ms, the root 8, the signatures 6 to 8, and the block itself 4. Six threads don't help with the keys yet.
+Of a block of Hoodi on one thread, adding up public keys takes 17 ms, the root 10, the signatures 7, and the block itself 5. With six threads, the keys take 7 ms and the signatures 4, while the root is worked out beside them in 13.
 
 All these blocks are of Gloas, where payloads come apart from the blocks. So the payload's hash is only tested on a small chain that the tests make.
+
+## The chain and its queues
+
+One task owns the store of fork choice and the gate of the gossip rules, so neither needs a lock. All else is told to it through an `Inbox`, and it tells others through an `Outbox`, a `Board` and queues to the tasks beside it. It has no socket, no file and no clock of its own.
+
+    network, API ──> Inbox ──> Desk (the chain's task) ──> Outbox ──> network, sync, pools
+                                 │  ▲
+                                 │  └── answers ──┬── checks of signatures and columns, several tasks
+                                 │                ├── the execution client, one task
+                                 │                └── the disk, one task, and one that writes states
+                                 └──> Board ──> any number of readers
+
+### Which message comes first
+
+The chain takes one thing at a time and then starts from the top of this table again. So nothing waits longer than for one block. A queue that is full never blocks who sends: `Inbox.tell` answers `Full`, or the oldest message goes. Each queue counts both.
+
+| Queue | Most | If it is full |
+|---|---|---|
+| Answers of the other tasks | as many as were asked for | can't happen |
+| Whatever comes from our own validators | 1,024 | refused |
+| Blocks | 64, 64 MiB | refused |
+| Payloads | 64, 128 MiB | refused |
+| Columns | 1,024, 128 MiB | refused |
+| Parts of a search by `sync` | 4 | refused |
+| Votes of the payload committee | 2,048 | the oldest goes |
+| Aggregates | 4,096 | the oldest goes |
+| Single votes | 16,384 | the oldest goes |
+| All others | 1,024 | refused |
+
+The last four take turns, and give a batch each. New votes are worth more than old ones, so the old ones go.
+
+### What waits
+
+| What | Waits for | Most | How long |
+|---|---|---|---|
+| A block | its parent, its parent's payload, its columns, or its slot | 64, 64 MiB | 2 epochs |
+| A payload | its block or its columns | 64, 128 MiB, and 2 for a block that isn't known | 2 epochs, or 2 slots if it came from the network and its block isn't known |
+| A column | its block, before it can be checked | 512, 64 MiB, 128 for a block, and 64 blocks that nothing else names | 2 slots |
+| A right column | its block's import | 256 MiB | as long as its block waits |
+| A vote | its block, or the verdict on its payload | 4,096 | 1 slot |
+| A checked vote | the next slot | 4,096 different ones | until then |
+
+A block only waits if its proposer has signed it. What is missing is said once with `Event.Need`, and `Event.Lost` says that nobody waits for it any more.
+
+If there is no room, what matters least goes: first what strangers have sent and nobody can place, then what was asked for and can't be placed, then blocks whose chain starts at a known one. Those that can be added now, and those from a search, stay. So nobody can push out a right block with made-up ones.
+
+A wrong signature says nothing about a block's root, since anyone can put one there. Such a block only goes, and the right one may still come. A block that breaks another rule is remembered as wrong, with all that build on it. A second block of a proposer for the same slot isn't taken from the network, but it is once votes name it.
+
+Votes for a block's payload wait until the execution client has called that payload valid. Without a client they are lost after a slot. Then only the votes in blocks count for payloads.
+
+### What the other parts see
+
+| Part | Tells the chain | Hears from it |
+|---|---|---|
+| `libp2p` | `Message`s with `Origin.Gossip` and a number of its own for each | `Event.Judged` with that number: `Accept`, `Ignore` or `Reject`, for `Command.Report` |
+| `gossip_rules` | nothing: the chain's task calls the gate, since it needs the store. `Gate.on_partial_header` comes with partial columns | |
+| `sync` | the units of `Action.Take` as a `Part`, and single blocks and columns with `Origin.Asked` | `Event.PartDone` for `on_part`. `Added`, `PayloadAdded`, `ColumnAdded`, `Final` for the functions `on_…` of the same names, `Need` for `look_up` and `want`, `Refused` for blocks that are wrong |
+| `pools` | nothing | `Event.Accepted` with each message that was right and the `Voters` that the pools take |
+| `beacon_api` | messages of our own validators with `Origin.Own` | `Board` for the head, blocks and states, and `Reader` for what is on disk |
+| `validator` | through `beacon_api` | through `beacon_api` |
+
+`Event.Added` has the same numbers as `sync.Facts`. A `Part` comes back whole from the unit on that was wrong.
+
+The program will implement the services `Chain`, `Work` and `Records` of `beacon_api` with the board, the inbox and the reader. `web.Settings.hosts` has to be `localhost`, `127.0.0.1`, `[::1]` and what the user adds: an empty list allows every name, and then a web page could reach the API through a browser on the same machine.
+
+`Outbox` holds 8,192 events and 64 MiB. If nobody takes them, the newest ones go and are counted. Whoever finds that some are missing looks at the `Board`, which always has the last state of things.
+
+### Views for readers
+
+After each change of the head, the chain puts a new `View` on the board: the blocks since the last final one, which of them are in the head's chain, what is justified and final, and how the execution client is. States are there by the root of their block, and taking one shares its memory. The lock is only held to copy these few things, never during the work on a block.
+
+### Ahead of time
+
+When nothing else is to do, the chain works for blocks that are still to come. It adds up the keys of the committees that vote in this slot, since the next block has their votes. In the last quarter of an epoch's last slot, it makes the state of the next epoch. If the head is more than four epochs behind the clock, it does neither, since going through many epochs would hold up everything else for minutes.
+
+All public keys become points before the chain starts (`Context.learn_keys_parallel`), so no block waits for them.
+
+### The execution client
+
+A block or payload goes to the execution client as soon as its signature and hash are right, and the state transition runs meanwhile. The chain doesn't wait for the answer: without it, the block counts as optimistic. The answer comes later through the inbox. If the payload is invalid, its branch goes.
+
+Payloads are asked about one after the other. Of the choices of a head only the newest is sent. If a call fails, it is tried again after 0.25 seconds, then twice as long up to 8 seconds. That is never a verdict. Once the client answers again, it gets the last 64 optimistic payloads of the head's chain again, the oldest first.
+
+### What is on disk, and how a node starts again
+
+The chain writes a journal: each block, payload and verdict with the time at which it counted, and the votes and slashings from the network that did. It is one of the store's named values. So it is replaced as a whole, after the blocks that it names are on disk. When something is final, the journal loses what is older, together with the new final checkpoint. Votes that a block brings again are dropped, too. If only votes are new, it is written every 2 seconds at most.
+
+It has at most 512 KiB of votes, 256 KiB of blocks and 128 KiB of slashings. If there are more votes, the oldest go. If there are more blocks, which takes about five hours without finality, the older half goes, and those blocks count from their slot on.
+
+A node that starts again takes the newest final state on disk, applies the final blocks after it, and then lives through the journal with the times that it has. So blocks that were late are late again, and votes count when they did. That gives the head that the node had when it wrote the journal. If the journal can't be read, the node says so and starts with the blocks alone.
+
+The state on disk is the one of the checkpoint: that at the first slot of its epoch, also if the checkpoint's block is older. With the block's own state, fork choice would call the epoch before final, and refuse the blocks after it. If the two are of different forks, the next checkpoint's state is taken.
+
+### Saved blocks through the queues
+
+`beacon replay` gives saved blocks of a network to the same chain, with its tasks and its disk. `live` moves the clock, so that each block comes in its own slot and the chain has had the time before that. `fast` gives them in parts of 16, like a search. Files of blocks don't have the payloads that come apart from them, so it takes those for there (`Settings.believes_payloads`, which nothing else sets), and asks no execution client.
+
+One run each on an EPYC 7B12 with 32 threads on 16 cores, at the lowest priority beside other programs, which made a load of 11 to 16. These are medians in milliseconds, without the first 32 blocks. A block's time is that from its arrival in the queue to the event that names it as the new head, with the state's root and all signatures checked. All roots were right.
+
+| | Threads | A block | First of an epoch | `fast`, each block | Start | Most memory |
+|---|---|---|---|---|---|---|
+| Hoodi, 374 blocks | 6 | 40 | 159 | 76 | 21 s | 2.1 GB |
+| Hoodi, 374 blocks | 1 | 54 | 205 | | 135 s | 2.1 GB |
+| Sepolia, 394 blocks | 6 | 8 | 9 | 8 | 0.1 s | 71 MB |
+
+After the last block, the program had 1.4 GB for Hoodi. The start is that from a state in memory: it is written to disk, read again, and all keys become points. Votes from the network, columns and payloads are missing in these files, so this doesn't say what a node does under its usual load.
+
+`beacon apply` takes 41 ms for a block of Hoodi on one thread and 21 on six, so the way through the chain adds 13 and 19. Which part of it takes them hasn't been measured. It isn't only that `fork_choice.begin_block` checks signatures on one thread: with all threads there, one run gave 44 ms, at a load of 18. If the state of the next epoch were hashed when it is made ahead of time, the first block of an epoch would take 115 ms instead of 159.
 
 ## Upgrades
 
@@ -709,7 +817,7 @@ Not written: the topics that the specification sketches, whose messages are igno
 
 | Package | What it does | What it may do |
 |---|---|---|
-| `pkg/libp2p` | Addresses, names of peers, multistream-select, Noise, yamux, identify and ping: `Connection` is one whole connection | Nothing |
+| `pkg/libp2p` | Addresses, names of peers, multistream-select, Noise, yamux, mplex, identify and ping: `Connection` is one whole connection | Nothing |
 | `pkg/libp2p_gossip` | Gossipsub 1.0 to 1.2: `Gossip` is the router of all topics and peers | Nothing |
 | `pkg/libp2p_reqresp` | The consensus layer's requests and responses as bytes, with a limit for each kind and fork | Nothing |
 | `pkg/libp2p_node` | `Host` brings these together for all connections. `Node` has the sockets for TCP and QUIC, and `Service` runs a `Node` in a task of its own. | Network, clock, random numbers, tasks |
@@ -720,9 +828,11 @@ All but `Node` and `Service` are values that get bytes and the time and give byt
 
 **Encryption.** The library's X25519 and ChaCha20-Poly1305 say of themselves that secrets don't change how long they take. We haven't checked that. The key of the node signs the key for Noise once, at the start.
 
+**Two ways to have streams.** Over TCP this node names yamux first and mplex second. The specification wants every node to have mplex there, and Teku (as it is set up by default), Nimbus and Lodestar have nothing else. With mplex nobody can tell the other side to wait. So a stream gets the same window as with yamux and one message of 1 MiB more, and one that brings more than that is cut off, but the connection stays. Only a peer that goes beyond the limit for all its streams loses it. What comes for a stream that has gone is passed over, since the other side can't have known.
+
 **One slow or hostile peer can't hold up the others.** Everything that waits has a limit in bytes:
 
-- A stream has a window of 256 KiB, or 1 MiB for a response, and all streams of a connection may hold 32 MiB. A window grows again only when the caller has used the bytes. A peer that sends more than its window loses the connection.
+- A stream has a window of 256 KiB, or 1 MiB for a response, and all streams of a connection may hold 32 MiB. A window grows again only when the caller has used the bytes. With yamux, a peer that sends more than its window loses the connection.
 - 128 KiB are encrypted ahead for each connection. The rest waits as it is, so a small message can pass a large response, because the streams take turns.
 - A peer may have two requests of a kind open, and as many of ours. After ten seconds without progress a request has failed.
 - At most 32 MiB of responses wait for a slow reader, however many it has asked for, and 512 MiB for all peers together. Then a caller hears that there is no room, and later that some of it was taken. A stream on which the peer takes nothing for ten seconds is given up.
@@ -751,7 +861,9 @@ With a load of 21 the response between two nodes came with 228 to 331 MB/s.
 
 The times for gossip leave out encryption and the checks of the consensus layer. A long copy costs so much because its name is the hash of what is packed in it. IDONTWANT keeps most such copies away.
 
-Not written: mplex, and exchange of peers through gossipsub, which the consensus layer doesn't use. No other libp2p program was at hand for a test together with ours.
+Not written: exchange of peers through gossipsub, which the consensus layer doesn't use.
+
+**With others.** `apps/peer_probe` talked with eth-cl-rattle, Lighthouse, Prysm, Teku and Nimbus; [the table](../README.md#with-other-clients) says what worked. Two things came out of it: nodes without yamux, which had no way to speak with this one, and peers that name the first slot of which they have blocks. A request for blocks before that slot is refused, so the probe asks for none. Before a peer lets another one stay, it looks at the status: the digest has to be the same, the head may be at most a slot ahead of the clock, and what is final has to be on the same chain. The probe's status is true: its head is the last block that it has been given, however old. All peers took it. It passes no gossip on, because it can't check any signature, and says goodbye before it goes.
 
 ## Connections over QUIC
 
