@@ -13,7 +13,7 @@ priv fn quiet_slot(mut store: fork_choice.Store, mut rule: FastConfirmation, sec
     if is_on { rule.on_slot(mut store)? }
     let head = store.head()?.place
     let is_full = head > 0 && store.blocks[head].has_late_payload()
-    let wish = Wish { parent: head, slot, is_full, attestations: known, slashings: [], mark: 0 }
+    let wish = Wish { parent: head, slot, is_full, attestations: known, slashings: [], exposed: [], mark: 0 }
     let place = add_block(mut store, make_block(store, secrets, wish)?)?
     if store.blocks[place].has_late_payload() { store.blocks[place].payload = .Valid }
     waiting = cast(mut store, place, slot, false, Vec.filled(96, true))?
@@ -100,6 +100,12 @@ priv fn check_pause(mut store: fork_choice.Store, secrets: Secrets, first_on: u6
     expect(slot_of(store, rule.confirmed_root) == 31, "slot ${slot_of(store, rule.confirmed_root)} is confirmed after a pause")?
 }
 
+/// A block next to the chain, on the block of another slot.
+priv fn block_beside(mut store: fork_choice.Store, secrets: Secrets, parent_slot: u64, slot: u64) -> u64 needs { bls.Blst } fails { transition.Invalid } {
+    let parent = store.find(root_at(mut store, parent_slot)?) ?? 0
+    add_block(mut store, make_block(store, secrets, Wish { parent, slot, is_full: false, attestations: [], slashings: [], exposed: [], mark: 5 })?)?
+}
+
 /// If something is wrong, only what is final counts.
 priv fn check_failure(mut store: fork_choice.Store, secrets: Secrets) needs { bls.Blst } fails { transition.Invalid } {
     let rule = FastConfirmation.new(store)
@@ -111,6 +117,12 @@ priv fn check_failure(mut store: fork_choice.Store, secrets: Secrets) needs { bl
     expect(lost.safe_block_hash(store) == .None, "an unknown block has a payload")?
     lost.on_slot(mut store)?
     expect(lost.confirmed_root == store.finalized.root, "a lost block is confirmed")?
+    // Or it is in another chain, though no older than what the last epoch justified.
+    let aside = block_beside(mut store, secrets, 19, 20)?
+    let wrong = rule.clone()
+    wrong.confirmed_root = store.blocks[aside].root
+    wrong.on_slot(mut store)?
+    expect(wrong.confirmed_root == store.finalized.root, "a block next to the chain stays confirmed")?
     // Nor what tells who counts. What was remembered about it still does.
     let blind = rule.clone()
     blind.current_observed.root = [9; 32]
@@ -145,7 +157,7 @@ priv fn check_resume(mut store: fork_choice.Store, secrets: Secrets) needs { bls
     expect(other.resume(mut store, new)? && other.confirmed_root == new, "a block doesn't count that can't be final yet")?
 
     // A block next to the chain, one that nobody could check, and then one that is right.
-    let aside = add_block(mut store, make_block(store, secrets, Wish { parent: store.find(root_at(mut store, 24)?) ?? 0, slot: 27, is_full: false, attestations: [], slashings: [], mark: 5 })?)?
+    let aside = block_beside(mut store, secrets, 24, 27)?
     let aside_root = store.blocks[aside].root
     expect(!rule.resume(mut store, aside_root)? && rule.confirmed_root == before, "a block next to the chain counts")?
     let right = root_at(mut store, 25)?
@@ -169,7 +181,54 @@ priv fn assert_ok(fork: spec.Fork, wrong: Option<str>) {
     assert wrong == .None
 }
 
-priv enum Case { Steady, Again, Pause(u64), Failure, Resume }
+/// Exactly as much as a limit isn't always enough. Everything here is in units of 1 ETH.
+priv fn check_limits(mut store: fork_choice.Store, secrets: Secrets) needs { bls.Blst } fails { transition.Invalid } {
+    let rule = FastConfirmation.new(store)
+    let waiting: Vec<Ballot> = []
+    for slot in 1..12 { quiet_slot(mut store, mut rule, secrets, mut waiting, slot, false)? }
+    store.on_tick(12 * SLOT_MS)
+    let head = store.head()?.place
+    let view = make_view(store, head, store.blocks[head].parent ?? 0)
+    let count = Count {
+        scores: Vec.filled(store.blocks.len(), [0; 2])
+        since: Vec.filled(17, [0; 3])
+        known_since: Vec.filled(17, [0; 3])
+        gaps: Vec.filled(1, Gap { weight: [0; 3], known: [0; 3], support: [0; 2] })
+        target_votes: 0
+        totals: [800 * ETH; 3]
+        boosts: [40 * ETH; 3]
+    }
+    // The last slot has 100, of which 25 could be dishonest. (100 + 40 + 2 * 25) / 2 is 95.
+    count.since[since_place(view, 11)] = [100 * ETH; 3]
+    count.scores[head] = [95 * ETH, 95 * ETH + 1]
+    expect(!is_confirmed(count, view, store, 0, CURRENT), "as much as the others is enough")?
+    expect(is_confirmed(count, view, store, 0, PREVIOUS), "more than the others isn't enough")?
+
+    // In this epoch 300 of 300 have voted, of which 75 could be dishonest.
+    count.totals = [300 * ETH; 3]
+    count.since[since_place(view, 8)] = [300 * ETH; 3]
+    count.target_votes = 275 * ETH
+    expect(will_target_be_justified(count, view), "two thirds don't justify")?
+    count.target_votes = 275 * ETH - 1
+    expect(!will_target_be_justified(count, view), "less than two thirds justify")?
+    count.target_votes = 175 * ETH
+    expect(!has_no_rival_target(count, view, store), "two thirds are left for a rival, and it can't be justified")?
+    count.target_votes = 175 * ETH + 1
+    expect(has_no_rival_target(count, view, store), "a rival can be justified with less than two thirds")?
+
+    // Everyone attests in a whole epoch, also those without a seat by now. From Izar on, that isn't so.
+    count.totals = [800 * ETH; 3]
+    expect(weight_since(count, view, 8, CURRENT) == 300 * ETH, "half an epoch has everyone")?
+    let later = view.clone()
+    later.now = 16
+    expect(weight_since(count, later, 8, CURRENT) == 800 * ETH, "a whole epoch doesn't have everyone")?
+    later.counts_core = true
+    expect(weight_since(count, later, 8, CURRENT) == 300 * ETH, "a whole epoch has everyone from Izar on")?
+}
+
+priv const ETH: u64 = 1_000_000_000
+
+priv enum Case { Steady, Again, Pause(u64), Failure, Resume, Limits }
 
 priv fn check_case(fork: spec.Fork, case: Case) -> Option<str> needs { bls.Blst } {
     let secrets = make_secrets()
@@ -188,6 +247,7 @@ priv fn check_case(fork: spec.Fork, case: Case) -> Option<str> needs { bls.Blst 
                     .Pause(first_on) => check_pause(mut store, secrets, first_on)?,
                     .Failure => check_failure(mut store, secrets)?,
                     .Resume => check_resume(mut store, secrets)?,
+                    .Limits => check_limits(mut store, secrets)?,
                 }
                 .None
             } catch { transition.Invalid { why } => .Some(why) }
@@ -215,4 +275,8 @@ test "only what is final counts if something is wrong" {
 
 test "a restart" {
     provide { bls.Blst } { for fork in [spec.Fork.Electra, .Gloas] { assert_ok(fork, check_case(fork, .Resume)) } }
+}
+
+test "exactly at the limits" {
+    provide { bls.Blst } { for fork in [spec.Fork.Electra, .Gloas] { assert_ok(fork, check_case(fork, .Limits)) } }
 }

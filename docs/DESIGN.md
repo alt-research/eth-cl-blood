@@ -290,3 +290,31 @@ Times, the best of five runs while other programs kept the machine busy (`speed 
 | Sign, verify, agree on a point | 38 to 48, 46 to 65, 45 to 54 µs |
 
 Not written: the topics that the specification sketches, whose messages are ignored.
+
+## Fast confirmation
+
+A block is final after two epochs. The fast confirmation rule says after about a slot which block can no longer be replaced. It holds if votes arrive within their slot and at most a quarter of the balance is dishonest. The execution client gets the answer as its safe block.
+
+**One pass over the votes.** The specs go through committees, and through all votes, again for each block and each question. But a validator has one last vote, and it attests at most twice in the slots that matter, which are those of the last slot's epoch and of the epoch before. So one pass over the validators makes all the sums: the votes for each block, the balance of all who attest from a slot on until now, that of the slots that stayed empty before a block, and the votes for the current target. Whoever attests twice is counted in the later slot, so that the sums of ranges are right for every range that ends now. After that, each block takes a few additions. There are at most three sets of balances: those of the two checkpoints, and those of the head.
+
+If a block's parent is from before these two epochs, everyone's balance counts as what could vote against it. Before Izar that is what the specs say too, since such a range has a whole epoch in it. From Izar on it makes the rule a little more careful.
+
+**What stays between slots.** The balances at a checkpoint, and the slot in which each validator attests, one byte for each epoch. They only change with the epoch, the branch, or a slashing in the head's chain.
+
+**Where a node isn't like the specs' examples.**
+
+- `on_slot` can be called more than once in a slot. The variables move on once, and what is confirmed can become more.
+- If a node was off when an epoch started, nobody has confirmed the chain again. It goes back to the final block then, and waits for the next epoch. The specs' tests have a call in each slot, so they don't say anything about this.
+- If something fails, or the confirmed block is no longer in the store, only what is final counts.
+
+**Tests.** The official cases are passed with and without forgetting what is final. A slow version has the names and the steps of the functions in the specs, and is compared after each slot on random chains: with votes that are late or missing, empty slots, branches, slashings, optimistic payloads, late payloads, and upgrades to Gloas and to Izar in the middle. The third kind of test tries the promise itself, in a network with two views: honest validators see one, and the node with the rule sees the other. Dishonest ones vote for the head there, and here for a rival that they keep back until its votes are enough. Almost half of the proposers help them. What was confirmed once has to stay in the chain of those who vote.
+
+Times with a million validators in Fulu, `speed confirmation`, one thread of a busy machine, the middle of each kind of slot over two epochs:
+
+| Call | Time |
+|---|---|
+| In most slots | 14 to 15 ms |
+| In the first slot of an epoch, with the balances of a new checkpoint, and confirming the chain again | 53 to 73 ms |
+| In the slot after it, with the seats of a new epoch and the balances of the head | 55 ms |
+
+What could be better: the votes for each block are in fork choice already, if they are weighed with the same checkpoint. Then most slots would only need the seats. That isn't built.
