@@ -41,7 +41,8 @@ All 97,952 published cases that eth-cl-rattle is tested with pass here too.
 | The deposit contract's tree, with its snapshots (EIP-4881) | 512 of 512 cases |
 | Votes, operations and bids that wait for a block, and blocks of all forks made from them | None are published. In the tests, each block of a chain through all forks passes the whole transition with its signatures |
 | Networks' files: `config.yaml`, the first state, nodes to start from | The files of mainnet, Sepolia and Hoodi say the same as what is built in |
-| A validator client: duties, checks, slashing protection, several nodes, from Electra to Heze | 1,601 of 1,601 tests of blocks and gossip have messages that it would have signed the same way (minimal, all forks). It also ran with a made-up network, and all its questions went to our own Beacon API with made-up answers behind it. Not with a real node yet |
+| A private network: its settings, keys and first state, and a script that runs two nodes of finished programs in it | eth-cl-rattle v0.5.2 starts from it and gets final over the forks from Electra to Heze, with 100 % of blocks and votes. For 64 validators from the same words, ethereum-genesis-generator has the same proposers and payload committees ([more](docs/PRIVATE_NET.md)) |
+| A validator client: duties, checks, slashing protection, several nodes, from Electra to Heze | 1,601 of 1,601 tests of blocks and gossip have messages that it would have signed the same way (minimal, all forks). It also ran with a made-up network, and all its questions went to our own Beacon API with made-up answers behind it. With a node of eth-cl-rattle in a private network of Fulu, all its blocks and votes got into the chain; from some epochs after Gloas on, that node misses some of its blocks ([why](docs/PRIVATE_NET.md#limits)) |
 | Izar's keys that sign, and their secrets for RANDAO | 630 of 636 values that the specs' code gave: keys and signatures, secrets and their tree, signing roots. The other six are bids, which only builders sign. The validator client doesn't use them yet |
 | The Beacon API for validators, explorers and light clients, on an HTTP server of its own. No node stands behind it yet | 751 of 751 chains of `sanity`, `finality` and `random` (minimal) are answered as the files say, and the JSON of all containers agrees with the values of 63,482 of 63,482 cases of `ssz_static` (minimal) |
 | Everything else | Not there yet |
@@ -97,6 +98,9 @@ tools/get_discv5_vectors.sh
 blood build beacon.main -o beacon
 ./beacon apply CONFIG.yaml STATE.ssz PATH/TO/BLOCKS
 ./beacon root CONFIG.yaml STATE.ssz
+blood build genesis.main -o genesis
+./genesis network NEW-FOLDER
+tools/private_net/private_net.py --help
 ./beacon replay live CONFIG.yaml STATE.ssz PATH/TO/BLOCKS NEW_FOLDER
 ```
 
@@ -142,6 +146,8 @@ The program names each case that fails, and counts those that it can't run yet. 
 | `pkg/vrf` | The secrets that a validator reveals in its blocks from Izar on |
 | `pkg/validator_core` | What validators do in a slot and what they may sign, without a network |
 | `apps/validator` | The validator client |
+| `apps/genesis` | Makes the files and keys that a private network starts from |
+| `tools/private_net` | Runs two nodes in a private network, and checks what they do |
 | `pkg/web` | A server and a small client for HTTP/1.1 |
 | `pkg/beacon_api` | What the Beacon API answers, whatever keeps the blocks and states |
 | `apps/beacon` | The program. So far it applies saved blocks of a network, by themselves or through the queues, tasks and files of a node, and gives the root of a state |
