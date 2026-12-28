@@ -33,6 +33,7 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | The deposit contract's tree, with its snapshots (EIP-4881) | 512 of 512 cases |
 | Votes, operations and bids that wait for a block, and blocks of all forks made from them | None are published. In the tests, each block of a chain through all forks passes the whole transition with its signatures |
 | Networks' files: `config.yaml`, the first state, nodes to start from | The files of mainnet, Sepolia and Hoodi say the same as what is built in |
+| The Beacon API for validators, explorers and light clients, on an HTTP server of its own. No node stands behind it yet | 751 of 751 chains of `sanity`, `finality` and `random` (minimal) are answered as the files say, and the JSON of all containers agrees with the values of 63,482 of 63,482 cases of `ssz_static` (minimal) |
 | Everything else | Not there yet |
 
 ## Try it
@@ -59,6 +60,8 @@ tools/get_discv5_vectors.sh
 ./conformance discv5 .native/discv5/discv5-wire-test-vectors.md
 ./conformance slashing PATH/TO/SLASHING-PROTECTION-TESTS
 ./conformance storage PATH/TO/TESTS NEW-FOLDER
+./conformance api PATH/TO/TESTS minimal
+./conformance api-speed PATH/TO/NETWORK STATE.ssz
 blood build beacon.main -o beacon
 ./beacon apply CONFIG.yaml STATE.ssz PATH/TO/BLOCKS
 ./beacon root CONFIG.yaml STATE.ssz
@@ -94,6 +97,8 @@ The program names each case that fails, and counts those that it can't run yet.
 | `pkg/slashing_protection` | What a validator has signed, on disk before it signs again |
 | `pkg/storage` | What a node keeps on disk |
 | `pkg/keystore` | Files with secret keys, and keys from seeds and mnemonics |
+| `pkg/web` | A server and a small client for HTTP/1.1 |
+| `pkg/beacon_api` | What the Beacon API answers, whatever keeps the blocks and states |
 | `apps/beacon` | The program. So far it applies saved blocks of a network, and gives the root of a state |
 | `apps/conformance` | Runs the official tests |
 | `apps/speed` | Times the parts that take most of the time |

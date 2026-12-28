@@ -550,6 +550,58 @@ Measured with real blocks of mainnet, 450 in 452 slots, and with states of 2,425
 
 Differences grow with the distance to the whole state. Up to 256 epochs may lie between them, and more than 32 weren't measured. The blocks of the large folder have 148 bytes and were made up for this. Opening reads only the index of a pack, so their size matters little. The program for the states needed 3.2 GB of memory at most, since a difference needs both states in memory; opening the large folder needed 0.2 GB.
 
+## The HTTP server
+
+`web` is a server and a small client for HTTP/1.1, on Blood's `std` alone. Blood has a package `http`, which `engine_link` uses. It keeps a whole answer in memory before it sends the first byte, and brings TLS and its cryptography along. A state has 248 MB on Hoodi as SSZ and 749 MB as JSON, so this server sends an answer while it is made.
+
+One task looks after all connections, and none of them can hold it up, since it never waits for a single client. A request goes to one of 8 workers when all of it has come. The worker gives the connection back with whatever the client has not taken yet. Only an answer that is sent while it is made keeps its worker, and at most half of the workers do that at a time. Past that, a long answer is collected in memory first. So small questions are answered while others fetch states.
+
+What a stranger can send has limits, all of them in `Settings`:
+
+- **Room.** 256 connections, 64 of them listeners; 16 KiB for a head; 8 MiB for most bodies and 32 MiB for blocks with blobs; 256 MiB for all bodies that are on their way in, and 1 GiB for answers on their way out. If there are too many clients, those that have been silent for two seconds go first.
+- **Time.** 10 seconds for a head. Bodies and answers get 20 seconds and then have to move at 64 KiB per second, or at 512 KiB per second if they keep a worker.
+- **Form.** Two lengths, a length beside chunks, spaces in the names of fields, or a bare line feed end the connection, for these are how requests are smuggled past others. An answer that fails halfway is cut off, so nobody takes it for a whole one.
+- **Names.** The server listens on 127.0.0.1 unless told otherwise, and can be given the only names that it may be called by. That keeps out web pages whose own name leads to this machine. A page can also send plain forms anywhere without asking, so a body has to say that it is JSON or SSZ.
+
+Listeners get each event once it is there, and a comment every 15 seconds. One for whom 4 MiB wait is cut off, and the others notice nothing. `Remote.stop` lets the answers that are being made go out, for at most 5 seconds.
+
+The client keeps one connection and has limits of the same kind. It asks again on a new connection only if the old one ended before any of the answer came, and only what may be asked twice.
+
+## The Beacon API
+
+`beacon_api` answers 98 kinds of requests of the [Beacon API](https://github.com/ethereum/beacon-APIs). It doesn't know where a node has its blocks and states. What it asks is in three services: `Chain` for blocks, states and the node itself, `Work` for whatever validators ask for and hand in, and `Records` for what explorers and light clients want. A node can start with `Chain` alone: the others have layers without anything, which answer 501.
+
+The JSON of every container comes from the same derive as its SSZ. Fields, their order and the forks they belong to are written once. Two marks are for names or numbers that the API has in another way than the specs. Numbers are text in this JSON, and the reader takes nothing else.
+
+Long answers are never whole in memory. A `Walk` remembers how far a state has been written, in JSON or in SSZ, and the writer goes on from there once the last part is sent. The offsets in SSZ stand before the data that they lead to, so the length of each list is worked out first. With Hoodi's state, SSZ in one piece took 666 and 714 ms and in parts 294 ms. Even copying it once into new memory takes half a second on that machine.
+
+`conformance api-speed` asks over real connections for a state of Hoodi with 1,737,025 validators. The server and the client were in one program, on a shared cloud machine (AMD EPYC 7B12, 32 threads) with other work on it, with 6 threads and the lowest priority. The times are medians of five, from the question to the last byte.
+
+| | Size | Time |
+|---|---|---|
+| All validators, JSON | 833 MB | 841 ms |
+| All active validators, JSON | 519 MB | 579 ms |
+| One validator in 1,000, JSON | 0.8 MB | 4.5 ms |
+| All balances, JSON | 73 MB | 191 ms |
+| All balances, SSZ | 28 MB | 103 ms |
+| The state, SSZ | 248 MB | 294 ms |
+| The state, JSON | 749 MB | 735 ms |
+| Committees of an epoch, the first time | 10 MB | 140 ms |
+| The same again | 10 MB | 35 ms |
+| Attester duties of one validator in 1,000 | 0.3 MB | 1.6 ms |
+| Proposer duties | 5 KB | 0.3 ms |
+| Sync committee duties of one validator in 1,000 | | 1.1 ms |
+| Whether the node is synced | | 0.3 ms, 99 of 100 within 0.5 ms |
+| The same while all validators or the state are sent | | 0.3 ms, 99 of 100 within 0.5 ms |
+
+The machine's other work matters a lot: in two earlier runs, all validators took 1.2 and 2.8 seconds. Nothing here computes roots or blocks beside the API, as a real node does, so these times can't be compared with those of whole clients.
+
+The description leaves some things open, and clients differ in them. Here, a validator whose balance is gone is `withdrawal_done` if its effective balance is zero, as in Lighthouse and Nimbus. Duties leave out validators that the state doesn't know, so one new validator doesn't cost the others their duties. If some things in a list are refused, the rest is taken, and the answer names each that failed. A block that was published but can't be imported gets 202.
+
+`conformance api` asks for the states, blocks and duties of 751 chains from the official tests (`sanity` and others of the minimal preset, all forks), and compares the answers with the files: SSZ byte for byte, JSON by reading it back, and votes and proposers with what the blocks say.
+
+Not there yet: the selections for committees and sync committees, which are for validators with split keys, answer 501. Of old versions of a route, only those are there that programs still use.
+
 ## Keys of the network
 
 Node records, discovery and libp2p use the curve secp256k1. `pkg/secp256k1` binds [libsecp256k1](https://github.com/bitcoin-core/secp256k1) for that, since secret keys are used on data that others choose, and that library is built and tested to take the same time for all of them. Its own test for this (`ctime_tests.c`, under MemorySanitizer) reports nothing for the build that `tools/get_secp256k1.sh` makes, except that this test has no assembly.
