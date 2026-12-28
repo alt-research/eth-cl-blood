@@ -1,32 +1,68 @@
 /// Nodes with real sockets, all of them on this machine.
 namespace libp2p.node
 
+// A node has to be closed on every way out of a test. So nothing fails here as long as there is one,
+// and what must not go wrong is asserted.
+
 priv fn here(port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(port) }
 
 /// A node that listens on a port that the system chooses.
 priv fn make_node(number: u8, change: |mut Settings|) -> Node
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, secp256k1.Native } fails { std.sys.IoError, std.NotFound } {
-    let h = make_host(number, [.StatusV2, .Ping, .BlocksByRange, .MetaDataV3])?
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, libp2p.quic.Engine, secp256k1.Native } {
+    let .Ok(h) = move try make_host(number, [.StatusV2, .Ping, .BlocksByRange, .MetaDataV3]) else { assert false }
     change(mut h.settings)
-    Node.open(h, .Some(here(0)))?
+    let .Ok(n) = move try Node.open(h, .Some(here(0))) else { assert false }
+    n
 }
 
 priv fn same(mut _s: Settings) {}
 
+priv fn turn(mut n: Node, wait: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Ends, libp2p.quic.Engine, secp256k1.Native } {
+    assert (try n.turn(wait)).is_ok()
+}
+
+/// Dials a node on this machine, at its ports for TCP and QUIC.
+priv fn dial_here(mut n: Node, tcp: Option<u16>, quic: Option<u16>, id: Option<libp2p.PeerId>) -> Conn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, libp2p.quic.Engine } {
+    let first: Option<std.sys.SocketAddr> = if tcp is .Some(port) { .Some(here(port)) } else { .None }
+    let second: Option<std.sys.SocketAddr> = if quic is .Some(port) { .Some(here(port)) } else { .None }
+    let .Ok(conn) = try n.dial(first, second, id) else { assert false }
+    conn
+}
+
 /// Lets both go on until each has as many events as expected, or for a minute.
 priv fn drive(mut a: Node, mut b: Node, first: u64, second: u64) -> (Vec<Event>, Vec<Event>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Ends, secp256k1.Native }
-    fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Ends, libp2p.quic.Engine, secp256k1.Native } {
     let at_first: Vec<Event> = []
     let at_second: Vec<Event> = []
     let end = clock() + 60_000
     while (at_first.len() < first || at_second.len() < second) && clock() < end {
-        a.turn(1)?
-        b.turn(1)?
+        turn(mut a, 1)
+        turn(mut b, 1)
         for event in move a.host.take_events() { at_first.push(move event) }
         for event in move b.host.take_events() { at_second.push(move event) }
     }
     (at_first, at_second)
+}
+
+/// The socket of somebody who has connected to a port.
+priv fn connect(port: u16) -> i32 needs { std.sys.Net } {
+    let .Ok(fd) = move try std.sys.Net.connect(here(port), .None) else { assert false }
+    std.os.into_raw(move fd)
+}
+
+/// Has calls for a socket not wait.
+priv fn be_quick(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let set = try std.sys.Net.set_nonblocking(fd, true)
+    let _ = std.os.into_raw(move fd)
+    assert set.is_ok()
+}
+
+priv fn make_service(move n: Node) -> Service needs { std.sys.Net, std.sys.Poll, std.sys.Clock, libp2p.quic.Engine } {
+    let .Ok(s) = move try Service.new(move n) else { assert false }
+    s
 }
 
 extern service Look { fn getsockopt(fd: i32, level: i32, name: i32, mut value: i32, mut size: u32) -> i32 = "getsockopt" }
@@ -38,49 +74,66 @@ priv fn is_in_a_hurry(fd: i32) -> bool needs { Look } {
 }
 
 test "two nodes with sockets" {
-    provide { std.sys.Host, Look, Ends, secp256k1.Native } {
-        let a = make_node(1, same)?
-        let b = make_node(2, same)?
-        let now = clock()
-        assert a.host.gossip.subscribe(DIGEST, .Block, block_config(), now)
-        assert b.host.gossip.subscribe(DIGEST, .Block, block_config(), now)
-        let conn = a.dial(here(b.port() ?? 0), .Some(b.host.id))?
-        let (first, second) = drive(mut a, mut b, 3, 3)?
-        assert kinds(first).contains("connected") && kinds(first).contains("identified") && kinds(first).contains("subscribed")
-        assert kinds(second).contains("connected") && kinds(second).contains("identified") && kinds(second).contains("subscribed")
+    provide { std.sys.Host, Look, Ends, libp2p.quic.Engine.Missing, secp256k1.Native } {
+        let a = make_node(1, same)
+        let b = make_node(2, same)
+        exchange(mut a, mut b, b.port(), .None, "/tcp/")
         // Neither lets a small piece wait for the one before, which can take 40 ms.
+        let conn = dial_here(mut a, b.port(), .None, .Some(b.host.id))
+        let _ = drive(mut a, mut b, 2, 2)
+        assert !a.host.is_over(conn)
         assert is_in_a_hurry(a.sockets[0].fd) && is_in_a_hurry(b.sockets[0].fd) && !is_in_a_hurry(b.listener)
-        // Each sees where the other is.
-        let .Some(i) = first.find_index({ event => event is .Identified { .. } }) else { assert false }
-        let .Identified { info, .. } = first[i] else { assert false }
-        let .Some(seen) = info.observed else { assert false }
-        assert seen.text().starts_with("/ip4/127.0.0.1/tcp/")
-        // Gossip in both directions.
-        assert a.host.gossip.publish(DIGEST, .Block, b"from the first", clock()).is_some()
-        assert b.host.gossip.publish(DIGEST, .Block, b"from the second", clock()).is_some()
-        let (first, second) = drive(mut a, mut b, 1, 1)?
-        let .Message { ssz, .. } = first[0] else { assert false }
-        assert ssz == b"from the second"
-        let .Message { ssz, .. } = second[0] else { assert false }
-        assert ssz == b"from the first"
-        // A request with a response that doesn't fit into any buffer.
-        a.host.ask(conn, 1, [blocks(4)], clock())
-        let (_, second) = drive(mut a, mut b, 0, 1)?
-        let .Asked { conn: from, stream, .. } = second[0] else { assert false }
-        let block: Vec<u8> = []
-        for i in 0..150_000 { block.push_bytes(std.crypto.sha256("block $i")) }
-        for _ in 0..4 { assert b.host.respond(from, stream, DIGEST, block) }
-        b.host.end_response(from, stream)
-        let (first, _) = drive(mut a, mut b, 5, 0)?
-        assert first.len() == 5 && first[4] == .Answered { conn, request: 1 }
-        for event in first[..4] { assert event == .Chunk { conn, request: 1, chunk: .Data { digest: DIGEST, ssz: block.clone() } } }
-        a.host.disconnect(conn, clock())
-        let (first, second) = drive(mut a, mut b, 1, 1)?
-        assert kinds(first) == ["disconnected Why.Ended"] && kinds(second) == ["disconnected Why.Left"]
-        assert a.host.len() == 0 && b.host.len() == 0
         a.close()
         b.close()
     }
+}
+
+/// All that two nodes do with each other: the first dials the second at the ports for TCP and QUIC, and
+/// `part` says how addresses of the transport look that they should have in the end.
+priv fn exchange(mut a: Node, mut b: Node, tcp: Option<u16>, quic: Option<u16>, part: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Ends, libp2p.quic.Engine, secp256k1.Native } {
+    let now = clock()
+    assert a.host.gossip.subscribe(DIGEST, .Block, block_config(), now)
+    assert b.host.gossip.subscribe(DIGEST, .Block, block_config(), now)
+    let conn = dial_here(mut a, tcp, quic, .Some(b.host.id))
+    let (first, second) = drive(mut a, mut b, 3, 3)
+    assert kinds(first).contains("connected") && kinds(first).contains("identified") && kinds(first).contains("subscribed")
+    assert kinds(second).contains("connected") && kinds(second).contains("identified") && kinds(second).contains("subscribed")
+    let .Connected { id, address, is_dialed, .. } = first[0] else { assert false }
+    assert id == b.host.id && is_dialed && address.text().contains(part)
+    let .Connected { id, address, is_dialed, .. } = second[0] else { assert false }
+    assert id == a.host.id && !is_dialed && address.text().contains(part)
+    // Each sees where the other is, and hears where it can be reached.
+    let .Some(i) = first.find_index({ event => event is .Identified { .. } }) else { assert false }
+    let .Identified { info, .. } = first[i] else { assert false }
+    let .Some(seen) = info.observed else { assert false }
+    assert seen == address && info.addresses == b.host.settings.addresses
+    // Gossip in both directions.
+    let one = std.bytes.of_str("from the first over $part at $now")
+    let two = std.bytes.of_str("from the second over $part at $now")
+    assert a.host.gossip.publish(DIGEST, .Block, one, clock()).is_some()
+    assert b.host.gossip.publish(DIGEST, .Block, two, clock()).is_some()
+    let (first, second) = drive(mut a, mut b, 1, 1)
+    let .Message { ssz, .. } = first[0] else { assert false }
+    assert ssz == two
+    let .Message { ssz, .. } = second[0] else { assert false }
+    assert ssz == one
+    // A request whose response has 32 MiB, which don't fit into any buffer.
+    a.host.ask(conn, 1, [blocks(7)], clock())
+    let (_, second) = drive(mut a, mut b, 0, 1)
+    let .Asked { conn: from, stream, .. } = second[0] else { assert false }
+    let block: Vec<u8> = []
+    for i in 0..150_000 { block.push_bytes(std.crypto.sha256("block $i")) }
+    for _ in 0..7 { assert b.host.respond(from, stream, DIGEST, block) }
+    assert b.host.waiting(from, stream) >= 33_554_432
+    b.host.end_response(from, stream)
+    let (first, _) = drive(mut a, mut b, 8, 0)
+    assert first.len() == 8 && first[7] == .Answered { conn, request: 1 }
+    for event in first[..7] { assert event == .Chunk { conn, request: 1, chunk: .Data { digest: DIGEST, ssz: block.clone() } } }
+    a.host.disconnect(conn, clock())
+    let (first, second) = drive(mut a, mut b, 1, 1)
+    assert kinds(first) == ["disconnected Why.Ended"] && kinds(second) == ["disconnected Why.Left"]
+    assert a.host.len() == 0 && b.host.len() == 0
 }
 
 /// Whether the other end of a socket has closed it, or does so soon.
@@ -101,36 +154,34 @@ priv fn is_closed(raw: i32) -> bool needs { std.sys.Net, std.sys.Clock } {
 }
 
 test "nodes that can't be reached" {
-    provide { std.sys.Host, Ends, secp256k1.Native } {
-        let a = make_node(1, same)?
-        let b = make_node(2, { mut s => s.most_from_one = 2 })?
+    provide { std.sys.Host, Ends, libp2p.quic.Engine.Missing, secp256k1.Native } {
+        let a = make_node(1, same)
+        let b = make_node(2, { mut s => s.most_from_one = 2 })
         let port = b.port() ?? 0
         // Somebody who only makes connections has two of them, and no more.
         let sockets: Vec<i32> = []
-        for _ in 0..4 { sockets.push(std.os.into_raw(std.sys.Net.connect(here(port), .None)?)) }
-        for _ in 0..20 { b.turn(5)? }
+        for _ in 0..4 { sockets.push(connect(port)) }
+        for _ in 0..20 { turn(mut b, 5) }
         // A look at the queue that finds nothing doesn't stop the listener.
         assert b.host.len() == 2 && b.is_listening
-        let conn = a.dial(here(port), .Some(b.host.id))?
-        let (first, _) = drive(mut a, mut b, 1, 0)?
+        let conn = dial_here(mut a, .Some(port), .None, .Some(b.host.id))
+        let (first, _) = drive(mut a, mut b, 1, 0)
         assert first == [.Disconnected { conn, why: .Left }]
         for fd in sockets { close_socket(fd) }
-        let (_, second) = drive(mut a, mut b, 0, 2)?
+        let (_, second) = drive(mut a, mut b, 0, 2)
         assert kinds(second) == ["disconnected Why.Left", "disconnected Why.Left"] && b.host.len() == 0
         // Bytes that make no sense.
-        let fd = std.sys.Net.connect(here(port), .None)?
-        let sent = try std.sys.Net.send(fd, b"GET / HTTP/1.1\r\nHost: somebody\r\nUser-Agent: somebody who speaks another protocol\r\n\r\n")
-        let raw = std.os.into_raw(move fd)
-        assert sent.is_ok()
-        let (_, second) = drive(mut a, mut b, 0, 1)?
+        let raw = connect(port)
+        write_all(raw, b"GET / HTTP/1.1\r\nHost: somebody\r\nUser-Agent: somebody who speaks another protocol\r\n\r\n")
+        let (_, second) = drive(mut a, mut b, 0, 1)
         assert is_closed(raw)
         close_socket(raw)
         assert second.len() == 1 && second[0] is .Disconnected { why: .Broken(_), .. }
         // Nobody is there any more.
         b.close()
-        let conn = a.dial(here(port), .None)?
+        let conn = dial_here(mut a, .Some(port), .None, .None)
         let end = clock() + 5000
-        while a.host.len() > 0 && clock() < end { a.turn(5)? }
+        while a.host.len() > 0 && clock() < end { turn(mut a, 5) }
         assert a.host.take_events() == [.Disconnected { conn, why: .Unreachable }]
         a.close()
     }
@@ -146,33 +197,38 @@ priv fn await_news(s: Service, mut seen: Vec<Event>, name: str) -> bool {
 }
 
 test "nodes with tasks of their own" {
-    provide { std.sys.Host, Ends, std.tasks.PoolTasks, secp256k1.Native } {
-        let a = make_node(1, same)?
-        let b = make_node(2, { mut s => s.most_waiting = 1_000_000 })?
-        let port = b.port() ?? 0
-        let id = b.host.id
-        let first = Service.new(move a)?
-        let .Ok(second) = try Service.new(move b) else {
-            first.release()
-            assert false
-        }
-        let is_right = scope {
-            let one = fork { first.run()? }
-            let two = fork { second.run()? }
-            let is_right = talk(first, second, port, id)
-            let _ = first.tell(.Stop)
-            let _ = second.tell(.Stop)
-            let one_ended = one.join().is_ok()
-            let two_ended = two.join().is_ok()
-            is_right && one_ended && two_ended
-        }
-        assert is_right
-        // Nobody listens any more.
-        assert !first.tell(.Stop)
-        while first.next() is .Some(_) {}
-        first.release()
-        second.release()
+    provide { std.sys.Host, Ends, libp2p.quic.Engine.Missing, std.tasks.PoolTasks, secp256k1.Native } {
+        let a = make_node(1, same)
+        let b = make_node(2, { mut s => s.most_waiting = 1_000_000 })
+        let port = b.port()
+        run_both(move a, move b, port, .None)
     }
+}
+
+/// Runs a node that can be reached at some ports, and one that dials it, each in a task.
+priv fn run_both(move a: Node, move b: Node, tcp: Option<u16>, quic: Option<u16>)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Ends, libp2p.quic.Engine, secp256k1.Native, std.tasks.Tasks,
+    } {
+    let id = b.host.id
+    let first = make_service(move a)
+    let second = make_service(move b)
+    let is_right = scope {
+        let one = fork { first.run()? }
+        let two = fork { second.run()? }
+        let is_right = talk(first, second, tcp, quic, id)
+        let _ = first.tell(.Stop)
+        let _ = second.tell(.Stop)
+        let one_ended = one.join().is_ok()
+        let two_ended = two.join().is_ok()
+        is_right && one_ended && two_ended
+    }
+    assert is_right
+    // Nobody listens any more.
+    assert !first.tell(.Stop)
+    while first.next() is .Some(_) {}
+    first.release()
+    second.release()
 }
 
 /// Whether a request fails because its stream was cut off.
@@ -180,14 +236,17 @@ priv fn await_failure(s: Service, mut seen: Vec<Event>) -> bool {
     await_news(s, mut seen, "failed Failure.Cut")
 }
 
-priv fn talk(first: Service, second: Service, port: u16, id: libp2p.PeerId) -> bool {
+priv fn talk(first: Service, second: Service, tcp: Option<u16>, quic: Option<u16>, id: libp2p.PeerId) -> bool {
+    let at_tcp: Option<std.sys.SocketAddr> = if tcp is .Some(port) { .Some(here(port)) } else { .None }
+    let at_quic: Option<std.sys.SocketAddr> = if quic is .Some(port) { .Some(here(port)) } else { .None }
     let at_first: Vec<Event> = []
     let at_second: Vec<Event> = []
     let _ = first.tell(.Subscribe { digest: DIGEST, topic: .Block, config: block_config() })
     let _ = second.tell(.Subscribe { digest: DIGEST, topic: .Block, config: block_config() })
-    if !first.tell(.Dial { address: here(port), id: .Some(id) }) { return false }
+    if !first.tell(.Dial { tcp: at_tcp, quic: at_quic, id: .Some(id) }) { return false }
     if !await_news(first, mut at_first, "subscribed") || !await_news(second, mut at_second, "subscribed") { return false }
-    let .Dialing { conn, .. } = at_first[0] else { return false }
+    let .Dialing { conn, tcp: first_at, quic: second_at, id: other } = at_first[0] else { return false }
+    if first_at != at_tcp || second_at != at_quic || other != .Some(id) { return false }
     let _ = first.tell(.Publish { digest: DIGEST, topic: .Block, ssz: b"a block" })
     if !await_news(second, mut at_second, "message") { return false }
     // The node hears of a command at once, and not only when it looks at the clock.
@@ -233,18 +292,18 @@ priv fn talk(first: Service, second: Service, port: u16, id: libp2p.PeerId) -> b
     // A node that stops says goodbye to all, and its last events come too.
     at_first.clear()
     at_second.clear()
-    let _ = first.tell(.Dial { address: here(port), id: .Some(id) })
+    let _ = first.tell(.Dial { tcp: at_tcp, quic: at_quic, id: .Some(id) })
     if !await_news(first, mut at_first, "connected") || !await_news(second, mut at_second, "connected") { return false }
     let _ = second.tell(.Stop)
     await_news(second, mut at_second, "disconnected Why.Ended") && await_news(first, mut at_first, "disconnected Why.Left")
 }
 
 /// Writes bytes to a socket, which has room for them.
-priv fn write_all(raw: i32, bytes: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn write_all(raw: i32, bytes: [u8]) needs { std.sys.Net } {
     let fd = std.os.from_raw(raw)
     let result = try std.sys.Net.send(fd, bytes)
     let _ = std.os.into_raw(move fd)
-    result?
+    assert result.is_ok()
 }
 
 /// What a socket has now.
@@ -259,17 +318,15 @@ priv fn read_some(raw: i32) -> Vec<u8> needs { std.sys.Net } {
 /// A peer with a wide window that doesn't read for some time, and says nothing when it does again.
 /// The rest has to come without anything that wakes the node, except that there is room again.
 test "a socket that is full" {
-    provide { std.sys.Host, Ends, secp256k1.Native } {
-        let b = make_node(2, same)?
-        let fd = std.sys.Net.connect(here(b.port() ?? 0), .None)?
-        let set = try std.sys.Net.set_nonblocking(fd, true)
-        let raw = std.os.into_raw(move fd)
-        set?
+    provide { std.sys.Host, Ends, libp2p.quic.Engine.Missing, secp256k1.Native } {
+        let b = make_node(2, same)
+        let raw = connect(b.port() ?? 0)
+        be_quick(raw)
         let bytes: [u8; 32] = [77; 32]
         let .Some(secret) = move secp256k1.SecretKey.read(bytes) else { assert false }
         let keys = libp2p.NoiseKeys.new(secret, [78; 32])
         secret.wipe()
-        let connection = libp2p.Connection.dial(keys, entropy()?, .Some(b.host.id), gossip_names(), libp2p.Limits {}, 0)
+        let connection = libp2p.Connection.dial(keys, [79; 32], .Some(b.host.id), gossip_names(), libp2p.Limits {}, 0)
         let events: Vec<libp2p.Event> = []
         let stream: Option<u32> = .None
         let from: Option<(Conn, u32)> = .None
@@ -280,17 +337,17 @@ test "a socket that is full" {
                 assert connection.send(stream ?? 0, libp2p.reqresp.write_request(.BlocksByRange, [9; 24]))
             }
             connection.fill()
-            write_all(raw, connection.output.view_of())?
+            write_all(raw, connection.output.view_of())
             connection.output.drop(connection.output.len())
-            b.turn(1)?
-            let _ = connection.receive(keys, read_some(raw), mut events)?
+            turn(mut b, 1)
+            assert (try connection.receive(keys, read_some(raw), mut events)).is_ok()
             for event in b.host.take_events() { if event is .Asked { conn, stream, .. } { from = .Some((conn, stream)) } }
         }
         let .Some((conn, number)) = from else { assert false }
         let ours = stream ?? 0
         // More than any system keeps for a socket.
         for _ in 0..4 { assert b.host.respond_framed(conn, number, DIGEST, 7_000_000, Vec.filled(7_000_000, 0u8)) }
-        for _ in 0..50 { b.turn(1)? }
+        for _ in 0..50 { turn(mut b, 1) }
         assert b.sockets[conn.place.to_u64()].is_full && b.is_listening
         let size: u64 = 0
         // How often in a row there was nothing. Without the word that there is room, the node would only
@@ -302,9 +359,9 @@ test "a socket that is full" {
             let bytes = read_some(raw)
             empty = if bytes.len() == 0 { empty + 1 } else { 0 }
             events.clear()
-            connection.receive(keys, bytes, mut events)?
+            assert (try connection.receive(keys, bytes, mut events)).is_ok()
             for event in events { if event is .Data { stream: other, bytes } { if other == ours { size += bytes.len() } } }
-            b.turn(1)?
+            turn(mut b, 1)
         }
         close_socket(raw)
         b.close()
@@ -315,7 +372,7 @@ test "a socket that is full" {
 /// Somebody who never answers a call: the queue of the listener is full, so the system lets others
 /// wait.
 test "a call that takes too long" {
-    provide { std.sys.Host, Ends, secp256k1.Native } {
+    provide { std.sys.Host, Ends, libp2p.quic.Engine.Missing, secp256k1.Native } {
         let listener = std.sys.Net.listen(here(0), std.sys.ListenOptions { backlog: 1 })?
         let port = try std.sys.Net.local_port(listener)
         let raw = std.os.into_raw(move listener)
@@ -327,12 +384,12 @@ test "a call that takes too long" {
                 .InProgress { fd } => std.os.into_raw(move fd),
             })
         }
-        let a = make_node(1, same)?
-        let conn = a.dial(here(port), .None)?
-        for _ in 0..20 { a.turn(1)? }
+        let a = make_node(1, same)
+        let conn = dial_here(mut a, .Some(port), .None, .None)
+        for _ in 0..20 { turn(mut a, 1) }
         assert !a.sockets[0].is_up && a.host.len() == 1 && a.host.take_events().len() == 0
         a.host.tick(clock() + 20_000)
-        a.turn(1)?
+        turn(mut a, 1)
         let events = a.host.take_events()
         assert a.host.len() == 0 && a.sockets[0].fd == -1
         assert events == [.Disconnected { conn, why: .Broken(.TooSlow) }]
