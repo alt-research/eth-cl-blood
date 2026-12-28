@@ -13,14 +13,10 @@ priv struct Keeper {
     told: Vec<[u8; 32]>
     /// The head that they know.
     head: [u8; 32]
-    /// One that they don't know yet since its state is still being made, and whether it was said to be optimistic.
-    late_head: Option<([u8; 32], bool)>
-    /// The last final block, as long as the pools haven't seen its state.
-    late_final: Option<[u8; 32]>
 }
 
 priv fn bring_chain(chain: Chain, posts: std.sync.Channel<Post>, hall: Hall, doors: Doors) needs { bls.Blst, std.sys.Clock } {
-    let keeper = Keeper { slot: .None, told: [], head: chain.board.view().head, late_head: .None, late_final: .None }
+    let keeper = Keeper { slot: .None, told: [], head: chain.board.view().head }
     loop {
         let .Some(events) = chain.outbox.next(KEEPER_WAIT_MS) else { return }
         keeper.keep(chain, hall, events)
@@ -50,17 +46,15 @@ pub fn Keeper.keep(mut k: Keeper, chain: Chain, hall: Hall, events: Vec<Event>) 
     for event in events {
         match event {
             .Accepted { message: .Preferences(signed), .. } => Shared.with_mutex(hall.wishes) { mut wishes => wishes.prefer(signed) },
-            .Final { checkpoint, .. } => { k.late_final = .Some(checkpoint.root) }
+            .Final { checkpoint, .. } => {
+                let .Some(state) = move chain.board.state(checkpoint.root) else { continue }
+                let s = hall.station.rules_of(hall.station.era_at_slot(state.slot).fork)
+                Shared.with_mutex(hall.pools) { mut waiting => waiting.on_finalized(state, s) }
+                ssz.Live.release(move state)
+            }
             _ => {}
         }
     }
-    let .Some(root) = k.late_final else { return }
-    // Now and then that state has to be made again first.
-    let .Some(state) = move chain.board.state(root) else { return }
-    let s = hall.station.rules_of(hall.station.era_at_slot(state.slot).fork)
-    Shared.with_mutex(hall.pools) { mut waiting => waiting.on_finalized(state, s) }
-    ssz.Live.release(move state)
-    k.late_final = .None
 }
 
 /// What the pools ask for, from what the gossip rules say.
@@ -100,7 +94,6 @@ priv fn add_message(mut waiting: pools.Pools, station: Station, message: Message
 /// Tells the API's listeners what has happened. News that nobody waits for aren't written.
 pub fn Keeper.tell_news(mut k: Keeper, chain: Chain, hall: Hall, remote: web.Remote, events: Vec<Event>) {
     let view = chain.board.view()
-    if std.mem.take(mut k.late_head) is .Some((root, is_optimistic)) && root == view.head { k.tell_head(chain, hall, remote, view, root, is_optimistic) }
     for event in events {
         match event {
             .Accepted { message, .. } => tell_message(hall.station, remote, message),
@@ -148,19 +141,13 @@ priv fn bid_of(chain: Chain, root: [u8; 32]) -> Option<(u64, [u8; 32])> {
 
 pub fn Keeper.tell_head(mut k: Keeper, chain: Chain, hall: Hall, remote: web.Remote, view: View, root: [u8; 32], is_optimistic: bool) {
     let old = k.head
-    let .Some(i) = view.find(root) else {
-        k.head = root
-        return
-    }
+    k.head = root
+    let .Some(i) = view.find(root) else { return }
     let place = view.places[i]
     let s = hall.station.network
     let epoch = place.slot / s.slots_per_epoch
     if beacon_api.wants(remote, .Head) || beacon_api.wants(remote, .HeadV2) {
-        let .Some(state) = move chain.board.state(root) else {
-            // While nothing is final, that of an old block may have to be made again. Then they hear of it later.
-            k.late_head = .Some((root, is_optimistic))
-            return
-        }
+        let .Some(state) = move chain.board.state(root) else { return }
         let first = if hall.first is .Some((known, _)) { known } else { ssz.ZERO_ROOT }
         let current = root_before_epoch(state, s, epoch) ?? first
         let previous = root_before_epoch(state, s, epoch.saturating_sub(1)) ?? first
@@ -172,7 +159,6 @@ pub fn Keeper.tell_head(mut k: Keeper, chain: Chain, hall: Hall, remote: web.Rem
         if beacon_api.wants(remote, .Head) { beacon_api.tell(remote, beacon_api.head_news(change)) }
         if beacon_api.wants(remote, .HeadV2) { beacon_api.tell(remote, beacon_api.head_v2_news(s.fork_at(epoch), change)) }
     }
-    k.head = root
     if old == root || !beacon_api.wants(remote, .ChainReorg) { return }
     let .Some(before) = view.find(old) else { return }
     let (at, from) = (i, before)
