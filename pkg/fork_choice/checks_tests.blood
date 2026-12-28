@@ -1,0 +1,406 @@
+/// What others send with real signatures: each thing that is wrong about it has to be noticed.
+namespace fork_choice
+
+priv const GWEI_32: u64 = 32_000_000_000
+
+/// The signature of a validator. Their secrets are the numbers from one on.
+priv fn sign_as(index: u64, message: [u8; 32]) -> bls.Signature needs { bls.Blst } {
+    let bytes: [u8; 32] = [0; 32]
+    bytes[31] = (index + 1).to_u8()
+    match move bls.SecretKey.read(bytes) {
+        .Some(secret) => {
+            let signature = secret.sign(message)
+            secret.wipe()
+            signature
+        }
+        .None => bls.Signature.sum([]),
+    }
+}
+
+priv fn public_key(index: u64) -> [u8; 48] needs { bls.Blst } {
+    let bytes: [u8; 32] = [0; 32]
+    bytes[31] = (index + 1).to_u8()
+    match move bls.SecretKey.read(bytes) {
+        .Some(secret) => {
+            let key = secret.public_key().write()
+            secret.wipe()
+            key
+        }
+        .None => [0; 48],
+    }
+}
+
+/// A chain of blocks, one in each slot, with 64 validators who can sign.
+priv fn signed_chain(fork: spec.Fork, count: u64) -> Store needs { bls.Blst } fails { transition.Invalid } {
+    let s = network(fork)
+    let first = s.at(s.fork_at(0))
+    let state = ssz.Live.zero<types.BeaconState>(first)
+    let v = ssz.Ssz.zero<types.Validator>(first)
+    v.effective_balance = GWEI_32
+    v.exit_epoch = spec.FAR_FUTURE
+    v.withdrawable_epoch = spec.FAR_FUTURE
+    for i in 0..64 {
+        v.pubkey = public_key(i)
+        state.validators.push(v)
+        state.balances.push(GWEI_32)
+        state.previous_epoch_participation.push(0)
+        state.current_epoch_participation.push(0)
+        state.inactivity_scores.push(0)
+    }
+    let block = ssz.Ssz.zero<types.BeaconBlock>(first)
+    block.state_root = ssz.Live.root(mut state, first)
+    let store = Store.new(s, move state, block, [9; 32])?
+    let dice = Dice { state: 3 }
+    for i in 0..count {
+        let place = grow(mut store, mut dice, i)
+        store.blocks[place].slot = i + 1
+        store.blocks[place].state_slot = i + 1
+        store.blocks[place].payload = .Valid
+        store.blocks[place].parent_status = if store.blocks[i].has_late_payload() { .Full } else { .Pending }
+        store.blocks[place].is_invalid = false
+        store.blocks[place].justified = store.justified
+        store.blocks[place].unrealized_justified = store.justified
+        store.blocks[place].payload_votes = if store.blocks[place].has_late_payload() { no_votes(first.ptc_seats()) } else { [] }
+    }
+    move store
+}
+
+/// The members of a slot's first committee.
+priv fn first_committee(mut store: Store, slot: u64) -> Vec<u64> needs { bls.Blst } fails { transition.Invalid } {
+    let epoch = store.epoch_of(slot)
+    store.at_epoch(0, epoch) { state, s, mut c =>
+        let members: Vec<u64> = []
+        match (try c.find_committees(state, s, epoch)) {
+            .Ok(place) => c.add_committee(place, slot, 0, s, mut members),
+            .Err(_) => (),
+        }
+        members
+    }?
+}
+
+priv fn vote_root(store: Store, data: types.AttestationData) -> [u8; 32] {
+    let s = store.rules[store.blocks[0].fork.index()]
+    let domain = transition.get_domain(store.states[0], s, transition.DOMAIN_BEACON_ATTESTER, data.target.epoch)
+    transition.compute_signing_root(data, domain, s)
+}
+
+/// A vote of the first member of a slot's first committee.
+priv fn vote_of(mut store: Store, data: types.AttestationData) -> types.Attestation needs { bls.Blst } fails { transition.Invalid } {
+    let members = first_committee(mut store, data.slot)?
+    let attestation = ssz.Ssz.zero<types.Attestation>(store.rules[store.blocks[0].fork.index()])
+    attestation.data = data
+    attestation.aggregation_bits.len = members.len()
+    attestation.aggregation_bits.bytes = Vec.filled((members.len() + 7) / 8, 0u8)
+    transition.set_bit(mut attestation.aggregation_bits, 0, true)
+    transition.set_bit(mut attestation.committee_bits, 0, true)
+    attestation.signature = sign_as(members[0], vote_root(store, data)).write()
+    attestation
+}
+
+priv fn about(slot: u64, block: [u8; 32], epoch: u64, target: [u8; 32]) -> types.AttestationData {
+    types.AttestationData {
+        slot
+        index: 0
+        beacon_block_root: block
+        source: types.Checkpoint { epoch: 0, root: ssz.ZERO_ROOT }
+        target: types.Checkpoint { epoch, root: target }
+    }
+}
+
+priv fn is_refused(mut store: Store, attestation: types.Attestation) -> bool needs { bls.Blst } {
+    match (try store.on_attestation(attestation)) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+/// What is wrong with how votes from the network are taken.
+priv fn try_votes(mut store: Store) -> Option<str> needs { bls.Blst } fails { transition.Invalid } {
+    let start = store.blocks[0].root
+    let block = store.blocks[5].root
+    store.on_tick(6 * 6000)
+    let good = vote_of(mut store, about(5, block, 0, start))?
+    let forged = good.clone()
+    forged.signature = sign_as(0, [1; 32]).write()
+    if !is_refused(mut store, forged) { return .Some("a wrong signature is taken") }
+    if !store.messages.is_empty() { return .Some("a refused vote counts") }
+    let voter = first_committee(mut store, 5)?[0]
+    store.on_attestation(good)?
+    if store.messages[voter].place != 5 || store.messages[voter].slot != 5 { return .Some("a vote doesn't count") }
+
+    let too_early = vote_of(mut store, about(6, block, 0, start))?
+    if !is_refused(mut store, too_early) { return .Some("a vote counts in its own slot") }
+    let too_old = vote_of(mut store, about(4, block, 0, start))?
+    if !is_refused(mut store, too_old) { return .Some("a vote is older than its block") }
+    let elsewhere = vote_of(mut store, about(5, block, 0, store.blocks[1].root))?
+    if !is_refused(mut store, elsewhere) { return .Some("a vote has another chain's target") }
+    let unknown = vote_of(mut store, about(5, [0xaa; 32], 0, start))?
+    if !is_refused(mut store, unknown) { return .Some("a vote is for an unknown block") }
+
+    store.on_tick(10 * 6000)
+    let mixed = vote_of(mut store, about(9, store.blocks[9].root, 0, start))?
+    if !is_refused(mut store, mixed) { return .Some("a vote's slot isn't in its epoch") }
+    let next = vote_of(mut store, about(9, store.blocks[9].root, 1, store.blocks[8].root))?
+    store.on_attestation(next)?
+    let late = vote_of(mut store, about(6, block, 0, start))?
+    store.on_attestation(late)?
+    store.on_tick(16 * 6000)
+    if !is_refused(mut store, late) { return .Some("a vote is two epochs old") }
+    .None
+}
+
+/// Whether a vote counts that a block two epochs before knows nothing about.
+priv fn counts_after_gap(mut store: Store) -> bool needs { bls.Blst } fails { transition.Invalid } {
+    store.on_tick(18 * 6000)
+    let root = store.blocks[3].root
+    let voter = first_committee(mut store, 17)?[0]
+    let vote = vote_of(mut store, about(17, root, 2, root))?
+    store.on_attestation(vote)?
+    store.messages[voter].place == 3
+}
+
+test "after two epochs without blocks, votes count" {
+    provide { bls.Blst } {
+        let store = signed_chain(.Fulu, 3)?
+        let is_right = try { counts_after_gap(mut store)? } catch { transition.Invalid { .. } => false }
+        store.release()
+        assert is_right
+    }
+}
+
+/// What is wrong with votes at the start of Izar, in the third epoch here.
+priv fn try_start_of_izar(mut store: Store) -> Option<str> needs { bls.Blst } fails { transition.Invalid } {
+    store.on_tick(13 * 6000)
+    let vote = vote_of(mut store, about(12, store.blocks[12].root, 1, store.blocks[8].root))?
+    store.on_attestation(vote)?
+    store.on_tick(17 * 6000)
+    if is_refused(mut store, vote) { .None } else { .Some("a vote from before counts") }
+}
+
+test "no vote from before Izar counts in it" {
+    provide { bls.Blst } {
+        let store = signed_chain(.Izar, 13)?
+        let wrong = try { try_start_of_izar(mut store)? } catch { transition.Invalid { why } => .Some(why) }
+        store.release()
+        assert wrong == .None
+    }
+}
+
+test "a vote from the network has to fit and to be signed" {
+    provide { bls.Blst } {
+        let store = signed_chain(.Fulu, 12)?
+        let wrong = try { try_votes(mut store)? } catch { transition.Invalid { why } => .Some(why) }
+        store.release()
+        assert wrong == .None
+    }
+}
+
+priv fn signed_by(store: Store, data: types.AttestationData, signers: Vec<u64>) -> types.IndexedAttestation needs { bls.Blst } {
+    let indexed = ssz.Ssz.zero<types.IndexedAttestation>(store.rules[store.blocks[0].fork.index()])
+    indexed.data = data
+    let signatures: Vec<bls.Signature> = []
+    for index in signers { signatures.push(sign_as(index, vote_root(store, data))) }
+    indexed.attesting_indices.items = signers.clone()
+    indexed.signature = bls.Signature.sum(signatures).write()
+    indexed
+}
+
+/// What is wrong with how proofs of two votes that exclude each other are taken.
+priv fn try_slashings(mut store: Store) -> Option<str> needs { bls.Blst } fails { transition.Invalid } {
+    let one = signed_by(store, about(5, [1; 32], 0, [1; 32]), [3, 5, 8])
+    let other = signed_by(store, about(5, [2; 32], 0, [1; 32]), [5, 7, 8, 9])
+    let twice = types.AttesterSlashing { attestation_1: one.clone(), attestation_2: one.clone() }
+    if (try store.on_attester_slashing(twice)) is .Ok(_) { return .Some("the same vote twice excludes itself") }
+    let forged = types.AttesterSlashing { attestation_1: one.clone(), attestation_2: other.clone() }
+    forged.attestation_2.signature = one.signature
+    if (try store.on_attester_slashing(forged)) is .Ok(_) { return .Some("a wrong signature is taken") }
+    if !store.equivocating.is_empty() { return .Some("a refused proof counts") }
+    store.on_attester_slashing(types.AttesterSlashing { attestation_1: one, attestation_2: other })?
+    for i in 0..64 {
+        if is_equivocating(store, i) != (i == 5 || i == 8) { return .Some("validator $i is taken wrong") }
+    }
+    .None
+}
+
+test "only who signed both votes stops counting" {
+    provide { bls.Blst } {
+        let store = signed_chain(.Fulu, 3)?
+        let wrong = try { try_slashings(mut store)? } catch { transition.Invalid { why } => .Some(why) }
+        store.release()
+        assert wrong == .None
+    }
+}
+
+priv fn payload_vote_of(store: Store, slot: u64, voter: u64) -> types.PayloadAttestationMessage needs { bls.Blst } {
+    let s = store.rules[store.blocks[0].fork.index()]
+    let message = ssz.Ssz.zero<types.PayloadAttestationMessage>(s)
+    message.validator_index = voter
+    message.data = types.PayloadAttestationData { beacon_block_root: store.blocks[slot].root, slot, payload_present: true, blob_data_available: false }
+    let domain = transition.get_domain(store.states[0], s, transition.DOMAIN_PTC_ATTESTER, store.epoch_of(slot))
+    message.signature = sign_as(voter, transition.compute_signing_root(message.data, domain, s)).write()
+    message
+}
+
+/// What is wrong with how votes on payloads are taken. All seats belong to the first validator here.
+priv fn try_payload_votes(mut store: Store) -> Option<str> needs { bls.Blst } fails { transition.Invalid } {
+    store.on_tick(3 * 6000 + 4600)
+    let good = payload_vote_of(store, 3, 0)
+    let forged = good.clone()
+    forged.data.blob_data_available = true
+    if (try store.on_payload_attestation_message(forged)) is .Ok(_) { return .Some("a wrong signature is taken") }
+    let stranger = payload_vote_of(store, 3, 1)
+    if (try store.on_payload_attestation_message(stranger)) is .Ok(_) { return .Some("someone else votes") }
+    let late = payload_vote_of(store, 2, 0)
+    if (try store.on_payload_attestation_message(late)) is .Ok(_) { return .Some("a vote for another slot is taken") }
+    for place in 1..4 {
+        for vote in store.payload_votes(place) { if vote is .Some(_) { return .Some("a refused vote counts") } }
+    }
+    store.on_payload_attestation_message(good)?
+    for vote in store.payload_votes(3) { if vote != Option.Some((true, false)) { return .Some("a seat has no vote") } }
+    .None
+}
+
+test "a vote on a payload comes from the committee and is signed" {
+    provide { bls.Blst } {
+        let store = signed_chain(.Gloas, 4)?
+        let wrong = try { try_payload_votes(mut store)? } catch { transition.Invalid { why } => .Some(why) }
+        store.release()
+        assert wrong == .None
+    }
+}
+
+/// What is wrong with how much two blocks of a proposer weaken what builds on them. The committees
+/// of a slot have 256 ETH, and a fifth of that makes a block strong.
+priv fn try_weakness(mut store: Store) -> Option<str> needs { bls.Blst } fails { transition.Invalid } {
+    let dice = Dice { state: 4 }
+    let twin = grow(mut store, mut dice, 0)
+    store.blocks[twin].slot = 1
+    store.blocks[twin].proposer_index = store.blocks[1].proposer_index
+    store.blocks[twin].is_timely_for_ptc = true
+    store.on_tick(2 * 6000)
+    let rows = score(mut store)?
+    if should_boost(mut store, 2, rows)? { return .Some("nobody voted for the parent") }
+    let members = slot_committee(mut store, 1)?
+    let strangers = slot_committee(mut store, 2)?
+    if members.len() != 8 { return .Some("the slot has ${members.len()} voters") }
+    exclude(mut store, members[0])
+    exclude(mut store, strangers[0])
+    exclude(mut store, strangers[1])
+    if should_boost(mut store, 2, rows)? { return .Some("one voter is enough") }
+    exclude(mut store, members[1])
+    if !should_boost(mut store, 2, rows)? { return .Some("two excluded voters don't count") }
+    .None
+}
+
+test "excluded validators count for a parent with a twin" {
+    provide { bls.Blst } {
+        let store = signed_chain(.Gloas, 3)?
+        let wrong = try { try_weakness(mut store)? } catch { transition.Invalid { why } => .Some(why) }
+        store.release()
+        assert wrong == .None
+    }
+}
+
+priv fn fill(mut store: Store, place: u64, count: u64, vote: PayloadVote) {
+    store.blocks[place].payload_votes = no_votes(store.rules[0].ptc_seats())
+    for i in 0..count { store.blocks[place].payload_votes[i] = vote }
+}
+
+test "more than half of the payload committee decides" {
+    let store = chain(.Gloas, 3)?
+    let seats = store.rules[0].ptc_seats()
+    let full = Node { place: 3, status: .Full }
+    let yes = PayloadVote { has_voted: true, is_present: true, is_available: true }
+    let absent = PayloadVote { has_voted: true, is_present: false, is_available: true }
+    let without_data = PayloadVote { has_voted: true, is_present: true, is_available: false }
+    fill(mut store, 3, seats / 2, yes)
+    assert !has_voted_presence(store, 3, true) && !has_voted_data(store, 3, true)
+    fill(mut store, 3, seats / 2 + 1, yes)
+    assert has_voted_presence(store, 3, true) && has_voted_data(store, 3, true)
+    assert store.should_build_on_full(full, 4)
+    assert !store.should_build_on_full(Node { place: 3, status: .Empty }, 4)
+    for vote in [absent, without_data] {
+        fill(mut store, 3, seats / 2, vote)
+        assert store.should_build_on_full(full, 4)
+        fill(mut store, 3, seats / 2 + 1, vote)
+        assert !store.should_build_on_full(full, 4)
+        // Later, the votes of attesters have decided.
+        assert store.should_build_on_full(full, 5)
+    }
+    store.release()
+}
+
+test "a block is in time until the moment of the attesters, and of the payload committee" {
+    let store = chain(.Gloas, 1)?
+    let s = store.rules_of(.Gloas).to_owned()
+    store.on_tick(2 * 6000 + 1499)
+    assert timeliness(store, s, 2) == (true, true)
+    assert timeliness(store, s, 1) == (false, false)
+    store.on_tick(2 * 6000 + 1500)
+    assert timeliness(store, s, 2) == (false, true)
+    store.on_tick(2 * 6000 + 4499)
+    assert timeliness(store, s, 2) == (false, true)
+    store.on_tick(2 * 6000 + 4500)
+    assert timeliness(store, s, 2) == (false, false)
+    store.release()
+}
+
+/// Whether the head is in the chain of the final block, though more votes are for another one that
+/// also builds on it but takes its place as the checkpoint.
+priv fn follows_final(mut store: Store) -> bool needs { bls.Blst } fails { transition.Invalid } {
+    let dice = Dice { state: 6 }
+    let beside = grow(mut store, mut dice, 6)
+    let after = grow(mut store, mut dice, 6)
+    store.blocks[beside].slot = 7
+    store.blocks[after].slot = 9
+    let root = store.blocks[6].root
+    let checkpoint = types.Checkpoint { epoch: 1, root }
+    for place in [beside, after] {
+        store.blocks[place].justified = checkpoint
+        store.blocks[place].unrealized_justified = checkpoint
+    }
+    store.justified = checkpoint
+    store.finalized = checkpoint
+    store.on_tick(10 * 6000)
+    store.balances = Vec.filled(4, 16u64)
+    store.balances_at = .Some(checkpoint)
+    count_votes(mut store, about(9, store.blocks[beside].root, 1, root), beside, [0, 1, 2, 3])
+    store.head()? == pending(after)
+}
+
+test "the head has the final checkpoint in its chain" {
+    provide { bls.Blst } {
+        let store = chain(.Fulu, 6)?
+        let is_right = try { follows_final(mut store)? } catch { transition.Invalid { .. } => false }
+        store.release()
+        assert is_right
+    }
+}
+
+/// What is wrong with the states that others get to see.
+priv fn try_epochs(mut store: Store) -> Option<str> needs { bls.Blst } fails { transition.Invalid } {
+    store.on_tick(9 * 6000)
+    let own = store.at_epoch(9, 1) { state, _, mut _c => state.slot }?
+    if own != store.states[9].slot { return .Some("it isn't the block's own state") }
+    let moved = store.at_epoch(3, 1) { state, _, mut _c => state.slot }?
+    if moved != 8 { return .Some("the state isn't at the start of the epoch, but at $moved") }
+    let ahead = store.at_epoch(3, 2) { state, _, mut _c => state.slot }?
+    if ahead != 16 { return .Some("the state isn't at the start of the next epoch") }
+    for (place, epoch) in [(9u64, 0u64), (3, 3), (99, 1), (3, std.u64.MAX)] {
+        let was_there = try { store.at_epoch(place, epoch) { state, _, mut _c => state.slot }?; true } catch { transition.Invalid { .. } => false }
+        if was_there { return .Some("block $place has a state in epoch $epoch") }
+    }
+    let head = store.head()?
+    store.prepare_epoch()?
+    if find_advanced(store, types.Checkpoint { epoch: 2, root: store.blocks[head.place].root }) is .None { return .Some("the next epoch isn't prepared") }
+    .None
+}
+
+test "a block's chain has a state in its own epoch and until the next one" {
+    provide { bls.Blst } {
+        let store = signed_chain(.Fulu, 9)?
+        let wrong = try { try_epochs(mut store)? } catch { transition.Invalid { why } => .Some(why) }
+        store.release()
+        assert wrong == .None
+    }
+}

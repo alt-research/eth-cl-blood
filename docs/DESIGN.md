@@ -171,6 +171,30 @@ So a cell costs 0.18 ms to check among 128 and 0.87 ms among 6: columns that arr
 Recovery doesn't notice wrong cells. It gives back another blob, so cells have to be checked first.
 
 The official tests don't notice if only the first cell of a batch is checked, or if a batch has no random factors. The tests in `pkg/kzg` do.
+## Fork choice
+
+`pkg/fork_choice` keeps all blocks since the last final one in a list, each after the one that it builds on. So a few passes over the list take the place of walks from block to block, which the specifications describe.
+
+- **Votes.** Going through a million votes for each head takes longer than all the rest. So each node keeps the balance that votes for it, and a new vote only takes a balance from one node and gives it to another. If more than one in eight votes has moved since the last head, as while a node catches up, all are counted again in one pass instead.
+- **Nodes.** From Gloas on, a block has three nodes: itself, the chain with its payload, and the chain without it. Every block has room for all three, so that the older forks take the same way.
+- **What an epoch would justify.** This depends on all validators, and going through them took longer than the rest of a block. So each block keeps the balance of who attested to the right checkpoints, and the next one of the same epoch only adds those whose vote it brought. A block that slashes someone counts them anew. The official tests compare both ways after every block.
+- **States.** Every block has its state, and they share all pages that didn't change. The states at the start of an epoch are made once and kept for all blocks and votes that need them.
+- **Two halves of a block.** `begin_block` does all checks, and `finish_block` adds the block with the answer of the execution layer. In between, nothing waits.
+
+Times on one thread with a million validators and a chain of 320 blocks that isn't final. Signatures aren't checked here. The machine had other work at the same time, and these are the best of ten.
+
+| Step | Time |
+| --- | --- |
+| Head after a million new votes, which are counted at once | 1.9 ms |
+| Head again without anything new | 9.5 µs |
+| The attestations of a slot, one for each of 64 committees | 4.1 ms |
+| Head after them | 23 µs |
+| A block with the votes of a slot: state and checks | 28 ms |
+| Adding it, with its votes and a head before it | 3.1 ms |
+| Head after it | 18 µs |
+
+`speed choice` repeats this.
+
 ## Keys of the network
 
 Node records, discovery and libp2p use the curve secp256k1. `pkg/secp256k1` binds [libsecp256k1](https://github.com/bitcoin-core/secp256k1) for that, since secret keys are used on data that others choose, and that library is built and tested to take the same time for all of them. Its own test for this (`ctime_tests.c`, under MemorySanitizer) reports nothing for the build that `tools/get_secp256k1.sh` makes, except that this test has no assembly.
