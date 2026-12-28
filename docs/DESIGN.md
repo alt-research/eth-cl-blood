@@ -177,6 +177,79 @@ Of a block of Hoodi on one thread, adding up public keys takes 48 to 51 ms, the 
 
 All these blocks are of Gloas, where payloads come apart from the blocks. So the payload's hash is only tested on a small chain that the tests make.
 
+## The chain and its queues
+
+One task owns the store of fork choice and the gate of the gossip rules, so neither needs a lock. All else is told to it through an `Inbox`, and it tells others through an `Outbox`, a `Board` and queues to the tasks beside it. It has no socket, no file and no clock of its own.
+
+    network, API ──> Inbox ──> Desk (the chain's task) ──> Outbox ──> network, sync, pools
+                                 │  ▲
+                                 │  └── answers ──┬── checks of signatures and columns, several tasks
+                                 │                ├── the execution client, one task
+                                 │                └── the disk, one task, and one that writes states
+                                 └──> Board ──> any number of readers
+
+### Which message comes first
+
+The chain takes one thing at a time and then starts from the top of this table again. So nothing waits longer than for one block. A queue that is full never blocks who sends: `Inbox.tell` answers `Full`, or the oldest message goes. Each queue counts both.
+
+| Queue | Most | If it is full |
+|---|---|---|
+| Answers of the other tasks | as many as were asked for | can't happen |
+| Whatever comes from our own validators | 1,024 | refused |
+| Blocks | 64, 64 MiB | refused |
+| Payloads | 64, 128 MiB | refused |
+| Columns | 1,024, 128 MiB | refused |
+| Parts of a search by `sync` | 4 | refused |
+| Votes of the payload committee | 2,048 | the oldest goes |
+| Aggregates | 4,096 | the oldest goes |
+| Single votes | 16,384 | the oldest goes |
+| All others | 1,024 | refused |
+
+The last four take turns, and give a batch each. New votes are worth more than old ones, so the old ones go.
+
+### What waits
+
+| What | Waits for | Most | How long |
+|---|---|---|---|
+| A block | its parent, its parent's payload, its columns, or its slot | 64, 64 MiB | 2 epochs |
+| A payload | its block or its columns | 64, 128 MiB | 2 epochs |
+| A column | its block | 512, and 128 for a block | 2 slots |
+| A vote | its block | 4,096 | 1 slot |
+| A checked vote | the next slot | 4,096 different ones | until then |
+
+A block only waits if its proposer has signed it. What is missing is said once with `Event.Need`, and `Event.Lost` says that nobody waits for it any more.
+
+### What the other parts see
+
+| Part | Tells the chain | Hears from it |
+|---|---|---|
+| `libp2p` | `Message`s with `Origin.Gossip` and a number of its own for each | `Event.Judged` with that number: `Accept`, `Ignore` or `Reject`, for `Command.Report` |
+| `gossip_rules` | nothing: the chain's task calls the gate, since it needs the store | |
+| `sync` | the units of `Action.Take` as a `Part`, and single blocks and columns with `Origin.Asked` | `Event.PartDone` for `on_part`. `Added`, `PayloadAdded`, `ColumnAdded`, `Final` for the functions `on_…` of the same names, `Need` for `look_up` and `want`, `Refused` for blocks that are wrong |
+| `pools` | nothing | `Event.Accepted` with each message that was right and who voted with it |
+| `beacon_api` | messages of our own validators with `Origin.Own` | `Board` for the head, blocks and states, and `Reader` for what is on disk |
+| `validator` | through `beacon_api` | through `beacon_api` |
+
+`Event.Added` has the same numbers as `sync.Facts`. A `Part` comes back whole from the unit on that was wrong.
+
+`Outbox` holds 8,192 events. If nobody takes them, the newest ones go and are counted. Whoever finds that some are missing looks at the `Board`, which always has the last state of things.
+
+### Views for readers
+
+After each change of the head, the chain puts a new `View` on the board: the blocks since the last final one, which of them are in the head's chain, what is justified and final, and how the execution client is. States are there by the root of their block, and taking one shares its memory. The lock is only held to copy these few things, never during the work on a block.
+
+### The execution client
+
+A block or payload goes to the execution client as soon as its signature and hash are right, and the state transition runs meanwhile. The chain doesn't wait for the answer: without it, the block counts as optimistic. The answer comes later through the inbox. If the payload is invalid, its branch goes.
+
+Payloads are asked about one after the other. Of the choices of a head only the newest is sent. If a call fails, it is tried again after 0.25 seconds, then twice as long up to 8 seconds. That is never a verdict. Once the client answers again, it gets the last 64 optimistic payloads of the head's chain again, the oldest first.
+
+### What is on disk, and how a node starts again
+
+The chain writes a journal: each block, payload and verdict with the time at which it counted, and the votes from the network that did. It is one of the store's named values. So it is replaced as a whole, after the blocks that it names are on disk. When something is final, the journal loses what is older, together with the new final checkpoint.
+
+A node that starts again takes the newest final state on disk, applies the final blocks after it, and then lives through the journal with the times that it has. So blocks that were late are late again, and votes count when they did. That gives the head that the node had when it wrote the journal.
+
 ## Upgrades
 
 The state has one type, so an upgrade changes it in place and says only what is new. Fields with a fixed number of entries are empty before their fork, so the upgrade has to make them. It has to give them their length too, which the encoding doesn't show: `fork` tests passed without it, and one of `transition` failed.
