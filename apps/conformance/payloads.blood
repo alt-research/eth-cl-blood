@@ -1,0 +1,199 @@
+/// The block hashes of all execution payloads in the official consensus tests.
+///
+/// The tests of the consensus specs take the answer of the execution layer as given and don't say
+/// what a payload's hash is. But most of their payloads have the real one, since the specs' own
+/// tests compute it. So this looks at every payload in every runner's files.
+namespace conformance
+
+/// A file that doesn't hold what its name says.
+priv struct BadFile { priv why: str }
+
+priv fn unpack<T: ssz.Ssz>(s: spec.Spec, place: str) -> T needs { std.sys.Fs } fails { std.sys.IoError, BadFile } {
+    let packed = std.sys.Fs.read(place)?
+    try {
+        ssz.Ssz.read<T>(s, snappy.decompress(packed, 1u64 << 30)?)?
+    } catch {
+        ssz.Fault { at } => fail BadFile { why: "doesn't read at $at" },
+        e => fail BadFile { why: "doesn't unpack: $e" },
+    }
+}
+
+/// The root of the block before the one that a state waits for.
+priv fn parent_root(s: spec.Spec, place: str) -> [u8; 32] needs { std.sys.Fs } fails { std.sys.IoError, BadFile } {
+    let packed = std.sys.Fs.read(place)?
+    let state = try {
+        ssz.Live.read<types.BeaconState>(s, snappy.decompress(packed, 1u64 << 30)?)?
+    } catch { _ => fail BadFile { why: "the state doesn't read" } }
+    let header = state.latest_block_header
+    if header.state_root == [0; 32] { header.state_root = ssz.Live.root(mut state, s) }
+    ssz.Live.release(move state)
+    ssz.Ssz.root(header, s)
+}
+
+@derive(Copy)
+priv enum Found {
+    /// Nothing but zeros stands where the payload would be.
+    NoPayload
+    Same
+    Different
+}
+
+priv fn compare(
+    s: spec.Spec,
+    payload: types.ExecutionPayload,
+    parent: [u8; 32],
+    requests: types.ExecutionRequests,
+) -> Found {
+    if payload.block_hash == [0; 32] && payload.timestamp == 0 { return .NoPayload }
+    if payload_hash.block_hash(s, payload, parent, requests) == payload.block_hash { .Same } else { .Different }
+}
+
+/// Looks at one file. Nothing if files with this name hold no payload.
+priv fn payload_in(s: spec.Spec, folder: str, name: str) -> Option<Found>
+    needs { std.sys.Fs } fails { std.sys.IoError, BadFile } {
+    let place = "$folder/$name"
+    let has_blocks = s.has(.Bellatrix) && !s.has(.Gloas)
+    if name == "body.ssz_snappy" && has_blocks {
+        let body = unpack<types.BeaconBlockBody>(s, place)?
+        return .Some(compare(s, body.execution_payload, parent_root(s, "$folder/pre.ssz_snappy")?, body.execution_requests))
+    }
+    if name == "execution_payload.ssz_snappy" && has_blocks {
+        let payload = unpack<types.ExecutionPayload>(s, place)?
+        let requests = ssz.Ssz.zero<types.ExecutionRequests>(s)
+        return .Some(compare(s, payload, parent_root(s, "$folder/pre.ssz_snappy")?, requests))
+    }
+    if name.starts_with("execution_payload_envelope_") {
+        let envelope = unpack<types.SignedExecutionPayloadEnvelope>(s, place)?.message
+        return .Some(compare(s, envelope.payload, envelope.parent_beacon_block_root, envelope.execution_requests))
+    }
+    if !has_blocks { return .None }
+    if name == "anchor_block.ssz_snappy" || name == "block.ssz_snappy" {
+        let block = unpack<types.BeaconBlock>(s, place)?
+        return .Some(compare(s, block.body.execution_payload, block.parent_root, block.body.execution_requests))
+    }
+    if name.starts_with("blocks_") || name.starts_with("block_0x") {
+        let block = unpack<types.SignedBeaconBlock>(s, place)?.message
+        return .Some(compare(s, block.body.execution_payload, block.parent_root, block.body.execution_requests))
+    }
+    .None
+}
+
+/// The decimal number that starts at a place in a text.
+priv fn leading_number(text: str, from: u64) -> u64 {
+    let number: u64 = 0
+    for i in from..text.len() {
+        let digit = text.byte(i)
+        if digit < '0' || digit > '9' { break }
+        number = number * 10 + (digit - '0').to_u64()
+    }
+    number
+}
+
+/// The settings for a block of a test that passes from one fork to the next. Its description
+/// names the last block before the new fork.
+priv fn settings_for(s: spec.Spec, folder: str, name: str) -> spec.Spec needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let before = s.at(spec.FORKS[s.fork.index() - 1])
+    let meta = std.sys.Fs.read_text("$folder/meta.yaml")?
+    let place = meta.find("fork_block: ") ?? return s.clone()
+    if leading_number(name, 7) <= leading_number(meta, place + 12) { before } else { s.clone() }
+}
+
+/// Whether the test's source changes one payload after its hash was computed, or gives it the hash
+/// of a bid that was made for no payload.
+priv fn has_made_up_hash(case: str) -> bool {
+    match case {
+        "incorrect_block_hash" => true,
+        "on_execution_payload_envelope_missing_expected_withdrawal" => true,
+        "gossip_beacon_block__ignore_parent_not_seen" => true,
+        "gossip_beacon_block__reject_incorrect_execution_payload_timestamp" => true,
+        "gossip_beacon_aggregate_and_proof__ignore_payload_pending_el_validation" => true,
+        "gossip_beacon_aggregate_and_proof__reject_payload_failed_el_validation" => true,
+        "gossip_beacon_aggregate_and_proof__valid_payload_validated" => true,
+        "gossip_beacon_attestation__ignore_payload_pending_el_validation" => true,
+        "gossip_beacon_attestation__reject_payload_failed_el_validation" => true,
+        "gossip_beacon_attestation__valid_payload_validated" => true,
+        "gossip_execution_payload_envelope__reject_invalid_block_hash" => true,
+        // The hash covers neither of these two.
+        "on_execution_payload_envelope_wrong_builder_index" => false,
+        "on_execution_payload_envelope_wrong_signature" => false,
+        _ => case.starts_with("on_execution_payload_envelope_wrong_"),
+    }
+}
+
+/// The payloads of one case: which file has another hash than its payload, if any, and how many
+/// have the same.
+priv fn payloads_of(s: spec.Spec, runner: str, place: str) -> (u64, Vec<str>)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, BadFile } {
+    let same: u64 = 0
+    let others: Vec<str> = []
+    for file in std.sys.Fs.list(place)? {
+        if !file.name.ends_with(".ssz_snappy") { continue }
+        let used = if runner == "transition" { settings_for(s, place, file.name)? } else { s.clone() }
+        match payload_in(used, place, file.name)? {
+            .None | .Some(.NoPayload) => {}
+            .Some(.Same) => same += 1,
+            .Some(.Different) => others.push(file.name.clone()),
+        }
+    }
+    (same, others)
+}
+
+/// Counts the payloads of all cases of a runner, and those whose hash the test made up.
+priv fn check_payloads(s: spec.Spec, runner: str, folder: str, mut made_up: u64) -> Tally
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let tally = Tally {}
+    // Its values are random.
+    if runner == "ssz_static" { return tally }
+    for handler in std.sys.Fs.list(folder)? {
+        for suite in std.sys.Fs.list("$folder/${handler.name}")? {
+            for case in std.sys.Fs.list("$folder/${handler.name}/${suite.name}")? {
+                let place = "$folder/${handler.name}/${suite.name}/${case.name}"
+                try {
+                    let (same, others) = payloads_of(s, runner, place)?
+                    tally.passed += same
+                    if has_made_up_hash(case.name) {
+                        // This one changes the parent root of a block. A header has that from Deneb on, and
+                        // blocks have payloads until Gloas.
+                        let is_seen = s.has(.Deneb) && !s.has(.Gloas)
+                            || case.name != "gossip_beacon_block__ignore_parent_not_seen"
+                        made_up += others.len()
+                        if others.len() != (if is_seen { 1 } else { 0 }) {
+                            tally.note(place, .Some("${others.len()} payloads have another hash"))?
+                        }
+                    } else {
+                        for name in others { tally.note("$place/$name", .Some("has another hash"))? }
+                    }
+                } catch {
+                    BadFile { why } => tally.note(place, .Some("a file $why"))?,
+                    std.Malformed { .. } => tally.note(place, .Some("a file isn't text"))?,
+                    std.sys.IoError { .. } => tally.note(place, .Some("a file doesn't read"))?,
+                }
+            }
+        }
+    }
+    tally
+}
+
+/// All payloads in the tests of a release of the consensus specs, which `args[1..]` may narrow
+/// down.
+pub fn run_payloads(args: Vec<str>) -> Tally needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let tests = args[1].clone()
+    let sum = Tally {}
+    for preset in wanted(tests, args, 2)? {
+        for name in wanted("$tests/$preset", args, 3)? {
+            let .Some(fork) = spec.Fork.from_name(name) else { continue }
+            if fork < .Bellatrix { continue }
+            let s = if preset == "mainnet" { spec.Spec.mainnet(fork) } else { spec.Spec.minimal(fork) }
+            for runner in wanted("$tests/$preset/$name", args, 4)? {
+                let made_up: u64 = 0
+                let tally = check_payloads(s, runner, "$tests/$preset/$name/$runner", mut made_up)?
+                if tally.passed + tally.failed + made_up == 0 { continue }
+                std.sys.Stdio.write_out(
+                    "$preset $name $runner: passed ${tally.passed}, failed ${tally.failed}, made up $made_up\n",
+                )?
+                sum.add(tally)
+            }
+        }
+    }
+    sum
+}

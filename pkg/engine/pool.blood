@@ -1,0 +1,198 @@
+/// Blobs that the execution client has in its pool, and the bodies of payloads that it stored.
+namespace engine
+
+/// The most blobs, and the most bodies, that every execution client gives in one answer.
+pub const MOST_BLOBS: u64 = 128
+pub const MOST_BODIES: u64 = 32
+
+priv fn ask_pool(method: str, s: spec.Spec, hashes: Vec<[u8; 32]>, columns: Option<[u8; 16]>, id: u64) -> Call {
+    let body = begin(method, id, 70 * hashes.len())
+    put_hashes(mut body, hashes)
+    if columns is .Some(bits) { put_data(mut body, bits) }
+    let each = 2 * (2 * blob_size(s)) + 128 * 210
+    close(method, id, move body, SHORT_MS, SMALL_ANSWER + each * hashes.len())
+}
+
+/// Asks for the blobs with these versioned hashes. `read_blobs` reads the answer.
+///
+/// If `may_lack`, each blob that is there comes, also if others are missing. Otherwise all come or
+/// none. Before Fulu there is no choice: blobs may always be missing.
+pub fn get_blobs(s: spec.Spec, hashes: Vec<[u8; 32]>, may_lack: bool, id: u64) -> Call {
+    let version: u64 = if !s.has(.Fulu) { 1 } else if may_lack { 3 } else { 2 }
+    ask_pool("engine_getBlobsV$version", s, hashes, .None, id)
+}
+
+/// Asks for the cells in some columns, as in `custody_columns`, from Gloas on. `read_cells` reads
+/// the answer.
+pub fn get_cells(s: spec.Spec, hashes: Vec<[u8; 32]>, columns: [u8; 16], id: u64) -> Call {
+    ask_pool("engine_getBlobsV4", s, hashes, .Some(columns), id)
+}
+
+pub struct PooledBlob {
+    pub blob: Vec<u8>
+    /// As many as `proofs_per_blob` says.
+    pub proofs: Vec<[u8; 48]>
+}
+
+/// Reads the answer to a call for `count` blobs. Each stands at the place of its hash, and is
+/// nothing if the client lacks it. All are nothing if the client can't serve any now.
+///
+/// The blobs aren't compared with their hashes here.
+pub fn read_blobs(s: spec.Spec, count: u64, id: u64, answer: [u8]) -> Vec<Option<PooledBlob>> fails { Error } {
+    let doc = parse(answer)?
+    let root = doc.root()
+    let list = result_of(root, id)?
+    let blobs: Vec<Option<PooledBlob>> = Vec.with_capacity(count)
+    if list.is_null() {
+        for _ in 0..count { blobs.push(.None) }
+        return blobs
+    }
+    if !list.is_array() || list.len() != count { fail bad("result") }
+    let rest = items(list, "result")?
+    while rest.next(list) is .Some(item) {
+        if item.is_null() {
+            blobs.push(.None)
+            continue
+        }
+        let proofs: Vec<[u8; 48]> = if s.has(.Fulu) {
+            points(member(item, "proofs")?, "proofs")?
+        } else {
+            [bytes_48(member(item, "proof")?, "proof")?]
+        }
+        if proofs.len() != proofs_per_blob(s) { fail bad("proofs") }
+        blobs.push(.Some(PooledBlob { blob: blob(s, member(item, "blob")?)?, proofs }))
+    }
+    blobs
+}
+
+/// A cell of an extended blob, with its proof.
+pub struct PooledCell {
+    pub cell: Vec<u8>
+    pub proof: [u8; 48]
+}
+
+/// Reads the answer to `get_cells` for `count` blobs. For each blob that the client has, there
+/// is a place for each column of the call, in ascending order.
+pub fn read_cells(
+    s: spec.Spec,
+    count: u64,
+    columns: [u8; 16],
+    id: u64,
+    answer: [u8],
+) -> Vec<Option<Vec<Option<PooledCell>>>> fails { Error } {
+    let doc = parse(answer)?
+    let root = doc.root()
+    let list = result_of(root, id)?
+    let blobs: Vec<Option<Vec<Option<PooledCell>>>> = Vec.with_capacity(count)
+    if list.is_null() {
+        for _ in 0..count { blobs.push(.None) }
+        return blobs
+    }
+    if !list.is_array() || list.len() != count { fail bad("result") }
+    let asked: u64 = 0
+    for byte in columns { asked += byte.popcount().to_u64() }
+    let rest = items(list, "result")?
+    while rest.next(list) is .Some(item) {
+        if item.is_null() {
+            blobs.push(.None)
+            continue
+        }
+        let cells = member(item, "blob_cells")?
+        let proofs = member(item, "proofs")?
+        if !cells.is_array() || cells.len() != asked { fail bad("blob_cells") }
+        if !proofs.is_array() || proofs.len() != asked { fail bad("proofs") }
+        let row: Vec<Option<PooledCell>> = Vec.with_capacity(asked)
+        let next_cell = cells.elems()
+        let next_proof = proofs.elems()
+        while next_cell.next(cells) is .Some(cell) {
+            let .Some(proof) = next_proof.next(proofs) else { fail bad("proofs") }
+            if cell.is_null() != proof.is_null() { fail bad("proofs") }
+            if cell.is_null() {
+                row.push(.None)
+                continue
+            }
+            let bytes = data(cell, "blob_cells")?
+            // An extended blob is twice as long and has 128 cells.
+            if bytes.len() != blob_size(s) / 64 { fail bad("blob_cells") }
+            row.push(.Some(PooledCell { cell: bytes, proof: bytes_48(proof, "proofs")? }))
+        }
+        blobs.push(.Some(row))
+    }
+    blobs
+}
+
+/// What a payload has besides the values in its header.
+pub struct Body {
+    pub transactions: Vec<ssz.Seq<u8, types.shape.Transaction>>
+    /// Nothing before Capella.
+    pub withdrawals: Option<Vec<types.Withdrawal>>
+    /// Nothing before Gloas, or if the client doesn't have it any more.
+    pub block_access_list: Option<Vec<u8>>
+}
+
+/// The version of the calls for bodies. The second one also has block access lists.
+priv fn bodies_version(s: spec.Spec) -> u64 { if s.has(.Gloas) { 2 } else { 1 } }
+
+/// Asks for the bodies of blocks with these hashes. `read_bodies` reads the answer.
+pub fn get_bodies_by_hash(s: spec.Spec, hashes: Vec<[u8; 32]>, id: u64) -> Call {
+    let method = "engine_getPayloadBodiesByHashV${bodies_version(s)}"
+    let body = begin(method, id, 70 * hashes.len())
+    put_hashes(mut body, hashes)
+    close(method, id, move body, BODIES_MS, bodies_size(hashes.len()))
+}
+
+/// Asks for the bodies of `count` blocks from number `start` on, on the chain of the head. Neither
+/// may be zero. `read_bodies_from` reads the answer.
+pub fn get_bodies_by_range(s: spec.Spec, start: u64, count: u64, id: u64) -> Call {
+    let method = "engine_getPayloadBodiesByRangeV${bodies_version(s)}"
+    let body = begin(method, id, 64)
+    put_quantity(mut body, start)
+    put_quantity(mut body, count)
+    close(method, id, move body, BODIES_MS, bodies_size(count))
+}
+
+/// Room for these bodies, but not more than for a few of the largest ones.
+priv fn bodies_size(count: u64) -> u64 { SMALL_ANSWER + 2 * MOST_PAYLOAD * std.num.min<u64>(count, 12) }
+
+/// The bodies of `count` payloads, in the order of the call. One that the client lacks is nothing.
+pub fn read_bodies(s: spec.Spec, count: u64, id: u64, answer: [u8]) -> Vec<Option<Body>> fails { Error } {
+    let bodies = read_bodies_from(s, count, id, answer)?
+    if bodies.len() != count { fail bad("result") }
+    bodies
+}
+
+/// The same for a range, whose answer ends with the latest block, so it may be shorter.
+pub fn read_bodies_from(s: spec.Spec, most: u64, id: u64, answer: [u8]) -> Vec<Option<Body>> fails { Error } {
+    let doc = parse(answer)?
+    let root = doc.root()
+    let list = result_of(root, id)?
+    if !list.is_array() || list.len() > most { fail bad("result") }
+    let bodies: Vec<Option<Body>> = []
+    let rest = items(list, "result")?
+    while rest.next(list) is .Some(item) {
+        if item.is_null() {
+            bodies.push(.None)
+            continue
+        }
+        let body = Body { transactions: read_transactions(s, item)?, withdrawals: .None, block_access_list: .None }
+        if item.get("withdrawals") is .Some(node) {
+            if !node.is_null() { body.withdrawals = .Some(read_withdrawals(s, node)?) }
+        }
+        if item.get("blockAccessList") is .Some(node) {
+            if !node.is_null() { body.block_access_list = .Some(data(node, "blockAccessList")?) }
+        }
+        bodies.push(.Some(body))
+    }
+    bodies
+}
+
+/// Puts a body into a payload that has all the rest. A block access list that is there already
+/// stays. Compare the payload's hash afterwards.
+pub fn Body.fill(move body: Body, mut payload: types.ExecutionPayload) {
+    let Body { transactions, withdrawals, block_access_list } = move body
+    payload.transactions.items = transactions
+    if withdrawals is .Some(list) { payload.withdrawals.items = list }
+    if block_access_list is .Some(list) && payload.block_access_list.items.is_empty() {
+        payload.block_access_list.items = list
+    }
+}
