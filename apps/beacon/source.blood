@@ -1,0 +1,105 @@
+/// Where a node starts that knows nothing yet: the first state of its network, or a newer one from a
+/// node that the user trusts.
+namespace beacon
+
+/// The longest answers that are read. A state of mainnet has about a third of this.
+priv const MOST_STATE_BYTES: u64 = 1 << 30
+priv const MOST_ANCHOR_BYTES: u64 = 32 << 20
+/// How often something is asked for before the node gives up, and how long it waits after the first
+/// time, in milliseconds. It waits twice as long each time.
+priv const SOURCE_TRIES: u64 = 5
+priv const SOURCE_REST_MS: u64 = 2_000
+
+/// How `http.ClientFetch` has to be set up for the node that gives the first state. It may be one of the user's own.
+pub fn source_config() -> http.ClientFetchConfig { http.ClientFetchConfig { allow_http: true, allow_private_ips: true } }
+
+/// Asks a node's Beacon API for something in SSZ.
+priv fn get_ssz(url: str, path: str, most: u64) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { Trouble } {
+    let rest = SOURCE_REST_MS
+    let why = ""
+    for turn in 0..SOURCE_TRIES {
+        if turn > 0 {
+            say("$path didn't come, because $why. Another try in ${rest / 1000} s")
+            std.sys.Clock.sleep(std.time.millis(rest.to_i64()))
+            rest *= 2
+        }
+        let plain = http.ClientRequest.get("$url$path").with_max_response_bytes(most)
+            .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 120_000, total_ms: 900_000, idle_ms: 60_000 })
+        let request = try { plain.with_header("Accept", "application/octet-stream")? } catch { _ => fail Trouble { text: "$url can't be asked" } }
+        let answer: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(request)
+        match move answer {
+            .Ok(response) => {
+                if response.is_ok() { return response.body }
+                why = "the node says ${response.status}"
+                if response.status == 400 || response.status == 401 || response.status == 403 || response.status == 404 { break }
+            }
+            .Err(error) => {
+                why = error.describe()
+                if !error.is_retryable() { break }
+            }
+        }
+    }
+    fail Trouble { text: "can't get $path from $url: $why" }
+}
+
+/// A state in SSZ. `name` says where it is from.
+pub fn state_of(network: spec.Spec, bytes: [u8], name: str) -> (types.BeaconState, spec.Spec) fails { Trouble } {
+    // The genesis time and the root of the first validators stand before the slot.
+    let .Some(slot) = number_at(bytes, 40) else { fail Trouble { text: "$name is too short for a state" } }
+    let s = network.at(network.fork_at(slot / network.slots_per_epoch))
+    let state = try { ssz.Live.read<types.BeaconState>(s, bytes)? } catch {
+        ssz.Fault { at } => fail Trouble { text: "$name isn't a state of ${s.fork.name()}: it doesn't read at $at" },
+    }
+    (move state, s)
+}
+
+/// Gets the last final state of a node, with its block, and checks that they are of this network, fit
+/// together and aren't too old.
+pub fn fetch_anchor(network: spec.Spec, genesis: Option<network_config.Genesis>, url: str, trusted: Option<types.Checkpoint>, is_old_ok: bool) -> Anchor
+    needs { http.Client, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { Trouble } {
+    let begun = std.sys.Clock.now()
+    let bytes = get_ssz(url, "/eth/v2/debug/beacon/states/finalized", MOST_STATE_BYTES)?
+    let (state, s) = state_of(network, bytes, "the state of $url")?
+    say("the state of slot ${state.slot} came after ${ms(std.sys.Clock.now() - begun)} ms, ${bytes.len() >> 20} MiB")
+    drop(move bytes)
+    let block: Result<types.SignedBeaconBlock, Trouble> = try block_before(mut state, s, network, genesis, url, trusted, is_old_ok)
+    match move block {
+        .Ok(signed) => Anchor { state: move state, block: signed },
+        .Err(Trouble { text }) => {
+            ssz.Live.release(move state)
+            fail Trouble { text }
+        }
+    }
+}
+
+priv fn drop(move _bytes: Vec<u8>) {}
+
+/// The last block that a state has seen, if both are what this node may start from.
+priv fn block_before(mut state: types.BeaconState, s: spec.Spec, network: spec.Spec, genesis: Option<network_config.Genesis>, url: str, trusted: Option<types.Checkpoint>, is_old_ok: bool) -> types.SignedBeaconBlock
+    needs { http.Client, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { Trouble } {
+    let header = state.latest_block_header
+    if header.state_root == ssz.ZERO_ROOT { header.state_root = ssz.Live.root(mut state, s) }
+    let digits = ""
+    std.enc.push_hex(mut digits, ssz.Ssz.root(header, s), 32)
+    let bytes = get_ssz(url, "/eth/v2/beacon/blocks/0x$digits", MOST_ANCHOR_BYTES)?
+    let .Some(rules) = rules_of_block(network, bytes) else { fail Trouble { text: "the block of $url is too short" } }
+    let signed = try { ssz.Ssz.read<types.SignedBeaconBlock>(rules, bytes)? } catch {
+        ssz.Fault { at } => fail Trouble { text: "the block of $url isn't one of ${rules.fork.name()}: it doesn't read at $at" },
+    }
+    let key = try { std.crypto.SipKey.random()? } catch { _ => fail Trouble { text: "there is no randomness" } }
+    let c = transition.Context.new(key)
+    let known: Option<sync.Network> = if genesis is .Some(one) { .Some(sync.Network { genesis_time: one.time, genesis_validators_root: one.validators_root }) } else { .None }
+    let now = std.num.max<i64>(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64()
+    try { let _ = sync.check_start(mut state, signed.message, network, mut c, known, trusted, now, is_old_ok)? } catch {
+        transition.Invalid { why } => fail Trouble { text: "can't start from the state of $url: $why" },
+    }
+    signed
+}
+
+/// The first state of a network, and the block that stands for the one that led to it.
+pub fn genesis_anchor(network: spec.Spec, move state: types.BeaconState) -> Anchor {
+    let s = network.at(network.fork_at(0))
+    let signed = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+    signed.message.state_root = ssz.Live.root(mut state, s)
+    Anchor { state: move state, block: signed }
+}
