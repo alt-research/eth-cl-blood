@@ -86,6 +86,8 @@ Nobody can change a page by mistake that another state has: `Shared` lends its c
 - After a cut, the last chunk that is left counts as changed, because its neighbours are gone.
 - If more than a quarter of the chunks of a list of numbers changed, its tree is made anew. For 10,000 random changes to a million participation bytes, 27% of the chunks, following them took 3.3 ms and a new tree 2.9 ms.
 - A new fork can change the form of a list, and the roots of its items. The list remembers for which ones its tree stands.
+- `List.root_parallel` hashes each level in shares of 256 nodes, on as many threads as the caller has. A level only begins when the one below it is done. `transition.state_root_parallel` also hashes the four longest lists of numbers beside each other: three on threads of their own, as shares that hold the same pages, and then puts these lists with their new trees into the state. The first root of Hoodi's state takes 0.44 s on six threads and 2.1 s on one, and the one after a usual block 3.7 ms and 7.4.
+- `List.landmarks` gives the inner nodes at one height, so that others can ask what changed since they last looked. The end of an epoch does.
 
 The two sync committees are `ssz.Held`: one shared value with its root, which saves 49 KB per copy and 2,000 hashes per root.
 
@@ -151,33 +153,37 @@ A function whose name ends in `_parallel` needs `std.tasks.Tasks`, and splits it
 
 Made up states are small, so `conformance replay` also applies the blocks of a real network and compares each state root. It found two mistakes in what the context keeps from one epoch to the next, before the official tests ran again on that version. They notice the first one, with old effective balances, in 20 cases. The second one, in `learn_committees`, only shows when a client works ahead.
 
-All 403 blocks of Hoodi (1.74 million validators) and 423 of Sepolia (2,089) give the right state roots, with one thread and with six. Medians in milliseconds without the first 32 blocks, one number for each run:
+All 403 blocks of Hoodi (1.74 million validators) and 423 of Sepolia (2,089) give the right state roots, with one thread and with six. Medians in milliseconds, without the first 32 blocks. The first of an epoch includes the end of the epoch before it. Where there are several numbers, each is another run:
 
-| `conformance replay` | Threads | Hoodi, a block | Hoodi, first of an epoch | Sepolia, a block |
+| `conformance replay` | Threads | Hoodi, a block | Hoodi, first of an epoch | Sepolia, a block | Sepolia, first of an epoch |
+|---|---|---|---|---|---|
+| Before | 1 | 32, 32 | 298, 298 | 5.7, 5.8 | 38, 39 |
+| Now | 1 | 31 | 183 | 5.8 | 22 |
+| Before | 6 | 18, 18, 18 | 275, 285, 283 | 2.9, 3.0, 2.9 | 36, 36, 36 |
+| Now | 6 | 14, 18, 15 | 81, 104, 82 | 3.1, 3.2, 3.2 | 7.8, 8.2, 7.8 |
+| Before, with the committees added up ahead | 6 | 16, 16, 16 | 280, 286, 284 | 2.9, 3.0, 3.0 | 37, 36, 36 |
+| Now, with the committees and the next epoch made ahead | 6 | 12, 14, 13 | 12, 14, 14 | 3.1, 3.3, 3.5 | 2.9, 3.3, 3.4 |
+
+"Before" is the version that first added up keys on several threads. The one before that, with one thread, took 64 ms for a block of Hoodi. An EPYC 7B12 with 32 threads on 16 cores ran these at the lowest priority. "Before" and "now" each took turns with one version between them, which was as fast in both hours, so they can be compared. Other programs kept the load average between 0.4 and 4 in the first hour, and between 2 and 11 in the second, counting ours.
+
+The parts of one run each, on Hoodi:
+
+| | A block, 1 thread | A block, 6 threads | First of an epoch, 1 thread | First of an epoch, 6 threads |
 |---|---|---|---|---|
-| Before keys were in a table and added up together | 1 | 64, 65 | 319, 340 | 6.0, 6.0, 5.9 |
-| Now | 1 | 31, 34 | 306, 354 | 5.7, 6.1, 5.7 |
-| Now | 6 | 21, 20 | 306, 289 | 3.0, 3.5, 3.0 |
-| Before, with the committees added up ahead | 1 | 24, 23 | 294, 301 | 5.9, 5.9, 5.8 |
-| Now, with the committees added up ahead | 1 | 20, 20 | 293, 284 | 5.7, 5.7, 5.6 |
-| Now, with the committees added up ahead | 6 | 15, 16 | 275, 285 | 3.0, 3.4, 3.0 |
+| Slots before it | 0 | 0.1 | 98 | 53 |
+| The block itself | 3.8 | 4.1 | 4.0 | 4.3 |
+| Root of the state | 7.4 | 3.7 | 61 | 17 |
+| Public keys | 14 | 3.9 | 14 | 3.9 |
+| The same, if the committees were added up ahead | | 1.9 | | 2.1 |
+| Signatures | 5.7 | 2.2 | 5.9 | 2.1 |
 
-The old and the new program took turns on an EPYC 7B12 with 32 threads on 16 cores, at the lowest priority. Other programs kept the load average between 1.5 and 10, counting ours. The parts of a usual block of Hoodi, in the first of the two runs:
-
-| | Before, 1 thread | Now, 1 thread | Now, 6 threads |
-|---|---|---|---|
-| The block itself | 3.4 | 3.6 | 4.3 |
-| Root of the state | 7.4 | 7.6 | 7.7 |
-| Public keys | 47.6 | 14.0 | 5.6 |
-| The same, if the committees were added up ahead | 5.8 | 2.5 | 1.8 |
-| Signatures | 5.7 | 5.7 | 3.1 |
-| Adding up a slot's committees ahead | 43.8 | 11.9 | 3.2 |
+What can be done before a block comes: `Context.learn_committees_parallel` adds up a slot's committees, 3.2 ms with six threads. `Store.prepare_epoch_parallel` takes the head's state over the end of its epoch, and hashes it there. That took 71 to 82 ms with six threads, so a node can do it late in the epoch's last slot. A block only gets that state if it builds on the block that was the head then, and the state root in the block is still compared. If another block comes after all, its epoch's end is done as always.
 
 What is still slow:
 
-- **The start.** Reading the public keys of 1.74 million validators takes 102 s on one thread and 17 to 19 s on six. Before, the first 32 blocks took 80 s instead. Lighthouse stores the points on disk, and here nothing does yet.
-- **The first block of an epoch.** The slots before it take 200 to 270 ms and its root 60, both on one thread.
-- **The root of a usual block**, which also has one thread. Our Rattle client's newest version applies a block of Hoodi in about 7 ms with 16 threads, says its own [page of tests](https://github.com/alt-research/eth-cl-rattle/blob/main/docs/TESTS.md), so it is still faster than this one. On one thread, its v0.5.1 took 60 and 66 ms, as measured below.
+- **The start.** Reading the public keys of 1.74 million validators takes 102 s on one thread and 17 s on six. Lighthouse stores the points on disk, and here nothing does yet. The first root of a state that was just read takes 2.1 s on one thread and 0.44 s on six.
+- **The first block of an epoch**, if nobody prepared it. The longest single steps are the shuffle, which has one thread, and writing the balances back.
+- **Usual blocks of a large network.** Our Rattle client's newest version applies a block of Hoodi in about 7 ms with 16 threads, says its own [page of tests](https://github.com/alt-research/eth-cl-rattle/blob/main/docs/TESTS.md), so it is still faster than this one. The block itself has one thread here, and its signatures wait for that. On one thread, its v0.5.1 took 60 and 66 ms, as measured below.
 
 ## The program
 
@@ -223,27 +229,36 @@ The specifications go through all validators once for each of many steps. `trans
 
 What made it faster:
 
-- **A light loop first.** Eight validators take about 2 KB of memory, so most of the time goes to waiting for memory. A loop that only copies a few numbers of 256 validators, and the work on these copies after it, was 9 to 36% faster than one loop with all the work.
+- **Short rows in place of the registry.** A validator takes 232 bytes in memory, and the end of an epoch asks for 16 of them. The context keeps those from one epoch to the next, with two bytes of each key to look for deposits. The registry's hash tree says what changed since: where a node over 32 validators is still the same, they are too, on whatever branch. So only the others are read again. Izar's pass still goes through the registry, since it asks for more. The rows and the nodes take about 20 bytes for each validator, so 34 MB on Hoodi. The first epoch of a context has to read them all, which took 130 to 190 ms there on one thread.
+- **Threads for all passes.** They share out the validators, 65,536 at a time. Each share has sums of its own, which are put together in the order of the validators, so the result can't depend on the number of threads.
+- **The shuffle beside the rest.** It takes longer than any other step, and the attesters whose order it makes are known after the first pass. So it runs on another thread while the others work on balances and the registry.
+- **A shuffle in vectors.** A list is shuffled eight pairs at a time, and the hashes for it are made eight at a time. Only the higher one of a pair decides, so half of the hashes can be left out. A million validators took 112 ms at first, and 32 ms with the vectors.
+- **Draws in vectors.** Where most validators have little balance, someone is drawn after about sixty tries. Sixteen tries go at a time, and each slot is drawn on any thread.
 - **Rewards once for each effective balance.** A million validators have a few thousand different ones at most.
-- **A shuffle in vectors.** A list is shuffled eight pairs at a time, and the hashes for it are made eight at a time. A million validators take 32 ms instead of 112 ms.
 - **One shuffle for two uses.** From Gloas on, the committees that watch payloads come from those of the attesters two epochs later. The context keeps these for when they attest.
 - **Lots only for those who have a chance.** Izar ranks validators by their balance, and draws lots among equals, with a hash for each. Counting the balances first tells who can't get into the core.
 
 The context also learns the next epoch's balances here, so the first block of an epoch needn't go through the validators.
 
-An epoch of a million validators, on one thread of a machine that was a third busy, medians of nine runs:
+An epoch of a million validators in milliseconds. The old and the new program took turns on an EPYC 7B12 with 32 threads on 16 cores, at the lowest priority. A number is the median of nine epochs, and each cell has the medians of three runs:
 
-| `speed epochs` | The end of the epoch | The root after it |
-|---|---|---|
-| Altair | 55 ms | 29 ms |
-| Electra | 53 ms | 29 ms |
-| Fulu | 55 ms | 29 ms |
-| Gloas | 100 ms | 31 ms |
-| Izar | 81 ms | 30 ms |
+| `speed epochs` | Before, 1 thread | Now, 1 thread | Now, 6 threads |
+|---|---|---|---|
+| Altair | 58, 57, 56 | 38, 40, 40 | 21, 19, 21 |
+| Electra | 54, 52, 52 | 38, 39, 38 | 18, 18, 18 |
+| Fulu | 56, 54, 55 | 42, 44, 43 | 24, 21, 22 |
+| Gloas | 105, 104, 104 | 66, 66, 65 | 44, 41, 42 |
+| Izar | 80, 81, 79 | 83, 83, 83 | 45, 45, 46 |
 
-These states have random participation and empty queues, hardly any effective balance changes, and no new sync committee is due. In another run, with times of its own for each part, the pass over the validators took 36 to 42 ms of each. In Gloas, the committees that watch payloads took another 47 ms, most of it for the shuffle. In Izar, the proposers took 10 ms and the attesting set 19 ms. All rewards and scores together took 1 to 6 ms.
+The root after it takes 28 to 31 ms on one thread, as before, and 7 to 10 ms on six.
 
-What could be better: a registry whose epochs and balances lie apart from the keys would need less memory for the pass, and several threads could share it. Neither is built.
+These states have random participation and empty queues, hardly any effective balance changes, and no new sync committee is due. Izar gains nothing on one thread, since its pass has no rows, and is 2 to 5% slower than before.
+
+What could be better:
+
+- The shuffle itself has one thread. In Gloas with six threads, the other steps are done first and wait for it.
+- `Pages.replace` writes the balances back on one thread, about 5 ms on Hoodi.
+- Izar could have rows of its own.
 
 ## Votes and operations that wait for a block
 
