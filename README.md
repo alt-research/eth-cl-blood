@@ -29,6 +29,7 @@ All 97,952 published cases that eth-cl-rattle is tested with pass here too.
 | Node records and discovery v5.1 | 8 of 8 vectors on [its page](https://github.com/ethereum/devp2p/blob/master/discovery/discv5/discv5-wire-test-vectors.md) |
 | The same connections over QUIC, on top of [ngtcp2](https://github.com/ngtcp2/ngtcp2) and [OpenSSL](https://github.com/openssl/openssl) | 4 of 4 certificates in [libp2p's specs](https://github.com/libp2p/specs/blob/master/tls/tls.md) and 15 of 15 in the tests of rust-libp2p, and handshakes in both directions with eth-cl-rattle v0.5.1. Nodes don't use it yet |
 | Connections (Noise, yamux), gossipsub and the requests between nodes | the vectors of cacophony and snow for Noise, those of RFC 7748 and RFC 8439 for its ciphers, and messages from the tests of Lodestar and Lighthouse. Not tested with another libp2p yet |
+| Port mapping with UPnP and NAT-PMP, for nodes in a home network | There are none for this. The tests use a made-up router, and no real one was asked yet |
 | Fork choice of all forks, with late payloads and optimistic sync | 980 of 980 cases of `fork_choice`, 10 of 10 of `sync`, and 10,304 of 10,304 of the specs' compliance tests (minimal, Altair to Gloas) |
 | Fast confirmation of all forks: which block can no longer be replaced if the network is well | 1,686 of 1,686 cases of `fast_confirmation` (minimal, Altair to Izar) |
 | Which messages from the gossip network a node passes on, of all forks | 3,629 of 3,629 `gossip_*` cases of `networking` |
@@ -106,6 +107,7 @@ The program names each case that fails, and counts those that it can't run yet.
 | `pkg/libp2p_reqresp` | Requests and responses between nodes as bytes, and their limits |
 | `pkg/libp2p_node` | All connections of a node with their sockets |
 | `pkg/libp2p_quic` | The same connections over QUIC: certificates, packets without a socket, and the one socket for all of them |
+| `pkg/portmap` | Asks the router of a home network to pass connections on, with UPnP or NAT-PMP |
 | `pkg/fork_choice` | Blocks, votes and payloads as a node learns of them, and the head that follows |
 | `pkg/fast_confirmation` | The last block that is sure to stay if votes arrive in time, long before it is final |
 | `pkg/pools` | What waits for a block: votes, sync committees, slashings, exits, payload votes and bids |

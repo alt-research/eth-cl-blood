@@ -768,6 +768,26 @@ So QUIC costs more in all of this: one thread does about 660 handshakes in a sec
 
 Not written: moving a connection to another address of this side, QUIC version 2, and data in the first packet. A socket for all addresses of a machine that has several doesn't know at which of them a packet came in, so the answer may leave from another one. IPv6 was tested without a network.
 
+## Port mapping
+
+In a home network, others can only connect to a node if the router passes their connections on. `portmap` asks it to, with UPnP or with NAT-PMP, and most of it is functions from bytes to bytes: the search, the description, the requests over SOAP, the datagrams of NAT-PMP and Linux's table of routes. `Mapper` adds the sockets. A program calls `step` from a task of its own, and it says when it wants to be called again. The time comes from the caller, so a test runs through an hour at once.
+
+The router is trusted no more than another node:
+
+- Only the default gateway counts. A datagram from another address is thrown away, and so is one from another port with NAT-PMP.
+- What it says about where to go next has to be on its own IPv4 address. Names, other hosts, TLS and redirects are refused.
+- Answers have limits: 2 KiB for the search, 64 KiB and 2,048 elements for the description, 16 KiB for the rest. The small XML reader knows no types of documents, so nobody can define entities.
+- Each exchange has 3 seconds at most, and a step no more than its caller gives it.
+- It can't keep the node busy. A restart is believed once in a minute at most, a mapping is renewed after a minute at the soonest, and a router that left ports unmapped is searched for with pauses that grow from half a minute to half an hour.
+
+A mapping is asked for an hour and renewed after half of it. If the router only maps for good, it is asked again every half hour, for it may have lost the mapping. If a port is taken, a router with version 2 of the service looks for another one, and for others three high ports are tried. A gateway with NAT-PMP says how old it is. If that goes back, it was restarted, and all mappings are asked for again. After three exchanges without an answer, the router is searched for anew.
+
+The address of this machine that goes into a mapping is the one in the closest network that has the gateway in it. In many clouds a machine is alone in its network, so then it is the only one that belongs to no other interface. If there are several, nothing is asked for, and the program needs the setting.
+
+`outside` gives the ports for the node's record, and the address that the router names. The address is only a hint: the router may lie, or stand behind another one. In the second case it isn't public, and `outside` leaves it out.
+
+The tests use a made-up router on 127.0.0.1, which speaks UPnP or NAT-PMP, has ports that are taken, maps only for good, starts anew, falls silent, floods, redirects, or shows a page to log in. No real router was asked yet. Of 87 mistakes made on purpose, one at a time, each is noticed by a test.
+
 ## Fast confirmation
 
 A block is final after two epochs. The fast confirmation rule says after about a slot which block can no longer be replaced. It holds if votes arrive within their slot and at most a quarter of the balance is dishonest. The execution client gets the answer as its safe block.
