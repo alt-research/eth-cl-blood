@@ -84,6 +84,30 @@ priv struct Letter {
     request: Request
 }
 
+/// Something that the node hears without asking.
+@derive(Copy, Eq, Show)
+priv enum News {
+    /// A new block.
+    Block
+    /// Its envelope.
+    Envelope
+    /// It is time to look whether all is there that belongs to a block.
+    Check
+    /// Votes for a block.
+    Vote
+    /// A peer says how far it is.
+    Status
+    /// Names of blocks that nobody made, and blocks that build on nothing.
+    Noise
+}
+
+@derive(Copy)
+priv struct Rumor {
+    at: u64
+    news: News
+    place: u64
+}
+
 priv struct World {
     dice: Dice
     made: Vec<Made>
@@ -102,6 +126,15 @@ priv struct World {
     final_epoch: u64
     final_at: u64
     start_at: u64
+    /// How many slots the chain goes on while the node runs, how many of its blocks there are by now,
+    /// and what the node hears of them.
+    live: u64
+    seen: u64
+    rumors: Vec<Rumor>
+    /// Blocks that the program has, but can't apply without their columns.
+    pending: Vec<bool>
+    /// The columns that came by themselves.
+    heard: Vec<std.BitSet128>
     /// What the node has: blocks, payloads.
     applied: Vec<bool>
     paid: Vec<bool>
@@ -159,14 +192,14 @@ priv fn columns_from(mut dice: Dice, count: u64) -> std.BitSet128 {
 }
 
 /// A world with a chain of about `length` slots before and after the final block.
-priv fn new_world(seed: u64, length: u64, bad: [Nature]) -> World {
+priv fn new_world(seed: u64, length: u64, live: u64, bad: [Nature]) -> World {
     let dice = dice_of(seed)
     let config = Config { genesis_ms: 5_000, slot_ms: 12_000, slots_per_epoch: 32, secret: [7; 16] }
     let first = Facts { slot: 0, root: some_root(mut dice), parent: [0; 32] }
     let gaps = [0u64, 5, 30, 70][roll(mut dice, 4)]
     let w = World {
         dice: move dice, made: [Made { facts: first, is_invalid: false }], chains: [[0]], hosts: [], letters: [], config, now: 0
-        own: std.BitSet128.empty(), window: Window { blocks: 0, columns: 0 }, anchor: 0, final_epoch: 0, final_at: 0, start_at: 0, applied: [], paid: []
+        own: std.BitSet128.empty(), window: Window { blocks: 0, columns: 0 }, anchor: 0, final_epoch: 0, final_at: 0, start_at: 0, live, seen: 0, rumors: [], pending: [], heard: [], applied: [], paid: []
         record: Record.start(first), work: [], work_until: 0, last_slot: 0, left_good: 0, left_bad: 0, trouble: "", is_watched: false, log: [], points: []
     }
     let before = length / 2 + roll(mut w.dice, length)
@@ -197,7 +230,10 @@ priv fn new_world(seed: u64, length: u64, bad: [Nature]) -> World {
     w.now = config.genesis_ms + (w.last_slot + 1) * config.slot_ms + roll(mut w.dice, 12_000)
     if roll(mut w.dice, 2) == 0 { w.window.blocks = roll(mut w.dice, before) }
     w.window.columns = if roll(mut w.dice, 3) == 0 { w.window.blocks } else { roll(mut w.dice, before + after) }
+    add_rumors(mut w, late_from, gaps, bad.len() > 0)
     w.applied = Vec.filled(w.made.len(), false)
+    w.pending = Vec.filled(w.made.len(), false)
+    w.heard = Vec.filled(w.made.len(), std.BitSet128.empty())
     w.paid = Vec.filled(w.made.len(), false)
     w.start_at = w.anchor
     let start = w.chains[0][w.anchor]
@@ -248,7 +284,7 @@ priv fn index_at(w: World, chain: u64, slot: u64) -> u64 {
 }
 
 priv fn status_of(w: World, host: Host) -> Status {
-    let top = w.made[w.chains[host.chain][host.height - 1]].facts
+    let top = w.made[w.chains[host.chain][height_of(w, host) - 1]].facts
     // Whoever hasn't got so far yet has the final block from which the node starts.
     let epoch = if top.slot >= w.final_epoch * 32 { w.final_epoch } else { w.made[w.chains[0][w.anchor]].facts.slot / 32 }
     let final_block = w.made[w.chains[host.chain][index_at(w, host.chain, epoch * 32)]].facts
@@ -285,7 +321,7 @@ priv fn blocks_for(mut w: World, h: u64, request: Request) -> Vec<BlockItem<u64>
     let nature = w.hosts[h].nature
     let found: Vec<u64> = []
     let chain = w.hosts[h].chain
-    for i in 0..w.hosts[h].height {
+    for i in 0..height_of(w, w.hosts[h]) {
         let place = w.chains[chain][i]
         let facts = w.made[place].facts
         let is_asked = if request.kind == .Blocks {
@@ -317,7 +353,7 @@ priv fn blocks_for(mut w: World, h: u64, request: Request) -> Vec<BlockItem<u64>
     if nature == .Fakes {
         let parent = some_root(mut w.dice)
         for i in 0..blocks.len() {
-            let root = if request.kind == .Blocks { some_root(mut w.dice) } else { blocks[i].facts.root }
+            let root = some_root(mut w.dice)
             blocks[i].facts.root = root
             blocks[i].facts.parent = parent
             blocks[i].data = 1
@@ -346,7 +382,7 @@ priv fn sides_for(mut w: World, h: u64, request: Request) -> Vec<SideItem<u64>> 
     let chain = w.hosts[h].chain
     let blocks: u64 = 0
     let most = if nature == .Brief { 1 + roll(mut w.dice, 20) } else { std.u64.MAX }
-    for i in 0..w.hosts[h].height {
+    for i in 0..height_of(w, w.hosts[h]) {
         let place = w.chains[chain][i]
         let facts = w.made[place].facts
         let columns = request.columns
@@ -431,6 +467,119 @@ priv fn deliver(mut w: World, mut s: Sync<u64>, i: u64) {
     }
 }
 
+// ── What the node hears ──
+
+/// When a slot begins.
+priv fn time_of(w: World, slot: u64) -> u64 { w.config.genesis_ms + slot * w.config.slot_ms }
+
+/// Lets the chain go on, and makes up what the node will hear of it. Some of it gets lost.
+priv fn add_rumors(mut w: World, late_from: u64, gaps: u64, has_noise: bool) {
+    w.seen = w.chains[0].len()
+    if w.live == 0 { return }
+    let from = w.chains[0].len()
+    let end = w.last_slot + w.live
+    grow_chain(mut w, 0, end, late_from, gaps, std.u64.MAX)
+    grow_chain(mut w, 0, end + 1, late_from, 0, std.u64.MAX)
+    for i in from..w.chains[0].len() {
+        let place = w.chains[0][i]
+        let at = time_of(w, w.made[place].facts.slot)
+        let block_at = at + 200 + roll(mut w.dice, 3_000)
+        if roll(mut w.dice, 5) > 0 { w.rumors.push(Rumor { at: block_at, news: .Block, place }) }
+        if w.made[place].facts.has_envelope && is_paid(w, 0, i) && roll(mut w.dice, 5) > 0 {
+            w.rumors.push(Rumor { at: at + 3_000 + roll(mut w.dice, 6_000), news: .Envelope, place })
+        }
+        w.rumors.push(Rumor { at: at + 8_000, news: .Check, place })
+        for _ in 0..3u64 { w.rumors.push(Rumor { at: at + 4_000 + roll(mut w.dice, 4_000), news: .Vote, place }) }
+        w.rumors.push(Rumor { at: at + roll(mut w.dice, 12_000), news: .Status, place })
+        if has_noise { for _ in 0..20u64 { w.rumors.push(Rumor { at: at + roll(mut w.dice, 12_000), news: .Noise, place }) } }
+    }
+    // Peers go on voting for the last block, and saying how far they are.
+    let place = w.chains[0][w.chains[0].len() - 1]
+    for i in 0..600u64 {
+        let at = time_of(w, w.made[place].facts.slot) + i * 1_000
+        w.rumors.push(Rumor { at: at + roll(mut w.dice, 1_000), news: if i % 3 == 0 { .Vote } else { .Status }, place })
+    }
+}
+
+/// Counts the blocks that there are by now.
+priv fn see_blocks(mut w: World) {
+    while w.seen < w.chains[0].len() && time_of(w, w.made[w.chains[0][w.seen]].facts.slot) <= w.now { w.seen += 1 }
+}
+
+/// How many blocks of its chain a peer has by now.
+priv fn height_of(w: World, host: Host) -> u64 { if host.chain == 0 { std.num.min<u64>(host.height, w.seen) } else { host.height } }
+
+/// A peer that is still connected.
+priv fn some_host(mut w: World) -> Option<u64> {
+    let i = roll(mut w.dice, w.hosts.len())
+    if w.hosts[i].is_here { .Some(i) } else { .None }
+}
+
+/// Whether a peer has a block of the right chain by now.
+priv fn has_block(w: World, h: u64, place: u64) -> bool {
+    if w.hosts[h].chain != 0 { return false }
+    for i in 0..height_of(w, w.hosts[h]) { if w.chains[0][i] == place { return true } }
+    false
+}
+
+/// Does what a program does with what it hears.
+priv fn hear(mut w: World, mut s: Sync<u64>, i: u64) {
+    let Ok(rumor) = try w.rumors.swap_remove(i) else { return }
+    let place = rumor.place
+    let facts = w.made[place].facts
+
+    let .Some(h) = some_host(mut w) else { return }
+    let peer = w.hosts[h].id
+    // Nobody passes on what it doesn't have.
+    if (rumor.news == .Block || rumor.news == .Vote) && !has_block(w, h, place) { return }
+    if w.is_watched && rumor.news != .Noise { w.log.push("${w.now}: hears ${rumor.news} of ${facts.slot} from $peer") }
+    match rumor.news {
+        .Block => {
+            if w.applied[place] || w.pending[place] { return }
+            let parent = made_at(w, facts.parent) ?? 0
+            let is_ready = w.applied[parent] && (!builds_on_payload(facts, w.made[parent].facts) || w.paid[parent])
+            if !is_ready {
+                let _ = s.hold(item_of(w, place, true), peer, w.now)
+            } else if facts.blobs > 0 && !facts.has_envelope {
+                w.pending[place] = true
+                let _ = s.want(facts, false, w.own, w.now)
+                // Most of the columns come by themselves.
+                for index in 0..128u64 {
+                    if !w.own.get(index) || roll(mut w.dice, 10) == 0 { continue }
+                    let _ = w.heard[place].set(index)
+                    s.on_column(facts.root, index, w.now)
+                }
+                if w.own.difference(w.heard[place]).is_empty() {
+                    w.pending[place] = false
+                    w.applied[place] = true
+                    s.on_block(facts, w.now)
+                }
+            } else {
+                w.applied[place] = true
+                s.on_block(facts, w.now)
+            }
+        }
+        .Envelope => {
+            if !w.applied[place] || w.paid[place] { return }
+            w.paid[place] = true
+            s.on_payload(facts.root, w.now)
+        }
+        .Check => {
+            if facts.has_envelope && w.applied[place] && !w.paid[place] { let _ = s.want(facts, true, if facts.blobs > 0 { w.own } else { std.BitSet128.empty() }, w.now) }
+        }
+        .Vote => { if !w.pending[place] { let _ = s.look_up(facts.root, peer, w.now) } }
+        .Status => { let _ = s.on_peer(peer, status_of(w, w.hosts[h]), w.hosts[h].columns, w.now) }
+        .Noise => {
+            if is_good(w.hosts[h].nature) { return }
+            if roll(mut w.dice, 2) == 0 {
+                let _ = s.look_up(some_root(mut w.dice), peer, w.now)
+            } else {
+                let made_up = Facts { slot: facts.slot, root: some_root(mut w.dice), parent: some_root(mut w.dice), blobs: 1 }
+                let _ = s.hold(BlockItem { facts: made_up, size: 1000, data: 1 }, peer, w.now)
+            }
+        }
+    }
+}
 // ── The program ──
 
 /// What is wrong with a unit, if anything is.
@@ -440,7 +589,7 @@ priv fn check_unit(mut w: World, unit: Unit<u64>, goal: Goal) -> Option<Flaw> {
     if unit.block is .Some(token) {
         if token % 2 == 1 { return .Some(.Signature) }
         if token / 2 != place { w.trouble = "another block than its facts say" }
-    } else if !w.applied[place] {
+    } else if !w.applied[place] && !w.pending[place] {
         w.trouble = "a block is neither here nor in the unit"
     }
     if goal != .Backward {
@@ -465,7 +614,8 @@ priv fn check_unit(mut w: World, unit: Unit<u64>, goal: Goal) -> Option<Flaw> {
     if here != unit.here { w.trouble = "other columns than it says" }
     // The blobs count with the block, or with its payload.
     let is_needed = facts.blobs > 0 && facts.slot >= w.window.columns && (!facts.has_envelope || unit.envelope.is_some())
-    if is_needed && !w.own.difference(here).is_empty() && here.count_ones() < HALF { w.trouble = "columns are missing" }
+    let all = here.union(w.heard[place])
+    if is_needed && !w.own.difference(all).is_empty() && all.count_ones() < HALF { w.trouble = "columns are missing" }
     .None
 }
 
@@ -480,6 +630,8 @@ priv fn apply(mut w: World, mut s: Sync<u64>) {
         flaw = if roll(mut w.dice, 400) == 0 { .Some(.Unready) } else { check_unit(mut w, unit, goal) }
         if flaw.is_some() { break }
         let place = made_at(w, unit.facts.root) ?? 0
+        if w.pending[place] { s.on_block(unit.facts, w.now) }
+        w.pending[place] = false
         w.applied[place] = true
         if unit.envelope.is_some() { w.paid[place] = true }
         done += 1
@@ -546,6 +698,19 @@ priv fn has_all(w: World) -> bool {
     w.record.is_done || w.record.from <= std.num.max<u64>(w.window.blocks, 1)
 }
 
+/// What of the right chain isn't here.
+priv fn tell_missing(w: World) -> str {
+    let text = "missing:".clone()
+    for i in 0..w.chains[0].len() {
+        let place = w.chains[0][i]
+        let facts = w.made[place].facts
+        if facts.slot < std.num.max<u64>(w.window.blocks, 1) { continue }
+        if !w.applied[place] { text.push(" ${facts.slot}") }
+        if facts.has_envelope && i + 1 < w.chains[0].len() && is_paid(w, 0, i) && !w.paid[place] { text.push(" payload ${facts.slot}") }
+    }
+    text
+}
+
 /// Does what the node says.
 priv fn obey(mut w: World, mut s: Sync<u64>) {
     let count: u64 = 0
@@ -568,6 +733,7 @@ priv fn obey(mut w: World, mut s: Sync<u64>) {
                 if w.work.len() == 0 { w.work_until = w.now + 10 + roll(mut w.dice, 20 * part.units.len()) }
                 w.work.push(move part)
             }
+            .Lost { root } => { if made_at(w, root) is .Some(place) { w.pending[place] = false } }
             .Leave(leave) => {
                 let .Some(h) = host_at(w, leave.peer) else { continue }
                 if is_good(w.hosts[h].nature) { w.left_good += 1 } else { w.left_bad += 1 }
@@ -596,14 +762,15 @@ priv fn play(mut w: World, restarts: u64) -> str {
         w.record = s.record()
         if has_all(w) && w.work.len() == 0 { return "" }
         steps += 1
-        if w.now > start + 1_800_000 || steps > 200_000 {
+        if w.now > start + 1_800_000 + w.live * 12_000 || steps > 400_000 {
             let report = s.report()
-            return "it doesn't end: $report"
+            return "it doesn't end: $report ${tell_missing(w)}"
         }
         if steps == next_restart {
             restarts_left -= 1
             next_restart = if restarts_left > 0 { steps + 20 + roll(mut w.dice, 150) } else { std.u64.MAX }
             w.letters.clear()
+            for i in 0..w.pending.len() { w.pending[i] = false }
             w.work.clear()
             for h in 0..w.hosts.len() { w.hosts[h].open = [0; 6] }
             s = new_node(w)
@@ -618,6 +785,13 @@ priv fn play(mut w: World, restarts: u64) -> str {
                 letter = .Some(i)
             }
         }
+        let rumor: Option<u64> = .None
+        for i in 0..w.rumors.len() {
+            if w.rumors[i].at <= at {
+                at = w.rumors[i].at
+                rumor = .Some(i)
+            }
+        }
         if w.work.len() > 0 && w.work_until <= at {
             w.now = std.num.max<u64>(w.now, w.work_until)
             apply(mut w, mut s)
@@ -625,14 +799,15 @@ priv fn play(mut w: World, restarts: u64) -> str {
             continue
         }
         w.now = std.num.max<u64>(w.now, at)
-        if letter is .Some(i) { deliver(mut w, mut s, i) }
+        see_blocks(mut w)
+        if rumor is .Some(i) { hear(mut w, mut s, i) } else if letter is .Some(i) { deliver(mut w, mut s, i) }
     }
 }
 
 /// Runs many worlds. Gives the first trouble.
-priv fn play_all(seeds: u64, first: u64, length: u64, restarts: u64, bad: [Nature]) -> str {
+priv fn play_all(seeds: u64, first: u64, length: u64, live: u64, restarts: u64, bad: [Nature]) -> str {
     for seed in first..first + seeds {
-        let w = new_world(seed, length, bad)
+        let w = new_world(seed, length, live, bad)
         let trouble = play(mut w, restarts)
         if trouble != "" { return "seed $seed: $trouble" }
         if w.left_good > 0 { return "seed $seed: ${w.left_good} honest peers had to go" }
@@ -641,28 +816,30 @@ priv fn play_all(seeds: u64, first: u64, length: u64, restarts: u64, bad: [Natur
 }
 
 test "among honest peers, the node gets the whole chain" {
-    assert play_all(150, 1, 60, 0, []) == ""
+    assert play_all(150, 1, 60, 0, 0, []) == ""
 }
 
 test "with a restart now and then, it still gets the whole chain" {
-    assert play_all(100, 1000, 60, 3, []) == ""
+    assert play_all(100, 1000, 60, 0, 3, []) == ""
 }
 
 test "one bad peer of each sort doesn't stop it" {
     for nature in BAD_NATURES {
-        let trouble = play_all(20, 2000, 60, 0, [nature])
+        let trouble = play_all(20, 2000, 60, 0, 0, [nature])
         if trouble != "" { assert "$nature: $trouble" == "" }
     }
 }
 
 test "many bad peers don't stop it" {
-    assert play_all(50, 3000, 60, 1, BAD_NATURES) == ""
+    assert play_all(50, 3000, 60, 0, 1, BAD_NATURES) == ""
 }
 
 /// Writes down who has got points.
 priv fn watch(mut w: World, s: Sync<u64>) {
     let line = "".clone()
     for b in s.forward.batches { line.push(" [${b.from} ${b.to} ${b.state} of ${b.source} ${b.units.len()}${if b.is_linked { " linked" } else { "" }}${if b.is_extra { " extra" } else { "" }} before ${b.before} fails ${b.fails} doubts ${b.doubts}]") }
+    if s.backward.batches.len() > 0 { line.push(" back from ${s.backward.record.from}:") }
+    for b in s.backward.batches { line.push(" [${b.from} ${b.to} ${b.state} of ${b.source} ${b.units.len()}${if b.is_linked { " linked" } else { "" }} fails ${b.fails} doubts ${b.doubts}]") }
     if line != "" { w.log.push("     $line") }
     while w.points.len() < w.hosts.len() { w.points.push(0) }
     for h in 0..w.hosts.len() {
@@ -674,14 +851,22 @@ priv fn watch(mut w: World, s: Sync<u64>) {
 }
 
 /// Tells what happened in one world.
-priv fn story(seed: u64, length: u64, restarts: u64, bad: [Nature]) -> str {
-    let w = new_world(seed, length, bad)
+priv fn story(seed: u64, length: u64, live: u64, restarts: u64, bad: [Nature]) -> str {
+    let w = new_world(seed, length, live, bad)
     w.is_watched = true
     let trouble = play(mut w, restarts)
     let all = "\n".clone()
     for host in w.hosts { all.push("${host.id} ${host.nature} chain ${host.chain} height ${host.height} earliest ${host.earliest} columns ${host.columns.count_ones()}\n") }
-    for i in w.log.len().saturating_sub(5000)..w.log.len() { all.push("${w.log[i]}\n") }
+    for i in w.log.len().saturating_sub(300_000)..w.log.len() { all.push("${w.log[i]}\n") }
     all.push(trouble)
     all
 }
 
+
+test "while the chain goes on, the node keeps up with it" {
+    assert play_all(60, 4000, 40, 40, 0, []) == ""
+}
+
+test "while the chain goes on, bad peers and made up blocks don't stop it" {
+    assert play_all(30, 5000, 40, 40, 1, BAD_NATURES) == ""
+}

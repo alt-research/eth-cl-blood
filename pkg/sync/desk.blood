@@ -50,8 +50,8 @@ priv struct Claim {
 priv struct Lack {
     peer: u64
     root: [u8; 32]
-    /// Whether it gave the block itself, so that it has to have the rest too.
-    is_own: bool
+    /// Whether it is about a payload that comes apart from its block.
+    is_payload: bool
 }
 
 /// Someone denied a block that is in our chain, or what belongs to it. Whether it was on another
@@ -61,7 +61,9 @@ priv struct Denial {
     peer: u64
     slot: u64
     root: [u8; 32]
-    fault: Fault
+    is_payload: bool
+    /// Whether it is before our final block.
+    is_final: bool
 }
 
 /// How long an answer may take, by the specs' `RESP_TIMEOUT`, and how long at most if more of it
@@ -102,6 +104,7 @@ priv struct Desk {
     asks: Vec<Request>
     stops: Vec<(u64, u64)>
     leaves: Vec<Leave>
+    given_up: Vec<[u8; 32]>
 }
 
 priv fn new_id(mut d: Desk) -> u64 {
@@ -162,7 +165,10 @@ priv fn stop_one(mut d: Desk, i: u64) {
 priv fn settle(mut d: Desk, open: Open, end: End, count: u64) {
     let took = d.now - open.asked_at
     match end {
-        .Done => note_ended(mut d.peers, open.peer, open.kind, if count == 0 { took + LACK_MS } else { took }),
+        .Done => {
+            note_ended(mut d.peers, open.peer, open.kind, if count == 0 { took + LACK_MS } else { took })
+            if count > 0 { note_good(mut d.peers, open.peer) }
+        }
         .Busy => {
             note_stopped(mut d.peers, open.peer, open.kind)
             let_rest(mut d.peers, open.peer, open.kind, d.now)
@@ -207,30 +213,44 @@ priv fn has_claimed(d: Desk, peer: u64, from: u64, to: u64) -> bool {
     false
 }
 
-/// How far back to look for a block from the head of a peer: about three hours of slots. Whoever is
-/// further ahead has a final block after it.
+/// How far back to look for a block from a later one: about three hours of slots.
 const LONGEST_WALK: u64 = 1_024
 
-/// Whether a peer has to have a block that is in our chain. An honest one on another branch doesn't,
-/// nor one that is behind. `None` if that isn't known yet.
-priv fn must_have(d: Desk, id: u64, slot: u64, root: [u8; 32]) -> Option<bool> {
-    let .Some(place) = place_of(d.peers, id) else { return .Some(false) }
-    let status = d.peers.list[place].status
-    if status.finalized.epoch.saturating_mul(d.slots_per_epoch) >= slot { return .Some(true) }
-    if status.head_slot < slot { return .Some(false) }
-    let at = status.head_root
+/// Whether a block builds on another one, or is the same. With `is_payload`, its payload has to be in
+/// the chain too. `None` if the first one isn't here.
+priv fn descends(chain: Chain, from: [u8; 32], denial: Denial) -> Option<bool> {
+    let at = from
+    let child: Option<Facts> = .None
     for _ in 0..LONGEST_WALK {
-        if at == root { return .Some(true) }
-        let .Some(known) = find_known(d.chain, at) else { return if at == status.head_root { .None } else { .Some(false) } }
-        if known.facts.slot <= slot { return .Some(false) }
-        at = known.facts.parent
+        let known = find_known(chain, at)
+        if at == denial.root {
+            if !denial.is_payload { return .Some(true) }
+            let .Some(own) = known else { return .None }
+            return .Some(child is .Some(next) && builds_on_payload(next, own.facts))
+        }
+        let .Some(one) = known else { return if at == from { .None } else { .Some(false) } }
+        if one.facts.slot <= denial.slot { return .Some(false) }
+        child = .Some(one.facts)
+        at = one.facts.parent
     }
     .Some(false)
 }
 
-/// Blames everyone who denied a block that is right for sure, or what belongs to it. Of those who
-/// may be on another branch, `judge_the_rest` finds out later.
-priv fn judge(mut d: Desk, slot: u64, root: [u8; 32]) {
+priv fn final_slot_of(d: Desk, status: Status) -> u64 { status.finalized.epoch.saturating_mul(d.slots_per_epoch) }
+
+/// Whether a peer has to have what it denied. An honest one on another branch doesn't, nor one that
+/// is behind. `None` if that isn't known yet.
+priv fn must_have(d: Desk, denial: Denial) -> Option<bool> {
+    let .Some(place) = place_of(d.peers, denial.peer) else { return .Some(false) }
+    let status = d.peers.list[place].status
+    if status.head_slot < denial.slot { return .Some(false) }
+    descends(d.chain, if final_slot_of(d, status) >= denial.slot { status.finalized.root } else { status.head_root }, denial)
+}
+
+/// Blames everyone who denied a block that is right, or what belongs to it. Of those who may be on
+/// another branch, `judge_the_rest` finds out later. If the block is before our final one,
+/// everyone who is as far has it.
+priv fn judge(mut d: Desk, slot: u64, root: [u8; 32], is_final: bool) {
     let i: u64 = 0
     while i < d.claims.len() {
         let claim = d.claims[i]
@@ -239,7 +259,7 @@ priv fn judge(mut d: Desk, slot: u64, root: [u8; 32]) {
             continue
         }
         let _ = d.claims.try_remove(i)
-        if claim.is_bare { note_denial(mut d, Denial { peer: claim.peer, slot, root, fault: .Useless }) } else { slow_down(mut d.peers, claim.peer, .Blocks) }
+        if claim.is_bare { note_denial(mut d, Denial { peer: claim.peer, slot, root, is_payload: false, is_final }) } else { slow_down(mut d.peers, claim.peer, .Blocks) }
     }
     i = 0
     while i < d.lacks.len() {
@@ -249,13 +269,15 @@ priv fn judge(mut d: Desk, slot: u64, root: [u8; 32]) {
             continue
         }
         let _ = d.lacks.try_remove(i)
-        if lack.is_own { d.peers.blame(lack.peer, .Useless, d.now) } else { note_denial(mut d, Denial { peer: lack.peer, slot, root, fault: .Useless }) }
+        note_denial(mut d, Denial { peer: lack.peer, slot, root, is_payload: lack.is_payload, is_final })
     }
 }
 
 priv fn note_denial(mut d: Desk, denial: Denial) {
-    match must_have(d, denial.peer, denial.slot, denial.root) {
-        .Some(true) => d.peers.blame(denial.peer, denial.fault, d.now),
+    let is_sure = denial.is_final && is_as_far(d, denial)
+    let is_known = if is_sure { Option.Some(true) } else { must_have(d, denial) }
+    match is_known {
+        .Some(true) => d.peers.blame(denial.peer, .Useless, d.now),
         .Some(false) => {}
         .None => {
             if d.denials.len() >= MOST_CLAIMS { let _ = d.denials.try_remove(0) }
@@ -264,9 +286,30 @@ priv fn note_denial(mut d: Desk, denial: Denial) {
     }
 }
 
+/// Whether a block is before the final one of the peer too.
+priv fn is_as_far(d: Desk, denial: Denial) -> bool {
+    let .Some(place) = place_of(d.peers, denial.peer) else { return false }
+    final_slot_of(d, d.peers.list[place].status) >= denial.slot
+}
+
 /// Blames the others, as soon as the heads of the peers are here.
 priv fn judge_the_rest(mut d: Desk) {
     for denial in move std.mem.replace(mut d.denials, []) {
-        if must_have(d, denial.peer, denial.slot, denial.root) == .Some(true) { d.peers.blame(denial.peer, denial.fault, d.now) }
+        if must_have(d, denial) == .Some(true) { d.peers.blame(denial.peer, .Useless, d.now) }
+    }
+}
+
+/// Blames those who denied a block that a new final one builds on. It is called while the blocks
+/// between are still known.
+priv fn judge_final(mut d: Desk, slot: u64, root: [u8; 32]) {
+    let i: u64 = 0
+    while i < d.denials.len() {
+        let denial = d.denials[i]
+        if denial.slot > slot {
+            i += 1
+            continue
+        }
+        let _ = d.denials.try_remove(i)
+        if is_as_far(d, denial) && descends(d.chain, root, denial) == .Some(true) { d.peers.blame(denial.peer, .Useless, d.now) }
     }
 }
