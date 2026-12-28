@@ -157,7 +157,7 @@ The program names each case that fails, and counts those that it can't run yet. 
 | `tools/private_net` | Runs two nodes in a private network, and checks what they do |
 | `pkg/web` | A server and a small client for HTTP/1.1 |
 | `pkg/beacon_api` | What the Beacon API answers, whatever keeps the blocks and states |
-| `apps/beacon` | The program. So far it applies saved blocks of a network, by themselves or through the queues, tasks and files of a node, and gives the root of a state |
+| `apps/beacon` | The program: a node that follows a chain, answers the Beacon API and makes blocks for validators. It also applies saved blocks of a network, by themselves or through the queues, tasks and files of a node, and gives the root of a state |
 | `apps/conformance` | Runs the official tests |
 | `apps/speed` | Times the parts that take most of the time |
 | `apps/discover` | Finds nodes and prints their records |

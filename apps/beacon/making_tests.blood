@@ -1,0 +1,232 @@
+/// A whole node makes blocks for its validators, with an execution client that isn't there. They are asked for,
+/// signed and handed in over the Beacon API, with a blob each from Fulu on.
+namespace beacon
+
+priv const BLOB_BYTES: u64 = 131_072
+
+/// What the client was asked to build.
+priv struct BakerBook { orders: Vec<(engine.Forkchoice, engine.PayloadAttributes)> }
+
+priv fn taken_by_all(hash: [u8; 32]) -> engine.PayloadStatus { engine.PayloadStatus { status: .Valid, latest_valid_hash: .Some(hash), error: .None, has_listed: .None } }
+
+/// An execution client that takes every payload, and builds what it is asked for.
+priv layer Baker(book: Shared<Mutex<BakerBook>>): Execution {
+    fn judge(s: spec.Spec, request: types.NewPayloadRequest) -> engine.PayloadStatus fails { engine.Error } { taken_by_all(request.execution_payload.block_hash) }
+
+    fn choose(s: spec.Spec, choice: engine.Forkchoice) -> engine.PayloadStatus fails { engine.Error } { taken_by_all(choice.head) }
+
+    fn order(s: spec.Spec, choice: engine.Forkchoice, attributes: engine.PayloadAttributes) -> engine.ForkchoiceAnswer fails { engine.Error } {
+        let number = Shared.with_mutex(book) { mut all =>
+            all.orders.push((choice.clone(), attributes.clone()))
+            all.orders.len()
+        }
+        engine.ForkchoiceAnswer { head: taken_by_all(choice.head), payload_id: .Some([number.to_u8(); 8]) }
+    }
+
+    fn fetch(s: spec.Spec, id: [u8; 8]) -> engine.BuiltPayload fails { engine.Error } {
+        let found: Option<(engine.Forkchoice, engine.PayloadAttributes)> = Shared.with_mutex(book) { mut all =>
+            if id[0] == 0 || id[0].to_u64() > all.orders.len() { .None } else { .Some(all.orders[id[0].to_u64() - 1].clone()) }
+        }
+        let .Some((choice, attributes)) = found else { fail engine.Error.Refused { code: -38001, message: "Unknown payload" } }
+        bake(s, choice, attributes)
+    }
+}
+
+/// A payload with a blob of zeros, or without one before Fulu.
+priv fn bake(s: spec.Spec, choice: engine.Forkchoice, attributes: engine.PayloadAttributes) -> engine.BuiltPayload {
+    let payload = ssz.Ssz.zero<types.ExecutionPayload>(s)
+    payload.parent_hash = choice.head
+    payload.fee_recipient = attributes.suggested_fee_recipient
+    payload.prev_randao = attributes.prev_randao
+    payload.block_number = attributes.timestamp
+    payload.gas_limit = 30_000_000
+    payload.timestamp = attributes.timestamp
+    payload.base_fee_per_gas[0] = 7
+    payload.withdrawals.items = attributes.withdrawals.clone()
+    if s.has(.Gloas) { payload.slot_number = attributes.slot_number }
+    let count: u64 = if s.has(.Fulu) { 1 } else { 0 }
+    let commitments: Vec<[u8; 48]> = Vec.filled(count, ZERO_POINT)
+    let blobs: Vec<Vec<u8>> = []
+    for _ in 0..count { blobs.push(Vec.zeroed_u8(BLOB_BYTES)) }
+    if count > 0 { payload.transactions.items.push(ssz.Seq { items: blob_transaction(commitments) }) }
+    let requests = ssz.Ssz.zero<types.ExecutionRequests>(s)
+    payload.block_hash = payload_hash.block_hash(s, payload, attributes.parent_beacon_block_root, requests)
+    engine.BuiltPayload { payload, value: [0; 32], blobs: engine.BlobsBundle { commitments, proofs: Vec.filled(128 * count, ZERO_POINT), blobs }, requests, should_override_builder: false }
+}
+
+priv fn need(is_right: bool, move what: str) fails { Trouble } { if !is_right { fail Trouble { text: what } } }
+
+priv fn words_in(answer: (u64, Vec<u8>)) -> str { "${answer.0} ${std.text.from_utf8_lossy(answer.1.view_of())}" }
+
+priv fn read_as<T: ssz.Ssz>(s: spec.Spec, bytes: [u8]) -> T fails { Trouble } { try { ssz.Ssz.read<T>(s, bytes)? } catch { ssz.Fault { .. } => fail Trouble { text: "the answer can't be read" } } }
+
+/// Lets the node make the block of a slot, signs it as its proposer does, and hands it in. First somebody else signs it.
+priv fn make_own(w: World, chain: Chain, api: u64, slot: u64, proposer: u64) -> types.BeaconBlock
+    needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { Trouble } {
+    let s = w.rules_at(slot)
+    let reveal = "0x"
+    std.enc.push_hex(mut reveal, w.signed_for(proposer, slot, slot / s.slots_per_epoch, transition.DOMAIN_RANDAO), 96)
+    let version = web.Field { name: "Eth-Consensus-Version", value: s.fork.name() }
+    let accept = web.Field { name: "Accept", value: "application/octet-stream" }
+    let is_ssz = web.Field { name: "Content-Type", value: "application/octet-stream" }
+    let is_json = web.Field { name: "Content-Type", value: "application/json" }
+    let query = "$slot?randao_reveal=$reveal&graffiti=${hex_of([7; 32])}"
+    let made = if s.has(.Gloas) {
+        ask_raw(api, "POST", "/eth/v4/validator/blocks/$query&include_payload=false", [version.clone(), accept.clone(), is_json], std.bytes.of_str("{\"min_bid\":\"0\",\"builder_boost_factor\":\"100\",\"builders\":[]}"))
+    } else { ask_raw(api, "GET", "/eth/v3/validator/blocks/$query", [accept.clone()], []) }
+    need(made.0 == 200, "a block for slot $slot: ${words_in(made)}")?
+    let contents = if s.has(.Gloas) {
+        types.BlockContents { block: read_as<types.BeaconBlock>(s, made.1)?, kzg_proofs: ssz.Seq { items: [] }, blobs: ssz.Seq { items: [] } }
+    } else { read_as<types.BlockContents>(s, made.1)? }
+    let block = contents.block.clone()
+    need(block.slot == slot && block.proposer_index == proposer && block.body.graffiti == [7; 32], "the block is another one")?
+    let root = ssz.Ssz.root(block, s)
+    for (someone, status) in [((proposer + 1) % VALIDATORS, 400u64), (proposer, 200), (proposer, 200)] {
+        let signed = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+        signed.message = block.clone()
+        signed.signature = w.signed_for(someone, slot, block, transition.DOMAIN_BEACON_PROPOSER)
+        let body = if s.has(.Gloas) { ssz.encode(signed, s) } else { ssz.encode(types.SignedBlockContents { signed_block: signed, kzg_proofs: contents.kzg_proofs.clone(), blobs: contents.blobs.clone() }, s) }
+        let answer = ask_raw(api, "POST", "/eth/v2/beacon/blocks", [version.clone(), is_ssz.clone()], body)
+        need(answer.0 == status, "the block of slot $slot, signed by $someone and not $proposer: ${words_in(answer)}")?
+    }
+    if s.has(.Gloas) {
+        let given = ask_raw(api, "GET", "/eth/v1/validator/execution_payload_envelopes/$slot/${hex_of(root)}", [accept.clone()], [])
+        need(given.0 == 200, "the payload of slot $slot: ${words_in(given)}")?
+        let sealed = ssz.Ssz.zero<types.SignedExecutionPayloadEnvelope>(s)
+        sealed.message = read_as<types.ExecutionPayloadEnvelope>(s, given.1)?
+        for (someone, status) in [((proposer + 1) % VALIDATORS, 400u64), (proposer, 200)] {
+            sealed.signature = w.signed_for(someone, slot, sealed.message, transition.DOMAIN_BEACON_BUILDER)
+            let answer = ask_raw(api, "POST", "/eth/v1/beacon/execution_payload_envelopes", [version.clone(), is_ssz.clone(), web.Field { name: "Eth-Blob-Data-Included", value: "false" }], ssz.encode(sealed, s))
+            need(answer.0 == status, "the payload of slot $slot, signed by $someone and not $proposer: ${words_in(answer)}")?
+        }
+    }
+    need(wait_for_head(chain, root), "the block of slot $slot isn't the head")?
+    // All columns are there, and the payload is valid.
+    let begun = clock_ms()
+    loop {
+        let view = chain.board.view()
+        let place = view.places[view.find(root) ?? fail Trouble { text: "the block of slot $slot is gone" }]
+        if place.is_valid && place.has_payload && place.has_columns { return block }
+        need(clock_ms() - begun < POOL_MS, "the block of slot $slot: valid ${place.is_valid}, payload ${place.has_payload}, columns ${place.has_columns}")?
+        nap(5)
+    }
+}
+
+/// Makes two blocks. The votes for the first one are in the second.
+priv fn make_two(mut w: World, chain: Chain, last: u64, api: u64)
+    needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { Trouble, transition.Invalid } {
+    let first = w.made[last].slot + 1
+    let s = w.rules_at(first)
+    let proposers: Vec<u64> = []
+    for slot in [first, first + 1] {
+        let state = move w.state_at(last, slot)?
+        let found: Result<u64, transition.Invalid> = try w.c.proposer(state, s)
+        ssz.Live.release(move state)
+        proposers.push(found?)
+    }
+    let vote = w.votes(last, first, false)?[0].clone()
+    let fields: Vec<web.Field> = [web.Field { name: "Content-Type", value: "application/json" }, web.Field { name: "Eth-Consensus-Version", value: s.fork.name() }]
+    let missing = ask_raw(api, "GET", "/eth/v3/validator/blocks/$first?randao_reveal=0x${"00".repeat(96)}", [], [])
+    need(missing.0 == 400, "a block with a wrong reveal: ${words_in(missing)}")?
+    let wishes = "["
+    for i in 0..VALIDATORS {
+        if i > 0 { wishes.push(",") }
+        wishes.push("{\"validator_index\":\"$i\",\"fee_recipient\":\"0x5555555555555555555555555555555555555555\"}")
+    }
+    wishes.push("]")
+    let prepared = ask_raw(api, "POST", "/eth/v1/validator/prepare_beacon_proposer", [fields[0].clone()], std.bytes.of_str(wishes))
+    need(prepared.0 == 200, "who gets the fees: ${words_in(prepared)}")?
+    let block = make_own(w, chain, api, first, proposers[0])?
+    vote.data.beacon_block_root = ssz.Ssz.root(block, s)
+    vote.data.index = 0
+    let votes = "["
+    for place in 0..vote.members.len() {
+        let .Vote { attestation, .. } = w.alone(vote, place) else { continue }
+        if place > 0 { votes.push(",") }
+        votes.push(json_text(attestation, s))
+    }
+    votes.push("]")
+    let voted = ask_raw(api, "POST", "/eth/v2/beacon/pool/attestations", fields, std.bytes.of_str(votes))
+    need(voted.0 == 200, "votes for the own block: ${words_in(voted)}")?
+    chain.ahead_ms.store(w.time_of(first + 1, 100).to_i64() - std.sys.Clock.wall().ns / 1_000_000, .Relaxed)
+    let begun = clock_ms()
+    while chain.board.view().slot <= first {
+        need(clock_ms() - begun < POOL_MS, "the chain's clock stands still")?
+        nap(5)
+    }
+    let next = make_own(w, chain, api, first + 1, proposers[1])?
+    need(next.parent_root == ssz.Ssz.root(block, s), "the second block isn't on the first one")?
+    let whole = w.together(vote, numbers(0, vote.members.len()))
+    need(next.body.attestations.items.any { one => one.data.beacon_block_root == vote.data.beacon_block_root && one.aggregation_bits.bytes == whole.aggregation_bits.bytes && one.signature == whole.signature }, "the votes for the first block aren't in the second one")?
+}
+
+/// Runs a node that makes blocks. What was wrong.
+priv fn make_in_node(mut w: World, last: u64, place: str) -> str
+    needs {
+        bls.Blst, kzg.Ckzg, secp256k1.Native, libp2p.quic.Engine, libp2p.node.Ends, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio
+        std.sys.Dns, std.tasks.Tasks, Execution
+    } {
+    let door = Door { address: std.sys.SocketAddr.localhost(0).ip(), port: 0, hosts: ["localhost", "127.0.0.1"] }
+    let setup = Setup { api: .Some(door), has_execution: true, ..local_setup(w, 1, false) }
+    let .Some(chain) = move open_local(place, w, setup, w.time_of(w.made[last].slot + 1, 100)) else { return "the chain can't be opened" }
+    defer Chain.close(move chain)
+    let signs = Signs.new()
+    defer Signs.release(move signs)
+    let trouble = ""
+    scope {
+        let run = fork { try run_node(chain, setup, signs) }
+        give_all(chain, w.parcels_for([setup.clone()]))
+        if wait_for_head(chain, w.made[last].root) {
+            let _ = wait_for_record(signs)
+            trouble = try {
+                make_two(mut w, chain, last, signs.api_port.load(.Acquire))?
+                ""
+            } catch {
+                Trouble { text } => text.clone(),
+                transition.Invalid { why } => "the test's own world: $why",
+            }
+        } else { trouble = "the head is of slot ${chain.board.view().head_slot}" }
+        let before = clock_ms()
+        signs.stop.store(true, .Release)
+        let end = std.tasks.Task.join_ok(move run)
+        if trouble == "" { trouble = trouble_at_end(end, clock_ms() - before) }
+    }
+    trouble
+}
+
+priv fn make_blocks_in(fork: spec.Fork)
+    needs {
+        bls.Blst, kzg.Ckzg, secp256k1.Native, libp2p.quic.Engine, libp2p.node.Ends, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random
+        std.sys.Stdio, std.sys.Dns, std.tasks.Tasks, std.r#test.Asserts
+    } fails { transition.Invalid, std.sys.IoError } {
+    let (w, last) = long_world(fork, 60)?
+    defer World.release(move w)
+    let folder = std.r#test.TempDir.with_prefix("node")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let place = folder.join("node")?
+    let book: Shared<Mutex<BakerBook>> = Shared.new_mutex(BakerBook { orders: [] })
+    defer Shared.release_mutex(move book)
+    let said = provide { Baker(book) } { make_in_node(mut w, last, place) }
+    std.r#test.assert_eq_str("$fork", said, "")
+}
+
+@timeout(ms: 120_000)
+test "a node makes blocks for its validators, and the second has the votes for the first: Electra" {
+    provide {
+        std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, bls.Blst, kzg.Ckzg, libp2p.node.Ends, libp2p.ngtcp2.Live, secp256k1.Native
+    } { make_blocks_in(.Electra)? }
+}
+
+@timeout(ms: 120_000)
+test "a node makes blocks for its validators, and the second has the votes for the first: Fulu, with blobs" {
+    provide {
+        std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, bls.Blst, kzg.Ckzg, libp2p.node.Ends, libp2p.ngtcp2.Live, secp256k1.Native
+    } { make_blocks_in(.Fulu)? }
+}
+
+@timeout(ms: 120_000)
+test "a node makes blocks for its validators, and the second has the votes for the first: Gloas, with payloads and blobs" {
+    provide {
+        std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, bls.Blst, kzg.Ckzg, libp2p.node.Ends, libp2p.ngtcp2.Live, secp256k1.Native
+    } { make_blocks_in(.Gloas)? }
+}

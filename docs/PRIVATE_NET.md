@@ -6,12 +6,13 @@ It is for tests only. Its keys come from words that everybody knows, its passwor
 
 ## Run it
 
-It needs Python 3 on Linux, `apps/genesis`, and the programs of the nodes: [eth-cl-rattle](https://github.com/alt-research/eth-cl-rattle/releases) v0.5.2 with its `beacon`, `validator` and `trusted_setup_4096.json` in one folder, and the execution client [eth-rattle](https://github.com/alt-research/eth-rattle).
+It needs Python 3 on Linux, `apps/genesis`, and the programs of the nodes, which are those of this repository or [eth-cl-rattle](https://github.com/alt-research/eth-cl-rattle/releases) v0.5.2 with its `beacon`, `validator` and `trusted_setup_4096.json` in one folder, and the execution client [eth-rattle](https://github.com/alt-research/eth-rattle).
 
 ```sh
 blood build genesis.main -o genesis
 blood build validator.main -o validator
-export GENESIS=$PWD/genesis BLOOD_VALIDATOR=$PWD/validator
+tools/get_quic.sh && blood build beacon.main --release -o beacon
+export GENESIS=$PWD/genesis BLOOD_VALIDATOR=$PWD/validator BLOOD_BEACON=$PWD/beacon
 export RATTLE_BEACON=PATH/beacon RATTLE_VALIDATOR=PATH/validator ETH_RATTLE=PATH/client
 tools/private_net/private_net.py run NEW-FOLDER
 ```
@@ -29,7 +30,7 @@ This takes about two and a half minutes with slots of 2 s and epochs of 8 slots:
 
 | Option | |
 |---|---|
-| `--nodes B/V/E,B/V/E` | The beacon node, validator client and execution client of each node. `rattle/rattle/eth-rattle` twice if nothing is said. There are `rattle` for the beacon node, `rattle` and `blood` for the validators, and `eth-rattle` and `eth-blood` for the execution client |
+| `--nodes B/V/E,B/V/E` | The beacon node, validator client and execution client of each node. `rattle/rattle/eth-rattle` twice if nothing is said. There are `rattle` and `blood` for the beacon node, the same two for the validators, and `eth-rattle` and `eth-blood` for the execution client |
 | `--program NAME=FILE` | Where a program is, instead of the environment: `--program eth-blood=FILE` or `ETH_BLOOD=FILE` |
 | `--electra`, `--fulu`, `--gloas`, `--heze EPOCH` | When the forks come, or `never`. Electra and Fulu are there from the start, and the others don't come, if nothing is said |
 | `--validators 32,32` | How many each node has |
@@ -60,17 +61,13 @@ All is well if 95 % of the blocks, votes and right targets are there, and 90 % o
 
 ## Add a program
 
-`tools/private_net/programs.py` has one function per program, which gives its command line, and a table for each kind. A beacon node in Blood needs a function like `rattle_beacon` and an entry `"blood"` in `BEACON`. It gets
+`tools/private_net/programs.py` has one function per program, which gives its command line, and a table for each kind. A beacon node, for example, needs a function like `rattle_beacon` and an entry in `BEACON`. It gets
 
 - `net.folder` with `config.yaml`, `genesis.ssz`, `genesis.json` and `deposit_data.json`,
 - the ports `node.api`, `node.tcp`, `node.udp` and `node.quic`, and the execution client on `node.engine` with the secret in `node.jwt`,
 - `friends`, the records (`enr:…`) of the nodes that were started before,
 
-and has to answer `/eth/v1/node/identity` with its own record. Then:
-
-```sh
-private_net.py run NEW-FOLDER --nodes rattle/rattle/eth-rattle,blood/blood/eth-rattle --program blood-beacon=FILE
-```
+and has to answer `/eth/v1/node/identity` with its own record.
 
 ## The first state
 
