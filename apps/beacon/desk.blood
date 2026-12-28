@@ -25,6 +25,13 @@ priv const MOST_PAYLOADS_OF_ONE: u64 = 2
 /// The most columns that wait for their blocks, and those of one block.
 pub const MOST_EARLY_COLUMNS: u64 = 512
 pub const MOST_COLUMNS_OF_ONE: u64 = 128
+pub const MOST_EARLY_COLUMN_BYTES: u64 = 64 << 20
+/// The most blocks of which nothing is known but such columns.
+priv const MOST_UNKNOWN: u64 = 64
+/// The most bytes of columns that are right and whose blocks aren't in the chain yet.
+priv const MOST_KEPT_BYTES: u64 = 256 << 20
+/// How many slots a payload from the network waits for a block that isn't known.
+priv const EARLY_PAYLOAD_SLOTS: u64 = 2
 /// The most votes that wait for their blocks.
 pub const MOST_EARLY_VOTES: u64 = 4096
 /// The most blocks that are asked for in a slot because votes name them.
@@ -46,6 +53,7 @@ priv const VOTES_REST_MS: u64 = 2000
 priv struct Held {
     signed: types.SignedBeaconBlock
     root: [u8; 32]
+    origin: Origin
     size: u64
     came_ns: u64
     /// The slot in which it came.
@@ -61,6 +69,7 @@ priv struct Held {
 priv struct HeldPayload {
     signed: types.SignedExecutionPayloadEnvelope
     root: [u8; 32]
+    origin: Origin
     size: u64
     since: u64
     /// Once its block is known and it was checked.
@@ -83,6 +92,11 @@ priv struct Sides {
     /// Those that can't be checked without the block.
     early: Vec<Side>
 }
+
+/// Whether nothing but early columns names the block.
+pub fn Sides.is_unknown(sides: Sides) -> bool { sides.have.is_empty() && sides.checking.is_empty() && sides.kept.is_empty() }
+
+priv fn column_bytes(column: types.DataColumnSidecar) -> u64 { 512 + column.column.items.len() * 2144 }
 
 /// What a block or payload waits for.
 priv enum Wait {
@@ -290,7 +304,7 @@ pub fn Desk.sides_of(d: Desk, root: [u8; 32]) -> Option<u64> { d.sides.find_inde
 /// The columns of a block that is known by its root, with room for them.
 pub fn Desk.open_sides(mut d: Desk, root: [u8; 32], slot: u64) -> u64 {
     if d.sides_of(root) is .Some(at) { return at }
-    if d.sides.len() >= MOST_SIDES { let _ = d.sides.try_remove(0) }
+    if d.sides.len() >= MOST_SIDES { let _ = d.sides.try_remove(d.sides.find_index({ sides => sides.is_unknown() }) ?? 0) }
     let none = std.BitSet128.empty()
     d.sides.push(Sides { root, slot, since: d.slot, have: none, checking: none, kept: [], early: [] })
     d.sides.len() - 1
@@ -360,7 +374,8 @@ pub fn Desk.forget_old(mut d: Desk) {
         stays
     }
     d.payloads.retain { held =>
-        let stays = held.since + patience >= slot
+        let is_early = held.origin == .Gossip && held.begun is .None
+        let stays = held.since + (if is_early { EARLY_PAYLOAD_SLOTS } else { patience }) >= slot
         if !stays { lost.push(held.root) }
         stays
     }
@@ -437,7 +452,7 @@ pub fn Desk.take_block(mut d: Desk, move letter: Letter) needs { bls.Blst } {
         d.judge(ticket, is_judged, .Ignore)
         return
     }
-    let held = Held { signed, root, size, came_ns, since: d.slot, is_asked: false, said: .None, is_quiet: false }
+    let held = Held { signed, root, origin, size, came_ns, since: d.slot, is_asked: false, said: .None, is_quiet: false }
     let wait = d.wait_of(held)
     if wait is .Never(_) || held.signed.message.slot > d.slot + 1 {
         d.judge(ticket, is_judged, .Ignore)
@@ -467,13 +482,36 @@ pub fn Desk.take_block(mut d: Desk, move letter: Letter) needs { bls.Blst } {
     d.hold(move held, wait)
 }
 
+/// How much it matters to keep a block that waits, if there isn't room for all. What strangers have
+/// sent and nobody can place comes last.
+pub fn Desk.worth_of(d: Desk, held: Held, wait: Wait) -> u64 {
+    if held.is_quiet { return 4 }
+    if wait is .Nothing { return 3 }
+    // A block may build on others that wait, too. Then it matters whether the first of them can be placed.
+    let parent = held.signed.message.parent_root
+    for _ in 0..d.blocks.len() + 1 {
+        if d.store.find(parent) is .Some(_) { return 2 }
+        let .Some(i) = d.held(parent) else { break }
+        parent = d.blocks[i].signed.message.parent_root
+    }
+    if held.origin == .Gossip { 0 } else { 1 }
+}
+
 /// Keeps a block until it can be added. One that can be added at once always has room.
 pub fn Desk.hold(mut d: Desk, move held: Held, wait: Wait) {
-    let sum: u64 = 0
+    let sum = held.size
     for one in d.blocks { sum += one.size }
-    if !(wait is .Nothing) && (d.blocks.len() >= MOST_HELD || sum + held.size > MOST_HELD_BYTES) {
-        d.say(.Lost { root: held.root })
-        return
+    let worth = d.worth_of(held, wait)
+    while !(wait is .Nothing) && (d.blocks.len() >= MOST_HELD || sum > MOST_HELD_BYTES) {
+        let place: Option<u64> = .None
+        for i in 0..d.blocks.len() { if place is .None && d.worth_of(d.blocks[i], d.wait_of(d.blocks[i])) < worth { place = .Some(i) } }
+        let gone: Option<Held> = if place is .Some(i) { d.blocks.try_remove(i) } else { .None }
+        let .Some(other) = gone else {
+            d.say(.Lost { root: held.root })
+            return
+        }
+        sum -= other.size
+        d.say(.Lost { root: other.root })
     }
     d.blocks.push(held)
 }
@@ -635,7 +673,7 @@ pub fn Desk.take_envelope(mut d: Desk, move letter: Letter) needs { bls.Blst } {
     let .Envelope(signed) = message else { return }
     let root = signed.message.beacon_block_root
     let slot = signed.message.payload.slot_number
-    let held = HeldPayload { signed, root, size: 2 * size, since: d.slot, begun: .None, said: .None, is_quiet: false }
+    let held = HeldPayload { signed, root, origin, size: 2 * size, since: d.slot, begun: .None, said: .None, is_quiet: false }
     let .Some(place) = d.store.find(root) else {
         let is_recent = slot <= d.slot + 1 && slot + 1 >= d.slot
         let twins = d.payloads.count { one => one.root == root }
@@ -665,12 +703,24 @@ pub fn Desk.take_envelope(mut d: Desk, move letter: Letter) needs { bls.Blst } {
     }
 }
 
+/// How much it matters to keep a payload that waits. Those that fit their blocks come first.
+pub fn HeldPayload.worth(held: HeldPayload) -> u64 {
+    if held.is_quiet { 3 } else if held.begun is .Some(_) { 2 } else if held.origin != .Gossip { 1 } else { 0 }
+}
+
 pub fn Desk.hold_payload(mut d: Desk, move held: HeldPayload) {
-    let sum: u64 = 0
+    let sum = held.size
     for one in d.payloads { sum += one.size }
-    if d.payloads.len() >= MOST_HELD || sum + held.size > MOST_HELD_PAYLOAD_BYTES {
-        d.say(.Lost { root: held.root })
-        return
+    let worth = held.worth()
+    while d.payloads.len() >= MOST_HELD || sum > MOST_HELD_PAYLOAD_BYTES {
+        let place = d.payloads.find_index() { one => one.worth() < worth }
+        let gone: Option<HeldPayload> = if place is .Some(i) { d.payloads.try_remove(i) } else { .None }
+        let .Some(other) = gone else {
+            d.say(.Lost { root: held.root })
+            return
+        }
+        sum -= other.size
+        d.say(.Lost { root: other.root })
     }
     d.payloads.push(held)
 }
@@ -842,18 +892,33 @@ pub fn Desk.check_column(mut d: Desk, side: Side, root: [u8; 32], slot: u64) -> 
     .None
 }
 
+/// How many blocks are known only by columns that nobody can check yet.
+pub fn Desk.count_unknown(d: Desk) -> u64 { d.sides.count { sides => sides.is_unknown() } }
+
 /// Keeps a column until its block comes.
 pub fn Desk.hold_column(mut d: Desk, side: Side, root: [u8; 32], slot: u64) {
     d.judge(side.ticket, side.is_judged, .Ignore)
-    let sum: u64 = 0
-    for sides in d.sides { sum += sides.early.len() }
+    let count: u64 = 0
+    let bytes = column_bytes(side.column)
+    for sides in d.sides {
+        count += sides.early.len()
+        for one in sides.early { bytes += column_bytes(one.column) }
+    }
     let is_recent = slot <= d.slot + 1 && slot + 2 >= d.slot
-    if !is_recent || sum >= MOST_EARLY_COLUMNS || d.is_refused(root) { return }
+    let is_full = count >= MOST_EARLY_COLUMNS || bytes > MOST_EARLY_COLUMN_BYTES || d.sides_of(root) is .None && d.count_unknown() >= MOST_UNKNOWN
+    if !is_recent || is_full || d.is_refused(root) { return }
     let at = d.open_sides(root, slot)
     if d.sides[at].early.len() >= MOST_COLUMNS_OF_ONE { return }
     let kept = side.clone()
     kept.is_judged = true
     d.sides[at].early.push(kept)
+}
+
+/// How many bytes the columns take that are right and wait for their blocks.
+pub fn Desk.kept_bytes(d: Desk) -> u64 {
+    let sum: u64 = 0
+    for sides in d.sides { for column in sides.kept { sum += column_bytes(column) } }
+    sum
 }
 
 pub fn Desk.on_wrong_column(mut d: Desk, root: [u8; 32], index: u64) {
@@ -887,9 +952,11 @@ pub fn Desk.settle_columns(mut d: Desk, root: [u8; 32], move columns: Vec<Side>,
         }
         let (_, slot) = d.block_of(side.column)
         let at = d.open_sides(root, slot)
+        let is_known = d.store.find(root) is .Some(_)
+        if !is_known && d.kept_bytes() + column_bytes(side.column) > MOST_KEPT_BYTES { continue }
         if !d.sides[at].have.set(index) { continue }
         d.say(.ColumnAdded { root, index })
-        if d.store.find(root) is .Some(_) {
+        if is_known {
             items.push(storage.Item.of(.Column, root, slot, index, ssz.encode(side.column, d.rules_at(slot))))
         } else {
             d.sides[at].kept.push(side.column)
@@ -1132,14 +1199,14 @@ pub fn Desk.begin_unit(mut d: Desk, mut work: Work) {
             return
         }
         if d.store.find(root) is .None && d.held(root) is .None {
-            d.blocks.push(Held { signed: signed.clone(), root, size: 0, came_ns: now, since: d.slot, is_asked: false, said: .None, is_quiet: true })
+            d.blocks.push(Held { signed: signed.clone(), root, origin: .Asked, size: 0, came_ns: now, since: d.slot, is_asked: false, said: .None, is_quiet: true })
         }
     }
     for column in unit.columns { d.free_columns.push(Side { ticket: 0, origin: .Asked, column: column.clone(), subnet: 0, is_judged: true }) }
     if unit.envelope is .Some(signed) {
         let is_known = d.store.find(unit.root) is .Some(place) && d.store.blocks[place].payload != .Missing
         if signed.message.beacon_block_root != unit.root { work.flaw = .Some(.Envelope) } else if !is_known {
-            d.payloads.push(HeldPayload { signed: signed.clone(), root: unit.root, size: 0, since: d.slot, begun: .None, said: .None, is_quiet: true })
+            d.payloads.push(HeldPayload { signed: signed.clone(), root: unit.root, origin: .Asked, size: 0, since: d.slot, begun: .None, said: .None, is_quiet: true })
         }
     }
 }
