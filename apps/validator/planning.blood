@@ -24,6 +24,8 @@ pub struct Planned {
     pub is_new: bool = false
     /// Which preferences the nodes have.
     priv preferred: Vec<Preferred> = []
+    /// The keys without leaves that were told.
+    priv spent: Vec<[u8; 48]> = []
 }
 
 /// Whether a validator with this status has duties, now or soon.
@@ -33,7 +35,9 @@ priv fn has_duties(status: str) -> bool {
 
 /// Asks which of our keys the chain knows, and under which number.
 priv fn look_up(desk: Desk, slot: u64, until: u64) -> bool needs { Nodes, Diary, std.sys.Clock, std.tasks.Tasks } {
-    let pubkeys = desk.book.with { book => book.pubkeys.clone() }
+    let kind = desk.plan.chain.key_kind(desk.plan.clock.epoch_of(slot))
+    // Until Izar no node knows a validator by its post-quantum key, and then only by that.
+    let pubkeys = desk.book.with { book => [pubkey for pubkey in book.pubkeys if validator_core.kind_of(pubkey) == kind] }
     let .Some(request) = validator_core.ask_validators(pubkeys) else { return false }
     let answer = ask_any<Vec<validator_core.Known>>(desk, request, PATIENCE, until) { answer =>
         try { .Ok(validator_core.read_validators(answer.body)?) } catch { validator_core.BadAnswer { why } => .Err(why) }
@@ -96,7 +100,7 @@ priv fn choose_aggregators(desk: Desk, epoch: u64, duties: [validator_core.VoteD
     if chain.key_kind(epoch) == .Bls {
         for duty in duties { asked.push((duty.pubkey, chain.selection(duty.slot))) }
     }
-    let proofs = sign_harmless(desk, asked)
+    let proofs = sign_old(desk, asked)
     let chosen: Vec<Aggregator> = []
     for i in 0..asked.len() {
         let .Some(proof) = proofs[i] else { continue }
@@ -218,7 +222,7 @@ priv fn tell_nodes(desk: Desk, slot: u64, epoch: u64, until: u64) -> bool needs 
 /// Tells the nodes what our proposers want of builders' bids, from Gloas on: with that they also
 /// learn who gets the fees.
 priv fn prefer(desk: Desk, mut planned: Planned, slot: u64, epoch: u64, until: u64)
-    needs { Nodes, validator_core.Signer, Diary, std.sys.Clock, std.tasks.Tasks } {
+    needs { Nodes, validator_core.Signer, Diary, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let chain: view validator_core.Chain = desk.plan.chain
     let messages: Vec<types.ProposerPreferences> = []
     let news: Vec<Preferred> = []
@@ -226,7 +230,7 @@ priv fn prefer(desk: Desk, mut planned: Planned, slot: u64, epoch: u64, until: u
     let fork = chain.spec.fork_at(epoch)
     for at in [epoch, epoch + 1] {
         // Izar draws the proposers of its first epoch anew, so nobody knows them before.
-        if chain.spec.fork_at(at) < spec.Fork.Gloas || chain.key_kind(at) != .Bls { continue }
+        if chain.spec.fork_at(at) < spec.Fork.Gloas || chain.key_kind(at) != chain.key_kind(epoch) { continue }
         let (duties, root) = desk.book.with { book => book.duties.blocks_of(at) }
         for duty in duties {
             if duty.slot <= slot { continue }
@@ -248,7 +252,7 @@ priv fn prefer(desk: Desk, mut planned: Planned, slot: u64, epoch: u64, until: u
     let signatures = sign_harmless(desk, asked)
     let signed: Vec<types.SignedProposerPreferences> = []
     for i in 0..messages.len() {
-        if signatures[i] is .Some(signature) { signed.push(types.SignedProposerPreferences { message: messages[i], signature, pq_signature: ssz.Seq { items: [] } }) }
+        if signatures[i] is .Some(seal) { signed.push(validator_core.signed_preferences(messages[i], seal)) }
     }
     let told = tell_all(desk, validator_core.send_preferences(fork, signed), until)
     if told.count == 0 {
@@ -294,11 +298,25 @@ priv fn look_out(desk: Desk, slot: u64, until: u64) needs { Nodes, Diary, std.sy
     if left < waiting { Diary.write("slot $slot: nobody else signs with ${waiting - left} of our keys, so they begin") }
 }
 
+/// Forgets all that is known of our validators, since they have other keys from now on.
+priv fn begin_izar(desk: Desk, slot: u64) needs { Diary } {
+    let count = desk.book.with { mut book =>
+        book.ours = []
+        book.duties = validator_core.Duties.new()
+        book.aggregators = []
+        let count: u64 = 0
+        for pubkey in book.pubkeys { if validator_core.kind_of(pubkey) == .PostQuantum { count += 1 } }
+        count
+    }
+    Diary.write("slot $slot: Izar begins. From now on validators sign with post-quantum keys, and there are $count here")
+}
+
 /// Learns everything that is needed for this epoch and the next one, as far as it isn't known.
 pub fn plan_in(desk: Desk, mut planned: Planned, slot: u64)
-    needs { Nodes, validator_core.Signer, Diary, std.sys.Clock, std.tasks.Tasks } {
+    needs { Nodes, validator_core.Signer, Diary, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let clock = desk.plan.clock
-    let s: view spec.Spec = desk.plan.chain.spec
+    let chain: view validator_core.Chain = desk.plan.chain
+    let s: view spec.Spec = chain.spec
     let epoch = clock.epoch_of(slot)
     let next = epoch + 1
     let end = clock.end_of(slot)
@@ -309,13 +327,14 @@ pub fn plan_in(desk: Desk, mut planned: Planned, slot: u64)
     }
     if has_changed { planned.looked_up = .None; planned.told = .None }
     if planned.epoch != .Some(epoch) {
+        // Izar knows validators by other keys, and draws the duties of its first epoch anew, so all that
+        // was known goes.
+        if planned.epoch is .Some(last) && chain.key_kind(last) != chain.key_kind(epoch) { begin_izar(desk, slot) }
         planned.epoch = .Some(epoch)
-        // Izar draws the duties of its first epoch again from the state at its start.
-        if epoch > 0 && s.fork_at(epoch) == spec.Fork.Izar && s.fork_at(epoch - 1) != spec.Fork.Izar {
-            desk.book.with { mut book => book.duties.mark_epoch(epoch) }
-        }
     }
     let fork = s.fork_at(epoch)
+    // What Izar draws, nobody can say before it begins.
+    let has_next = chain.key_kind(next) == chain.key_kind(epoch)
     // What nobody could say before the epoch began may be due at once, so that comes first.
     if !has_changed && !desk.book.with({ book => book.ours.is_empty() }) {
         let _ = plan_blocks(desk, slot, epoch, soon(end))
@@ -329,14 +348,14 @@ pub fn plan_in(desk: Desk, mut planned: Planned, slot: u64)
     if fork >= spec.Fork.Gloas { plan_payloads(desk, slot, epoch, soon(end)) }
     if fork >= spec.Fork.Altair && fork < spec.Fork.Izar {
         for at in [epoch, next] {
-            if plan_sync(desk, slot, at, soon(end)) { planned.is_new = true }
+            if s.fork_at(at) < spec.Fork.Izar && plan_sync(desk, slot, at, soon(end)) { planned.is_new = true }
         }
     }
-    if plan_votes(desk, slot, next, soon(end)) { planned.is_new = true }
+    if has_next && plan_votes(desk, slot, next, soon(end)) { planned.is_new = true }
     // From Fulu on, the proposers of the next epoch are fixed. The first ones of Fulu are only known
     // when it begins, and so are the first payload committees of Gloas.
-    if fork >= spec.Fork.Fulu { let _ = plan_blocks(desk, slot, next, soon(end)) }
-    if fork >= spec.Fork.Gloas { plan_payloads(desk, slot, next, soon(end)) }
+    if has_next && fork >= spec.Fork.Fulu { let _ = plan_blocks(desk, slot, next, soon(end)) }
+    if has_next && fork >= spec.Fork.Gloas { plan_payloads(desk, slot, next, soon(end)) }
 
     if planned.is_new || planned.told != .Some(epoch) {
         if tell_nodes(desk, slot, epoch, soon(end)) {
@@ -348,4 +367,10 @@ pub fn plan_in(desk: Desk, mut planned: Planned, slot: u64)
     look_out(desk, slot, soon(end))
     let period = epoch / s.epochs_per_sync_committee_period
     desk.book.with { mut book => book.duties.forget_before(epoch, period) }
+    // Mostly it's there already. Only a signature that has to wait for it would be late.
+    for name in desk.pq_keys.prepare() {
+        if planned.spent.contains(name) { continue }
+        planned.spent.push(name)
+        Diary.write("slot $slot: all leaves of the key ${short(name)} are used, so it signs nothing any more")
+    }
 }

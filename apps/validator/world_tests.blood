@@ -113,6 +113,14 @@ struct World {
     pub recipients: Vec<(u64, [u8; 20])> = []
     /// Of each block that was made: its slot, and who gets its fees.
     pub made: Vec<(u64, [u8; 20])> = []
+    /// Each leaf that signed, with its key and what it signed. One that signs twice gives its key away.
+    pub leaves: Vec<([u8; 48], u32, [u8; 32])> = []
+    /// How many leaves each post-quantum key has.
+    pub key_size: u64 = validator_core.KEY_LEAVES
+    /// What must never happen, as far as the signer and the nodes notice it.
+    pub faults: Vec<str> = []
+    /// What was asked and sent from Izar on, without numbers.
+    pub paths: Vec<str> = []
     /// The slots until an exit is in the chain.
     pub exit_takes: u64 = 1
 }
@@ -139,6 +147,29 @@ fn chain_of(s: spec.Spec) -> validator_core.Chain { validator_core.Chain { spec:
 fn World.start_of(w: World, slot: u64) -> u64 { w.genesis * 1000 + slot * w.spec.slot_duration_ms }
 fn World.slot_at(w: World, now: u64) -> u64 { now.saturating_sub(w.genesis * 1000) / w.spec.slot_duration_ms }
 fn World.key(w: World, i: u64) -> [u8; 48] { if i < w.pubkeys.len() { w.pubkeys[i] } else { [(i + 1).to_u8(); 48] } }
+
+/// The post-quantum key of a validator, by its name.
+fn new_key(i: u64) -> [u8; 48] { keystore.pq_name([(i + 1).to_u8(); 40]) }
+fn World.has_izar(w: World, slot: u64) -> bool { w.spec.fork_at(slot / EPOCH) >= spec.Fork.Izar }
+/// The key by which the nodes know a validator in a slot, as they write it.
+fn World.key_text(w: World, i: u64, slot: u64) -> str { if w.has_izar(slot) { hexed(new_key(i)[8..]) } else { hexed(w.key(i)) } }
+
+/// Notes what shouldn't be asked, and what is asked from Izar on.
+fn note_question(mut w: World, now_slot: u64, path: str) {
+    for start in ["attester/", "proposer/", "ptc/", "sync/"] {
+        let from = path.find("/duties/$start") ?? continue
+        let epoch = number_after(path, path[..from + 8 + start.len()]) ?? 0
+        if w.has_izar(epoch * EPOCH) && (!w.has_izar(now_slot) || start == "sync/") { w.faults.push("$path was asked in slot $now_slot") }
+    }
+    if !w.has_izar(now_slot) { return }
+    let kind = ""
+    let whole = path[..path.find("?") ?? path.len()].clone()
+    for part in whole.split("/") {
+        if part.is_empty() { continue }
+        kind.push(if part.byte(0) >= '0' && part.byte(0) <= '9' { "/N" } else { "/$part" })
+    }
+    if !w.paths.contains(kind) { w.paths.push(kind) }
+}
 
 /// The root of a slot's block.
 fn root_in(slot: u64, branch: u8, split: Split, now_slot: u64) -> [u8; 32] {
@@ -245,13 +276,23 @@ priv fn World.recipient(w: World, i: u64) -> [u8; 20] {
 }
 
 /// A block that a node makes for a slot.
-fn block_of(w: World, node: Manner, slot: u64, reveal: [u8; 96], now_slot: u64) -> Answer {
+fn block_of(w: World, node: Manner, slot: u64, reveal: str, now_slot: u64) -> Answer {
     let s = chain_of(w.spec).spec_at(slot)
     let block = ssz.Ssz.zero<types.BeaconBlock>(s)
     block.slot = if node.lie == "another slot" { slot + 1 } else { slot }
     block.proposer_index = slot % w.validators
     block.parent_root = root_in(slot.saturating_sub(1), node.branch, w.split, now_slot)
-    block.body.randao_reveal = reveal
+    if s.has(.Izar) {
+        let bytes = std.enc.hex_decode_vec(reveal[2..]) ?? []
+        block.body.vrf_reveal.items = []
+        for i in 0..bytes.len() / 40 {
+            let node: [u8; 40] = [0; 40]
+            let _ = std.slice.copy_bytes(mut node, bytes[i * 40..i * 40 + 40])
+            block.body.vrf_reveal.items.push(node)
+        }
+    } else {
+        let _ = std.enc.hex_decode(reveal[2..], mut block.body.randao_reveal) ?? 0
+    }
     block.body.graffiti = [node.branch; 32]
     let parts: Vec<Vec<u8>> = []
     if s.has(.Gloas) {
@@ -282,6 +323,14 @@ fn known_vote(w: World, root: str) -> Option<types.AttestationData> {
         if "0x${std.enc.hex_str(ssz.Ssz.root(data, w.spec))}" == root { return .Some(data) }
     }
     .None
+}
+
+/// The secret of a slot, as the stand-in signer makes it.
+fn secret_of(name: [u8; 48], slot: u64) -> Vec<[u8; 40]> {
+    let nodes: Vec<[u8; 40]> = Vec.filled(33, [0u8; 40])
+    let _ = std.bytes.store_u64_le_slice(mut nodes[0], 0, slot)
+    nodes[1] = validator_core.pq_key_of(name)
+    nodes
 }
 
 /// What a node answers now.
@@ -322,18 +371,24 @@ fn answer_of(mut w: World, node: Manner, now: u64, request: validator_core.Reque
     }
     let items: Vec<str> = []
     if path == "/eth/v1/beacon/states/head/validators" {
+        let ids = std.json.Cursor.new(request.body).field("ids") ?? std.json.Cursor.new(request.body)
+        while (ids.next_elem() ?? .None) is .Some(id) {
+            if (id.as_str() ?? "").len() == (if w.has_izar(now_slot) { 82 } else { 98 }) { continue }
+            w.faults.push("a node was asked in slot $now_slot for ${id.as_str() ?? ""}")
+            return refuse("there are no such keys")
+        }
         for i in 0..w.validators {
             if i < w.known.len() && !is_in(w.known[i], now_slot / EPOCH) { continue }
             let one = w.standing(i, now)
             let epochs = "\"activation_epoch\":\"${one.activation_epoch}\",\"exit_epoch\":\"${one.exit_epoch}\",\"withdrawable_epoch\":\"${one.withdrawable_epoch}\""
-            items.push("{\"index\":\"$i\",\"status\":\"active_ongoing\",\"validator\":{\"pubkey\":${hexed(w.key(i))},\"slashed\":${one.is_slashed},$epochs}}")
+            items.push("{\"index\":\"$i\",\"status\":\"active_ongoing\",\"validator\":{\"pubkey\":${w.key_text(i, now_slot)},\"slashed\":${one.is_slashed},$epochs}}")
         }
         return say("{\"data\":[${std.text.join(items, ",")}]}")
     }
     if number_after(path, "/eth/v1/validator/duties/attester/") is .Some(epoch) {
         for i in numbers_of(request.body) {
             let slot = vote_slot(w, i, epoch, now_slot)
-            items.push("{\"pubkey\":${hexed(w.key(i))},\"validator_index\":\"$i\",\"committee_index\":\"0\",\"committee_length\":\"8\",\"committees_at_slot\":\"1\",\"validator_committee_index\":\"${i / EPOCH}\",\"slot\":\"$slot\"}")
+            items.push("{\"pubkey\":${w.key_text(i, now_slot)},\"validator_index\":\"$i\",\"committee_index\":\"0\",\"committee_length\":\"8\",\"committees_at_slot\":\"1\",\"validator_committee_index\":\"${i / EPOCH}\",\"slot\":\"$slot\"}")
         }
         let decided = root_in(decided_in(epoch), 0, w.split, now_slot)
         return say("{\"dependent_root\":${hexed(decided)},\"data\":[${std.text.join(items, ",")}]}")
@@ -347,7 +402,7 @@ fn answer_of(mut w: World, node: Manner, now: u64, request: validator_core.Reque
         if s.fork_at(epoch) < first || (epoch > today && s.fork_at(today) < known_from) { return refuse("nobody knows that yet") }
         for slot in epoch * EPOCH..(epoch + 1) * EPOCH {
             let i = slot % w.validators
-            items.push("{\"pubkey\":${hexed(w.key(i))},\"validator_index\":\"$i\",\"slot\":\"$slot\"}")
+            items.push("{\"pubkey\":${w.key_text(i, now_slot)},\"validator_index\":\"$i\",\"slot\":\"$slot\"}")
         }
         let decided = root_in(decided_in(epoch), 0, w.split, now_slot)
         return say("{\"dependent_root\":${hexed(decided)},\"data\":[${std.text.join(items, ",")}]}")
@@ -383,11 +438,9 @@ fn answer_of(mut w: World, node: Manner, now: u64, request: validator_core.Reque
     }
     for start in ["/eth/v3/validator/blocks/", "/eth/v4/validator/blocks/"] {
         let .Some(slot) = number_after(path, start) else { continue }
-        let reveal: [u8; 96] = [0; 96]
-        let _ = std.enc.hex_decode(asked_for(path, "randao_reveal")[2..], mut reveal) ?? 0
         if slot == 0 { return Answer { status: 500, body: std.bytes.of_str("{\"code\":500,\"message\":\"the head isn't older than the block\"}") } }
         w.made.push((slot, w.recipient(slot % w.validators)))
-        return block_of(w, node, slot, reveal, now_slot)
+        return block_of(w, node, slot, asked_for(path, "randao_reveal"), now_slot)
     }
     if request.method == "POST" { Answer { status: 200 } } else { Answer { status: 404 } }
 }
@@ -447,7 +500,7 @@ fn signed_in(w: World, node: u64, time: u64, request: validator_core.Request) ->
             let slot = std.bytes.load_u64_le(bytes, at)
             found.push(Sent { time, node, kind: .Block, slot, who: std.bytes.load_u64_le(bytes, at + 8), about: root_of_bytes(bytes, at + 16), signature })
         } else {
-            found.push(Sent { time, node, kind: .Payload, slot: w.slot_at(time), who: bytes[start + 4].to_u64() - 1, about: [0; 32], signature })
+            found.push(Sent { time, node, kind: .Payload, slot: w.slot_at(time), who: bytes[start + 51].to_u64() - 1, about: [0; 32], signature })
         }
         return found
     }
@@ -513,6 +566,7 @@ layer Nodes.StandIn(world: std.sync.Shared<std.sync.Mutex<World>>): Nodes needs 
         if !pause(manner.delay) { fail Silence { why: "nobody waits any more" } }
         std.sync.Shared.with_mutex(world) { mut w =>
             for one in signed_in(w, node, now_ms(), request) { w.sent.push(one) }
+            note_question(mut w, slot, request.path)
             note_exit(mut w, node, now_ms(), request)
             note_recipients(mut w, manner, request)
             answer_of(mut w, manner, now_ms(), request)
@@ -534,8 +588,18 @@ layer Nodes.StandIn(world: std.sync.Shared<std.sync.Mutex<World>>): Nodes needs 
     }
 }
 
+/// How many leaves of a key a file has as used.
+fn kept_in(file: [u8], name: [u8; 48]) -> u64 {
+    let at: u64 = 40
+    while at + 56 <= file.len() {
+        if std.slice.eq(file[at..at + 40], name[8..]) { return std.bytes.load_u64_le(file, at + 48) }
+        at += 56
+    }
+    0
+}
+
 /// Signs without the curve: a signature is the public key and the root, so a test can read it.
-layer validator_core.Signer.StandIn(world: std.sync.Shared<std.sync.Mutex<World>>): validator_core.Signer needs { std.sys.Clock } {
+layer validator_core.Signer.StandIn(world: std.sync.Shared<std.sync.Mutex<World>>): validator_core.Signer needs { std.sys.Clock, std.sys.Fs } {
     fn sign(keys: validator_core.Keys, permits: [validator_core.Permit]) -> Vec<Option<[u8; 96]>> {
         let signatures: Vec<Option<[u8; 96]>> = []
         for permit in permits {
@@ -543,11 +607,44 @@ layer validator_core.Signer.StandIn(world: std.sync.Shared<std.sync.Mutex<World>
             let (pubkey, root) = (permit.pubkey(), permit.root())
             for i in 0..48 { signature[i] = pubkey[i] }
             for i in 0..32 { signature[48 + i] = root[i] }
-            std.sync.Shared.with_mutex(world) { mut w => w.signed.push(root) }
+            std.sync.Shared.with_mutex(world) { mut w =>
+                if w.has_izar(w.slot_at(now_ms())) { w.faults.push("a BLS key signs in slot ${w.slot_at(now_ms())}") }
+                w.signed.push(root)
+            }
             signatures.push(.Some(signature))
         }
         signatures
     }
+
+    /// The same with the leaf after that. The leaf has to be on disk as used by now, and new.
+    fn sign_at(keys: validator_core.PqKeys, permits: [validator_core.Permit], move leaves: Vec<validator_core.Leaf>) -> Vec<Option<Vec<u8>>> {
+        let file = std.sys.Fs.read("/data/leaves") ?? []
+        let taken: Vec<([u8; 48], u32)> = []
+        leaves.drain_with { move leaf => taken.push((keystore.pq_name(leaf.key()), leaf.index())); leaf.lose() }
+        let signatures: Vec<Option<Vec<u8>>> = []
+        for i in 0..permits.len() {
+            let (name, root) = (permits[i].pubkey(), permits[i].root())
+            let (key, index) = taken[i]
+            std.sync.Shared.with_mutex(world) { mut w =>
+                let slot = w.slot_at(now_ms())
+                if key != name || validator_core.kind_of(name) != .PostQuantum { w.faults.push("a leaf of another key") }
+                if index.to_u64() >= kept_in(file, key) { w.faults.push("leaf $index signs in slot $slot before the disk has it as used") }
+                for (old_key, old_index, old_root) in w.leaves {
+                    if old_key == key && old_index == index { w.faults.push("leaf $index signs a second time, in slot $slot${if old_root == root { ", the same" } else { "" }}") }
+                }
+                w.leaves.push((key, index, root))
+                w.signed.push(root)
+            }
+            let signature: [u8; 96] = [0; 96]
+            let _ = std.slice.copy_bytes(mut signature[..48], name)
+            let _ = std.slice.copy_bytes(mut signature[48..80], root)
+            let _ = std.bytes.store_u64_le_slice(mut signature, 80, index.to_u64())
+            signatures.push(.Some(signature[..].to_vec()))
+        }
+        signatures
+    }
+
+    fn reveal(keys: validator_core.PqKeys, name: [u8; 48], slot: u64) -> Option<validator_core.Reveal> { .Some(.Secret(secret_of(name, slot))) }
 }
 
 layer Diary.Kept(world: std.sync.Shared<std.sync.Mutex<World>>): Diary {
@@ -605,6 +702,15 @@ priv fn make_change(desk: Desk, options: Options, w: World, change: Change) need
     }
 }
 
+/// The post-quantum keys of a network that will have Izar, counted as `validator make-key` would: from
+/// the first leaf on. If the count can't be written, it's why.
+fn count_keys(guard: std.sync.Mutex<validator_core.Guard>, w: World) -> Result<Vec<[u8; 48]>, str> needs { std.sys.Fs } {
+    if w.spec.epochs[spec.Fork.Izar.index()] == spec.FAR_FUTURE { return .Ok([]) }
+    let names: Vec<[u8; 48]> = [new_key(i) for i in 0..w.validators]
+    let trouble = try { guard.with { mut guard => for name in names { let _ = guard.count_new_key(validator_core.pq_key_of(name), w.key_size)? } }; "" } catch { error => "$error" }
+    if trouble == "" { .Ok(names) } else { .Err(trouble) }
+}
+
 /// Runs the program from one time to another, both in milliseconds after the genesis. It's stopped
 /// then as if someone had pulled the plug, except that its record is closed. Gives why it ended.
 fn run_between(world: std.sync.Shared<std.sync.Mutex<World>>, options: Options, how: How, from: u64, to: u64) -> str
@@ -621,15 +727,20 @@ fn run_between(world: std.sync.Shared<std.sync.Mutex<World>>, options: Options, 
     defer validator_core.Guard.close(std.sync.Mutex.into_inner(move guard))
     let keys = validator_core.Keys.new()
     defer validator_core.Keys.close(move keys)
+    let pq_keys = validator_core.PqKeys.new()
+    defer validator_core.PqKeys.close(move pq_keys)
     let pubkeys = [w.key(i) for i in 0..w.validators]
+    let others = match count_keys(guard, w) { .Ok(names) => names.clone(), .Err(why) => return why.clone() }
     let now = clock.slot_at(now_ms())
     let plan = make_plan(chain, clock, now, was_cut)
     let lookout = validator_core.Lookout.new(options.looks_out)
     lookout.add(pubkeys, if now is .Some(slot) { .Some(clock.epoch_of(slot)) } else { .None })
+    lookout.add(others, if now is .Some(slot) && w.has_izar(slot) { .Some(clock.epoch_of(slot)) } else { .None })
+    pubkeys.append_cloned(others)
     let choices = try { read_choices(options)? } catch { Ending { why } => return why.clone() }
     let book = std.sync.Mutex.new(Book.new(w.nodes.len(), pubkeys, choices, move lookout))
     defer { let _ = std.sync.Mutex.into_inner(move book) }
-    let desk = Desk { plan, book, guard, keys }
+    let desk = Desk { plan, book, guard, keys, pq_keys }
     let end = w.start_of(0) + to
     let ended = std.tasks.race_n_ok(2, 2) { i =>
         if i == 1 {

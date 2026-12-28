@@ -48,6 +48,14 @@ priv fn open_record(options: Options, chain: validator_core.Chain) -> validator_
 /// Takes in what the keys have signed elsewhere. That may well be the first thing in the record.
 priv fn take_in(options: Options, chain: validator_core.Chain, file: str) needs { std.sys.Fs, Diary } fails { Ending } {
     let text = try { std.sys.Fs.read_text(file)? } catch { _ => fail Ending { why: "$file can't be read" } }
+    if validator_core.is_about_leaves(std.bytes.of_str(text)) {
+        // The keys need the record of what they signed, too, so that has to be there already.
+        let guard = move open_record(options, chain)?
+        defer validator_core.Guard.close(move guard)
+        try { guard.import_leaves(std.bytes.of_str(text))? } catch { bad => fail Ending { why: "$file can't be taken in: $bad" } }
+        Diary.write("the leaves in $file count as used now")
+        return
+    }
     let guard = try { move validator_core.Guard.open_importing(options.data, chain, text)? } catch {
         bad => fail Ending { why: "$file can't be taken in: $bad" }
     }
@@ -62,11 +70,30 @@ priv fn give_out(guard: validator_core.Guard, file: str) needs { std.sys.Fs, Dia
     Diary.write("the record is in $file. Use the keys in one place only")
 }
 
+/// Writes which leaves of post-quantum keys are used.
+priv fn give_out_leaves(guard: validator_core.Guard, options: Options, file: str) needs { std.sys.Fs, Diary } fails { Ending } {
+    if !(std.sys.Fs.exists("${options.data}/leaves") ?? false) { fail Ending { why: "${options.data} has no post-quantum keys" } }
+    try { std.sys.Fs.write_durable(file, std.bytes.of_str(guard.export_leaves()), .Stable)? } catch {
+        error => fail Ending { why: "$file can't be written: $error" }
+    }
+    Diary.write("$file has the leaves that are used. If one of these keys signs here again, that file is wrong, and using it gives the key away")
+}
+
+/// Makes sure that a key that takes days can be counted in the end.
+priv fn check_record(options: Options, chain: validator_core.Chain) needs { std.sys.Fs } fails { Ending } {
+    if std.sys.Fs.exists("${options.data}/signed") ?? false { return }
+    validator_core.Guard.close(open_record(options, chain)?)
+}
+
 /// Says so if the record has nothing about some keys. It's right for new ones. For others it means
 /// that what they signed elsewhere is missing here.
 priv fn tell_unknown(guard: validator_core.Guard, pubkeys: Vec<[u8; 48]>) needs { Diary } {
     let unknown: Vec<str> = []
-    for pubkey in pubkeys { if !guard.knows(pubkey) { unknown.push(short(pubkey)) } }
+    for pubkey in pubkeys {
+        // A post-quantum key that never used a leaf is new for sure.
+        let is_new = validator_core.kind_of(pubkey) == .PostQuantum && (guard.next_leaf(validator_core.pq_key_of(pubkey)) ?? 0) == 0
+        if !is_new && !guard.knows(pubkey) { unknown.push(short(pubkey)) }
+    }
     if unknown.is_empty() { return }
     let count = unknown.len()
     unknown.truncate(8)
@@ -83,12 +110,14 @@ priv fn lock_keys(folder: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { E
     lock
 }
 
-/// Opens all keystores. There have to be some, unless the key manager can bring them later.
-priv fn load_keys(options: Options, keys: validator_core.Keys) -> Vec<Held> needs { std.sys.Fs, bls.Blst, std.tasks.Tasks } fails { Ending } {
+/// Opens all BLS keystores, and gives those of post-quantum keys. There have to be some, unless the key
+/// manager can bring them later.
+priv fn load_keys(options: Options, keys: validator_core.Keys) -> (Vec<Held>, Vec<(KeyFile, [u8; 48])>) needs { std.sys.Fs, bls.Blst, std.tasks.Tasks } fails { Ending } {
     try {
         let files = find_keystores(options.keys)?
         if files.is_empty() && !options.has_http { fail Ending { why: "there is no keystore in ${options.keys}" } }
-        open_keys(keys, files, options.passwords)?
+        let (old, new) = sort_kinds(files)
+        (open_keys(keys, old, options.passwords)?, new)
     } catch {
         BadKeys { why } => fail Ending { why: why.clone() },
         Ending { why } => fail Ending { why: why.clone() },
@@ -111,6 +140,11 @@ pub fn start(options: Options)
         give_out(guard, file)?
         return
     }
+    if options.command is .ExportLeaves { file } {
+        defer validator_core.Guard.close(move guard)
+        give_out_leaves(guard, options, file)?
+        return
+    }
 
     let guard = std.sync.Mutex.new(move guard)
     defer validator_core.Guard.close(std.sync.Mutex.into_inner(move guard))
@@ -118,26 +152,34 @@ pub fn start(options: Options)
     defer lock.release()
     let keys = validator_core.Keys.new()
     defer validator_core.Keys.close(move keys)
-    let held = load_keys(options, keys)?
+    let (held, others) = load_keys(options, keys)?
+    let pq_keys = try { move open_pq_keys(others, guard, options.passwords)? } catch { BadKeys { why } => fail Ending { why } }
+    defer validator_core.PqKeys.close(move pq_keys)
 
     let now = clock.slot_at(now_ms())
     let epoch = clock.epoch_of(now ?? 0)
     if chain.spec.fork_at(epoch) < spec.Fork.Electra { fail Ending { why: "the network is at a fork before Electra, which this program can't take part in" } }
     let was_cut = guard.with { guard => guard.was_cut() }
-    let pubkeys = keys.pubkeys()
+    let old = keys.pubkeys()
+    let new = pq_keys.names()
+    let pubkeys = old.clone()
+    pubkeys.append_cloned(new)
     guard.with { guard => tell_unknown(guard, pubkeys) }
     let plan = make_plan(chain, clock, now, was_cut)
-    Diary.write("${keys.len()} keys, slot ${now ?? 0} of epoch $epoch, fork ${chain.spec.fork_at(epoch).name()}")
+    Diary.write("${pubkeys.len()} keys, slot ${now ?? 0} of epoch $epoch, fork ${chain.spec.fork_at(epoch).name()}")
     if was_cut { Diary.write("the last run was cut off while it wrote, so blocks and votes begin with epoch ${epoch + 1}") }
     if chain.spec.epochs[spec.Fork.Izar.index()] != spec.FAR_FUTURE {
-        Diary.write("from epoch ${chain.spec.epochs[spec.Fork.Izar.index()]} on, Izar asks for post-quantum keys, with which this program can't sign yet")
+        Diary.write("from epoch ${chain.spec.epochs[spec.Fork.Izar.index()]} on, Izar asks for post-quantum keys. There are ${new.len()} of ${pubkeys.len()}")
     }
     let lookout = validator_core.Lookout.new(options.looks_out)
-    lookout.add(pubkeys, if now is .Some(_) { .Some(epoch) } else { .None })
+    let since: Option<u64> = if now is .Some(_) { .Some(epoch) } else { .None }
+    lookout.add(old, since)
+    // Before Izar, nobody can have signed with a post-quantum key, so there is nothing to look out for.
+    lookout.add(new, if chain.key_kind(epoch) == .PostQuantum { since } else { .None })
     if options.looks_out { Diary.write("nothing is signed before the network was silent about these keys for an epoch") }
     let book = std.sync.Mutex.new(Book.new(options.nodes.len(), pubkeys, read_choices(options)?, move lookout))
     defer { let _ = std.sync.Mutex.into_inner(move book) }
-    let desk = Desk { plan, book, guard, keys }
+    let desk = Desk { plan, book, guard, keys, pq_keys }
     if !options.has_http { fail Ending { why: run(desk) } }
     let manager = Manager.new(options, held)?
     defer Manager.close(move manager)
@@ -163,7 +205,11 @@ pub fn main() -> u8 {
         } }
         provide { Nodes.Web(options.nodes.clone()), Diary.Printed } {
             try {
-                if options.command is .Exit { who } { leave(options, who.clone())? } else { start(options)? }
+                match options.command {
+                    .Exit { who } => leave(options, who.clone())?,
+                    .MakeKey { .. } | .MakeRegistration { .. } => prepare_for_izar(options)?,
+                    _ => start(options)?,
+                }
                 0
             } catch { Ending { why } => {
                 Diary.write("validator: $why")

@@ -1,0 +1,215 @@
+/// The whole program from Izar on. The stand-in signer looks at each leaf: it has to be on disk as used
+/// before anything is signed with it, and it signs once, whatever happens.
+namespace validator
+
+priv fn izar_from(epoch: u64) -> spec.Spec { if epoch == 0 { small_spec([(.Izar, 0)]) } else { small_spec([(.Heze, 0), (.Izar, epoch)]) } }
+
+/// What a node may be asked or sent from Izar on.
+priv const PATHS: [str; 16] = [
+    "/eth/v1/beacon/genesis", "/eth/v1/config/spec", "/eth/v1/node/syncing", "/eth/v1/beacon/blocks/head/root"
+    "/eth/v1/beacon/states/head/validators", "/eth/v1/validator/duties/attester/N", "/eth/v2/validator/duties/proposer/N", "/eth/v1/validator/duties/ptc/N"
+    "/eth/v1/validator/beacon_committee_subscriptions", "/eth/v1/validator/proposer_preferences", "/eth/v1/validator/attestation_data"
+    "/eth/v2/beacon/pool/attestations", "/eth/v4/validator/blocks/N", "/eth/v2/beacon/blocks", "/eth/v1/beacon/execution_payload_envelopes"
+    "/eth/v1/validator/payload_attestation_data"
+]
+priv const SENT_LAST: str = "/eth/v1/beacon/pool/payload_attestations"
+
+/// What a leaf signed, and who it is.
+priv fn leaves_of(w: World, name: [u8; 48]) -> Vec<u32> { [index for (key, index, _) in w.leaves if key == name] }
+
+test "a chain that begins with Izar" {
+    let world = made(new_world(izar_from(0), 4, [Manner {}]))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Virtual, Nodes.StandIn(world), validator_core.Signer.StandIn(world), Diary.Kept(world) } { assert play(world, world_options(), [Slots { from: at(2, 100), to: at(9, 5_000) }]) == PULLED }
+    let w = after(world)
+    for slot in 3..10u64 {
+        hold(who_in(w, .Block, slot) == [slot % 4], "the block of slot $slot", w)
+        hold(who_in(w, .Payload, slot) == [slot % 4], "the payload of slot $slot", w)
+        hold(who_in(w, .Vote, slot) == [slot % 4], "the vote of slot $slot", w)
+        hold(who_in(w, .PayloadVote, slot) == [slot % 4], "what was seen of the payload of slot $slot", w)
+        hold(time_of(w, .Block, slot) < 150, "a block at once in slot $slot", w)
+        hold(time_of(w, .Vote, slot) >= 1_000 && time_of(w, .Vote, slot) < 1_100, "votes once the block of slot $slot is there", w)
+    }
+    for kind in [Kind.Sum, .SyncMessage, .SyncSum] { hold(count_of(w, 0, kind, Slots { from: 0, to: 99 }) == 0, "no $kind", w) }
+    for path in w.paths {
+        let is_known = path == SENT_LAST
+        for one in PATHS { if one == path { is_known = true } }
+        hold(is_known, "$path isn't asked in Izar", w)
+    }
+    // Each key begins with its first leaf, and takes one after another.
+    for i in 0..4u64 {
+        let used = leaves_of(w, new_key(i))
+        hold(used.len() > 3 && used == [(k).to_u32() for k in 0..used.len()], "each leaf of validator $i after the other: $used", w)
+    }
+    let chain = chain_of(w.spec)
+    for one in w.sent {
+        if one.kind != .Vote { continue }
+        let is_right = match chain.vote(vote_of(w, w.nodes[0], one.slot, one.time)).message() { .Vote { root, .. } => root == one.root(), _ => false }
+        hold(is_right && one.signature[..48] == new_key(one.who)[..], "the vote of slot ${one.slot} is that of the node, by the right key", w)
+    }
+}
+
+test "Izar begins while it runs" {
+    // The last slot of Heze is 7.
+    let world = made(new_world(izar_from(2), 4, [Manner {}, Manner { delay: 60 }]))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Virtual, Nodes.StandIn(world), validator_core.Signer.StandIn(world), Diary.Kept(world) } { assert play(world, world_options(), [Slots { from: at(4, 100), to: at(11, 5_000) }]) == PULLED }
+    let w = after(world)
+    for slot in 5..12u64 {
+        hold(who_in(w, .Block, slot) == [slot % 4], "the block of slot $slot", w)
+        hold(who_in(w, .Vote, slot) == [slot % 4], "the vote of slot $slot", w)
+        hold(who_in(w, .PayloadVote, slot) == [slot % 4], "what was seen of the payload of slot $slot", w)
+        hold(who_in(w, .Sum, slot) == (if slot < 8 { [slot % 4] } else { [] }), "sums in slot $slot, until Izar", w)
+        hold(who_in(w, .SyncMessage, slot) == (if slot < 8 { [0] } else { [] }), "the sync committee in slot $slot, until Izar", w)
+    }
+    for one in w.sent {
+        let name = if one.slot < 8 { w.key(one.who) } else { new_key(one.who) }
+        hold(one.signature[..48] == name[..], "${one.kind} of slot ${one.slot} is signed by the key of its fork", w)
+        // Who proposes in Izar's first epoch is only known when it begins.
+        hold(one.kind != .Preferences || one.slot < 8 || one.time >= w.start_of(8), "no preferences for Izar before it begins", w)
+    }
+    hold(has_line(w, "Izar begins"), "it says that Izar begins", w)
+    hold(!has_line(w, "doesn't sign"), "all sign", w)
+}
+
+test "a crash in Izar costs leaves, but none signs twice" {
+    let world = made(new_world(izar_from(0), 4, [Manner {}]))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock, Nodes.StandIn(world), validator_core.Signer.StandIn(world), Diary.Kept(world) } {
+        let options = world_options()
+        options.is_new = true
+        // The power goes in the middle of a slot, right after its vote, and what the disk hadn't written.
+        assert run_between(world, options, .All, at(2, 100), at(5, 1_030)) == PULLED
+        let _ = std.sim.Disk.run(.CutCrash { seed: 3 })?
+        assert run_between(world, options, .All, at(5, 1_100), at(8, 5_000)) == PULLED
+    }
+    let w = after(world)
+    for slot in [3u64, 4, 6, 7, 8] {
+        hold(who_in(w, .Vote, slot) == [slot % 4] && who_in(w, .Block, slot) == [slot % 4], "slot $slot", w)
+    }
+    // Validator 0 signs before and after.
+    let used = leaves_of(w, new_key(0))
+    let has_gap = false
+    for i in 1..used.len() { if used[i] > used[i - 1] + 1 { has_gap = true } }
+    hold(has_gap, "the leaves that were kept ready are lost: $used", w)
+}
+
+// ── Each step of the disk ──
+
+/// The desk of a program that signs, without all that it does by itself.
+priv fn at_desk<T>(world: std.sync.Shared<std.sync.Mutex<World>>, work: |Desk| -> T) -> T
+    needs { Diary, std.sys.Fs } fails { Ending } {
+    let w = std.sync.Shared.with_mutex(world) { w => w.clone() }
+    let options = world_options()
+    options.is_new = true
+    let chain = chain_of(w.spec)
+    let guard = std.sync.Mutex.new(move open_record(options, chain)?)
+    defer validator_core.Guard.close(std.sync.Mutex.into_inner(move guard))
+    match count_keys(guard, w) { .Ok(_) => {}, .Err(why) => fail Ending { why: why.clone() } }
+    let was_cut = guard.with { guard => guard.was_cut() }
+    let keys = validator_core.Keys.new()
+    defer validator_core.Keys.close(move keys)
+    let pq_keys = validator_core.PqKeys.new()
+    defer validator_core.PqKeys.close(move pq_keys)
+    let plan = make_plan(chain, validator_core.Clock.new(w.spec, w.genesis), .Some(0), was_cut)
+    let book = std.sync.Mutex.new(Book.new(w.nodes.len(), [], validator_core.PerKey.new(validator_core.Wants { fee_recipient: RECIPIENT, gas_limit: 1, graffiti: [0; 32] }), validator_core.Lookout.new(false)))
+    defer { let _ = std.sync.Mutex.into_inner(move book) }
+    let desk = Desk { plan, book, guard, keys, pq_keys }
+    work(desk)
+}
+
+/// Signs votes and payload votes of two validators in three epochs. Gives how many signatures it got.
+priv fn sign_some(world: std.sync.Shared<std.sync.Mutex<World>>, first: u64) -> u64 needs { validator_core.Signer, Diary, std.sys.Fs } {
+    try {
+        at_desk(world) { desk =>
+            let chain: view validator_core.Chain = desk.plan.chain
+            let count: u64 = 0
+            for epoch in first..first + 3 {
+                let slot = epoch * EPOCH
+                let source = types.Checkpoint { epoch: epoch - 1, root: [1; 32] }
+                let vote = types.AttestationData { slot, index: 0, beacon_block_root: [2; 32], source, target: types.Checkpoint { epoch, root: [3; 32] } }
+                let seen = types.PayloadAttestationData { beacon_block_root: [2; 32], slot, payload_present: true, blob_data_available: true }
+                for seal in sign_slashable(desk, slot, [(new_key(0), chain.vote(vote)), (new_key(1), chain.vote(vote))]) { if seal is .Some(_) { count += 1 } }
+                for seal in sign_harmless(desk, [(new_key(0), chain.payload_vote(seen)), (new_key(1), chain.payload_vote(seen))]) { if seal is .Some(_) { count += 1 } }
+            }
+            count
+        }?
+    } catch { Ending { .. } => 0 }
+}
+
+test "no leaf signs twice, at whichever step a disk stops" {
+    let world = made(new_world(izar_from(0), 2, []))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, Diary.Kept(world), validator_core.Signer.StandIn(world) } {
+        let (step, crashes, signed): (u64, u64, u64) = (1, 0, 0)
+        loop {
+            let has_hit = false
+            for (before, seed) in [(true, 1u64), (false, 2), (false, 3)] {
+                std.sync.Shared.with_mutex(world) { mut w => w.leaves = []; w.lines = [] }
+                let _ = std.sim.Disk.run(.Reset)?
+                let _ = std.sim.Disk.run(.Cut { at: step, before })?
+                let first = sign_some(world, 2)
+                if std.sim.Disk.run(.CutState)? is .Cut { hit: true, .. } { has_hit = true; crashes += 1 }
+                let _ = std.sim.Disk.run(.CutCrash { seed })?
+                // The same epochs as before, and one more: some of it was signed already, but not all.
+                let second = sign_some(world, 3)
+                signed += first
+                let w = after(world)
+                hold(w.leaves.len() == first + second, "each leaf that signed gave a signature at step $step", w)
+                hold(second >= 6, "it goes on after a crash at step $step, with $second signatures", w)
+            }
+            if !has_hit { break }
+            step += 1
+        }
+        // It had a chance to go wrong, before and after something was signed.
+        assert step > 20 && crashes > 60 && signed > 100
+    }
+}
+
+test "if the count of leaves can't be written, nothing is signed" {
+    let world = made(new_world(izar_from(0), 2, []))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, Diary.Kept(world), validator_core.Signer.StandIn(world) } {
+        let why = at_desk(world) { desk =>
+            let seen = types.PayloadAttestationData { beacon_block_root: [2; 32], slot: 9, payload_present: true, blob_data_available: true }
+            let asked = [(new_key(0), desk.plan.chain.payload_vote(seen))]
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+            for _ in 0..2 { for seal in sign_harmless(desk, asked) { if seal is .Some(_) { std.test.fail_msg("it was signed") } } }
+            desk.book.with { book => book.over.clone() } ?? ""
+        }?
+        if !why.contains("the leaves that keys have used can't be written") { std.test.fail_msg("it ends with $why") }
+    }
+    let w = after(world)
+    hold(w.leaves.is_empty() && w.signed.is_empty(), "nothing was signed", w)
+}
+
+test "a key without leaves, or one that nobody counted, doesn't hold up the others" {
+    let start = new_world(izar_from(0), 3, [])
+    start.key_size = 2
+    let world = made(start)
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.MemFs, std.sys.Clock.Live, Diary.Kept(world), validator_core.Signer.StandIn(world) } {
+        at_desk(world) { desk =>
+            let seen = types.PayloadAttestationData { beacon_block_root: [2; 32], slot: 9, payload_present: true, blob_data_available: true }
+            let seals = sign_harmless(desk, [(new_key(i), desk.plan.chain.payload_vote(seen)) for i in [0u64, 7, 0, 0, 1]])
+            let got = [seal is .Some(_) for seal in seals]
+            assert got == [true, false, true, false, true]
+            let its = seals[4].clone() ?? validator_core.Seal { kind: .Bls, bytes: [] }
+            assert std.bytes.starts_with(its.bytes, new_key(1))
+        }?
+    }
+    let w = after(world)
+    hold(has_line(w, "0x080808080808 doesn't sign, since nobody knows"), "it says which one isn't counted", w)
+    hold(has_line(w, "0x010101010101 doesn't sign, since all its leaves are used"), "it says which one is spent", w)
+}
+
+test "the folder with the count can't be used twice at the same time" {
+    let world = made(new_world(izar_from(0), 1, []))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.MemFs, std.sys.Clock.Live, Diary.Kept(world), validator_core.Signer.StandIn(world) } {
+        let second = at_desk(world) { _ => try { at_desk(world) { _ => "it was opened twice" }? } catch { Ending { why } => why.clone() } }?
+        if !second.contains("another") { std.test.fail_msg("it ends with $second") }
+        // Once the first one is done, the next one may.
+        assert at_desk(world) { _ => true }?
+    }
+}

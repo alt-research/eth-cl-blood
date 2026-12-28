@@ -1,18 +1,84 @@
 /// Signs. First what slashing protection has on disk, and nothing else: see `validator_core.Guard`.
+///
+/// From Izar on, each signature also takes a leaf of a post-quantum key, and that one is on disk as
+/// used before anything is signed with it. If a disk doesn't take a write, the program ends, since
+/// nobody knows then what it has.
 namespace validator
 
+/// Signs permits, each with its key, whichever kind that is.
+priv fn sign_permits(desk: Desk, permits: [validator_core.Permit]) -> Vec<Option<validator_core.Seal>>
+    needs { validator_core.Signer, Diary, std.sys.Fs } {
+    let seals: Vec<Option<validator_core.Seal>> = Vec.filled(permits.len(), .None)
+    for kind in [validator_core.KeyKind.Bls, validator_core.KeyKind.PostQuantum] {
+        let chosen: Vec<validator_core.Permit> = []
+        let places: Vec<u64> = []
+        for i in 0..permits.len() { if permits[i].kind() == kind { chosen.push(permits[i].clone()); places.push(i) } }
+        if chosen.is_empty() { continue }
+        if kind == .PostQuantum {
+            sign_at_leaves(desk, chosen, places, mut seals)
+            continue
+        }
+        let signatures = validator_core.Signer.sign(desk.keys, chosen)
+        for i in 0..places.len() {
+            if signatures[i] is .Some(signature) { seals[places[i]] = .Some(validator_core.Seal { kind, bytes: signature[..].to_vec() }) }
+        }
+    }
+    seals
+}
+
+/// Gives each permit a leaf of its own, all with one write to the disk, and only then signs.
+priv fn sign_at_leaves(desk: Desk, permits: Vec<validator_core.Permit>, places: Vec<u64>, mut seals: Vec<Option<validator_core.Seal>>)
+    needs { validator_core.Signer, Diary, std.sys.Fs } {
+    let names = [validator_core.pq_key_of(permit.pubkey()) for permit in permits]
+    let taken = move try { desk.guard.with { mut guard => guard.take_leaves(names)? } } catch { trouble => {
+        desk.stop("the leaves that keys have used can't be written: $trouble")
+        return
+    } }
+    let leaves = Vec.new_linear<validator_core.Leaf>()
+    let ready: Vec<validator_core.Permit> = []
+    let its: Vec<u64> = []
+    let i: u64 = 0
+    taken.drain_with { move one =>
+        match move one {
+            .Ok(leaf) => {
+                leaves.push_linear(move leaf)
+                ready.push(permits[i].clone())
+                its.push(places[i])
+            }
+            .Err(why) => Diary.write("the key ${short(permits[i].pubkey())} doesn't sign, since ${why_no_leaf(why)}")
+        }
+        i += 1
+    }
+    let signatures = validator_core.Signer.sign_at(desk.pq_keys, ready, move leaves)
+    for i in 0..its.len() {
+        if signatures[i] is .Some(signature) { seals[its[i]] = .Some(validator_core.Seal { kind: .PostQuantum, bytes: signature.clone() }) }
+    }
+}
+
+priv fn why_no_leaf(why: validator_core.NoLeaf) -> str {
+    match why {
+        .Spent => "all its leaves are used: its validator needs a new key",
+        _ => "nobody knows which of its leaves are used",
+    }
+}
+
 /// Signs harmless messages, each with its key.
-pub fn sign_harmless(desk: Desk, asked: [([u8; 48], validator_core.Harmless)]) -> Vec<Option<[u8; 96]>> needs { validator_core.Signer } {
-    let permits: Vec<validator_core.Permit> = Vec.with_capacity(asked.len())
-    for (pubkey, harmless) in asked { permits.push(harmless.by(pubkey)) }
-    validator_core.Signer.sign(desk.keys, permits)
+pub fn sign_harmless(desk: Desk, asked: [([u8; 48], validator_core.Harmless)]) -> Vec<Option<validator_core.Seal>>
+    needs { validator_core.Signer, Diary, std.sys.Fs } {
+    if desk.is_over() { return Vec.filled(asked.len(), .None) }
+    sign_permits(desk, [harmless.by(pubkey) for (pubkey, harmless) in asked])
+}
+
+/// The same for what nobody signs any more from Izar on.
+pub fn sign_old(desk: Desk, asked: [([u8; 48], validator_core.Harmless)]) -> Vec<Option<[u8; 96]>> needs { validator_core.Signer } {
+    validator_core.Signer.sign(desk.keys, [harmless.by(pubkey) for (pubkey, harmless) in asked])
 }
 
 /// Signs blocks or votes, each with its key, once slashing protection has written all of them down.
 /// If it can't, nothing is signed and the program ends. One that it refuses is only left out.
-pub fn sign_slashable(desk: Desk, slot: u64, asked: [([u8; 48], validator_core.Slashable)]) -> Vec<Option<[u8; 96]>>
+pub fn sign_slashable(desk: Desk, slot: u64, asked: [([u8; 48], validator_core.Slashable)]) -> Vec<Option<validator_core.Seal>>
     needs { validator_core.Signer, Diary, std.sys.Fs } {
-    let none: Vec<Option<[u8; 96]>> = Vec.filled(asked.len(), .None)
+    let none: Vec<Option<validator_core.Seal>> = Vec.filled(asked.len(), .None)
     if desk.plan.clock.epoch_of(slot) < desk.plan.first_epoch || desk.is_over() { return none }
     let answers = try { desk.guard.with { mut guard => guard.approve(asked)? } } catch { trouble => {
         desk.stop("slashing protection can't be written: $trouble")
@@ -27,10 +93,15 @@ pub fn sign_slashable(desk: Desk, slot: u64, asked: [([u8; 48], validator_core.S
             .Err(danger) => Diary.write("slot $slot: the key ${short(asked[i].0)} doesn't sign, since that could get it slashed: $danger")
         }
     }
-    let signatures = validator_core.Signer.sign(desk.keys, permits)
-    for i in 0..places.len() { none[places[i]] = signatures[i] }
+    let seals = sign_permits(desk, permits)
+    for i in 0..places.len() { none[places[i]] = seals[i].clone() }
     none
 }
 
 /// The start of a public key, which is enough to know it.
-pub fn short(pubkey: [u8; 48]) -> str { "0x${std.enc.hex_str(pubkey[..6])}" }
+pub fn short(pubkey: [u8; 48]) -> str {
+    match validator_core.kind_of(pubkey) {
+        .Bls => "0x${std.enc.hex_str(pubkey[..6])}",
+        .PostQuantum => "0x${std.enc.hex_str(pubkey[8..14])}",
+    }
+}
