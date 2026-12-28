@@ -9,20 +9,25 @@ priv const SPARES: u64 = 10
 /// The most nodes from one network, so that nobody with a few machines can fill the table.
 priv const SAME_NETWORK_IN_BUCKET: u64 = 2
 priv const SAME_NETWORK: u64 = 10
-/// A node is asked again after this time, and the time doubles with each answer.
+/// A node is checked again after this time, and the time doubles with each check that it answers.
+/// No node is checked more often than that.
 priv const FIRST_CHECK: u64 = 10000
 priv const LAST_CHECK: u64 = 300000
 
 /// A node in the table.
 pub struct Known {
     pub record: Record
+    /// The address in the record at which it has answered, or is asked first.
     pub at: std.sys.SocketAddr
     /// How many answers it has given. Only nodes with some are named to others. When it doesn't
     /// answer, two thirds of them are lost, and a node that has none left goes.
-    priv answers: u64
-    /// When it is asked the next time, and how long it was left alone before.
-    priv next: u64
-    priv pause: u64
+    priv answers: u64 = 0
+    /// When it is checked the next time, and how long it was left alone before.
+    priv next: u64 = 0
+    priv pause: u64 = FIRST_CHECK
+    /// When it was checked last, and which of this node's records that check has told it about.
+    priv checked: u64 = 0
+    priv told: u64 = 0
 }
 
 priv struct Bucket {
@@ -75,17 +80,16 @@ pub fn Table.add(mut table: Table, now: u64, record: Record, at: std.sys.SocketA
     let distance = table.own.distance(record.id())
     if distance == 0 || reach(at.ip()) == .Nowhere { return false }
     let bucket = distance - 1
-    let new = Known { record: record.clone(), at, answers: 0, next: now, pause: FIRST_CHECK }
+    let new = Known { record: record.clone(), at, next: now }
     if place_of(table.buckets[bucket].nodes, record.id()) is .Some(i) {
         let old = table.buckets[bucket].nodes[i]
         if record.sequence() <= old.record.sequence() { return true }
-        if old.at == at {
+        if record.is_at(old.at) {
             table.buckets[bucket].nodes[i].record = record.clone()
-        } else {
-            // Nobody has answered from there yet.
-            table.buckets[bucket].nodes[i] = new
+            return true
         }
-        return true
+        // Nobody has answered from there yet.
+        return replace(mut table, now, bucket, i, new)
     }
     if place_of(table.buckets[bucket].spares, record.id()) is .Some(i) {
         if record.sequence() < table.buckets[bucket].spares[i].record.sequence() { return false }
@@ -100,35 +104,20 @@ pub fn Table.add(mut table: Table, now: u64, record: Record, at: std.sys.SocketA
     false
 }
 
-/// Notes that the node has answered from this address.
-pub fn Table.answered(mut table: Table, now: u64, peer: Peer) {
-    let distance = table.own.distance(peer.id)
-    if distance == 0 { return }
-    let .Some(i) = place_of(table.buckets[distance - 1].nodes, peer.id) else { return }
-    let node = table.buckets[distance - 1].nodes[i].clone()
-    if node.at != peer.at { return }
-    node.answers += 1
-    node.next = now + node.pause
-    node.pause = std.num.min(node.pause * 2, LAST_CHECK)
-    table.buckets[distance - 1].nodes[i] = node
+/// Puts a node at its new address in its own place, or lets it go if there are too many from that
+/// network. Says whether it is still there.
+priv fn replace(mut table: Table, now: u64, bucket: u64, place: u64, new: Known) -> bool {
+    let _ = try table.buckets[bucket].nodes.remove(place)
+    if has_room_for(table, bucket, new.at) {
+        table.buckets[bucket].nodes.push(new.clone())
+        return true
+    }
+    take_spare(mut table, now, bucket)
+    false
 }
 
-/// Notes that the node hasn't answered. The newest spare node gets the place of one that goes.
-pub fn Table.failed(mut table: Table, now: u64, peer: Peer) {
-    let distance = table.own.distance(peer.id)
-    if distance == 0 { return }
-    let bucket = distance - 1
-    let .Some(i) = place_of(table.buckets[bucket].nodes, peer.id) else { return }
-    let node = table.buckets[bucket].nodes[i].clone()
-    if node.at != peer.at { return }
-    node.answers /= 3
-    node.pause = FIRST_CHECK
-    node.next = now + FIRST_CHECK
-    if node.answers > 0 {
-        table.buckets[bucket].nodes[i] = node
-        return
-    }
-    let _ = try table.buckets[bucket].nodes.remove(i)
+/// Gives a free place to the newest spare node that may have it.
+priv fn take_spare(mut table: Table, now: u64, bucket: u64) {
     let next = table.buckets[bucket].spares.len()
     while next > 0 {
         next -= 1
@@ -142,15 +131,66 @@ pub fn Table.failed(mut table: Table, now: u64, peer: Peer) {
     }
 }
 
-/// Up to `limit` nodes that should be asked now whether they still answer. The next call doesn't
-/// give them again.
-pub fn Table.due(mut table: Table, now: u64, limit: u64) -> Vec<Known> {
+/// The place of a node that was asked at this address. Its record may give it two of them.
+priv fn place_at(table: Table, peer: Peer) -> Option<(u64, u64)> {
+    let distance = table.own.distance(peer.id)
+    if distance == 0 { return .None }
+    let .Some(i) = place_of(table.buckets[distance - 1].nodes, peer.id) else { return .None }
+    let node = table.buckets[distance - 1].nodes[i]
+    if node.at == peer.at || node.record.is_at(peer.at) { .Some((distance - 1, i)) } else { .None }
+}
+
+/// Notes that the node has answered from this address.
+///
+/// Only a pong says which record the node has now. So other answers don't put off the next check: in
+/// a small network they come all the time, and then nobody would hear of a new record.
+pub fn Table.answered(mut table: Table, now: u64, peer: Peer, is_pong: bool) {
+    let .Some((bucket, i)) = place_at(table, peer) else { return }
+    let node = table.buckets[bucket].nodes[i].clone()
+    node.answers += 1
+    if is_pong {
+        node.next = now + node.pause
+        node.pause = std.num.min(node.pause * 2, LAST_CHECK)
+    }
+    if node.at == peer.at {
+        table.buckets[bucket].nodes[i] = node
+        return
+    }
+    // It was silent at the other address in its record.
+    node.at = peer.at
+    let _ = replace(mut table, now, bucket, i, node)
+}
+
+/// Notes that the node hasn't answered. The newest spare node gets the place of one that goes.
+pub fn Table.failed(mut table: Table, now: u64, peer: Peer) {
+    let .Some((bucket, i)) = place_at(table, peer) else { return }
+    let node = table.buckets[bucket].nodes[i].clone()
+    node.answers /= 3
+    node.pause = FIRST_CHECK
+    node.next = now + FIRST_CHECK
+    if node.answers > 0 {
+        table.buckets[bucket].nodes[i] = node
+        return
+    }
+    let _ = try table.buckets[bucket].nodes.remove(i)
+    take_spare(mut table, now, bucket)
+}
+
+/// Up to `limit` nodes that should be pinged now. The next call doesn't give them again.
+///
+/// `sequence` is that of the own record, which the ping tells them. After a change, all nodes are due
+/// at once, but none twice within `FIRST_CHECK`.
+pub fn Table.due(mut table: Table, now: u64, limit: u64, sequence: u64) -> Vec<Known> {
     let due: Vec<Known> = []
     for i in 0..table.buckets.len() {
         for j in 0..table.buckets[i].nodes.len() {
             if due.len() >= limit { return due }
-            if table.buckets[i].nodes[j].next > now { continue }
+            let node = table.buckets[i].nodes[j]
+            let has_news = node.told != sequence && now >= node.checked + FIRST_CHECK
+            if now < node.next && !has_news { continue }
             table.buckets[i].nodes[j].next = now + FIRST_CHECK
+            table.buckets[i].nodes[j].checked = now
+            table.buckets[i].nodes[j].told = sequence
             due.push(table.buckets[i].nodes[j].clone())
         }
     }
