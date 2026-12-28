@@ -54,43 +54,45 @@ Nobody can change a page by mistake that another state has: `Shared` lends its c
 - The nodes are kept apart from the items. From Gloas on, long lists are progressive (EIP-7916): they have subtrees of 1, 4, 16 and so on chunks, which don't line up with pages of items.
 - The lowest levels are left out, and hashed again where something changed. For numbers and roots these are three levels. Two take twice the memory and aren't faster. For containers it is their own root. Keeping that takes 65 MB in place of 32 for a million validators and isn't faster either, since finding a neighbour's root in memory costs about as much as its eight hashes. Only items with long lists inside keep theirs.
 - After a cut, the last chunk that is left counts as changed, because its neighbours are gone.
-- If more than half of the chunks of a list of numbers changed, its tree is made anew.
+- If more than a quarter of the chunks of a list of numbers changed, its tree is made anew. For 10,000 random changes to a million participation bytes, 27% of the chunks, following them took 3.3 ms and a new tree 2.9 ms.
 - A new fork can change the form of a list, and the roots of its items. The list remembers for which ones its tree stands.
 
 The two sync committees are `ssz.Held`: one shared value with its root, which saves 49 KB per copy and 2,000 hashes per root.
 
 ### Times
 
-`speed state WHAT`, one thread, with a million validators, best of three rounds. Other programs used 7 to 10% of the machine's 32 threads at the time.
+`speed state WHAT`, one thread, with a million validators, best of three rounds. Other programs used 3 to 10% of the machine's 32 threads at the time.
 
 | | Validators | Balances | Participation |
 |---|---|---|---|
 | Copy and release | 10 ns | 10 ns | 10 ns |
-| Copy, one change, release | 13 µs | 2.1 µs | 0.6 µs |
-| Root after 1 change to a copy | 29 µs | 10 µs | 8 µs |
-| Root after 100 scattered changes | 760 µs | 280 µs | 198 µs |
-| Root after 10,000 scattered changes | 34 ms | 9.4 ms | 2.8 ms |
-| Root made anew | 1,170 ms | 27 ms | 3.0 ms |
+| Copy, one change, release | 13 µs | 2.3 µs | 0.6 µs |
+| Root after 1 change to a copy | 28 µs | 10 µs | 8 µs |
+| Root after 100 random changes | 700 µs | 260 µs | 180 µs |
+| Root after 10,000 random changes | 36 ms | 9.8 ms | 3.8 ms (busy machine) |
+| Root made anew | 1,140 ms | 26 ms | 2.9 ms |
 | Memory of the items | 252 MB | 8 MB | 1 MB |
 | Memory of the tree | 32 MB | 2 MB | less than 1 MB |
+
+The one time marked as from a busy machine was taken later, best of six rounds. A new tree took 4.2 ms then.
 
 A whole state in the form of Fulu:
 
 | | Time |
 |---|---|
 | Copy and release | 0.6 µs |
-| A block's changes to a copy: 530 balances and 31,250 votes, all scattered, and three roots | 1.0 ms |
-| Root after them | 4.0 ms |
-| Release after them | 0.3 ms |
+| A block's changes to a copy: 530 balances and 31,250 votes at random places, and three roots | 1.1 ms |
+| Root after them | 3.9 ms |
+| Release after them | 0.2 ms |
 | Root made anew | 1.2 s |
 
-Votes touch most of the participation's 31,250 chunks, so that tree is made anew. Alone, that takes 3 ms.
+The participation takes most of the root after a block: so many random votes touch about 63% of its chunks, and a new tree for it takes 2.9 ms.
 
 ### What could be better
 
-- A validator takes 232 bytes in memory, because the type has the keys of both of its forms. Until Izar, 121 bytes of that are in use. A registry that keeps keys and addresses in one list and the numbers in another would copy about 50 bytes for a changed balance or epoch in place of 232. That isn't built or measured.
+- A validator takes 232 bytes in memory, because the type has the keys of both of its forms. Until Izar, only 121 bytes of that are in use. A registry with one form at a time would need about half of the 252 MB. If keys and addresses were also apart from the numbers, a change of an epoch or balance would leave them shared. Neither is built or measured.
 - A changed validator is hashed alone. Eight changed ones side by side could use the vectors at every level.
-- Dropping the first items of a queue makes the whole list anew.
+- Dropping the first items of a queue makes the whole list and its tree anew.
 
 ## Signatures
 
