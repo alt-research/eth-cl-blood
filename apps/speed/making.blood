@@ -1,0 +1,137 @@
+/// The time of choosing votes and making a block, with a million validators and full pools.
+namespace speed
+
+@derive(Copy)
+priv struct Dice { seed: u64 }
+
+/// A number below `limit` that looks random.
+@overflow(wrap)
+priv fn roll(mut dice: Dice, limit: u64) -> u64 {
+    dice.seed = dice.seed * 6364136223846793005 + 1442695040888963407
+    (dice.seed >> 33) % limit
+}
+
+/// The signature of validators whose secret keys have this sum. The key of validator `i` is
+/// `i + 1`, so a sum of signatures costs as much as one.
+priv fn sign_with(sum: u64, message: [u8; 32]) -> bls.Signature needs { bls.Blst } {
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..8u64 { bytes[31 - i] = (sum >> (8 * i) & 255).to_u8() }
+    let .Some(key) = bls.SecretKey.read(bytes) else { return bls.Signature.sum([]) }
+    let signature = key.sign(message)
+    key.wipe()
+    signature
+}
+
+/// A state in the middle of an epoch, with a million validators.
+priv fn million(s: spec.Spec) -> types.BeaconState needs { bls.Blst } {
+    let state = ssz.Live.zero<types.BeaconState>(s)
+    state.slot = 1000 * s.slots_per_epoch + 24
+    state.latest_block_header.slot = state.slot - 1
+    let version = s.version_of(s.fork)
+    state.fork = types.Fork { previous_version: version, current_version: version, epoch: 0 }
+    for i in 0..s.slots_per_historical_root { state.block_roots.set(i, ssz.number_chunk(i + 1)) }
+    for i in 0..s.epochs_per_historical_vector { state.randao_mixes.set(i, ssz.number_chunk(1_000_000 + i)) }
+    let validators: Vec<types.Validator> = Vec.with_capacity(COUNT)
+    let v = ssz.Ssz.zero<types.Validator>(s)
+    v.exit_epoch = spec.FAR_FUTURE
+    v.withdrawable_epoch = spec.FAR_FUTURE
+    v.effective_balance = 32_000_000_000
+    v.withdrawal_credentials[0] = 1
+    for i in 0..COUNT {
+        std.bytes.store_u64_le_slice(mut v.pubkey, 0, i)
+        validators.push(v)
+    }
+    state.validators.replace(validators)
+    state.balances.replace(Vec.filled(COUNT, 32_000_000_000u64))
+    move state
+}
+
+/// Votes of all committees of two epochs: for each slot the right data and three others, for each
+/// committee 16 sums that have most of the members, and for two committees single votes too.
+/// `is_on_chain` says that all but the last slot's votes are in the state, except for one in 64.
+priv fn fill_up(mut pool: pools.Attestations, mut state: types.BeaconState, s: spec.Spec, mut c: transition.Context, is_on_chain: bool) needs { bls.Blst } fails { transition.Invalid } {
+    let dice = Dice { seed: 5 }
+    let previous: Vec<u8> = Vec.zeroed_u8(COUNT)
+    let current: Vec<u8> = Vec.zeroed_u8(COUNT)
+    let first = transition.compute_start_slot_at_epoch(transition.get_previous_epoch(state, s), s)?
+    for slot in first..state.slot {
+        let epoch = slot / s.slots_per_epoch
+        let is_current = epoch == state.slot / s.slots_per_epoch
+        let place = c.find_committees(state, s, epoch)?
+        for index in 0..c.committees_per_slot(place) {
+            let members: Vec<u64> = []
+            c.add_committee(place, slot, index, s, mut members)
+            for variant in 0..4u64 {
+                let data = types.AttestationData {
+                    slot
+                    index: 0
+                    beacon_block_root: transition.get_block_root_at_slot(state, s, slot)?
+                    source: if is_current { state.current_justified_checkpoint } else { state.previous_justified_checkpoint }
+                    target: types.Checkpoint { epoch, root: transition.get_block_root(state, s, epoch)? }
+                }
+                if variant > 0 { data.beacon_block_root = [variant.to_u8(); 32] }
+                let message = transition.compute_signing_root(data, transition.get_domain(state, s, transition.DOMAIN_BEACON_ATTESTER, epoch), s)
+                let duty = pools.Duty { decision: transition.decision_root(state, s, epoch) ?? [0; 32], committee: index, length: members.len() }
+                for _ in 0..16 {
+                    let bits: ssz.Bits<types.shape.AggregationBits> = ssz.Bits { bytes: Vec.zeroed_u8((members.len() + 7) / 8), len: members.len() }
+                    let sum: u64 = 0
+                    for i in 0..members.len() {
+                        // Of 64 members, one never votes, and one votes for each of the others.
+                        let own = members[i] % 64
+                        let votes_here = if variant == 0 { own > 3 } else { own == variant }
+                        if votes_here && roll(mut dice, 20) != 0 {
+                            transition.set_bit(mut bits, i, true)
+                            sum += members[i] + 1
+                        }
+                    }
+                    if sum > 0 { let _ = pool.add_sum(data, duty, bits, sign_with(sum, message)) }
+                }
+                if index >= 2 || variant > 0 { continue }
+                for i in 0..members.len() { if members[i] % 64 > 3 { let _ = pool.add_single(data, duty, i, sign_with(members[i] + 1, message)) } }
+            }
+            if !is_on_chain || slot + 1 == state.slot { continue }
+            for member in members {
+                if member % 64 == 0 || roll(mut dice, 64) == 0 { continue }
+                let flags: u8 = if member % 64 < 4 { 3 } else { 7 }
+                if is_current { current[member] = flags } else { previous[member] = flags }
+            }
+        }
+    }
+    state.previous_epoch_participation.replace(previous)
+    state.current_epoch_participation.replace(current)
+}
+
+/// Times the choice of votes. The state has the votes of all but the last slot, or none at all.
+priv fn time_choice(is_on_chain: bool) needs { std.sys.Stdio, bls.Blst } fails { std.sys.IoError } {
+    let s = spec.Spec.mainnet(.Fulu)
+    let state = million(s)
+    let c = transition.Context.new(std.crypto.SipKey.from_bytes([3; 16]))
+    let pool = pools.Attestations.new()
+    let is_filled = try { fill_up(mut pool, mut state, s, mut c, is_on_chain)?; true } catch { transition.Invalid { .. } => false }
+    let first = std.u64.MAX
+    let next = std.u64.MAX
+    let count: u64 = 0
+    for _ in 0..5 {
+        let fresh = pool.clone()
+        for is_next in [false, true] {
+            let start = std.perf.now_ns()
+            count = try { fresh.choose(state, s, mut c)?.len() } catch { transition.Invalid { .. } => 0 }
+            let time = std.perf.now_ns() - start
+            if is_next { next = std.num.min<u64>(next, time) } else { first = std.num.min<u64>(first, time) }
+        }
+    }
+    let start = std.perf.now_ns()
+    pool.prune(s, state.slot)
+    let pruned = std.perf.now_ns() - start
+    ssz.Live.release(move state)
+    std.sys.Stdio.write_out(if is_on_chain { "votes of a usual slot, $count chosen\n" } else { "votes of two epochs, $count chosen\n" })?
+    if !is_filled { std.sys.Stdio.write_out("WRONG\n")? }
+    say("  first choice", first)?
+    say("  next choice", next)?
+    say("  the end of a slot", pruned)?
+}
+
+priv fn time_making() needs { std.sys.Stdio, bls.Blst } fails { std.sys.IoError } {
+    time_choice(true)?
+    time_choice(false)?
+}

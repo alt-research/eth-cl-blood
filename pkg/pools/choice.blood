@@ -4,28 +4,71 @@
 /// that was just chosen. So this takes the best attestation again and again, and counts anew what
 /// the others are worth after it. No worth can grow by that, so only the one that looks best has to
 /// be counted anew before it is taken.
+///
+/// On one chain, validators don't lose what they have earned. So each slot remembers which members
+/// of its committees still can earn something, and the next choice only looks at those.
 namespace pools
 
-/// A committee's members while votes are chosen. Empty until someone asks for them.
+/// A member of a committee who can still earn something.
+@derive(Copy)
+priv struct Lack {
+    place: u32
+    validator: u32
+    /// The increments of its balance.
+    stake: u32
+    /// The flags that it has.
+    has: u8
+}
+
+/// What the members of a committee would bring if they earned some flags. Most have the same
+/// balance and lack the same, so those are counted 64 at a time.
+priv struct Wants {
+    flags: u8
+    /// Who would bring anything.
+    any: Places
+    /// Who would bring what most do.
+    common: Places
+    worth: u64
+    others: Vec<Want>
+}
+
+/// A place in a committee and what its vote is worth.
+@derive(Copy)
+priv struct Want {
+    place: u64
+    worth: u64
+}
+
+/// A committee while votes are chosen.
 priv struct Seats {
-    members: Vec<u64>
-    /// The flags that each has.
-    have: Vec<u8>
-    /// The increments of balance of each. Zero if nobody asked yet.
-    stakes: Vec<u64>
+    /// How many members it has. Zero until someone asks for it.
+    length: u64
+    lacking: Vec<Lack>
+    /// By the flags, as far as anyone asked.
+    wants: Vec<Wants>
+}
+
+/// What the committees of a slot were seen with last.
+@derive(Copy)
+priv struct Seen {
+    /// The last block that the state had, and the epoch of the state.
+    slot: u64
+    root: [u8; 32]
+    epoch: u64
+    decision: [u8; 32]
+    has_flags: bool
 }
 
 /// The committees of a slot.
 priv struct Board {
+    seen: Option<Seen>
     seats: Vec<Seats>
-    /// How often someone in them got flags.
+    /// How often someone in them got flags during this choice.
     version: u64
 }
 
 /// The votes of one committee in an attestation.
 priv struct Part {
-    /// The committee's place in its entry.
-    at: u64
     index: u64
     choice: Choice
 }
@@ -34,16 +77,18 @@ priv struct Part {
 priv struct Candidate {
     slot_at: u64
     entry_at: u64
+    /// Before Electra, an attestation has votes of one committee: the one at this place.
+    only: Option<u64>
     flags: u8
     /// What it was worth at a version of its board.
     worth: u64
     version: u64
-    /// Before Electra, there is only one.
+    /// Empty until it was counted anew.
     parts: Vec<Part>
 }
 
-/// Who has earned the reward in Phase0, where the state only has the attestations.
-priv struct Credited {
+/// Which flags validators have in both epochs. In Phase0, one flag says that they get a reward.
+priv struct Earned {
     previous: Vec<u8>
     current: Vec<u8>
 }
@@ -82,13 +127,13 @@ priv fn worth_of_flags(s: spec.Spec) -> [u64; 8] {
     worths
 }
 
-priv fn credited_in_phase0(state: types.BeaconState, s: spec.Spec, mut c: transition.Context) -> Credited fails { transition.Invalid } {
-    if s.has(.Altair) { return Credited { previous: [], current: [] } }
+priv fn earned_so_far(state: types.BeaconState, s: spec.Spec, mut c: transition.Context) -> Earned fails { transition.Invalid } {
+    if s.has(.Altair) { return Earned { previous: state.previous_epoch_participation.to_vec(), current: state.current_epoch_participation.to_vec() } }
     let count = state.validators.len()
-    let credited = Credited { previous: Vec.zeroed_u8(count), current: Vec.zeroed_u8(count) }
-    credit_all(state.previous_epoch_attestations.to_vec(), state, s, mut c, mut credited.previous)?
-    credit_all(state.current_epoch_attestations.to_vec(), state, s, mut c, mut credited.current)?
-    credited
+    let earned = Earned { previous: Vec.zeroed_u8(count), current: Vec.zeroed_u8(count) }
+    credit_all(state.previous_epoch_attestations.to_vec(), state, s, mut c, mut earned.previous)?
+    credit_all(state.current_epoch_attestations.to_vec(), state, s, mut c, mut earned.current)?
+    earned
 }
 
 priv fn credit_all(pending: Vec<types.PendingAttestation>, state: types.BeaconState, s: spec.Spec, mut c: transition.Context, mut flags: Vec<u8>) fails { transition.Invalid } {
@@ -100,119 +145,148 @@ priv fn credit_all(pending: Vec<types.PendingAttestation>, state: types.BeaconSt
     }
 }
 
-/// Looks up the members of a committee, whose epoch has its committees at `place` in the context.
-priv fn seats_of(state: types.BeaconState, s: spec.Spec, c: transition.Context, place: u64, slot: u64, index: u64, credited: Credited) -> Seats {
-    let members: Vec<u64> = []
-    c.add_committee(place, slot, index, s, mut members)
-    let is_current = transition.compute_epoch_at_slot(slot, s) == transition.get_current_epoch(state, s)
-    let have: Vec<u8> = Vec.with_capacity(members.len())
-    for member in members {
-        have.push(if !s.has(.Altair) {
-            if is_current { credited.current[member] } else { credited.previous[member] }
-        } else if is_current {
-            state.current_epoch_participation.at(member)
-        } else {
-            state.previous_epoch_participation.at(member)
-        })
-    }
-    let stakes = Vec.filled(members.len(), 0u64)
-    Seats { members, have, stakes }
+// ── What members lack ──
+
+/// Brings a member's entry up to date. `None` if it has everything.
+priv fn look_at(state: types.BeaconState, s: spec.Spec, flags: Vec<u8>, place: u32, validator: u32) -> Option<Lack> {
+    let has = flags[validator.to_u64()]
+    if has == (if s.has(.Altair) { 7 } else { 1 }) { return .None }
+    let balance = state.validators.with(validator.to_u64()) { it => it.effective_balance }
+    .Some(Lack { place, validator, stake: (balance / s.effective_balance_increment).to_u32(), has })
 }
 
-/// The best votes of a committee, if each earns some flags.
-priv fn best_votes(votes: Group, mut seats: Seats, flags: u8, worths: [u64; 8], state: types.BeaconState, s: spec.Spec) -> Choice {
-    let wants: Vec<Want> = []
-    for place in 0..seats.members.len() {
-        let gain = flags & ~seats.have[place]
-        if gain == 0 || !is_there(votes, place) { continue }
-        if seats.stakes[place] == 0 {
-            let balance = state.validators.with(seats.members[place]) { validator => validator.effective_balance }
-            seats.stakes[place] = balance / s.effective_balance_increment
+/// Brings the committees of a slot up to date with a state. `flags` are those of the slot's epoch.
+priv fn look_again(mut board: Board, state: types.BeaconState, s: spec.Spec, slot: u64, decision: [u8; 32], flags: Vec<u8>) fails { transition.Invalid } {
+    let last = state.latest_block_header.slot
+    let now = Seen { slot: last, root: transition.get_block_root_at_slot(state, s, last)?, epoch: transition.get_current_epoch(state, s), decision, has_flags: s.has(.Altair) }
+    board.version = 0
+    let is_same_chain = match board.seen {
+        .None => false,
+        .Some(then) => then.decision == decision && then.has_flags == now.has_flags && then.slot <= last && is_root_at(state, s, then.slot, then.root),
+    }
+    if !is_same_chain {
+        board.seats.clear()
+    } else if board.seen is .Some(then) && (then.slot != last || then.epoch != now.epoch) {
+        for seats in mut board.seats {
+            seats.wants.clear()
+            let old = std.mem.take(mut seats.lacking)
+            for it in old { if look_at(state, s, flags, it.place, it.validator) is .Some(lack) { seats.lacking.push(lack) } }
         }
-        wants.push(Want { place, worth: seats.stakes[place] * worths[gain.to_u64()] })
     }
-    choose_from(votes, wants)
+    board.seen = .Some(now)
 }
 
-/// Whether a committee's votes were worth nothing on this chain already, and nobody else's came
-/// since then. That stays so, since validators don't lose flags.
-priv fn is_settled(committee: Committee, state: types.BeaconState, s: spec.Spec, flags: u8) -> bool {
-    let .Some(settled) = committee.settled else { return false }
-    if flags & ~settled.flags != 0 { return false }
-    try { transition.get_block_root_at_slot(state, s, settled.slot)? == settled.root } catch { transition.Invalid { .. } => false }
+priv fn is_root_at(state: types.BeaconState, s: spec.Spec, slot: u64, root: [u8; 32]) -> bool {
+    try { transition.get_block_root_at_slot(state, s, slot)? == root } catch { transition.Invalid { .. } => false }
 }
+
+/// What a committee would bring with some flags. Gives its place in `seats.wants`.
+priv fn find_wants(mut seats: Seats, flags: u8, worths: [u64; 8]) -> u64 {
+    for i in 0..seats.wants.len() { if seats.wants[i].flags == flags { return i } }
+    let wants = Wants { flags, any: Places.none(seats.length), common: Places.none(seats.length), worth: 0, others: [] }
+    // If more than half have the same worth, this finds it.
+    let lead: u64 = 0
+    for it in seats.lacking {
+        let worth = it.stake.to_u64() * worths[(flags & ~it.has).to_u64()]
+        if worth == 0 { continue }
+        if lead == 0 {
+            wants.worth = worth
+            lead = 1
+        } else if worth == wants.worth { lead += 1 } else { lead -= 1 }
+    }
+    for it in seats.lacking {
+        let worth = it.stake.to_u64() * worths[(flags & ~it.has).to_u64()]
+        if worth == 0 { continue }
+        let _ = wants.any.add(it.place.to_u64())
+        if worth == wants.worth { let _ = wants.common.add(it.place.to_u64()) } else { wants.others.push(Want { place: it.place.to_u64(), worth }) }
+    }
+    seats.wants.push(move wants)
+    seats.wants.len() - 1
+}
+
+/// Gives flags to some members of a committee.
+priv fn give_flags(mut seats: Seats, places: Places, flags: u8) {
+    seats.wants.clear()
+    for it in mut seats.lacking { if places.has(it.place.to_u64()) { it.has = it.has | flags } }
+}
+
+// ── The choice ──
 
 /// Everything that a block could have, with what it's worth if it's the only one.
-priv fn find_candidates(
-    mut pool: Attestations,
-    mut boards: Vec<Board>,
-    worths: [u64; 8],
-    state: types.BeaconState,
-    s: spec.Spec,
-    mut c: transition.Context,
-) -> Vec<Candidate> fails { transition.Invalid } {
-    let credited = credited_in_phase0(state, s, mut c)?
-    let last_slot = state.latest_block_header.slot
-    let last_root = transition.get_block_root_at_slot(state, s, last_slot)?
+priv fn find_candidates(mut pool: Attestations, worths: [u64; 8], state: types.BeaconState, s: spec.Spec, mut c: transition.Context) -> Vec<Candidate> fails { transition.Invalid } {
+    let earned = earned_so_far(state, s, mut c)?
     let candidates: Vec<Candidate> = []
+    let choice = no_choice(0)
+    let members: Vec<u64> = []
     for slot_at in 0..pool.slots.len() {
-        boards.push(Board { seats: [], version: 0 })
+        let is_seen = false
         for entry_at in 0..pool.slots[slot_at].entries.len() {
             let data = pool.slots[slot_at].entries[entry_at].data
-            let .Some(flags) = earned_flags(state, s, data, pool.slots[slot_at].entries[entry_at].decision) else { continue }
+            let decision = pool.slots[slot_at].entries[entry_at].decision
+            let .Some(flags) = earned_flags(state, s, data, decision) else { continue }
             if flags == 0 { continue }
             let place = c.find_committees(state, s, data.target.epoch)?
-            while boards[slot_at].seats.len() < c.committees_per_slot(place) { boards[slot_at].seats.push(Seats { members: [], have: [], stakes: [] }) }
-            let joint = Candidate { slot_at, entry_at, flags, worth: 0, version: 0, parts: [] }
+            let is_current = data.target.epoch == transition.get_current_epoch(state, s)
+            if !is_seen { look_again(mut pool.slots[slot_at].board, state, s, data.slot, decision, if is_current { earned.current } else { earned.previous })? }
+            is_seen = true
+            while pool.slots[slot_at].board.seats.len() < c.committees_per_slot(place) { pool.slots[slot_at].board.seats.push(Seats { length: 0, lacking: [], wants: [] }) }
+            let joint: u64 = 0
             for at in 0..pool.slots[slot_at].entries[entry_at].committees.len() {
                 let index = pool.slots[slot_at].entries[entry_at].committees[at].index
                 // Before Electra, the data names the committee.
-                if index >= boards[slot_at].seats.len() || (!s.has(.Electra) && index != data.index) { continue }
-                if is_settled(pool.slots[slot_at].entries[entry_at].committees[at], state, s, flags) { continue }
-                if boards[slot_at].seats[index].members.is_empty() { boards[slot_at].seats[index] = seats_of(state, s, c, place, data.slot, index, credited) }
-                if boards[slot_at].seats[index].members.len() != pool.slots[slot_at].entries[entry_at].committees[at].votes.length { continue }
-                let choice = best_votes(pool.slots[slot_at].entries[entry_at].committees[at].votes, mut boards[slot_at].seats[index], flags, worths, state, s)
-                let worth = choice.worth
-                if worth == 0 {
-                    pool.slots[slot_at].entries[entry_at].committees[at].settled = .Some(Settled { slot: last_slot, root: last_root, flags })
-                    continue
+                if index >= pool.slots[slot_at].board.seats.len() || (!s.has(.Electra) && index != data.index) { continue }
+                if pool.slots[slot_at].board.seats[index].length == 0 {
+                    members.clear()
+                    c.add_committee(place, data.slot, index, s, mut members)
+                    let seats = Seats { length: members.len(), lacking: [], wants: [] }
+                    for i in 0..members.len() {
+                        if look_at(state, s, if is_current { earned.current } else { earned.previous }, i.to_u32(), members[i].to_u32()) is .Some(lack) { seats.lacking.push(lack) }
+                    }
+                    pool.slots[slot_at].board.seats[index] = move seats
                 }
-                let part = Part { at, index, choice: move choice }
-                if s.has(.Electra) {
-                    joint.worth += worth
-                    joint.parts.push(move part)
-                } else {
-                    candidates.push(Candidate { slot_at, entry_at, flags, worth, version: 0, parts: [move part] })
+                let worth = count_worth(pool.slots[slot_at].entries[entry_at].committees[at].votes, mut pool.slots[slot_at].board.seats[index], flags, worths, mut choice)
+                joint += worth
+                if worth > 0 && !s.has(.Electra) {
+                    candidates.push(Candidate { slot_at, entry_at, only: .Some(at), flags, worth, version: std.u64.MAX, parts: [] })
                 }
             }
-            if joint.worth > 0 { candidates.push(move joint) }
+            if joint > 0 && s.has(.Electra) { candidates.push(Candidate { slot_at, entry_at, only: .None, flags, worth: joint, version: std.u64.MAX, parts: [] }) }
         }
     }
     candidates
 }
 
-/// Counts anew what a candidate is worth.
-priv fn count_again(mut candidate: Candidate, entry: Entry, mut board: Board, worths: [u64; 8], state: types.BeaconState, s: spec.Spec) {
+/// Finds the best votes of a committee, and gives their worth.
+priv fn count_worth(votes: Group, mut seats: Seats, flags: u8, worths: [u64; 8], mut choice: Choice) -> u64 {
+    if seats.lacking.is_empty() || seats.length != votes.length { return 0 }
+    let at = find_wants(mut seats, flags, worths)
+    if !meets(votes.all, seats.wants[at].any) { return 0 }
+    choose_from(votes, seats.wants[at], mut choice)
+    choice.worth
+}
+
+/// Counts anew what a candidate is worth, and keeps its votes.
+priv fn count_again(mut candidate: Candidate, entry: Entry, mut board: Board, worths: [u64; 8]) {
     candidate.version = board.version
     candidate.worth = 0
-    let old = std.mem.take(mut candidate.parts)
-    for part in old {
-        let choice = best_votes(entry.committees[part.at].votes, mut board.seats[part.index], candidate.flags, worths, state, s)
-        if choice.worth == 0 { continue }
-        candidate.worth += choice.worth
-        candidate.parts.push(Part { at: part.at, index: part.index, choice: move choice })
+    candidate.parts.clear()
+    for at in 0..entry.committees.len() {
+        if candidate.only is .Some(only) && only != at { continue }
+        let index = entry.committees[at].index
+        if index >= board.seats.len() { continue }
+        let choice = no_choice(0)
+        let worth = count_worth(entry.committees[at].votes, mut board.seats[index], candidate.flags, worths, mut choice)
+        if worth == 0 { continue }
+        candidate.worth += worth
+        candidate.parts.push(Part { index, choice: move choice })
     }
 }
 
 /// The best votes for a block for the state's slot. `state` is that of the block's parent, moved on
 /// to the slot. From Gloas on, it also knows the parent's payload, if the block builds on that.
-///
-/// The pool remembers which committees had nothing to offer on this chain, so that the next choice
-/// passes over them.
 pub fn Attestations.choose(mut pool: Attestations, state: types.BeaconState, s: spec.Spec, mut c: transition.Context) -> Vec<types.Attestation> needs { bls.Blst } fails { transition.Invalid } {
     let worths = worth_of_flags(s)
-    let boards: Vec<Board> = []
-    let candidates = find_candidates(mut pool, mut boards, worths, state, s, mut c)?
+    let candidates = find_candidates(mut pool, worths, state, s, mut c)?
     let most = if s.has(.Electra) { s.max_attestations_electra } else { s.max_attestations }
     // In Phase0, the state only has room for so many attestations of an epoch.
     let room_for_epoch = s.max_attestations * s.slots_per_epoch
@@ -221,14 +295,16 @@ pub fn Attestations.choose(mut pool: Attestations, state: types.BeaconState, s: 
     let epoch = transition.get_current_epoch(state, s)
 
     let chosen: Vec<types.Attestation> = []
+    // What members lacked before they got anything here. The block may never be on chain.
+    let before: Vec<(u64, u64, Vec<Lack>)> = []
     while chosen.len() < most {
         let best: u64 = 0
         for i in 0..candidates.len() { if candidates[i].worth > candidates[best].worth { best = i } }
         if candidates.is_empty() || candidates[best].worth == 0 { break }
         let slot_at = candidates[best].slot_at
         let entry_at = candidates[best].entry_at
-        if candidates[best].version != boards[slot_at].version {
-            count_again(mut candidates[best], pool.slots[slot_at].entries[entry_at], mut boards[slot_at], worths, state, s)
+        if candidates[best].version != pool.slots[slot_at].board.version {
+            count_again(mut candidates[best], pool.slots[slot_at].entries[entry_at], mut pool.slots[slot_at].board, worths)
             continue
         }
         let data = pool.slots[slot_at].entries[entry_at].data
@@ -240,12 +316,16 @@ pub fn Attestations.choose(mut pool: Attestations, state: types.BeaconState, s: 
         }
         chosen.push(move attestation)
         if data.target.epoch == epoch { new_room = new_room.saturating_sub(1) } else { old_room = old_room.saturating_sub(1) }
-        for part in candidates[best].parts { give_flags(mut boards[slot_at].seats[part.index], part.choice.places, candidates[best].flags) }
-        boards[slot_at].version += 1
+        for part in candidates[best].parts {
+            before.push((slot_at, part.index, pool.slots[slot_at].board.seats[part.index].lacking.clone()))
+            give_flags(mut pool.slots[slot_at].board.seats[part.index], part.choice.places, candidates[best].flags)
+        }
+        pool.slots[slot_at].board.version += 1
+    }
+    for i in 0..before.len() {
+        let (slot_at, index, lacking) = before[before.len() - 1 - i]
+        pool.slots[slot_at].board.seats[index].lacking = lacking.clone()
+        pool.slots[slot_at].board.seats[index].wants.clear()
     }
     chosen
-}
-
-priv fn give_flags(mut seats: Seats, places: Places, flags: u8) {
-    for place in 0..seats.have.len() { if places.has(place) { seats.have[place] = seats.have[place] | flags } }
 }

@@ -101,6 +101,38 @@ priv fn fill(mut pool: Attestations, state: types.BeaconState, s: spec.Spec, mut
     }
 }
 
+/// The best votes of a committee, member by member: what they are worth, and whose they are.
+priv fn slow_votes(votes: Group, worths: Vec<u64>) -> (u64, Vec<bool>) {
+    let taken: Vec<bool> = Vec.filled(worths.len(), false)
+    let total: u64 = 0
+    loop {
+        let best: u64 = 0
+        let winner: Option<u64> = .None
+        for at in 0..votes.sums.len() {
+            let worth: u64 = 0
+            let is_free = true
+            for i in 0..worths.len() {
+                if !votes.sums[at].places.has(i) { continue }
+                worth += worths[i]
+                is_free = is_free && !taken[i]
+            }
+            if is_free && worth > best {
+                best = worth
+                winner = .Some(at)
+            }
+        }
+        let .Some(at) = winner else { break }
+        total += best
+        for i in 0..worths.len() { if votes.sums[at].places.has(i) { taken[i] = true } }
+    }
+    for single in votes.singles {
+        if taken[single.place] || worths[single.place] == 0 { continue }
+        taken[single.place] = true
+        total += worths[single.place]
+    }
+    (total, taken)
+}
+
 /// The same choice by going through everything each time. Gives what each attestation was worth
 /// when it was chosen.
 priv fn slow_choice(pool: Attestations, state: types.BeaconState, s: spec.Spec, mut c: transition.Context) -> Vec<u64> needs { bls.Blst } fails { transition.Invalid } {
@@ -110,7 +142,7 @@ priv fn slow_choice(pool: Attestations, state: types.BeaconState, s: spec.Spec, 
         old = state.previous_epoch_participation.to_vec()
         new = state.current_epoch_participation.to_vec()
     } else {
-        let credited = credited_in_phase0(state, s, mut c)?
+        let credited = earned_so_far(state, s, mut c)?
         old = credited.previous.clone()
         new = credited.current.clone()
     }
@@ -131,7 +163,7 @@ priv fn slow_choice(pool: Attestations, state: types.BeaconState, s: spec.Spec, 
                     if !s.has(.Electra) && committee.index != entry.data.index { continue }
                     let members = transition.get_beacon_committee(state, s, entry.data.slot, committee.index)?
                     if members.len() != committee.votes.length { continue }
-                    let wants: Vec<Want> = []
+                    let wants: Vec<u64> = []
                     for i in 0..members.len() {
                         let gain = flags & ~(if is_current { new[members[i]] } else { old[members[i]] })
                         let worth: u64 = 0
@@ -140,17 +172,17 @@ priv fn slow_choice(pool: Attestations, state: types.BeaconState, s: spec.Spec, 
                             if gain & 2 != 0 { worth += 26 }
                             if gain & 4 != 0 { worth += 14 }
                         } else if gain != 0 { worth = 1 }
-                        wants.push(Want { place: i, worth: worth * (state.validators.at(members[i]).effective_balance / 1_000_000_000) })
+                        wants.push(worth * (state.validators.at(members[i]).effective_balance / 1_000_000_000))
                     }
-                    let choice = choose_from(committee.votes, wants)
-                    if choice.worth == 0 { continue }
+                    let (worth, taken) = slow_votes(committee.votes, wants)
+                    if worth == 0 { continue }
                     let some: Vec<u64> = []
-                    for i in 0..members.len() { if choice.places.has(i) { some.push(members[i]) } }
+                    for i in 0..members.len() { if taken[i] { some.push(members[i]) } }
                     if s.has(.Electra) {
                         joint.append_copy(some)
-                        sum += choice.worth
-                    } else if choice.worth > best {
-                        best = choice.worth
+                        sum += worth
+                    } else if worth > best {
+                        best = worth
                         winners = some
                         gained = flags
                         is_new = is_current
@@ -181,7 +213,7 @@ priv fn apply_votes(mut state: types.BeaconState, s: spec.Spec, mut c: transitio
         let worth: u64 = 0
         let is_current = attestation.data.target.epoch == transition.get_current_epoch(state, s)
         let flags = earned_flags(state, s, attestation.data, transition.decision_root(state, s, attestation.data.target.epoch) ?? [0; 32]) ?? 0
-        let credited = credited_in_phase0(state, s, mut c)?
+        let credited = earned_so_far(state, s, mut c)?
         for attester in attesters {
             some.push(points[attester])
             let had = if !s.has(.Altair) {
@@ -196,11 +228,48 @@ priv fn apply_votes(mut state: types.BeaconState, s: spec.Spec, mut c: transitio
     worths
 }
 
+/// Puts a block into the state's slot, and moves the state to the next one.
+priv fn add_block(mut state: types.BeaconState, s: spec.Spec, root: [u8; 32]) {
+    state.latest_block_header.slot = state.slot
+    state.block_roots.set(state.slot % s.slots_per_historical_root, root)
+    state.slot += 1
+}
+
+/// Moves a state to the second slot of the next epoch, without any block.
+priv fn end_epoch(mut state: types.BeaconState, s: spec.Spec) {
+    let next = (state.slot / s.slots_per_epoch + 1) * s.slots_per_epoch + 1
+    let root = state.block_roots.at((state.slot - 1) % s.slots_per_historical_root)
+    for slot in state.slot..next { state.block_roots.set(slot % s.slots_per_historical_root, root) }
+    state.slot = next
+    state.previous_justified_checkpoint = state.current_justified_checkpoint
+    if s.has(.Altair) {
+        let flags = state.current_epoch_participation.to_vec()
+        state.previous_epoch_participation.replace(flags)
+        state.current_epoch_participation.replace(Vec.zeroed_u8(flags.len()))
+    } else {
+        state.previous_epoch_attestations.replace(state.current_epoch_attestations.to_vec())
+        state.current_epoch_attestations.replace([])
+    }
+}
+
+/// Checks that the choice is worth the same as the slow one. Then the state gets the votes. Gives how
+/// many there are.
+priv fn check_best(mut pool: Attestations, mut state: types.BeaconState, s: spec.Spec, mut c: transition.Context, points: Vec<bls.Signature>) -> u64 needs { bls.Blst } fails { transition.Invalid } {
+    let expected = slow_choice(pool, state, s, mut c)?
+    let chosen = pool.choose(state, s, mut c)?
+    // A choice that never came on chain changes nothing.
+    let again = pool.choose(state, s, mut c)?
+    assert ssz_roots(again, s) == ssz_roots(chosen, s)
+    assert apply_votes(mut state, s, mut c, chosen, points)? == expected
+    expected.len()
+}
+
 test "the choice is the same as a slow one, and the state takes it" {
     provide { bls.Blst } {
         let count: u64 = 400
         let points = signatures_of(count)
         let dice = Dice { seed: 7 }
+        let counts: Vec<u64> = []
         for fork in [spec.Fork.Phase0, .Altair, .Bellatrix, .Capella, .Deneb, .Electra, .Fulu, .Gloas, .Heze] {
             for round in 0..3u64 {
                 let s = spec.Spec.minimal(fork)
@@ -208,25 +277,34 @@ test "the choice is the same as a slow one, and the state takes it" {
                 // Fewer than there are, so that the choice matters.
                 if !s.has(.Electra) { s.max_attestations = 10 + 20 * round }
                 let state = state_with_flags(s, count, mut dice)
+                let other = ssz.Live.share(state)
                 let c = transition.Context.new(std.crypto.SipKey.from_bytes([3; 16]))
                 try {
                     let pool = Attestations.new()
                     fill(mut pool, state, s, mut c, points, mut dice, 1 + 3 * round)?
-                    let expected = slow_choice(pool, state, s, mut c)?
-                    let chosen = pool.choose(state, s, mut c)?
-                    assert expected.len() > 3 && chosen.len() == expected.len()
-                    // The second choice knows which committees had nothing to offer.
-                    let again = pool.choose(state, s, mut c)?
-                    assert ssz_roots(again, s) == ssz_roots(chosen, s)
-                    assert apply_votes(mut state, s, mut c, chosen, points)? == expected
-                    // After those votes, only the others are worth anything.
-                    let next = slow_choice(pool, state, s, mut c)?
-                    let more = pool.choose(state, s, mut c)?
-                    assert apply_votes(mut state, s, mut c, more, points)? == next
+                    counts.push(check_best(mut pool, mut state, s, mut c, points)?)
+                    // The next block has what is left.
+                    add_block(mut state, s, [101; 32])
+                    counts.push(check_best(mut pool, mut state, s, mut c, points)?)
+                    // On another chain, nobody has got anything yet.
+                    add_block(mut other, s, [102; 32])
+                    counts.push(check_best(mut pool, mut other, s, mut c, points)?)
+                    // And back on the first one, in the next epoch. There may be nothing left.
+                    add_block(mut state, s, [103; 32])
+                    end_epoch(mut state, s)
+                    counts.push(check_best(mut pool, mut state, s, mut c, points)?)
                 } catch { transition.Invalid { why } => assert why == "" }
+                ssz.Live.release(move other)
                 ssz.Live.release(move state)
             }
         }
+        // In 27 rounds, each stage has something to choose.
+        let sums: [u64; 4] = [0; 4]
+        for i in 0..counts.len() {
+            sums[i % 4] += counts[i]
+            assert i % 4 != 0 || counts[i] > 3
+        }
+        assert sums[1] > 200 && sums[2] > 200 && sums[3] > 40
     }
 }
 
