@@ -1,0 +1,131 @@
+/// What a block does to the state.
+namespace transition
+
+/// Applies a block for the state's slot. Its signatures are left in the context.
+pub fn process_block(mut state: types.BeaconState, s: spec.Spec, mut c: Context, block: types.BeaconBlock) needs { bls.Blst } fails { Invalid } {
+    c.start()
+    let parent_slot = state.latest_block_header.slot
+    if s.has(.Gloas) { process_parent_execution_payload(mut state, s, mut c, block)? }
+    process_block_header(mut state, s, mut c, block)?
+    if s.has(.Gloas) {
+        process_expected_withdrawals(mut state, s)?
+        process_execution_payload_bid(mut state, s, mut c, block.body.signed_execution_payload_bid)?
+    } else if s.has(.Bellatrix) && is_execution_enabled(state, s, block.body) {
+        if s.has(.Capella) { process_withdrawals(mut state, s, block.body.execution_payload)? }
+        process_execution_payload(mut state, s, block.body)?
+    }
+    process_randao(mut state, s, mut c, block.body)?
+    if !s.has(.Heze) { process_eth1_data(mut state, s, block.body.eth1_data) }
+    process_operations(mut state, s, mut c, block.body, parent_slot)?
+    if s.has(.Altair) && !s.has(.Izar) { process_sync_aggregate(mut state, s, mut c, block.body.sync_aggregate)? }
+}
+
+pub fn process_block_header(mut state: types.BeaconState, s: spec.Spec, mut c: Context, block: types.BeaconBlock) fails { Invalid } {
+    check(block.slot == state.slot, "a block is for another slot")?
+    check(block.slot > state.latest_block_header.slot, "a block isn't newer than the last one")?
+    check(block.proposer_index == c.proposer(state, s)?, "a block has the wrong proposer")?
+    check(block.parent_root == ssz.Ssz.root(state.latest_block_header, s), "a block has another parent")?
+    check(!get_validator(state, block.proposer_index)?.slashed, "a block's proposer is slashed")?
+    state.latest_block_header = types.BeaconBlockHeader {
+        slot: block.slot
+        proposer_index: block.proposer_index
+        parent_root: block.parent_root
+        // Known once the block is processed. The next slot fills it in.
+        state_root: ssz.ZERO_ROOT
+        body_root: ssz.Ssz.root(block.body, s)
+    }
+}
+
+pub fn process_randao(mut state: types.BeaconState, s: spec.Spec, mut c: Context, body: types.BeaconBlockBody) fails { Invalid } {
+    let epoch = get_current_epoch(state, s)
+    let place = epoch % s.epochs_per_historical_vector
+    let mix = state.randao_mixes.at(place)
+    let proposer = get_validator(state, c.proposer(state, s)?)?
+    if s.has(.Izar) {
+        // The proposer reveals a secret that it chose long ago, so it can't try others.
+        let proof = body.vrf_reveal.items
+        check(is_valid_vrf_proof(proposer.vrf_root, state.slot, proof), "a proposer revealed the wrong secret")?
+        state.randao_mixes.set(place, mix_in_secret(mix, proof[0]))
+        return
+    }
+    let message = compute_signing_root(epoch, get_domain(state, s, DOMAIN_RANDAO, epoch), s)
+    c.expect(s, Signers.Keys { pubkeys: [proposer.pubkey] }, message, body.randao_reveal)
+    let reveal = std.crypto.sha256(body.randao_reveal)
+    for i in 0..32 { mix[i] = mix[i] ^ reveal[i] }
+    state.randao_mixes.set(place, mix)
+}
+
+/// Counts a vote for the deposit contract's state.
+pub fn process_eth1_data(mut state: types.BeaconState, s: spec.Spec, vote: types.Eth1Data) {
+    state.eth1_data_votes.push(vote)
+    let count: u64 = 0
+    state.eth1_data_votes.each { _, other => if other == vote { count += 1 } }
+    if count * 2 > s.epochs_per_eth1_voting_period * s.slots_per_epoch { state.eth1_data = vote }
+}
+
+/// How many deposits a block has to have.
+priv fn expected_deposits(state: types.BeaconState, s: spec.Spec) -> u64 fails { Invalid } {
+    if s.has(.Fulu) { return 0 }
+    let count = state.eth1_data.deposit_count
+    let left = if s.has(.Electra) {
+        std.num.min<u64>(count, state.deposit_requests_start_index).saturating_sub(state.eth1_deposit_index)
+    } else {
+        // A vote for fewer deposits than there were makes every block invalid until the next vote.
+        subtract(count, state.eth1_deposit_index)?
+    }
+    std.num.min<u64>(left, s.max_deposits)
+}
+
+/// Whether a block has no more signatures of attesters than it may have, from Izar on. They are
+/// large, and aren't put together. Gossip checks this too.
+pub fn has_valid_signature_counts(body: types.BeaconBlockBody, s: spec.Spec) -> bool {
+    let slashing: u64 = 0
+    for it in body.attester_slashings.items {
+        slashing += it.attestation_1.attesting_indices.items.len() + it.attestation_2.attesting_indices.items.len()
+    }
+    let all = slashing
+    for attestation in body.attestations.items { all += count_bits(attestation.aggregation_bits) }
+    all <= s.max_attestation_signatures_per_block && slashing <= s.max_attester_slashing_signatures_per_block
+}
+
+/// How many of the votes in a block are from the orbit, which has less to say.
+priv fn orbit_votes(state: types.BeaconState, s: spec.Spec, mut c: Context, body: types.BeaconBlockBody) -> u64 fails { Invalid } {
+    let count: u64 = 0
+    for attestation in body.attestations.items {
+        let attesters = get_attesting_indices(state, s, mut c, attestation)?
+        let place = check_attesting_set(state, s, attestation.data.target.epoch)?
+        state.attesting_sets.with(place) { set =>
+            for attester in attesters { if has_number(set.orbit.items, attester) { count += 1 } }
+        }
+    }
+    count
+}
+
+/// `parent_slot` is the slot of the block before this one.
+pub fn process_operations(
+    mut state: types.BeaconState,
+    s: spec.Spec,
+    mut c: Context,
+    body: types.BeaconBlockBody,
+    parent_slot: u64,
+) needs { bls.Blst } fails { Invalid } {
+    check(!s.has(.Izar) || has_valid_signature_counts(body, s), "a block has too many signatures")?
+    check(body.deposits.items.len() == expected_deposits(state, s)?, "a block has the wrong number of deposits")?
+    for slashing in body.proposer_slashings.items { process_proposer_slashing(mut state, s, mut c, slashing)? }
+    for slashing in body.attester_slashings.items { process_attester_slashing(mut state, s, mut c, slashing)? }
+    for attestation in body.attestations.items { process_attestation(mut state, s, mut c, attestation, parent_slot)? }
+    if s.has(.Izar) {
+        let votes = orbit_votes(state, s, mut c, body)?
+        check(votes <= s.max_orbit_attestation_signatures_per_block, "a block has too many votes from the orbit")?
+    }
+    if body.deposits.items.len() > 1 {
+        let depositors: Vec<[u8; 48]> = []
+        for deposit in body.deposits.items { depositors.push(deposit.data.pubkey) }
+        c.look_for(state, s, depositors)
+    }
+    for deposit in body.deposits.items { process_deposit(mut state, s, mut c, deposit)? }
+    for exit in body.voluntary_exits.items { process_voluntary_exit(mut state, s, mut c, exit)? }
+    for change in body.bls_to_execution_changes.items { process_bls_to_execution_change(mut state, s, mut c, change)? }
+    for attestation in body.payload_attestations.items { process_payload_attestation(state, s, mut c, attestation)? }
+    if s.has(.Electra) && !s.has(.Gloas) { process_requests(mut state, s, mut c, body.execution_requests)? }
+}

@@ -29,24 +29,100 @@ So trees hash eight pairs at a time. The library's hash wipes its working space 
 
 A registry of 100,000 validators takes 107 ms. Most of that are the eight small hashes inside each validator, which are still made one by one.
 
+## Merkle proofs
+
+A light client and a blob need proofs that something is in a state or in a block's body. Nodes of a hash tree are named by the specs' generalized indices, and these come from the types, never from constants:
+
+```blood
+let index = ssz.Ssz.index<BeaconState>(s, [.Field("finalized_checkpoint"), .Field("root")])?
+let proof = ssz.prove(state, s, index)?
+ssz.is_valid_branch(proof.node, proof.branch, index, root)
+```
+
+An index depends on the fork, since containers grow. The constants of the specs, such as 105, 169 and 735 for this one, are in the tests only.
+
+An index has 64 bits. A deeper node than 63 levels has no index and is refused, also in lists without a limit.
+
+**One level at a time.** `Ssz.tree` gives the top of a value's hash tree: one chunk for each part, how the chunks are arranged, and the word that is hashed in at the end. The root, the branch of a part and any other node of this level follow from it, in one place for all types (`ssz.Tree`). What lies below a chunk is asked of that part, so the derive only has to say which field sits at which place. A gap in a progressive container has a place, but nothing below it.
+
+**One pass for all nodes.** `Ssz.nodes` takes all nodes of a proof at once. A proof of one node is the node with its siblings, and a proof of several nodes is these with their helpers. So a second node never means a second hash of the same part. The parts on the way to a node are hashed once more for each level that the proof goes down.
+
+**From roots that are there already.** A state that keeps the roots of its fields doesn't need that. `ssz.internal.tree(s, roots)` makes the same `ssz.Tree` from the roots alone, and its `branch(place)` takes only the hashes above the fields.
+
+| Mainnet state of Fulu with 100,000 validators | Time |
+|---|---|
+| Its root | 119 ms |
+| The proof of its finalized root | 119 ms |
+| The branch of a field, from the roots of all fields | 3.8 µs |
+
+**Who gives the index.** The checks take the index from the caller and compare the length of the branch with it. A proof that brings its own index, or a longer branch, would prove another node.
+
+The generic tests of SSZ name their types at run time, so `apps/conformance` has a small reader for such types. It takes the trees from `ssz`, and only the encoding is written a second time. Where the client can have the same type, its own code has to answer the same test: 360 of the 494 tests of encodings, indices and proofs. Among the others are all those with unions and with numbers of 32 or 128 bits, which the consensus layer doesn't have.
+
 ## Long lists in the state
 
-A state of a large network has more than a million validators. Fork choice keeps many states that differ in a few places, so a copy has to share what didn't change.
+A state of a large network has more than a million validators. Fork choice keeps many states that differ in a few places. So a copy has to share what didn't change, and a root has to hash only what did.
 
-Blood has no garbage collector and no copy-on-write. It has `std.sync.Shared`, a counted reference that is *linear*: the compiler refuses a program that forgets to release one. A list is a vector of such references to pages of 512 items. For a list of 1,000,000 numbers:
+Blood has no garbage collector and no copy-on-write. It has `std.sync.Shared`, a counted reference that is *linear*: the compiler refuses a program that forgets to release one. Whatever holds a linear value is linear too, so `types.BeaconState` is as well. It is made with `ssz.Live.zero` or `ssz.Live.read`, copied with `ssz.Live.share`, and given back with `ssz.Live.release`.
+
+There is one type for the state, and not a plain and a sharing one. Every rule of the transition would otherwise need two forms or a conversion, and the official encoding tests would check the type that nobody works with. `@derive(ssz.Live)` in `pkg/ssz/live.blood` writes its encoding and root from the same attributes as `ssz.Ssz`. A reader can't stop at the first fault, since the fields before it would have no owner. So it notes the fault, goes on with zeros, and gives the whole back at the end.
+
+`BeaconState` isn't marked `linear struct`, because Blood 0.0.25 refuses to put such a type behind `Shared`. Its lists make it linear all the same.
+
+### Pages
+
+`ssz.Pages<T>` has three levels: groups of pages, pages, and items. A page has about 2 KB: 256 numbers, or 8 validators. A copy of a list costs one count. A change copies the page, its group and the list of groups, each only if somebody else has it too.
+
+A plain list of pages needs one level less, but the first change to a copy then counts every page, and a registry has 125,000. With groups of 128 it is about 1,100 counts.
+
+Nobody can change a page by mistake that another state has: `Shared` lends its content only for reading, so the compiler refuses it.
+
+### Remembered hash trees
+
+`ssz.List<T, S>` has the same encoding, limits and roots as `ssz.Seq<T, S>`. It keeps the inner nodes of its hash tree, also in pages, and each change notes the chunk that it touched. The next root sorts the notes and goes up level by level, eight pairs at a time.
+
+- The nodes are kept apart from the items. From Gloas on, long lists are progressive (EIP-7916): they have subtrees of 1, 4, 16 and so on chunks, which don't line up with pages of items.
+- The lowest levels are left out, and hashed again where something changed. For numbers and roots these are three levels. Two take twice the memory and aren't faster. For containers it is their own root. Keeping that takes 65 MB in place of 32 for a million validators and isn't faster either, since finding a neighbour's root in memory costs about as much as its eight hashes. Only items with long lists inside keep theirs.
+- After a cut, the last chunk that is left counts as changed, because its neighbours are gone.
+- If more than a quarter of the chunks of a list of numbers changed, its tree is made anew. For 10,000 random changes to a million participation bytes, 27% of the chunks, following them took 3.3 ms and a new tree 2.9 ms.
+- A new fork can change the form of a list, and the roots of its items. The list remembers for which ones its tree stands.
+
+The two sync committees are `ssz.Held`: one shared value with its root, which saves 49 KB per copy and 2,000 hashes per root.
+
+### Times
+
+`speed state WHAT`, one thread, with a million validators, best of three rounds. Other programs used 3 to 10% of the machine's 32 threads at the time.
+
+| | Validators | Balances | Participation |
+|---|---|---|---|
+| Copy and release | 10 ns | 10 ns | 10 ns |
+| Copy, one change, release | 13 µs | 2.3 µs | 0.6 µs |
+| Root after 1 change to a copy | 28 µs | 10 µs | 8 µs |
+| Root after 100 random changes | 700 µs | 260 µs | 180 µs |
+| Root after 10,000 random changes | 36 ms | 9.8 ms | 3.8 ms (busy machine) |
+| Root made anew | 1,140 ms | 26 ms | 2.9 ms |
+| Memory of the items | 252 MB | 8 MB | 1 MB |
+| Memory of the tree | 32 MB | 2 MB | less than 1 MB |
+
+The one time marked as from a busy machine was taken later, best of six rounds. A new tree took 4.2 ms then.
+
+A whole state in the form of Fulu:
 
 | | Time |
 |---|---|
-| Copy that shares all pages, and its release | 18 µs |
-| Plain copy | 255 µs |
-| Change of one page that another copy still has | 0.12 µs |
-| Sum of all items, in pages | 0.66 ms |
-| Sum of all items, in one vector | 0.32 ms |
+| Copy and release | 0.6 µs |
+| A block's changes to a copy: 530 balances and 31,250 votes at random places, and three roots | 1.1 ms |
+| Root after them | 3.9 ms |
+| Release after them | 0.2 ms |
+| Root made anew | 1.2 s |
 
-A type with a linear part is linear too, which would reach into every function that touches a state, and into decoding, where each failure had to release what was read before. So there are two types:
+The participation takes most of the root after a block: so many random votes touch about 63% of its chunks, and a new tree for it takes 2.9 ms.
 
-- `types.BeaconState` is plain data, for encoding, decoding and small tests.
-- The transition works on a linear state, which holds the small fields as they are and the long lists in pages, together with the roots of these pages.
+### What could be better
+
+- A validator takes 232 bytes in memory, because the type has the keys of both of its forms. Until Izar, only 121 bytes of that are in use. A registry with one form at a time would need about half of the 252 MB. If keys and addresses were also apart from the numbers, a change of an epoch or balance would leave them shared. Neither is built or measured.
+- A changed validator is hashed alone. Eight changed ones side by side could use the vectors at every level.
+- Dropping the first items of a queue makes the whole list and its tree anew.
 
 ## Signatures
 
@@ -121,3 +197,11 @@ The link makes a new connection for each call. Blood's client with connections t
 | Read it from an answer with 6 blobs | 0.49 ms | 1.9 ms |
 
 Both payloads have a block access list of 64 KiB. The machine was busy with other work.
+
+## Keys of the network
+
+Node records, discovery and libp2p use the curve secp256k1. `pkg/secp256k1` binds [libsecp256k1](https://github.com/bitcoin-core/secp256k1) for that, since secret keys are used on data that others choose, and that library is built and tested to take the same time for all of them. Its own test for this (`ctime_tests.c`, under MemorySanitizer) reports nothing for the build that `tools/get_secp256k1.sh` makes, except that this test has no assembly.
+
+The library hashes the point of a key agreement. Discovery wants the point itself and RLPx its coordinate x, so a C file of a few lines (`shim.c`) gives the library a function that hands the point out. It has no branch and no table.
+
+A public key is kept as its two coordinates and not in the library's own form, which may change with each release. So keys can be compared, and a node's ID is the hash of the bytes that are there. A `SecretKey` holds its own blinded context and its public key, and has to be wiped.

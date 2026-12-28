@@ -8,12 +8,22 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 
 ## What works
 
-| Part | Official tests (v1.7.3, minimal and mainnet) |
+| Part | Published tests (Ethereum's own are v1.7.3, minimal and mainnet) |
 |---|---|
 | Encoding, decoding and hash tree roots of all containers, Phase 0 to Izar | 66,312 of 66,312 cases of `ssz_static` |
+| Merkle proofs into states and block bodies | 24 of 24 cases of `merkle_proof`, and 54 of 54 of `light_client/single_merkle_proof` |
+| Generic SSZ, generalized indices, proofs and multiproofs | 575 of 575 cases of [ssz-specs](https://github.com/ethereum/ssz-specs) |
+| The state, with long lists that its copies share and with remembered hash trees | Its cases are among those of `ssz_static` |
+| Slots, blocks and all operations of all forks | 6,249 of 6,249 cases of `operations`, 1,620 of 1,620 of `sanity`, 100 of 100 of `finality`, 320 of 320 of `random` |
+| Upgrades of the state from each fork to the next | 434 of 434 cases of `fork` |
+| Light clients | 120 of 138 cases of `light_client`, 18 not run yet |
+| Which columns of blobs a node keeps | 128 of 128 of these cases in `networking` |
 | BLS signatures, on top of [blst](https://github.com/supranational/blst) | 139 of 139 cases |
 | KZG commitments and proofs for blobs and cells, on top of [c-kzg-4844](https://github.com/ethereum/c-kzg-4844) | 344 of 344 cases |
 | Block hashes of execution payloads, Bellatrix to Izar | 55,403 of 55,403 payloads that have their real hash |
+| Signatures and key agreement on secp256k1, on top of [libsecp256k1](https://github.com/bitcoin-core/secp256k1) | 959 of 1,215 cases of [Project Wycheproof](https://github.com/C2SP/wycheproof), 256 not run |
+| What a validator must not sign (EIP-3076), with a record on disk | 38 of 38 cases |
+| Keystores and keys from seeds (EIP-2333, 2334, 2335 and BIP-39) | the examples in these EIPs |
 | Everything else | Not there yet |
 
 ## Try it
@@ -23,7 +33,8 @@ It needs Blood 0.0.25, Clang and Git on Linux.
 ```sh
 tools/get_blst.sh
 tools/get_ckzg.sh
-export LIBRARY_PATH="$PWD/.native/ckzg:$PWD/.native/blst"
+tools/get_secp256k1.sh
+export LIBRARY_PATH="$PWD/.native/ckzg:$PWD/.native/blst:$PWD/.native/secp256k1"
 blood check
 blood test
 blood build conformance.main -o conformance
@@ -31,6 +42,9 @@ blood build conformance.main -o conformance
 ./conformance bls PATH/TO/BLS-TESTS
 ./conformance kzg PATH/TO/KZG-TESTS
 ./conformance payloads PATH/TO/TESTS
+./conformance secp256k1 .native/secp256k1/src/wycheproof
+./conformance ssz PATH/TO/SSZ-SPECS/FIXTURES
+./conformance slashing PATH/TO/SLASHING-PROTECTION-TESTS
 ```
 
 The program names each case that fails, and counts those that it can't run yet.
@@ -40,13 +54,19 @@ The program names each case that fails, and counts those that it can't run yet.
 | Folder | |
 |---|---|
 | `pkg/spec` | Forks, presets and a network's settings |
-| `pkg/ssz` | Simple Serialize: encoding, hash trees, and the derive for containers |
+| `pkg/ssz` | Simple Serialize: encoding, hash trees, proofs, the derives for containers, and the long lists of the state |
 | `pkg/types` | All containers |
+| `pkg/transition` | Slots, blocks, operations, the end of an epoch, and upgrades between forks |
+| `pkg/light` | Light clients |
+| `pkg/sidecars` | Columns of blobs: which ones a node keeps |
 | `pkg/bls` | Keys, signatures and their checks |
 | `pkg/kzg` | Commitments and proofs for blobs and cells, and the trusted setup |
 | `pkg/payload_hash` | The block hash of an execution payload, and the blobs that it names |
 | `pkg/engine` | Calls to an execution client as bytes, and the reading of its answers |
 | `pkg/engine_link` | Sends these calls over HTTP |
+| `pkg/secp256k1` | Signatures, recovery and key agreement for the network layer |
+| `pkg/slashing_protection` | What a validator has signed, on disk before it signs again |
+| `pkg/keystore` | Files with secret keys, and keys from seeds and mnemonics |
 | `apps/conformance` | Runs the official tests |
 | `apps/speed` | Times the parts that take most of the time |
 

@@ -57,7 +57,11 @@ pub fn ssz.internal.parts() -> ssz.internal.Parts {
 
 /// Finds the bytes of the next field.
 pub fn ssz.internal.find<T: Ssz>(s: spec.Spec, bytes: [u8], mut parts: ssz.internal.Parts) fails { Fault } {
-    let size = Ssz.fixed_size<T>(s)
+    find_sized(Ssz.fixed_size<T>(s), bytes, mut parts)?
+}
+
+/// The same with the field's size, if it has a fixed one.
+priv fn find_sized(size: Option<u64>, bytes: [u8], mut parts: ssz.internal.Parts) fails { Fault } {
     let from = parts.at
     let to = from + (size ?? OFFSET)
     if to > bytes.len() { fail Fault { at: from } }
@@ -116,18 +120,122 @@ pub fn ssz.internal.add_root<T: Ssz>(x: T, s: spec.Spec, mut roots: ssz.internal
 
 /// Leaves the place of a field empty that a fork took out of a progressive container.
 pub fn ssz.internal.add_gap(s: spec.Spec, until: u64, mut roots: ssz.internal.Roots) {
+    if leaves_gap(s, roots.progressive, until) { roots.chunks.push(ZERO_ROOT) }
+}
+
+/// Whether a field that has left the container keeps its place.
+priv fn leaves_gap(s: spec.Spec, progressive: u64, until: u64) -> bool {
     let now = s.fork.index()
-    if now >= roots.progressive && now >= until && until > roots.progressive {
-        roots.chunks.push(ZERO_ROOT)
+    now >= progressive && now >= until && until > progressive
+}
+
+/// The tree that hangs a chunk for each field under the container's root. Its `root` and `branch`
+/// need nothing but the roots of the fields.
+pub fn ssz.internal.tree(s: spec.Spec, move roots: ssz.internal.Roots) -> Tree {
+    if s.fork.index() >= roots.progressive {
+        return Tree { chunks: move roots.chunks, form: .Progressive, word: .Some(roots.active) }
     }
+    let count = roots.chunks.len()
+    Tree { chunks: move roots.chunks, form: .Full(count), word: .None }
 }
 
 pub fn ssz.internal.join(s: spec.Spec, move roots: ssz.internal.Roots) -> [u8; 32] {
-    if s.fork.index() >= roots.progressive {
-        return hash_pair(merkleize_progressive(roots.chunks), roots.active)
+    ssz.internal.tree(s, move roots).root()
+}
+
+/// The nodes that still have to be found below the container's chunks.
+pub struct ssz.internal.Open {
+    pub list: Vec<Below>
+    /// The place of the next field.
+    pub place: u64
+    /// The fork from which the container's tree is a progressive one.
+    pub progressive: u64
+}
+
+/// Answers what the container's own part of the tree can.
+pub fn ssz.internal.open<T: Ssz>(
+    x: T,
+    s: spec.Spec,
+    progressive: u64,
+    wanted: Vec<Want>,
+    mut found: Vec<[u8; 32]>,
+) -> ssz.internal.Open fails { NoNode } {
+    ssz.internal.Open { list: Ssz.tree(x, s).answer(wanted, mut found)?, place: 0, progressive }
+}
+
+/// Goes on in the next field, if a node is in its tree.
+pub fn ssz.internal.inside<T: Ssz>(
+    x: T,
+    s: spec.Spec,
+    mut open: ssz.internal.Open,
+    mut found: Vec<[u8; 32]>,
+) fails { NoNode } {
+    let wanted = take_place(mut open.list, open.place)
+    open.place += 1
+    if wanted.len() > 0 { Ssz.nodes(x, s, wanted, mut found)? }
+}
+
+/// Passes the place of a field that has left. What is asked for below stays in the list.
+pub fn ssz.internal.inside_gap(s: spec.Spec, until: u64, mut open: ssz.internal.Open) {
+    if leaves_gap(s, open.progressive, until) { open.place += 1 }
+}
+
+/// Checks that all nodes were found.
+pub fn ssz.internal.shut(open: ssz.internal.Open) fails { NoNode } {
+    if open.list.len() > 0 { fail .IntoGap }
+}
+
+/// The search for the field that a path starts with.
+@derive(Copy)
+pub struct ssz.internal.Route {
+    /// The place of the next field.
+    pub count: u64
+    /// The place of the field, and the index of the path's end in the field's own tree.
+    pub hit: Option<(u64, u64)>
+}
+
+pub fn ssz.internal.route() -> ssz.internal.Route { ssz.internal.Route { count: 0, hit: .None } }
+
+/// Follows the path into the next field, if that has the right name.
+pub fn ssz.internal.seek<T: Ssz>(
+    s: spec.Spec,
+    name: str,
+    path: [Step],
+    mut route: ssz.internal.Route,
+) fails { NoPath } {
+    if path.len() > 0 {
+        if path[0] is .Field(wanted) && wanted == name {
+            route.hit = .Some((route.count, Ssz.index<T>(s, path[1..])?))
+        }
     }
-    let count = roots.chunks.len()
-    merkleize(move roots.chunks, count)
+    route.count += 1
+}
+
+pub fn ssz.internal.seek_gap(s: spec.Spec, progressive: u64, until: u64, mut route: ssz.internal.Route) {
+    if leaves_gap(s, progressive, until) { route.count += 1 }
+}
+
+/// The index of the path's end in the container's tree.
+pub fn ssz.internal.arrive(
+    s: spec.Spec,
+    progressive: u64,
+    path: [Step],
+    route: ssz.internal.Route,
+) -> u64 fails { NoPath } {
+    if path.len() == 0 { return 1 }
+    let is_progressive = s.fork.index() >= progressive
+    match path[0] {
+        .Length => fail .NoWord,
+        .ActiveFields if !is_progressive => fail .NoWord,
+        .ActiveFields => word_index(path)?,
+        .Item(_) => fail .NoField,
+        .Field(_) => {
+            let .Some((place, inner)) = route.hit else { fail .NoField }
+            let form: Form = if is_progressive { .Progressive } else { .Full(route.count) }
+            let .Some(index) = join_index(chunk_index(form, is_progressive, place)?, inner) else { fail .TooDeep }
+            index
+        }
+    }
 }
 
 /// The size of the fields so far, if all of them have a fixed one.
@@ -222,6 +330,17 @@ priv fn build(schema: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let add_root = std.meta.declared_use(schema, "ssz.internal.add_root")?
     let add_gap = std.meta.declared_use(schema, "ssz.internal.add_gap")?
     let join = std.meta.declared_use(schema, "ssz.internal.join")?
+    let to_tree = std.meta.declared_use(schema, "ssz.internal.tree")?
+    let open_ty = std.meta.declared_use(schema, "ssz.internal.Open")?
+    let new_open = std.meta.declared_use(schema, "ssz.internal.open")?
+    let inside = std.meta.declared_use(schema, "ssz.internal.inside")?
+    let inside_gap = std.meta.declared_use(schema, "ssz.internal.inside_gap")?
+    let shut = std.meta.declared_use(schema, "ssz.internal.shut")?
+    let route_ty = std.meta.declared_use(schema, "ssz.internal.Route")?
+    let new_route = std.meta.declared_use(schema, "ssz.internal.route")?
+    let seek = std.meta.declared_use(schema, "ssz.internal.seek")?
+    let seek_gap = std.meta.declared_use(schema, "ssz.internal.seek_gap")?
+    let arrive = std.meta.declared_use(schema, "ssz.internal.arrive")?
     let size_ty = std.meta.declared_use(schema, "ssz.internal.Size")?
     let no_size = std.meta.declared_use(schema, "ssz.internal.no_size")?
     let add_size = std.meta.declared_use(schema, "ssz.internal.add_size")?
@@ -237,11 +356,18 @@ priv fn build(schema: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let parts = std.meta.local(mut b, "ssz_parts")
     let roots = std.meta.local(mut b, "ssz_roots")
     let size = std.meta.local(mut b, "ssz_size")
+    let open = std.meta.local(mut b, "ssz_open")
+    let route = std.meta.local(mut b, "ssz_route")
+    let fourth = std.meta.param(mut b, 3)
+    let self_type = std.meta.named_ty(mut b, schema.target)
+    let since = std.meta.u64_lit(mut b, progressive)
 
     let heads: Vec<std.meta.Expr> = []
     let bodies: Vec<std.meta.Expr> = []
     let finds: Vec<std.meta.Expr> = []
     let adds: Vec<std.meta.Expr> = []
+    let insides: Vec<std.meta.Expr> = []
+    let seeks: Vec<std.meta.Expr> = []
     let sizes: Vec<std.meta.Expr> = []
     let zeros: Vec<std.meta.FieldInit> = []
     let reads: Vec<std.meta.FieldInit> = []
@@ -249,8 +375,8 @@ priv fn build(schema: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         let f = fields[i].clone()
         let life = life_of(f)?
         let index = std.meta.u64_lit(mut b, i)
-        // In `write` and `root` the value is the first parameter and the settings are the second.
-        // In the others the settings come first.
+        // In `write`, `tree`, `root` and `nodes` the value is the first parameter and the settings
+        // are the second. In the others the settings come first.
         let value: std.meta.Expr = quote { $first.$(f.name) }
         let head_step: std.meta.Expr = quote { $head::<$(f.ty)>($value, $second, mut $third) }
         heads.push(while_here(mut b, here, second, life, head_step, nothing))
@@ -261,6 +387,17 @@ priv fn build(schema: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         let gap_step: std.meta.Expr = quote { $add_gap($second, $end, mut $roots) }
         let without_root = if life.leaves_gap { gap_step } else { nothing }
         adds.push(while_here(mut b, here, second, life, root_step, without_root))
+        let inside_call: std.meta.Expr = quote { $inside::<$(f.ty)>($value, $second, mut $open, mut $fourth) }
+        let inside_step: std.meta.Expr = quote { $inside_call? }
+        let pass_step: std.meta.Expr = quote { $inside_gap($second, $end, mut $open) }
+        let without_inside = if life.leaves_gap { pass_step } else { nothing }
+        insides.push(while_here(mut b, here, second, life, inside_step, without_inside))
+        let name = std.meta.str_lit(mut b, f.name)
+        let seek_call: std.meta.Expr = quote { $seek::<$(f.ty)>($first, $name, $second, mut $route) }
+        let seek_step: std.meta.Expr = quote { $seek_call? }
+        let skip_place: std.meta.Expr = quote { $seek_gap($first, $since, $end, mut $route) }
+        let without_seek = if life.leaves_gap { skip_place } else { nothing }
+        seeks.push(while_here(mut b, here, first, life, seek_step, without_seek))
         let size_step: std.meta.Expr = quote { $add_size::<$(f.ty)>($first, mut $size) }
         sizes.push(while_here(mut b, here, first, life, size_step, nothing))
         let find_call: std.meta.Expr = quote { $find::<$(f.ty)>($first, $second, mut $parts) }
@@ -280,6 +417,8 @@ priv fn build(schema: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let parts_type = std.meta.named_ty(mut b, parts_ty)
     let roots_type = std.meta.named_ty(mut b, roots_ty)
     let size_type = std.meta.named_ty(mut b, size_ty)
+    let open_type = std.meta.named_ty(mut b, open_ty)
+    let route_type = std.meta.named_ty(mut b, route_ty)
 
     let zero_body = std.meta.quote_record(mut b, schema.target, zeros)
 
@@ -303,9 +442,21 @@ priv fn build(schema: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
 
     let root_steps: std.meta.Expr = quote { ..$adds; $join($second, move $roots) }
     let count = std.meta.u64_lit(mut b, fields.len())
-    let since = std.meta.u64_lit(mut b, progressive)
     let roots_start: std.meta.Expr = quote { $no_roots($count, $since) }
     let root_body = std.meta.let_expr(mut b, "ssz_roots", roots_type, roots_start, root_steps)
+    let tree_steps: std.meta.Expr = quote { ..$adds; $to_tree($second, move $roots) }
+    let tree_body = std.meta.let_expr(mut b, "ssz_roots", roots_type, roots_start, tree_steps)
+
+    let open_call: std.meta.Expr = quote { $new_open::<$self_type>($first, $second, $since, $third, mut $fourth) }
+    let open_start: std.meta.Expr = quote { $open_call? }
+    let shut_call: std.meta.Expr = quote { $shut($open) }
+    let nodes_steps: std.meta.Expr = quote { ..$insides; $shut_call? }
+    let nodes_body = std.meta.let_expr(mut b, "ssz_open", open_type, open_start, nodes_steps)
+
+    let arrive_call: std.meta.Expr = quote { $arrive($first, $since, $second, $route) }
+    let index_steps: std.meta.Expr = quote { ..$seeks; $arrive_call? }
+    let route_start: std.meta.Expr = quote { $new_route() }
+    let index_body = std.meta.let_expr(mut b, "ssz_route", route_type, route_start, index_steps)
 
     let plain = std.meta.OverflowMode.Default
     std.meta.emit(b, [
@@ -313,7 +464,10 @@ priv fn build(schema: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         std.meta.ImplFn { name: "fixed_size", overflow: plain, body: size_body },
         std.meta.ImplFn { name: "write", overflow: plain, body: write_body },
         std.meta.ImplFn { name: "read", overflow: plain, body: read_body },
+        std.meta.ImplFn { name: "tree", overflow: plain, body: tree_body },
         std.meta.ImplFn { name: "root", overflow: plain, body: root_body },
+        std.meta.ImplFn { name: "nodes", overflow: plain, body: nodes_body },
+        std.meta.ImplFn { name: "index", overflow: plain, body: index_body },
     ])
 }
 

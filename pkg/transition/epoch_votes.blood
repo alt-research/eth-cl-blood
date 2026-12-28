@@ -1,0 +1,175 @@
+/// What the validators' votes of the last two epochs come to.
+namespace transition
+
+/// The balances behind the votes. Each counts as one increment at least.
+@derive(Copy, Eq)
+pub struct Votes {
+    /// Of all who had to attest in the previous epoch. Rewards are shares of it.
+    pub all: u64
+    /// Of those who did each duty in it: source, target and head.
+    pub did: [u64; 3]
+    /// Of those whose votes make epochs final: all of them, those who attested to the previous
+    /// epoch's target, and to the current one's. Until Izar, those are all active validators.
+    pub total: u64
+    pub previous_target: u64
+    pub current_target: u64
+    /// How many the previous epoch's orbit was drawn from, and how many it has. Zeros before Izar.
+    pub drawn_from: u64
+    pub orbit: u64
+}
+
+/// Counts the votes, and marks in the columns who did what where `Columns.of` couldn't.
+priv fn count_votes(state: types.BeaconState, s: spec.Spec, mut ctx: Context, mut c: Columns) -> Votes fails { Invalid } {
+    let votes = if s.has(.Izar) {
+        count_votes_of_sets(state, s, mut c)?
+    } else if s.has(.Altair) {
+        Votes {
+            all: c.active.balance
+            did: c.did
+            total: c.active.balance
+            previous_target: c.did[1]
+            current_target: c.current_target
+            drawn_from: 0
+            orbit: 0
+        }
+    } else {
+        count_votes_in_records(state, s, mut ctx, mut c)?
+    }
+    Votes {
+        all: at_least_one(s, votes.all)
+        did: [at_least_one(s, votes.did[0]), at_least_one(s, votes.did[1]), at_least_one(s, votes.did[2])]
+        total: at_least_one(s, votes.total)
+        previous_target: at_least_one(s, votes.previous_target)
+        current_target: at_least_one(s, votes.current_target)
+        ..votes
+    }
+}
+
+// ── From Izar on: the attesting sets (EIP-8558) ──
+
+/// The members of an epoch's attesting set.
+priv struct Members {
+    core: Vec<u64>
+    orbit: Vec<u64>
+    drawn_from: u64
+}
+
+priv fn members_of(state: types.BeaconState, s: spec.Spec, epoch: u64) -> Members fails { Invalid } {
+    let place = check_attesting_set(state, s, epoch)?
+    let members = state.attesting_sets.with(place) { set =>
+        Members { core: set.core.items.clone(), orbit: set.orbit.items.clone(), drawn_from: set.orbit_candidate_count }
+    }
+    for index in members.core { check(index < state.validators.len(), "there is no such validator")? }
+    for index in members.orbit { check(index < state.validators.len(), "there is no such validator")? }
+    members
+}
+
+priv fn count_votes_of_sets(state: types.BeaconState, s: spec.Spec, mut c: Columns) -> Votes fails { Invalid } {
+    let previous = members_of(state, s, c.epoch.saturating_sub(1))?
+    let current = members_of(state, s, c.epoch)?
+    let previous_flags = state.previous_epoch_participation.to_vec()
+    let current_flags = state.current_epoch_participation.to_vec()
+    if previous_flags.len() != c.marks.len() || current_flags.len() != c.marks.len() { fail short() }
+
+    let votes = Votes {
+        all: 0, did: [0; 3], total: 0, previous_target: 0, current_target: 0
+        drawn_from: previous.drawn_from, orbit: previous.orbit.len()
+    }
+    for index in previous.core {
+        let did = mark_member(mut c, mut votes, index, previous_flags[index], 0)
+        if did & TARGET != 0 { votes.previous_target = votes.previous_target.saturating_add(c.effective[index]) }
+    }
+    for index in previous.orbit { let _ = mark_member(mut c, mut votes, index, previous_flags[index], IN_ORBIT) }
+    for index in current.core {
+        let balance = c.effective[index]
+        votes.total = votes.total.saturating_add(balance)
+        if c.marks[index] & SLASHED == 0 && current_flags[index] & TARGET != 0 {
+            votes.current_target = votes.current_target.saturating_add(balance)
+        }
+    }
+    votes
+}
+
+/// Marks a member of the previous epoch's set, and says which duties it did. Who is slashed only
+/// loses, and no more than others, whatever it was chosen for.
+priv fn mark_member(mut c: Columns, mut votes: Votes, index: u64, flags: u8, kind: u8) -> u8 {
+    let balance = c.effective[index]
+    votes.all = votes.all.saturating_add(balance)
+    c.marks[index] = c.marks[index] | ELIGIBLE
+    if c.marks[index] & SLASHED != 0 { return 0 }
+    let did = flags & DUTIES
+    c.marks[index] = c.marks[index] | did | kind
+    for duty in 0..3 {
+        if (did >> duty.to_u8()) & 1 == 1 { votes.did[duty] = votes.did[duty].saturating_add(balance) }
+    }
+    did
+}
+
+// ── Before Altair: recorded attestations ──
+
+/// Goes through the attestations that blocks included. Slashed validators don't count.
+priv fn count_votes_in_records(state: types.BeaconState, s: spec.Spec, mut ctx: Context, mut c: Columns) -> Votes fails { Invalid } {
+    let n = c.marks.len()
+    let previous = c.epoch.saturating_sub(1)
+    c.delays = Vec.filled(n, NEVER)
+    c.includers = Vec.filled(n, 0u64)
+    for record in state.previous_epoch_attestations.to_vec() {
+        let did = duties_of(state, s, record, previous)?
+        for index in attesters_of(state, s, mut ctx, record, previous)? {
+            if c.marks[index] & SLASHED != 0 { continue }
+            c.marks[index] = c.marks[index] | did
+            // The earliest inclusion counts, and the first of those.
+            if record.inclusion_delay < c.delays[index] {
+                c.delays[index] = record.inclusion_delay
+                c.includers[index] = record.proposer_index
+            }
+        }
+    }
+    let has_current = Vec.filled(n, false)
+    // In the first epoch, both lists are about the same one.
+    for record in state.current_epoch_attestations.to_vec() {
+        if duties_of(state, s, record, c.epoch)? & TARGET == 0 { continue }
+        for index in attesters_of(state, s, mut ctx, record, c.epoch)? {
+            if c.marks[index] & SLASHED == 0 { has_current[index] = true }
+        }
+    }
+    let votes = Votes {
+        all: c.active.balance, did: [0; 3], total: c.active.balance, previous_target: 0, current_target: 0
+        drawn_from: 0, orbit: 0
+    }
+    for i in 0..n {
+        let balance = c.effective[i]
+        for duty in 0..3 {
+            if (c.marks[i] >> duty.to_u8()) & 1 == 1 { votes.did[duty] = votes.did[duty].saturating_add(balance) }
+        }
+        if has_current[i] { votes.current_target = votes.current_target.saturating_add(balance) }
+    }
+    votes.previous_target = votes.did[1]
+    votes
+}
+
+/// The delay of those whose attestation wasn't included.
+priv const NEVER: u64 = std.u64.MAX
+
+/// What the attesters of a record did right, if it is about this epoch.
+priv fn duties_of(state: types.BeaconState, s: spec.Spec, record: types.PendingAttestation, epoch: u64) -> u8 fails { Invalid } {
+    if record.data.target.root != get_block_root(state, s, epoch)? { return SOURCE }
+    let has_head = try { get_block_root_at_slot(state, s, record.data.slot)? == record.data.beacon_block_root } catch {
+        Invalid { .. } => false,
+    }
+    if has_head { DUTIES } else { SOURCE | TARGET }
+}
+
+priv fn attesters_of(state: types.BeaconState, s: spec.Spec, mut ctx: Context, record: types.PendingAttestation, epoch: u64) -> Vec<u64> fails { Invalid } {
+    let committee: Vec<u64> = []
+    let place = ctx.find_committees(state, s, epoch)?
+    ctx.add_committee(place, record.data.slot, record.data.index, s, mut committee)
+    let attesters: Vec<u64> = []
+    for i in 0..committee.len() {
+        if record.aggregation_bits.get(i) {
+            check(committee[i] < state.validators.len(), "there is no such validator")?
+            attesters.push(committee[i])
+        }
+    }
+    attesters
+}
