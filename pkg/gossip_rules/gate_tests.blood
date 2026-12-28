@@ -1,0 +1,360 @@
+/// What the official tests don't ask: messages that are checked together or come twice at once, what
+/// a node keeps, and when it forgets that.
+namespace gossip_rules
+
+priv const GWEI_32: u64 = 32_000_000_000
+
+/// A network with all forks until this one from the start.
+priv fn network(fork: spec.Fork) -> spec.Spec {
+    let s = spec.Spec.minimal(fork)
+    for known in spec.FORKS { if s.has(known) { s.epochs[known.index()] = 0 } }
+    s
+}
+
+/// The key of a validator. Their secrets are the numbers from one on.
+priv fn secret_of(index: u64) -> [u8; 32] {
+    let bytes: [u8; 32] = [0; 32]
+    bytes[31] = (index + 1).to_u8()
+    bytes
+}
+
+priv fn sign_as(index: u64, message: [u8; 32]) -> [u8; 96] needs { bls.Blst } {
+    match move bls.SecretKey.read(secret_of(index)) {
+        .Some(secret) => {
+            let signature = secret.sign(message).write()
+            secret.wipe()
+            signature
+        }
+        .None => [0; 96],
+    }
+}
+
+priv fn public_key(index: u64) -> [u8; 48] needs { bls.Blst } {
+    match move bls.SecretKey.read(secret_of(index)) {
+        .Some(secret) => {
+            let key = secret.public_key().write()
+            secret.wipe()
+            key
+        }
+        .None => [0; 48],
+    }
+}
+
+/// One block, and 64 validators who can sign. The sync committee has the last 31 of them, and the
+/// last one twice.
+priv fn start_of_chain(s: spec.Spec) -> fork_choice.Store needs { bls.Blst } fails { transition.Invalid } {
+    let state = ssz.Live.zero<types.BeaconState>(s)
+    let v = ssz.Ssz.zero<types.Validator>(s)
+    v.effective_balance = GWEI_32
+    v.exit_epoch = spec.FAR_FUTURE
+    v.withdrawable_epoch = spec.FAR_FUTURE
+    let committee = ssz.Ssz.zero<types.SyncCommittee>(s)
+    committee.pubkeys.items = []
+    for i in 0..64 {
+        v.pubkey = public_key(i)
+        if i > 32 { committee.pubkeys.items.push(v.pubkey) }
+        state.validators.push(v)
+        state.balances.push(GWEI_32)
+        state.previous_epoch_participation.push(0)
+        state.current_epoch_participation.push(0)
+        state.inactivity_scores.push(0)
+    }
+    committee.pubkeys.items.push(v.pubkey)
+    state.current_sync_committee.set(committee)
+    let block = ssz.Ssz.zero<types.BeaconBlock>(s)
+    block.state_root = ssz.Live.root(mut state, s)
+    fork_choice.Store.new(s, move state, block, [9; 32])?
+}
+
+/// Why something isn't taken.
+priv fn refusal_of<T>(move answer: Result<T, Refusal>) -> Option<Refusal> {
+    match move answer {
+        .Ok(_) => .None,
+        .Err(refusal) => .Some(refusal),
+    }
+}
+
+priv fn wait_until(mut gate: Gate, mut store: fork_choice.Store, time_ms: u64) {
+    store.on_tick(time_ms)
+    gate.start(time_ms)
+}
+
+/// The members of a committee.
+priv fn members_of(mut store: fork_choice.Store, slot: u64, index: u64) -> Vec<u64> needs { bls.Blst } fails { Refusal } {
+    let (members, _, _) = look_at(mut store, 0, 0) { state, s, mut c => try committee_of(state, s, mut c, slot, index) }?
+    members
+}
+
+/// What a member of a committee sends, and the subnet for it.
+priv fn vote_of(gate: Gate, store: fork_choice.Store, slot: u64, index: u64, attester: u64) -> (types.SingleAttestation, u64) needs { bls.Blst } {
+    let vote = ssz.Ssz.zero<types.SingleAttestation>(rules_at(gate, 0))
+    let root = store.blocks[0].root
+    vote.committee_index = index
+    vote.attester_index = attester
+    vote.data = types.AttestationData {
+        slot, index: 0, beacon_block_root: root, source: types.Checkpoint { epoch: 0, root: ssz.ZERO_ROOT }, target: types.Checkpoint { epoch: 0, root }
+    }
+    vote.signature = sign_as(attester, message_for(gate, store, vote.data, transition.DOMAIN_BEACON_ATTESTER, 0))
+    (vote, 2 * slot + index)
+}
+
+/// What is wrong with how many votes are checked together. The tenth of them has another's
+/// signature.
+priv fn try_many(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> needs { bls.Blst } fails { Refusal } {
+    wait_until(mut gate, mut store, 3 * 6000)
+    let left: Vec<Unsettled> = []
+    let voters: Vec<u64> = []
+    for slot in 1..4 {
+        for index in 0..2 {
+            let members = members_of(mut store, slot, index)?
+            if members.len() != 4 { return .Some("a committee has ${members.len()} members") }
+            for attester in members {
+                let (vote, subnet) = vote_of(gate, store, slot, index, attester)
+                if left.len() == 10 { vote.signature = sign_as(attester, [1; 32]) }
+                left.push(gate.single_attestation(mut store, vote, subnet)?)
+                voters.push(attester)
+            }
+        }
+    }
+    let is_signed = which_are_signed(left, [7; 32])
+    for i in 0..voters.len() { if is_signed[i] != (i != 10) { return .Some("the signature of vote $i is taken wrong") } }
+    let i: u64 = 0
+    for one in move left {
+        let answer = try gate.settle(move one, is_signed[i])
+        if i == 10 {
+            if refusal_of(move answer) != .Some(Refusal.Reject("a signature is wrong")) { return .Some("a forged vote is taken") }
+        } else {
+            let .Ok(found) = move answer else { return .Some("vote $i isn't taken") }
+            if found.validators != [voters[i]] || found.places != [i % 4] || found.committee != i / 4 % 2 || found.length != 4 {
+                return .Some("vote $i is from someone else")
+            }
+        }
+        i += 1
+    }
+    // The forged one is still welcome with the right signature.
+    let (vote, subnet) = vote_of(gate, store, 2, 0, voters[10])
+    vote.committee_index = 1
+    let (right, own_subnet) = vote_of(gate, store, 2, 0, voters[10])
+    if (try gate.single_attestation(mut store, vote, subnet)) is .Ok(_) { return .Some("a vote is on the wrong subnet") }
+    let first = gate.single_attestation(mut store, right, own_subnet)?
+    let second = gate.single_attestation(mut store, right, own_subnet)?
+    let found = gate.settle_alone(move first)?
+    let .Some(signature) = found.signature else { return .Some("the signature is lost") }
+    if signature.write() != right.signature { return .Some("the signature is another one") }
+    // Another one like it was already on its way.
+    if refusal_of(try gate.settle_alone(move second)) != .Some(Refusal.Known("a validator has attested already")) { return .Some("a vote is taken twice") }
+    if (try gate.single_attestation(mut store, right, own_subnet)) is .Ok(_) { return .Some("a vote is taken again") }
+    .None
+}
+
+/// Runs a test with a gate and a store, and gives what is wrong.
+priv fn with_node(fork: spec.Fork, run: |mut Gate, mut fork_choice.Store| -> Result<Option<str>, Refusal>) -> Option<str> needs { bls.Blst } fails { transition.Invalid } {
+    let s = network(fork)
+    let gate = Gate.new(s, [5; 32])
+    let store = start_of_chain(s)?
+    let answer = run(mut gate, mut store)
+    store.release()
+    match answer {
+        .Ok(wrong) => wrong,
+        .Err(refusal) => .Some("refused: ${refusal}"),
+    }
+}
+
+test "among many votes, only the forged one is refused" {
+    provide { bls.Blst } {
+        assert with_node(.Fulu) { mut gate, mut store => try try_many(mut gate, mut store) }? == .None
+    }
+}
+
+/// An aggregate of two members of a committee, sent by the first one.
+priv fn aggregate_of(gate: Gate, mut store: fork_choice.Store, slot: u64) -> types.SignedAggregateAndProof needs { bls.Blst } fails { Refusal } {
+    let members = members_of(mut store, slot, 0)?
+    let signed = ssz.Ssz.zero<types.SignedAggregateAndProof>(rules_at(gate, 0))
+    let (vote, _) = vote_of(gate, store, slot, 0, members[0])
+    let message = message_for(gate, store, vote.data, transition.DOMAIN_BEACON_ATTESTER, 0)
+    signed.message.aggregator_index = members[0]
+    signed.message.selection_proof = sign_as(members[0], message_for(gate, store, slot, transition.DOMAIN_SELECTION_PROOF, 0))
+    signed.message.aggregate.data = vote.data
+    signed.message.aggregate.aggregation_bits.len = members.len()
+    signed.message.aggregate.aggregation_bits.bytes = [0]
+    transition.set_bit(mut signed.message.aggregate.committee_bits, 0, true)
+    let signatures: Vec<bls.Signature> = []
+    for place in [1u64, 3] {
+        transition.set_bit(mut signed.message.aggregate.aggregation_bits, place, true)
+        if bls.Signature.read(sign_as(members[place], message)) is .Some(own) { signatures.push(own) }
+    }
+    signed.message.aggregate.signature = bls.Signature.sum(signatures).write()
+    signed.signature = sign_as(members[0], message_for(gate, store, signed.message, transition.DOMAIN_AGGREGATE_AND_PROOF, 0))
+    signed
+}
+
+priv fn try_aggregates(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> needs { bls.Blst } fails { Refusal } {
+    wait_until(mut gate, mut store, 6000)
+    let signed = aggregate_of(gate, mut store, 1)?
+    let members = members_of(mut store, 1, 0)?
+    let first = gate.aggregate(mut store, signed)?
+    let second = gate.aggregate(mut store, signed)?
+    let found = gate.settle_alone(move first)?
+    if found.places != [1, 3] || found.validators != [members[1], members[3]] { return .Some("the voters are wrong") }
+    let .Some(signature) = found.signature else { return .Some("the signature is lost") }
+    if signature.write() != signed.message.aggregate.signature { return .Some("the signature isn't that of the votes") }
+    if (try gate.settle_alone(move second)) is .Ok(_) { return .Some("an aggregate is taken twice") }
+    .None
+}
+
+test "an aggregate says who voted, and counts once" {
+    provide { bls.Blst } {
+        assert with_node(.Fulu) { mut gate, mut store => try try_aggregates(mut gate, mut store) }? == .None
+    }
+}
+
+priv fn try_sync(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> needs { bls.Blst } fails { Refusal } {
+    wait_until(mut gate, mut store, 6000)
+    let message = ssz.Ssz.zero<types.SyncCommitteeMessage>(rules_at(gate, 0))
+    message.slot = 1
+    message.beacon_block_root = store.blocks[0].root
+    message.validator_index = 63
+    message.signature = sign_as(63, message_for(gate, store, message.beacon_block_root, transition.DOMAIN_SYNC_COMMITTEE, 0))
+    let left = gate.sync_message(mut store, message, 3)?
+    let found = gate.settle_alone(move left)?
+    if found.places != [30, 31] || found.validators != [63, 63] || found.committee != 3 || found.length != 32 { return .Some("the places are wrong") }
+    if refusal_of(try gate.sync_message(mut store, message, 2)) != .Some(Refusal.Reject("a validator isn't in the subcommittee")) { return .Some("someone from outside is taken") }
+    if refusal_of(try gate.sync_message(mut store, message, 4)) != .Some(Refusal.Reject("there is no such subcommittee")) { return .Some("a fifth subcommittee is there") }
+    .None
+}
+
+test "a sync message has all places of its validator" {
+    provide { bls.Blst } {
+        assert with_node(.Fulu) { mut gate, mut store => try try_sync(mut gate, mut store) }? == .None
+    }
+}
+
+/// All seats of the payload committee belong to the first validator here.
+priv fn try_payload_votes(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> needs { bls.Blst } fails { Refusal } {
+    let message = ssz.Ssz.zero<types.PayloadAttestationMessage>(rules_at(gate, 0))
+    message.data = types.PayloadAttestationData { beacon_block_root: store.blocks[0].root, slot: 0, payload_present: true, blob_data_available: true }
+    message.signature = sign_as(0, message_for(gate, store, message.data, transition.DOMAIN_PTC_ATTESTER, 0))
+    let left = gate.payload_attestation(mut store, message)?
+    let found = gate.settle_alone(move left)?
+    let seats = base(gate).at(.Gloas).ptc_seats()
+    if found.places.len() != seats || found.length != seats || found.places[seats - 1] != seats - 1 || found.validators[1] != 0 { return .Some("the seats are wrong") }
+    if refusal_of(try gate.payload_attestation(mut store, message)) != .Some(Refusal.Known("a validator has attested to the payload already")) { return .Some("a vote is taken twice") }
+    .None
+}
+
+test "a vote on a payload has all seats of its validator" {
+    provide { bls.Blst } {
+        assert with_node(.Gloas) { mut gate, mut store => try try_payload_votes(mut gate, mut store) }? == .None
+    }
+}
+
+/// Fills the caches in many epochs, and prunes them in the last one.
+priv fn try_prune(mut gate: Gate, mut store: fork_choice.Store) -> Option<str> {
+    for epoch in 0..10 {
+        let key = Key { slot: 8 * epoch, a: 1, b: 2 }
+        let root_key = RootKey { slot: 8 * epoch, root: [3; 32], index: 4 }
+        note_in_epoch(mut gate.seen.attesters, epoch, 5)
+        note_in_epoch(mut gate.seen.aggregators, epoch, 5)
+        gate.seen.sync_messages.insert(key, true)
+        gate.seen.contributors.insert(key, true)
+        gate.seen.payload_voters.insert(key, true)
+        add_votes(mut gate.seen.aggregates, root_key, Votes { bits: [1], len: 4 })
+        add_votes(mut gate.seen.contributions, root_key, Votes { bits: [1], len: 4 })
+        gate.seen.best_bids.insert(root_key, 1)
+        gate.seen.bid_counts.insert(root_key, 1)
+        gate.seen.blocks.insert(key, true)
+        gate.seen.blobs.insert(key, true)
+        gate.seen.strangers.push((epoch, [1; 32]))
+    }
+    wait_until(mut gate, mut store, 9 * 8 * 6000)
+    gate.prune(store)
+    let s = gate.seen
+    // This epoch and the two before it.
+    let counts = [
+        s.attesters.len(), s.aggregators.len(), s.sync_messages.len(), s.contributors.len(), s.payload_voters.len()
+        s.aggregates.len(), s.contributions.len(), s.best_bids.len(), s.bid_counts.len(), s.strangers.len()
+    ]
+    for i in 0..counts.len() { if counts[i] != 3 { return .Some("cache $i has ${counts[i]} epochs") } }
+    if !is_in_epoch(gate.seen.attesters, 7, 5) || is_in_epoch(gate.seen.attesters, 6, 5) { return .Some("the wrong attesters are forgotten") }
+    // Nothing is final since the start, so blocks still count.
+    if gate.seen.blocks.len() != 10 || gate.seen.blobs.len() != 10 { return .Some("blocks are forgotten too early") }
+    store.finalized = types.Checkpoint { epoch: 4, root: store.finalized.root }
+    gate.prune(store)
+    if gate.seen.blocks.len() != 6 || gate.seen.blobs.len() != 6 { return .Some("blocks from before what is final stay") }
+    .None
+}
+
+test "votes are forgotten after two epochs, and blocks once newer ones are final" {
+    provide { bls.Blst } {
+        assert with_node(.Fulu) { mut gate, mut store => .Ok(try_prune(mut gate, mut store)) }? == .None
+    }
+}
+
+priv fn try_clock(mut gate: Gate, store: fork_choice.Store) -> Option<str> {
+    // Slot 2 starts at 12 seconds here, and clocks may differ by half a second.
+    let edges: Vec<(u64, bool, bool, bool)> = [(11_499, true, false, false), (11_500, false, true, false), (12_500, false, true, false), (12_501, false, true, true), (18_500, false, true, true), (18_501, false, false, true)]
+    for (time_ms, future, now, started) in edges {
+        gate.start(time_ms)
+        let answer = (is_future(gate, store, 2), is_now(gate, store, 2), has_started(gate, store, 2))
+        if answer != (future, now, started) { return .Some("wrong at $time_ms") }
+    }
+    if !is_future(gate, store, ~0u64) || is_now(gate, store, ~0u64) || has_started(gate, store, ~0u64) { return .Some("the last slot of all is wrong") }
+    .None
+}
+
+test "each slot has some slack on both sides" {
+    provide { bls.Blst } {
+        assert with_node(.Fulu) { mut gate, mut store => .Ok(try_clock(mut gate, store)) }? == .None
+    }
+}
+
+test "only four old blocks of other chains get a state in an epoch" {
+    let gate = Gate.new(network(.Fulu), [5; 32])
+    for i in 0..4 { assert (try admit_stranger(mut gate, [i.to_u8(); 32], 3)) is .Ok(_) }
+    assert (try admit_stranger(mut gate, [4; 32], 3)) is .Err(_)
+    assert (try admit_stranger(mut gate, [2; 32], 3)) is .Ok(_)
+    assert (try admit_stranger(mut gate, [4; 32], 4)) is .Ok(_)
+}
+
+test "members are known by their epoch" {
+    let all: Vec<EpochMembers> = []
+    for index in [0u64, 63, 64, 1000] { note_in_epoch(mut all, 7, index) }
+    note_in_epoch(mut all, 8, 65)
+    for index in [0u64, 63, 64, 1000] { assert is_in_epoch(all, 7, index) && !is_in_epoch(all, 8, index) }
+    for index in [1u64, 62, 65, 999, 1001, 1_000_000] { assert !is_in_epoch(all, 7, index) }
+    assert is_in_epoch(all, 8, 65)
+    assert !is_in_epoch(all, 9, 65)
+}
+
+test "an aggregate is known if another one has all of its votes" {
+    let gate = Gate.new(network(.Fulu), [5; 32])
+    let key = RootKey { slot: 1, root: [2; 32], index: 3 }
+    add_votes(mut gate.seen.aggregates, key, Votes { bits: [0b0110, 1], len: 9 })
+    add_votes(mut gate.seen.aggregates, key, Votes { bits: [0b1001, 0], len: 9 })
+    let cases = [(0b0110u8, 1u8, true), (0b0010, 1, true), (0b0110, 0, true), (0b1000, 0, true), (0b1000, 1, false), (0b0111, 0, false)]
+    for (low, high, is_known) in cases { assert has_votes(gate.seen.aggregates, key, Votes { bits: [low, high], len: 9 }) == is_known }
+    assert !has_votes(gate.seen.aggregates, key, Votes { bits: [0b0010, 1], len: 10 })
+    assert !has_votes(gate.seen.aggregates, RootKey { slot: 1, root: [2; 32], index: 4 }, Votes { bits: [0, 0], len: 9 })
+}
+
+test "the proposers of the last eight epochs or chains are kept" {
+    let gate = Gate.new(network(.Fulu), [5; 32])
+    for epoch in 0..20 { keep_proposers(mut gate.seen, Proposers { epoch, root: [1; 32], indices: [] }) }
+    assert gate.seen.proposers.len() == 8
+    assert gate.seen.proposers[0].epoch == 12
+}
+
+test "a gas limit moves to the target by less than a 1024th" {
+    assert is_towards_target(30_000_000, 30_029_295, 60_000_000)
+    assert !is_towards_target(30_000_000, 30_029_296, 60_000_000)
+    assert is_towards_target(30_000_000, 29_970_705, 10_000_000)
+    assert !is_towards_target(30_000_000, 29_970_704, 10_000_000)
+    assert is_towards_target(30_000_000, 30_010_000, 30_010_000)
+    assert !is_towards_target(30_000_000, 30_000_000, 30_010_000)
+    assert is_towards_target(0, 0, 5)
+}
+
+test "no seed comes twice" {
+    let gate = Gate.new(network(.Fulu), [5; 32])
+    assert next_seed(mut gate) != next_seed(mut gate)
+}
