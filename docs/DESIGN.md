@@ -390,6 +390,8 @@ A signed block goes to the chain first. It is published as soon as the checks fo
 
 The chain's news go through one more task, the keeper: it puts votes and other messages that were checked into the pools, and tells those who listen to `/eth/v1/events`.
 
+What clients of the API can ask for has its limits. Fee recipients and subnets count only for validators that the head's state has. A list of validators names each one once, however often a request repeats it. The sync committee is put in order once per request, not looked through for each signature. A block can be asked for from half a second before its slot on, and only with the proposer's reveal or with the words that skip it. From Gloas on, validators name who gets their fees only in their signed preferences, so those count as well once they were checked: else payloads would be ordered only when the block is asked for, which cost 100 ms per block in the private network.
+
 A node that has had all that its peers have, and then loses all of them, goes on answering its validators. Nobody says then that there is more, and a network in which every node waited for the others would stand still.
 
 #### Around a fork
