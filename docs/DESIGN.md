@@ -277,6 +277,10 @@ A block only waits if its proposer has signed it. What is missing is said once w
 
 If there is no room, what matters least goes: first what strangers have sent and nobody can place, then what was asked for and can't be placed, then blocks whose chain starts at a known one. Those that can be added now, and those from a search, stay. So nobody can push out a right block with made-up ones.
 
+One validator can sign as many blocks as it likes that build on nothing known. So only two of each validator wait. What builds on a wrong block is refused, but not remembered, since nobody has checked who made it. A column from the network whose block isn't here isn't checked before the block comes, because anyone can make up a header with cells that fit.
+
+A peer can write any number into a message. The program compares such numbers with its own before it adds anything to them, and tests put the largest ones into every place of every kind of message, request and answer.
+
 A wrong signature says nothing about a block's root, since anyone can put one there. Such a block only goes, and the right one may still come. A block that breaks another rule is remembered as wrong, with all that build on it. A second block of a proposer for the same slot isn't taken from the network, but it is once votes name it.
 
 Votes for a block's payload wait until the execution client has called that payload valid. Without a client they are lost after a slot. Then only the votes in blocks count for payloads.
@@ -334,20 +338,21 @@ The state on disk is the one of the checkpoint: that at the first slot of its ep
               │                 ├──> Server: what peers ask for that is on disk
               └── commands ─────┴──> Finder: discv5, which other nodes there are
 
-The `Front` has the peers, `sync.Sync` and the topics. It touches neither a socket nor a clock, so tests can be the network, the peers and the chain. It says hello with a status, asks for metadata, and leaves those who don't say theirs in 15 seconds, are on another network or have made too many mistakes. How long a node is left alone after that depends on the reason: a minute if it went without a word, five if it was full, ten if it was stopped, two hours if it was wrong, and a day if it is elsewhere.
+The `Front` has the peers, `sync.Sync` and the topics. It touches neither a socket nor a clock, so tests can be the network, the peers and the chain. It says hello with a status, asks for metadata, and leaves those who don't say theirs in 15 seconds, are on another network or chain, or have made too many mistakes. How long a node is left alone after that depends on the reason: a minute if it went without a word, five if it had no room or said nothing of use, ten if it was being stopped or asked for far too much, two hours if it is of another network or has banned this node, and a day if it is on another chain.
 
 | What | Most |
 |---|---|
 | Peers | the target and a quarter more |
+| Of these, peers that the node has chosen itself | at least a fifth of the target, as long as it knows enough nodes |
 | Connections that are being made | 16 |
 | Nodes that are remembered | 4,096: the one goes that was away most often |
 | Messages that wait for the chain's word | 32,768 |
-| Pings, statuses and metadata for one peer | four times what one needs, then a refusal, and a goodbye if it goes on |
+| Pings, statuses and metadata for one peer | four times the quota of `libp2p.reqresp`, then a refusal, and a goodbye once it is half a minute ahead |
 | Answers from the disk at the same time | 128 |
 | Bytes of one answer that are on their way | 256 KiB, or one chunk |
 | Lines about wrong messages | 3 in a slot |
 
-The `Server` sends the next chunks of an answer when the network says that the peer has taken the last ones. In a test, a peer that takes 150 KB in a second gets 128 blocks of 100 KB, and the server adds no time to that. How much a peer may ask for in a time follows the quotas of `libp2p.reqresp`. Each request counts, also one that finds nothing, and whoever is ahead by more than ten seconds is refused.
+The `Server` sends the next chunks of an answer when the network says that the peer has taken the last ones. In a test, a peer that takes 150 KB in a second gets all of 128 blocks of 100 KB. The test fails if that takes a tenth and a second longer than the peer needs. How much a peer may ask for in a time follows the quotas of `libp2p.reqresp`. Each request counts, also one that finds nothing, and whoever is ahead by more than ten seconds is refused.
 
 A first start needs the state of a node that the user trusts (`--checkpoint-sync-url`). `sync.check_start` looks whether the state, its block, the network and the age fit. A block that the user names with `--wss-checkpoint` has to be in the state's past: one that is later can't be checked yet, so the node doesn't start. After that, the folder is enough. Its search begins at the last final block, not at the oldest one on disk: peers would seem to be on another chain otherwise, and the node had no peers at all until that was put right.
 
@@ -359,12 +364,12 @@ On Hoodi, with TCP and QUIC, a target of 40 peers and no execution client, on an
 |---|---|
 | First start: the state of 236 MiB comes / the node runs | 51 s / 94 s |
 | From 96 slots behind to the head | 7 slots |
-| Heads that were those of a public node at the end of the slot | 56 of 56, and 56 of 56 after a restart |
+| Heads that were those of a public node at the end of the slot | in four runs 56 of 56, in a fifth 55 of 56: it began two slots behind |
 | From the arrival of a block to the event that names it as the new head, 63 slots | 59 ms, at most 187 |
 | Start from the disk, with the keys kept there and 256 blocks to go through | 20.5 s |
 | Peers a slot after that | 31 |
 | From the signal to the end | 2 s |
-| Most memory | 2.4 GB |
+| Most memory in twelve minutes | 2.9 GB |
 
 Payloads are unchecked in these runs, since there was no execution client. Nobody has measured yet how it does beside other clients on the same machine at the same time.
 
@@ -377,12 +382,14 @@ One run each on an EPYC 7B12 with 32 threads on 16 cores, at the lowest priority
 | | Threads | A block | First of an epoch | `fast`, each block | Start | Most memory |
 |---|---|---|---|---|---|---|
 | Hoodi, 374 blocks | 6 | 40 | 159 | 76 | 21 s | 2.1 GB |
+| Hoodi, later version, load 22 | 6 | 47 | 129 | | 27 s | 2.1 GB |
 | Hoodi, 374 blocks | 1 | 54 | 205 | | 135 s | 2.1 GB |
 | Sepolia, 394 blocks | 6 | 8 | 9 | 8 | 0.1 s | 71 MB |
+| Sepolia, later version, load 21 | 6 | 8 | 8 | | 0.1 s | 71 MB |
 
 After the last block, the program had 1.4 GB for Hoodi. The start is that from a state in memory: it is written to disk, read again, and all keys become points. Votes from the network, columns and payloads are missing in these files, so this doesn't say what a node does under its usual load.
 
-`beacon apply` takes 41 ms for a block of Hoodi on one thread and 21 on six, so the way through the chain adds 13 and 19. Which part of it takes them hasn't been measured. It isn't only that `fork_choice.begin_block` checks signatures on one thread: with all threads there, one run gave 44 ms, at a load of 18. These runs are from before the state of the next epoch was hashed ahead of time.
+`beacon apply` takes 41 ms for a block of Hoodi on one thread and 21 on six, so the way through the chain adds 13 and 19. Which part of it takes them hasn't been measured. It isn't only that `fork_choice.begin_block` checks signatures on one thread: with all threads there, one run gave 44 ms, at a load of 18. The later version does the hashing for the next epoch on several threads. Its machine was busier, so only the first blocks of an epoch show a gain.
 
 ## Upgrades
 
