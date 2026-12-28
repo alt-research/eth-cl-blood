@@ -1,0 +1,389 @@
+/// Judges what peers have sent, afterwards and without them: whether each message reads as one, what
+/// the rules of gossip say of it, and whether the blocks lead to the states that they name.
+///
+/// There is no execution client here. A payload whose hash is right counts as valid.
+namespace peer_probe
+
+/// For how many slots a message waits for the block or payload that it needs.
+priv const PATIENT_SLOTS: u64 = 2
+
+/// The most messages of a topic that are described one by one.
+priv const MOST_SHOWN: u64 = 12
+
+/// Why a message is wrong.
+enum Verdict {
+    /// It isn't wrong.
+    Good
+    /// The same or as much has come before.
+    Known
+    /// It may be right, but not here or now.
+    Ignored(str)
+    Wrong(str)
+}
+
+/// What became of the messages of one topic.
+struct Tally {
+    kind: str
+    /// How many came, and how many of them were there already from another peer.
+    count: u64 = 0
+    again: u64 = 0
+    good: u64 = 0
+    known: u64 = 0
+    /// How many of the good ones had to wait.
+    late: u64 = 0
+    ignored: Vec<(str, u64)> = []
+    wrong: u64 = 0
+}
+
+/// A message that may be right once something else has come.
+struct Waiting { entry: Entry, topic: libp2p.gossip.Topic, why: str }
+
+/// A block or a payload that was asked for, and why it can't be added yet.
+struct Kept { entry: Entry, from: str, why: str }
+
+/// The votes for one slot.
+struct SlotVotes {
+    slot: u64
+    /// How many different ones came, and how many of them before the next slot began.
+    heard: u64 = 0
+    in_time: u64 = 0
+    /// The most that one block has.
+    in_block: u64 = 0
+}
+
+struct Digest { bytes: [u8; 32] }
+
+impl std.SipHash for Digest {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { std.crypto.SipKey.hash13(key, x.bytes) }
+}
+
+impl Eq for Digest {
+    fn eq(a: Self, b: Self) -> bool { a.bytes == b.bytes }
+}
+
+linear struct Court {
+    /// The network's settings.
+    s: spec.Spec
+    store: fork_choice.Store
+    gate: gossip_rules.Gate
+    setup: kzg.Setup
+    seen: std.SecureMap<Digest, bool>
+    tallies: Vec<Tally>
+    waiting: Vec<Waiting>
+    /// What was asked for, but can't be added yet.
+    held: Vec<Kept>
+    /// How many blocks and payloads were asked for and are right.
+    asked: (u64, u64)
+    votes: Vec<SlotVotes>
+    /// What is to be shown.
+    lines: Vec<str>
+    faults: u64
+}
+
+/// Starts with a state that is trusted and its last block, both in their encoding.
+fn Court.open(network: spec.Spec, state: [u8], block: [u8], secret: [u8; 32], move setup: kzg.Setup) -> Court needs { kzg.Ckzg } fails { Trouble } {
+    let opened: Result<fork_choice.Store, Trouble> = try open_store(network, state, block, secret)
+    match move opened {
+        .Err(e) => {
+            kzg.Setup.free(move setup)
+            fail e
+        }
+        .Ok(store) => {
+            // The chain builds on the first block's payload, or on the one before. Either is fine here.
+            store.blocks[0].payload = .Valid
+            let half: [u8; 16] = [0; 16]
+            let _ = std.slice.copy_bytes(mut half, secret[16..])
+            Court {
+                s: network.clone(), store: move store, gate: gossip_rules.Gate.new(network, secret), setup: move setup,
+                seen: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(half)), tallies: [], waiting: [], held: [], asked: (0, 0), votes: [], lines: [], faults: 0,
+            }
+        }
+    }
+}
+
+priv fn open_store(network: spec.Spec, state: [u8], block: [u8], secret: [u8; 32]) -> fork_choice.Store fails { Trouble } {
+    // A state has its slot after the time and the root of the validators at genesis, and a block in
+    // the message, which starts where the first number says.
+    if state.len() < 48 || block.len() < 4 { fail Trouble { text: "the state or the block is too short" } }
+    let slot = std.bytes.load_u64_le(state, 40)
+    let start = std.bytes.load_u32_le(block, 0).to_u64()
+    if block.len() < start + 8 { fail Trouble { text: "the block is too short" } }
+    let s = network.at(network.fork_at(std.bytes.load_u64_le(block, start) / network.slots_per_epoch))
+    let signed = try { read_exactly<types.SignedBeaconBlock>(block, s)? } catch { Unreadable {} => fail Trouble { text: "the block can't be read" } }
+    let s = network.at(network.fork_at(slot / network.slots_per_epoch))
+    let first = try { ssz.Live.read<types.BeaconState>(s, state)? } catch {
+        ssz.Fault { at } => fail Trouble { text: "the state can't be read at $at" },
+    }
+    try { fork_choice.Store.new(network, move first, signed.message, secret)? } catch {
+        transition.Invalid { why } => fail Trouble { text: "can't start: $why" },
+    }
+}
+
+fn Court.close(move c: Court) needs { kzg.Ckzg } {
+    let Court { store, setup, .. } = move c
+    fork_choice.Store.release(move store)
+    kzg.Setup.free(move setup)
+}
+
+priv fn Court.tally(mut c: Court, kind: str) -> u64 {
+    if c.tallies.find_index({ t => t.kind == kind }) is .Some(place) { return place }
+    c.tallies.push(Tally { kind: kind.clone() })
+    c.tallies.len() - 1
+}
+
+priv fn Court.rules_at(c: Court, time: u64) -> spec.Spec {
+    let slot = slot_at(c.s, c.store.genesis_time_ms / 1000, time)
+    c.s.at(c.s.fork_at(slot / c.s.slots_per_epoch))
+}
+
+/// Sets the clock, which never goes back.
+priv fn Court.go_to(mut c: Court, time: u64) {
+    if time > c.store.time_ms { c.store.on_tick(time) }
+    c.gate.start(c.store.time_ms)
+}
+
+/// The place of what is counted for a slot.
+priv fn Court.votes_of(mut c: Court, slot: u64) -> u64 {
+    if c.votes.find_index({ v => v.slot == slot }) is .Some(place) { return place }
+    c.votes.push(SlotVotes { slot })
+    c.votes.len() - 1
+}
+
+/// How many votes for a slot a block has.
+priv fn block_votes(signed: types.SignedBeaconBlock, slot: u64) -> u64 {
+    let sum: u64 = 0
+    for vote in signed.message.body.attestations.items {
+        if vote.data.slot != slot { continue }
+        for i in 0..vote.aggregation_bits.len { if vote.aggregation_bits.get(i) { sum += 1 } }
+    }
+    sum
+}
+
+/// Applies a block and adds it to the chain.
+priv fn Court.add_block(mut c: Court, signed: types.SignedBeaconBlock) -> bool needs { bls.Blst } fails { transition.Invalid } {
+    let .Some(begun) = move c.store.begin_block(signed, true)? else { return false }
+    c.store.finish_block(signed, move begun, .Valid)?
+    for vote in signed.message.body.attestations.items {
+        let place = c.votes_of(vote.data.slot)
+        let others = block_votes(signed, vote.data.slot)
+        if others > c.votes[place].in_block { c.votes[place].in_block = others }
+    }
+    c.gate.start(c.store.time_ms)
+    true
+}
+
+priv fn Court.settle(mut c: Court, move open: gossip_rules.Unsettled) needs { bls.Blst } fails { gossip_rules.Refusal } {
+    let _ = c.gate.settle_alone(move open)?
+}
+
+/// Asks the gate about a message, and lets the store know of it.
+priv fn Court.ask(mut c: Court, topic: libp2p.gossip.Topic, bytes: [u8], s: spec.Spec)
+    needs { bls.Blst, kzg.Ckzg } fails { Unreadable, gossip_rules.Refusal, transition.Invalid } {
+    match topic {
+        .Block => {
+            let signed = read_exactly<types.SignedBeaconBlock>(bytes, s)?
+            c.gate.block(mut c.store, signed)?
+            let _ = c.add_block(signed)?
+        }
+        .Payload => {
+            let begun = c.gate.envelope(mut c.store, read_exactly<types.SignedExecutionPayloadEnvelope>(bytes, s)?)?
+            c.store.finish_payload(begun, .Valid)?
+        }
+        .Vote(subnet) => if s.has(.Electra) {
+            c.settle(move c.gate.single_attestation(mut c.store, read_exactly<types.SingleAttestation>(bytes, s)?, subnet)?)?
+        } else {
+            c.settle(move c.gate.attestation(mut c.store, read_exactly<types.Attestation>(bytes, s)?, subnet)?)?
+        },
+        .PayloadVote => {
+            let vote = read_exactly<types.PayloadAttestationMessage>(bytes, s)?
+            c.settle(move c.gate.payload_attestation(mut c.store, vote)?)?
+            c.store.on_checked_payload_vote(vote)?
+        }
+        .Aggregate => c.settle(move c.gate.aggregate(mut c.store, read_exactly<types.SignedAggregateAndProof>(bytes, s)?)?)?,
+        .Bid => c.gate.bid(mut c.store, read_exactly<types.SignedExecutionPayloadBid>(bytes, s)?)?,
+        .Preferences => c.gate.proposer_preferences(mut c.store, read_exactly<types.SignedProposerPreferences>(bytes, s)?)?,
+        .Column(subnet) => {
+            let column = read_exactly<types.DataColumnSidecar>(bytes, s)?
+            let commitments = c.gate.column(mut c.store, column, subnet)?
+            c.gate.settle_column(c.store, column, sidecars.is_column_proved(c.setup, column, commitments))?
+        }
+        .ProposerSlashing => c.gate.proposer_slashing(mut c.store, read_exactly<types.ProposerSlashing>(bytes, s)?)?,
+        .AttesterSlashing => c.gate.attester_slashing(mut c.store, read_exactly<types.AttesterSlashing>(bytes, s)?)?,
+        // This program doesn't follow the others.
+        _ => fail Unreadable {},
+    }
+}
+
+priv fn Court.judge(mut c: Court, topic: libp2p.gossip.Topic, entry: Entry) -> Verdict needs { bls.Blst, kzg.Ckzg } {
+    let s = c.rules_at(entry.time)
+    try {
+        c.ask(topic, entry.ssz, s)?
+        .Good
+    } catch {
+        Unreadable {} => .Wrong("it can't be read"),
+        transition.Invalid { why } => .Wrong("the state transition or fork choice refuses it: $why"),
+        gossip_rules.Refusal.Known(_) => .Known,
+        gossip_rules.Refusal.Ignore(why) => .Ignored(why),
+        gossip_rules.Refusal.Reject(why) => .Wrong(why),
+    }
+}
+
+priv fn Court.blame(mut c: Court, text: str) {
+    c.lines.push("WRONG: $text")
+    c.faults += 1
+}
+
+/// What a message is, for people.
+priv fn Court.describe(c: Court, topic: libp2p.gossip.Topic, entry: Entry, from: str) -> str {
+    let s = c.rules_at(entry.time)
+    let slot = match (try slot_of(topic, entry.ssz, s)) {
+        .Ok(.Some(slot)) => " of slot $slot",
+        _ => "",
+    }
+    let start = c.store.genesis_time_ms
+    let time = if entry.time < start { 0 } else { entry.time - start }
+    let hash = std.enc.hex_str(std.crypto.sha256(entry.ssz))
+    "$topic$slot, ${entry.ssz.len()} bytes, hash ${hash[..16]}, came ${time % s.slot_duration_ms} ms into slot ${time / s.slot_duration_ms}, $from"
+}
+
+/// Tries those again that wait. Gives whether one of them can have helped others.
+priv fn Court.try_again(mut c: Court) -> bool needs { bls.Blst, kzg.Ckzg } {
+    let helps = false
+    for one in move std.mem.take(mut c.waiting) {
+        let place = c.tally(kind_of(one.topic))
+        match c.judge(one.topic, one.entry) {
+            .Good => {
+                c.tallies[place].good += 1
+                c.tallies[place].late += 1
+                if one.topic == .Block || one.topic == .Payload { helps = true }
+            }
+            .Known => c.tallies[place].known += 1,
+            .Ignored(_) => {
+                if (c.store.time_ms.saturating_sub(one.entry.time)) / c.s.slot_duration_ms <= PATIENT_SLOTS {
+                    c.waiting.push(move one)
+                } else {
+                    c.give_up(one)
+                }
+            }
+            .Wrong(why) => {
+                c.tallies[place].wrong += 1
+                let text = c.describe(one.topic, one.entry, "waited")
+                c.blame("$text: $why")
+            }
+        }
+    }
+    helps
+}
+
+priv fn Court.give_up(mut c: Court, one: Waiting) {
+    let place = c.tally(kind_of(one.topic))
+    if c.tallies[place].ignored.find_index({ other => other.0 == one.why }) is .Some(at) {
+        c.tallies[place].ignored[at].1 += 1
+    } else {
+        c.tallies[place].ignored.push((one.why.clone(), 1))
+        let text = c.describe(one.topic, one.entry, "the first of its kind")
+        c.lines.push("ignored: $text: ${one.why}")
+    }
+}
+
+/// Adds a block or a payload that was asked for, unless it is there already. Gives why it can't be added.
+priv fn Court.add_asked(mut c: Court, entry: Entry) -> Option<str> needs { bls.Blst } {
+    let s = c.rules_at(entry.time)
+    try {
+        if entry.way == .AskedBlock {
+            let signed = read_exactly<types.SignedBeaconBlock>(entry.ssz, s)?
+            // The first block is trusted, and so is all before it.
+            if signed.message.slot > c.store.blocks[0].slot && c.add_block(signed)? { c.asked.0 += 1 }
+        } else {
+            let signed = read_exactly<types.SignedExecutionPayloadEnvelope>(entry.ssz, s)?
+            if signed.message.payload.slot_number <= c.store.blocks[0].slot { return .None }
+            let begun = c.gate.envelope(mut c.store, signed)?
+            c.store.finish_payload(begun, .Valid)?
+            c.asked.1 += 1
+        }
+        .None
+    } catch {
+        Unreadable {} => .Some("it can't be read"),
+        transition.Invalid { why } => .Some(why),
+        gossip_rules.Refusal.Known(_) => .None,
+        gossip_rules.Refusal.Ignore(why) | gossip_rules.Refusal.Reject(why) => .Some(why),
+    }
+}
+
+/// Goes on with all that waits, for as long as something of it helps the rest.
+priv fn Court.go_on(mut c: Court) needs { bls.Blst, kzg.Ckzg } {
+    let helps = true
+    while helps {
+        helps = c.try_again()
+        for held in move std.mem.take(mut c.held) {
+            match c.add_asked(held.entry) {
+                .None => { helps = true }
+                .Some(why) => c.held.push(Kept { entry: held.entry.clone(), from: held.from.clone(), why }),
+            }
+        }
+    }
+}
+
+/// Takes the next message. `from` says who has sent it.
+fn Court.hear(mut c: Court, move entry: Entry, from: str) needs { bls.Blst, kzg.Ckzg } {
+    c.go_to(entry.time)
+    let .Gossip(_, topic) = entry.way else {
+        // Blocks and payloads that were asked for can come in any order.
+        c.held.push(Kept { entry: move entry, from: from.clone(), why: "" })
+        return c.go_on()
+    }
+    let place = c.tally(kind_of(topic))
+    let name = topic.name([0; 4])
+    let text: Vec<u8> = []
+    text.push_bytes(std.bytes.of_str(name))
+    text.push_bytes(entry.ssz)
+    let digest = Digest { bytes: std.crypto.sha256(text) }
+    if c.seen.contains(digest) {
+        c.tallies[place].again += 1
+    } else if topic is .Vote(_) {
+        let s = c.rules_at(entry.time)
+        if (try slot_of(topic, entry.ssz, s)) is .Ok(.Some(slot)) {
+            let row = c.votes_of(slot)
+            c.votes[row].heard += 1
+            if entry.time < c.store.genesis_time_ms + (slot + 1) * s.slot_duration_ms { c.votes[row].in_time += 1 }
+        }
+    }
+    c.seen.insert(digest, true)
+    c.tallies[place].count += 1
+    match c.judge(topic, entry) {
+        .Good => {
+            c.tallies[place].good += 1
+            if topic == .Block || topic == .Payload { c.go_on() }
+        }
+        .Known => c.tallies[place].known += 1,
+        .Ignored(why) => c.waiting.push(Waiting { entry: move entry, topic, why }),
+        .Wrong(why) => {
+            c.tallies[place].wrong += 1
+            if c.tallies[place].wrong <= MOST_SHOWN {
+                let text = c.describe(topic, entry, from)
+                c.blame("$text: $why")
+            } else {
+                c.faults += 1
+            }
+        }
+    }
+}
+
+/// Gives up what still waits, and says what became of all.
+fn Court.report(mut c: Court) -> Vec<str> {
+    for one in std.mem.take(mut c.waiting) { c.give_up(one) }
+    for held in std.mem.take(mut c.held) {
+        c.blame("a ${if held.entry.way == .AskedBlock { "block" } else { "payload" }} of ${held.entry.ssz.len()} bytes that was asked for, ${held.from}: ${held.why}")
+    }
+    let head = c.store.blocks[c.store.blocks.len() - 1]
+    let report = ["${c.store.blocks.len() - 1} blocks were added up to slot ${head.slot}; ${c.asked.0} of them and ${c.asked.1} payloads were asked for"]
+    for t in c.tallies {
+        report.push("${t.kind}: ${t.count}, and ${t.again} times one again; right ${t.good}, of which ${t.late} had to wait; known ${t.known}; wrong ${t.wrong}")
+        for (why, count) in t.ignored { report.push("   ignored $count: $why") }
+    }
+    c.votes.sort_by_key({ v => v.slot })
+    for v in c.votes {
+        if v.heard + v.in_block > 0 { report.push("votes for slot ${v.slot}: ${v.heard}, of which ${v.in_time} came before the next; a block has ${v.in_block}") }
+    }
+    report
+}
