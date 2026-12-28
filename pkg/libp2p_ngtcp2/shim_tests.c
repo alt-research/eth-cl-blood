@@ -471,6 +471,20 @@ static void all_full(void) {
     free_side(&b);
 }
 
+/* Much comes at once when a gap closes, and the room for that isn't kept. */
+static void after_gaps(void) {
+    static uint8_t bytes[1000000], out[1000000];
+    side a = new_side(0);
+    lq_event event;
+    a.c = lq_dial(a.tls, &THERE, &SETTINGS, SECOND);
+    for (size_t size = 1000; size <= sizeof(bytes); size *= 10) {
+        CHECK(add_data(a.c, 0, bytes, size) == 0);
+        CHECK(lq_next(a.c, &event) == 1 && event.size == size && lq_take(a.c, event.value, out, size) == 1);
+        CHECK(lq_next(a.c, &event) == 0 && a.c->bytes_room <= 131072);
+    }
+    free_side(&a);
+}
+
 /* The other side takes another name for this one and gives the old one back, as it may at any time. */
 static void other_names(void) {
     static uint8_t bytes[1000];
@@ -798,6 +812,7 @@ int main(void) {
     time_goes_back();
     turns();
     all_full();
+    after_gaps();
     other_names();
     offers();
     other_answer();

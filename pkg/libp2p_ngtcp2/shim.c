@@ -77,6 +77,9 @@
 /* What a stream may have waiting here. The rest of it waits in Blood. */
 #define MOST_AHEAD 65536
 
+/* The room for data that stays once Blood has taken it. Much more comes at once when a gap closes. */
+#define MOST_ROOM 131072
+
 /* The most packets that are taken from a socket or given to it in one call. */
 #define MOST_AT_ONCE 64
 
@@ -963,6 +966,11 @@ int32_t lq_name(connection *c, uint64_t *number) {
 int32_t lq_next(connection *c, lq_event *out) {
     if (c->events_taken == c->events_size) {
         c->events_taken = c->events_size = c->bytes_size = 0;
+        if (c->bytes_room > MOST_ROOM) {
+            free(c->bytes);
+            c->bytes = NULL;
+            c->bytes_room = 0;
+        }
         return 0;
     }
     *out = c->events[c->events_taken++];
