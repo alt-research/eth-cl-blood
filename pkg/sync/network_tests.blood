@@ -1,0 +1,687 @@
+/// A made up network: a chain with empty slots, branches and other chains, honest peers and bad
+/// ones, a program that applies what it gets, and a clock. Everything comes from a seed, so each run
+/// can be repeated.
+namespace sync
+
+/// Numbers that look random.
+priv struct Dice { state: u64 }
+
+priv fn dice_of(seed: u64) -> Dice { Dice { state: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1 } }
+
+/// A number less than `sides`, or 0.
+priv fn roll(mut dice: Dice, sides: u64) -> u64 {
+    let x = dice.state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    dice.state = x
+    (x >> 11) % std.num.max<u64>(sides, 1)
+}
+
+priv fn some_root(mut dice: Dice) -> [u8; 32] {
+    let root: [u8; 32] = [0; 32]
+    for i in 0..4u64 { std.bytes.store_u64_le_slice(mut root, i * 8, roll(mut dice, 1 << 50) + 1) }
+    root
+}
+
+/// How a peer behaves.
+@derive(Copy, Eq, Show)
+priv enum Nature {
+    Honest
+    /// Honest, but it gives only a few blocks at a time.
+    Brief
+    /// Honest, but it breaks off now and then, or says that it has too much to do.
+    Shaky
+    Slow
+    Silent
+    /// Says that all slots are empty, or that it doesn't have anything.
+    Empty
+    /// Leaves out blocks at the start, in the middle or at the end.
+    Holes
+    /// Gives blocks that nobody made.
+    Fakes
+    /// Has a branch with an invalid block.
+    Invalid
+    /// Its blocks have wrong signatures.
+    Unsigned
+    /// Has no columns or envelopes.
+    Withholder
+    /// Its columns and envelopes are wrong.
+    Forger
+    /// Says that it is far ahead.
+    Boaster
+    /// On a chain that left ours before the final block.
+    Stranger
+}
+
+const BAD_NATURES: [Nature; 11] = [
+    .Slow, .Silent, .Empty, .Holes, .Fakes, .Invalid, .Unsigned, .Withholder, .Forger, .Boaster, .Stranger,
+]
+
+/// A block of the made up world.
+@derive(Copy)
+priv struct Made {
+    facts: Facts
+    is_invalid: bool
+}
+
+priv struct Host {
+    id: u64
+    nature: Nature
+    /// Which chain it has, and how many blocks of it.
+    chain: u64
+    height: u64
+    columns: std.BitSet128
+    delay: u64
+    earliest: u64
+    open: [u64; 6]
+    is_here: bool
+}
+
+/// An answer on its way.
+priv struct Letter {
+    at: u64
+    request: Request
+}
+
+priv struct World {
+    dice: Dice
+    made: Vec<Made>
+    /// Blocks by their place in `made`. The first chain is the right one.
+    chains: Vec<Vec<u64>>
+    hosts: Vec<Host>
+    letters: Vec<Letter>
+    config: Config
+    now: u64
+    own: std.BitSet128
+    window: Window
+    /// The place of the final block in the right chain, from which the node starts.
+    anchor: u64
+    /// The epoch that is final for the peers, and the place of its block. And from which one the node
+    /// starts if it is started again.
+    final_epoch: u64
+    final_at: u64
+    start_at: u64
+    /// What the node has: blocks, payloads.
+    applied: Vec<bool>
+    paid: Vec<bool>
+    record: Record
+    /// Parts that the program has, and when it is through with the first.
+    work: Vec<Part<u64>>
+    work_until: u64
+    last_slot: u64
+    /// How many peers of each sort had to go.
+    left_good: u64
+    left_bad: u64
+    /// What went wrong.
+    trouble: str
+    /// What happened, if someone wants to read it.
+    is_watched: bool
+    log: Vec<str>
+    points: Vec<u64>
+}
+
+// ── Making a world ──
+
+/// Adds blocks to a chain up to a slot. One of them may be invalid.
+priv fn grow_chain(mut w: World, chain: u64, to: u64, late_from: u64, gaps: u64, invalid_at: u64) {
+    let count = w.chains[chain].len()
+    let last = w.made[w.chains[chain][count - 1]].facts
+    let slot = last.slot + 1
+    let is_long_gap = roll(mut w.dice, 3) == 0
+    while slot <= to {
+        if roll(mut w.dice, 100) < gaps {
+            slot += 1
+            continue
+        }
+        if is_long_gap && roll(mut w.dice, 60) == 0 {
+            slot += roll(mut w.dice, 70)
+            is_long_gap = false
+            continue
+        }
+        let facts = Facts { slot, root: some_root(mut w.dice), parent: last.root, blobs: roll(mut w.dice, 4) }
+        if slot >= late_from {
+            facts.has_envelope = true
+            facts.payload = some_root(mut w.dice)
+            facts.parent_payload = if last.has_envelope && roll(mut w.dice, 5) > 0 { last.payload } else { last.parent_payload }
+        }
+        w.chains[chain].push(w.made.len())
+        w.made.push(Made { facts, is_invalid: slot >= invalid_at && last.slot < invalid_at })
+        last = facts
+        slot += 1
+    }
+}
+
+priv fn columns_from(mut dice: Dice, count: u64) -> std.BitSet128 {
+    let columns = std.BitSet128.empty()
+    while columns.count_ones() < count { let _ = columns.set(roll(mut dice, 128)) }
+    columns
+}
+
+/// A world with a chain of about `length` slots before and after the final block.
+priv fn new_world(seed: u64, length: u64, bad: [Nature]) -> World {
+    let dice = dice_of(seed)
+    let config = Config { genesis_ms: 5_000, slot_ms: 12_000, slots_per_epoch: 32, secret: [7; 16] }
+    let first = Facts { slot: 0, root: some_root(mut dice), parent: [0; 32] }
+    let gaps = [0u64, 5, 30, 70][roll(mut dice, 4)]
+    let w = World {
+        dice: move dice, made: [Made { facts: first, is_invalid: false }], chains: [[0]], hosts: [], letters: [], config, now: 0
+        own: std.BitSet128.empty(), window: Window { blocks: 0, columns: 0 }, anchor: 0, final_epoch: 0, final_at: 0, start_at: 0, applied: [], paid: []
+        record: Record.start(first), work: [], work_until: 0, last_slot: 0, left_good: 0, left_bad: 0, trouble: "", is_watched: false, log: [], points: []
+    }
+    let before = length / 2 + roll(mut w.dice, length)
+    let after = length / 2 + roll(mut w.dice, length)
+    let late_from = [0u64, before / 2, before + after / 2, std.u64.MAX][roll(mut w.dice, 4)]
+    grow_chain(mut w, 0, before, late_from, gaps, std.u64.MAX)
+    w.anchor = w.chains[0].len() - 1
+    grow_chain(mut w, 0, before + after, late_from, gaps, std.u64.MAX)
+    // The last slots shouldn't be empty.
+    grow_chain(mut w, 0, before + after + 1, late_from, 0, std.u64.MAX)
+    let count = w.chains[0].len()
+    w.last_slot = w.made[w.chains[0][count - 1]].facts.slot
+    // All agree on the first few of the new blocks.
+    let first_epoch = w.made[w.chains[0][w.anchor]].facts.slot / 32
+    let last_epoch = w.last_slot.saturating_sub(40) / 32
+    w.final_epoch = first_epoch + (if last_epoch > first_epoch { roll(mut w.dice, last_epoch - first_epoch + 1) } else { 0 })
+    w.final_at = std.num.max<u64>(index_at(w, 0, w.final_epoch * 32), w.anchor)
+    // A short branch, one with an invalid block, and a chain that left before the final block.
+    let shared = count - w.final_at
+    let ends = [count - 1 - roll(mut w.dice, std.num.min<u64>(shared, 20)), w.final_at + roll(mut w.dice, shared), roll(mut w.dice, w.anchor)]
+    for i in 0..3u64 {
+        w.chains.push(w.chains[0][..ends[i] + 1].to_vec())
+        let from = w.made[w.chains[i + 1][w.chains[i + 1].len() - 1]].facts.slot
+        let invalid_at = if i == 1 { from + 1 + roll(mut w.dice, 10) } else { std.u64.MAX }
+        let to = if i == 0 { w.last_slot - roll(mut w.dice, 3) } else { w.last_slot }
+        grow_chain(mut w, i + 1, to, late_from, gaps, invalid_at)
+    }
+    w.now = config.genesis_ms + (w.last_slot + 1) * config.slot_ms + roll(mut w.dice, 12_000)
+    if roll(mut w.dice, 2) == 0 { w.window.blocks = roll(mut w.dice, before) }
+    w.window.columns = if roll(mut w.dice, 3) == 0 { w.window.blocks } else { roll(mut w.dice, before + after) }
+    w.applied = Vec.filled(w.made.len(), false)
+    w.paid = Vec.filled(w.made.len(), false)
+    w.start_at = w.anchor
+    let start = w.chains[0][w.anchor]
+    w.applied[start] = true
+    w.record = Record.start(w.made[start].facts)
+    add_hosts(mut w, bad)
+    w
+}
+
+/// Honest peers that have all together, and the bad ones.
+priv fn add_hosts(mut w: World, bad: [Nature]) {
+    let keeps_all = roll(mut w.dice, 6) == 0
+    w.own = if keeps_all { std.BitSet128.from_bits(std.u64.MAX, std.u64.MAX) } else { columns_from(mut w.dice, 8) }
+    let sort = roll(mut w.dice, 3)
+    let honest = 3 + roll(mut w.dice, 6)
+    // Nobody has one of the node's columns, but any half is enough.
+    let lacking = std.BitSet128.empty()
+    if sort == 2 { for i in 0..128u64 { if w.own.get(i) && lacking.is_empty() { let _ = lacking.set(i) } } }
+    for i in 0..honest {
+        let nature: Nature = [Nature.Honest, .Honest, .Brief, .Shaky][if i < 2 { 0 } else { roll(mut w.dice, 4) }]
+        let count = if i < 2 { 128 } else { 4 + roll(mut w.dice, 100) }
+        let columns = columns_from(mut w.dice, count).difference(lacking)
+        // Some only have a branch, or are a bit behind.
+        let is_behind = i >= 2 && roll(mut w.dice, 3) == 0
+        let chain: u64 = if i >= 2 && roll(mut w.dice, 5) == 0 { 1 } else { 0 }
+        let height = w.chains[chain].len()
+        if is_behind { height = height - roll(mut w.dice, height / 2) }
+        let earliest = if i >= 2 && roll(mut w.dice, 3) == 0 { roll(mut w.dice, w.last_slot) } else { 0 }
+        let delay = 20 + roll(mut w.dice, 300)
+        w.hosts.push(Host { id: w.hosts.len() + 1, nature, chain, height, columns, delay, earliest, open: [0; 6], is_here: true })
+    }
+    for nature in bad {
+        let chain: u64 = match nature { .Invalid => 2, .Stranger => 3, _ => 0 }
+        // The bad ones are quick, so that they are asked first.
+        let delay = if nature == .Slow { 3_000 + roll(mut w.dice, 9_000) } else { 1 + roll(mut w.dice, 60) }
+        w.hosts.push(Host {
+            id: w.hosts.len() + 1, nature, chain, height: w.chains[chain].len(), columns: std.BitSet128.from_bits(std.u64.MAX, std.u64.MAX)
+            delay, earliest: 0, open: [0; 6], is_here: true
+        })
+    }
+}
+
+/// Where the last block of a chain is that isn't after a slot.
+priv fn index_at(w: World, chain: u64, slot: u64) -> u64 {
+    let i = w.chains[chain].len() - 1
+    while i > 0 && w.made[w.chains[chain][i]].facts.slot > slot { i -= 1 }
+    i
+}
+
+priv fn status_of(w: World, host: Host) -> Status {
+    let top = w.made[w.chains[host.chain][host.height - 1]].facts
+    // Whoever hasn't got so far yet has the final block from which the node starts.
+    let epoch = if top.slot >= w.final_epoch * 32 { w.final_epoch } else { w.made[w.chains[0][w.anchor]].facts.slot / 32 }
+    let final_block = w.made[w.chains[host.chain][index_at(w, host.chain, epoch * 32)]].facts
+    let status = Status {
+        fork_digest: [0; 4], finalized: types.Checkpoint { epoch, root: final_block.root }, head_root: top.root, head_slot: top.slot
+        earliest_slot: host.earliest
+    }
+    if top.slot < epoch * 32 { status.finalized.epoch = 0 }
+    if host.nature == .Boaster {
+        status.head_slot = (w.now - w.config.genesis_ms) / w.config.slot_ms
+        status.head_root = [99; 32]
+    }
+    status
+}
+
+/// Whether a peer never does anything wrong.
+priv fn is_good(nature: Nature) -> bool { nature == .Honest || nature == .Brief || nature == .Shaky }
+
+priv fn host_at(w: World, id: u64) -> Option<u64> { w.hosts.find_index() { host => host.id == id } }
+
+priv fn made_at(w: World, root: [u8; 32]) -> Option<u64> { w.made.find_index() { made => made.facts.root == root } }
+
+// ── What peers answer ──
+
+/// What a program has for a block: its place in the world, and whether its signature is right.
+priv fn block_token(place: u64, is_signed: bool) -> u64 { place * 2 + (if is_signed { 0 } else { 1 }) }
+
+priv fn item_of(w: World, place: u64, is_signed: bool) -> BlockItem<u64> {
+    BlockItem { facts: w.made[place].facts, size: 1000, data: block_token(place, is_signed) }
+}
+
+/// The blocks that a peer gives for a request.
+priv fn blocks_for(mut w: World, h: u64, request: Request) -> Vec<BlockItem<u64>> {
+    let nature = w.hosts[h].nature
+    let found: Vec<u64> = []
+    let chain = w.hosts[h].chain
+    for i in 0..w.hosts[h].height {
+        let place = w.chains[chain][i]
+        let facts = w.made[place].facts
+        let is_asked = if request.kind == .Blocks {
+            facts.slot >= request.from && facts.slot < request.from + request.count && facts.slot >= w.hosts[h].earliest
+        } else {
+            request.wanted[0].root == facts.root
+        }
+        // Nobody has the block of slot 0.
+        if is_asked && facts.slot > 0 { found.push(place) }
+    }
+    let count = found.len()
+    match nature {
+        .Empty | .Boaster => found.clear(),
+        .Brief => found.truncate(1 + roll(mut w.dice, 20)),
+        .Holes => {
+            if count > 0 {
+                match roll(mut w.dice, 4) {
+                    0 => found.truncate(roll(mut w.dice, count)),
+                    1 => found.drop_front(roll(mut w.dice, count)),
+                    2 => { let _ = found.try_remove(roll(mut w.dice, count)) }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    let blocks: Vec<BlockItem<u64>> = []
+    for place in found { blocks.push(item_of(w, place, nature != .Unsigned)) }
+    if nature == .Fakes {
+        let parent = some_root(mut w.dice)
+        for i in 0..blocks.len() {
+            let root = if request.kind == .Blocks { some_root(mut w.dice) } else { blocks[i].facts.root }
+            blocks[i].facts.root = root
+            blocks[i].facts.parent = parent
+            blocks[i].data = 1
+            parent = root
+        }
+    }
+    blocks
+}
+
+/// What a program has for an envelope or a column: the place of its block, its number and whether it
+/// is right. Envelopes have the number 128.
+priv fn side_token(place: u64, index: u64, is_right: bool) -> u64 { (place * 256 + index) * 2 + (if is_right { 0 } else { 1 }) }
+
+/// Whether the payload of a block is in a chain, or may come to be.
+priv fn is_paid(w: World, chain: u64, i: u64) -> bool {
+    if i + 1 >= w.chains[chain].len() { return true }
+    builds_on_payload(w.made[w.chains[chain][i + 1]].facts, w.made[w.chains[chain][i]].facts)
+}
+
+priv fn sides_for(mut w: World, h: u64, request: Request) -> Vec<SideItem<u64>> {
+    let nature = w.hosts[h].nature
+    let sides: Vec<SideItem<u64>> = []
+    if nature == .Withholder || nature == .Empty || nature == .Boaster { return sides }
+    let is_envelope = request.kind == .Envelopes || request.kind == .EnvelopeRoots
+    let is_range = request.kind == .Envelopes || request.kind == .Columns
+    let chain = w.hosts[h].chain
+    let blocks: u64 = 0
+    let most = if nature == .Brief { 1 + roll(mut w.dice, 20) } else { std.u64.MAX }
+    for i in 0..w.hosts[h].height {
+        let place = w.chains[chain][i]
+        let facts = w.made[place].facts
+        let columns = request.columns
+        if is_range {
+            if facts.slot < request.from || facts.slot >= request.from + request.count { continue }
+        } else {
+            let is_wanted = false
+            for one in request.wanted {
+                if one.root == facts.root {
+                    is_wanted = true
+                    columns = one.columns
+                }
+            }
+            if !is_wanted { continue }
+        }
+        if facts.slot < w.hosts[h].earliest || blocks >= most { continue }
+        if facts.has_envelope && !is_paid(w, chain, i) { continue }
+        if is_envelope {
+            if !facts.has_envelope { continue }
+            sides.push(SideItem { root: facts.root, slot: facts.slot, size: 5000, data: side_token(place, 128, nature != .Forger) })
+            blocks += 1
+            continue
+        }
+        if facts.blobs == 0 { continue }
+        blocks += 1
+        for index in 0..128u64 {
+            if !columns.get(index) || !w.hosts[h].columns.get(index) { continue }
+            sides.push(SideItem { root: facts.root, slot: facts.slot, index, size: 2000, data: side_token(place, index, nature != .Forger || index % 3 > 0) })
+        }
+    }
+    sides
+}
+
+/// Sends a request to a peer. It answers after a while, or never.
+priv fn send(mut w: World, move request: Request) {
+    let .Some(h) = host_at(w, request.peer) else {
+        w.trouble = "a request to nobody"
+        return
+    }
+    let line = index_of(request.kind)
+    w.hosts[h].open[line] += 1
+    if w.hosts[h].open[line] > MOST_OPEN { w.trouble = "${w.hosts[h].open[line]} requests at once: ${request.kind} at ${request.peer}" }
+    let is_range = request.kind == .Blocks || request.kind == .Envelopes || request.kind == .Columns
+    if is_range && (request.count == 0 || request.count > 128) { w.trouble = "a request for ${request.count} slots" }
+    if !is_range && (request.wanted.len() == 0 || request.wanted.len() > 128) { w.trouble = "a request for ${request.wanted.len()} roots" }
+    if request.kind == .Columns && request.columns.is_empty() { w.trouble = "a request for no columns" }
+    let delay = w.hosts[h].delay + roll(mut w.dice, w.hosts[h].delay)
+    if w.hosts[h].nature == .Silent { delay = 1 << 40 }
+    w.letters.push(Letter { at: w.now + delay, request: move request })
+}
+
+priv fn deliver(mut w: World, mut s: Sync<u64>, i: u64) {
+    let Ok(letter) = try w.letters.swap_remove(i) else { return }
+    let .Some(h) = host_at(w, letter.request.peer) else { return }
+    let request = letter.request
+    w.hosts[h].open[index_of(request.kind)] -= 1
+    if w.is_watched { w.log.push("${w.now}: ${request.id} ${request.peer} answers ${request.kind} ${request.from} + ${request.count}, ${request.wanted.len()} roots") }
+    let end: End = .Done
+    let nature = w.hosts[h].nature
+    if nature == .Shaky {
+        match roll(mut w.dice, 12) {
+            0 => {
+                s.on_end(request.id, .Busy, w.now)
+                return
+            }
+            1 => end = .Cut,
+            _ => {}
+        }
+    }
+    if nature == .Empty && roll(mut w.dice, 3) == 0 {
+        s.on_end(request.id, .Missing, w.now)
+        return
+    }
+    if request.kind == .Blocks || request.kind == .BlockRoots {
+        let blocks = blocks_for(mut w, h, request)
+        if end == .Cut { blocks.truncate(blocks.len() / 2) }
+        s.on_blocks(request.id, move blocks, end, w.now)
+    } else {
+        let sides = sides_for(mut w, h, request)
+        if end == .Cut { sides.truncate(sides.len() / 2) }
+        s.on_sides(request.id, move sides, end, w.now)
+    }
+}
+
+// ── The program ──
+
+/// What is wrong with a unit, if anything is.
+priv fn check_unit(mut w: World, unit: Unit<u64>, goal: Goal) -> Option<Flaw> {
+    let .Some(place) = made_at(w, unit.facts.root) else { return .Some(.Block) }
+    let facts = w.made[place].facts
+    if unit.block is .Some(token) {
+        if token % 2 == 1 { return .Some(.Signature) }
+        if token / 2 != place { w.trouble = "another block than its facts say" }
+    } else if !w.applied[place] {
+        w.trouble = "a block is neither here nor in the unit"
+    }
+    if goal != .Backward {
+        // The parent has to be here, with its payload if that counts.
+        let .Some(parent) = made_at(w, facts.parent) else {
+            w.trouble = "a block without a parent"
+            return .Some(.Block)
+        }
+        if unit.block.is_some() && !w.applied[parent] { w.trouble = "a block before its parent" }
+        if unit.block.is_some() && builds_on_payload(facts, w.made[parent].facts) && !w.paid[parent] { w.trouble = "a block before the payload that it builds on" }
+        if w.made[place].is_invalid { return .Some(.Block) }
+    }
+    if unit.envelope is .Some(token) { if token != side_token(place, 128, true) { return .Some(.Envelope) } }
+    let wrong = std.BitSet128.empty()
+    let here = std.BitSet128.empty()
+    for column in unit.columns {
+        if here.get(column.index) { w.trouble = "a column twice" }
+        let _ = here.set(column.index)
+        if column.data != side_token(place, column.index, true) { let _ = wrong.set(column.index) }
+    }
+    if !wrong.is_empty() { return .Some(.Columns(wrong)) }
+    if here != unit.here { w.trouble = "other columns than it says" }
+    // The blobs count with the block, or with its payload.
+    let is_needed = facts.blobs > 0 && facts.slot >= w.window.columns && (!facts.has_envelope || unit.envelope.is_some())
+    if is_needed && !w.own.difference(here).is_empty() && here.count_ones() < HALF { w.trouble = "columns are missing" }
+    .None
+}
+
+/// Applies the first part that the program has.
+priv fn apply(mut w: World, mut s: Sync<u64>) {
+    let Ok(part) = try w.work.remove(0) else { return }
+    let Part { id, goal, units } = move part
+    let done: u64 = 0
+    let flaw: Option<Flaw> = .None
+    for unit in units {
+        // Now and then the execution client doesn't answer.
+        flaw = if roll(mut w.dice, 400) == 0 { .Some(.Unready) } else { check_unit(mut w, unit, goal) }
+        if flaw.is_some() { break }
+        let place = made_at(w, unit.facts.root) ?? 0
+        w.applied[place] = true
+        if unit.envelope.is_some() { w.paid[place] = true }
+        done += 1
+    }
+    units.drop_front(done)
+    // Sometimes it doesn't keep what it couldn't apply.
+    if flaw.is_some() && roll(mut w.dice, 5) == 0 { units.clear() }
+    if w.is_watched { w.log.push("${w.now}: part $id of $goal: $done of ${units.len() + done} $flaw") }
+    s.on_part(id, done, flaw, move units, w.now)
+    if goal == .Backward && done > 0 {
+        w.record = s.record()
+        if Record.read(w.record.write()) != .Some(w.record) { w.trouble = "a record isn't read as it was written" }
+    }
+    // Two epochs later, a block is final.
+    if goal == .Forward && w.start_at != w.final_at && w.applied[w.chains[0][w.final_at]] {
+        let is_so = false
+        for i in w.final_at..w.chains[0].len() {
+            let place = w.chains[0][i]
+            is_so = is_so || w.applied[place] && w.made[place].facts.slot >= (w.final_epoch + 2) * 32
+        }
+        if is_so {
+            w.start_at = w.final_at
+            let facts = w.made[w.chains[0][w.final_at]].facts
+            s.on_final(w.final_epoch, facts.slot, facts.root, w.now)
+        }
+    }
+    if flaw.is_none() { return }
+    // The others of the same sort can't be applied any more.
+    let others = std.mem.replace(mut w.work, [])
+    for other in move others {
+        if other.goal != goal {
+            w.work.push(move other)
+            continue
+        }
+        let Part { id, units, .. } = move other
+        s.on_part(id, 0, .Some(.Unready), move units, w.now)
+    }
+}
+
+// ── A run ──
+
+priv fn new_node(w: World) -> Sync<u64> {
+    let start = w.made[w.chains[0][w.start_at]].facts
+    let begin = Start { block: start, epoch: if w.start_at == w.final_at && w.final_epoch * 32 >= start.slot { w.final_epoch } else { 0 }, record: w.record }
+    let s: Sync<u64> = Sync.new(Config { genesis_root: .Some(w.made[0].facts.root), ..w.config }, begin, w.own, w.window, w.now)
+    for i in 0..w.made.len() {
+        if !w.applied[i] || w.made[i].facts.slot < start.slot { continue }
+        s.on_block(w.made[i].facts, w.now)
+        if w.paid[i] { s.on_payload(w.made[i].facts.root, w.now) }
+    }
+    for host in w.hosts { if host.is_here { let _ = s.on_peer(host.id, status_of(w, host), host.columns, w.now) } }
+    s
+}
+
+/// Whether the node has the whole right chain.
+priv fn has_all(w: World) -> bool {
+    for i in 0..w.chains[0].len() {
+        let place = w.chains[0][i]
+        let facts = w.made[place].facts
+        if facts.slot < std.num.max<u64>(w.window.blocks, 1) { continue }
+        if !w.applied[place] { return false }
+        if facts.has_envelope && i + 1 < w.chains[0].len() && is_paid(w, 0, i) && !w.paid[place] { return false }
+    }
+    w.record.is_done || w.record.from <= std.num.max<u64>(w.window.blocks, 1)
+}
+
+/// Does what the node says.
+priv fn obey(mut w: World, mut s: Sync<u64>) {
+    let count: u64 = 0
+    loop {
+        let .Some(action) = s.next(w.now) else { break }
+        count += 1
+        if count > 10_000 {
+            w.trouble = "it never has enough"
+            break
+        }
+        match move action {
+            .Ask(request) => send(mut w, move request),
+            .Stop { peer, request } => {
+                let .Some(i) = w.letters.find_index() { letter => letter.request.id == request } else { continue }
+                let line = index_of(w.letters[i].request.kind)
+                let _ = w.letters.try_remove(i)
+                if host_at(w, peer) is .Some(h) { w.hosts[h].open[line] -= 1 }
+            }
+            .Take(part) => {
+                if w.work.len() == 0 { w.work_until = w.now + 10 + roll(mut w.dice, 20 * part.units.len()) }
+                w.work.push(move part)
+            }
+            .Leave(leave) => {
+                let .Some(h) = host_at(w, leave.peer) else { continue }
+                if is_good(w.hosts[h].nature) { w.left_good += 1 } else { w.left_bad += 1 }
+                w.hosts[h].is_here = false
+            }
+        }
+    }
+    let report = s.report()
+    if report.requests > MOST_REQUESTS { w.trouble = "${report.requests} requests" }
+    if report.batches > 2 * MOST_BATCHES + 2 * MOST_BACK { w.trouble = "${report.batches} batches" }
+    if report.lookups > MOST_LOOKUPS { w.trouble = "${report.lookups} searches" }
+    if report.bytes > MOST_BYTES { w.trouble = "${report.bytes} bytes" }
+}
+
+/// Lets a node run until it has everything. Gives what went wrong, or an empty text.
+priv fn play(mut w: World, restarts: u64) -> str {
+    let restarts_left = restarts
+    let s = new_node(w)
+    let steps: u64 = 0
+    let next_restart = if restarts > 0 { 20 + roll(mut w.dice, 150) } else { std.u64.MAX }
+    let start = w.now
+    loop {
+        obey(mut w, mut s)
+        if w.is_watched { watch(mut w, s) }
+        if w.trouble != "" { return w.trouble.clone() }
+        w.record = s.record()
+        if has_all(w) && w.work.len() == 0 { return "" }
+        steps += 1
+        if w.now > start + 1_800_000 || steps > 200_000 {
+            let report = s.report()
+            return "it doesn't end: $report"
+        }
+        if steps == next_restart {
+            restarts_left -= 1
+            next_restart = if restarts_left > 0 { steps + 20 + roll(mut w.dice, 150) } else { std.u64.MAX }
+            w.letters.clear()
+            w.work.clear()
+            for h in 0..w.hosts.len() { w.hosts[h].open = [0; 6] }
+            s = new_node(w)
+            continue
+        }
+        // The next thing that happens.
+        let at = std.num.max<u64>(s.wake_at(), w.now)
+        let letter: Option<u64> = .None
+        for i in 0..w.letters.len() {
+            if w.letters[i].at <= at {
+                at = w.letters[i].at
+                letter = .Some(i)
+            }
+        }
+        if w.work.len() > 0 && w.work_until <= at {
+            w.now = std.num.max<u64>(w.now, w.work_until)
+            apply(mut w, mut s)
+            if w.work.len() > 0 { w.work_until = w.now + 10 + roll(mut w.dice, 20 * w.work[0].units.len()) }
+            continue
+        }
+        w.now = std.num.max<u64>(w.now, at)
+        if letter is .Some(i) { deliver(mut w, mut s, i) }
+    }
+}
+
+/// Runs many worlds. Gives the first trouble.
+priv fn play_all(seeds: u64, first: u64, length: u64, restarts: u64, bad: [Nature]) -> str {
+    for seed in first..first + seeds {
+        let w = new_world(seed, length, bad)
+        let trouble = play(mut w, restarts)
+        if trouble != "" { return "seed $seed: $trouble" }
+        if w.left_good > 0 { return "seed $seed: ${w.left_good} honest peers had to go" }
+    }
+    ""
+}
+
+test "among honest peers, the node gets the whole chain" {
+    assert play_all(150, 1, 60, 0, []) == ""
+}
+
+test "with a restart now and then, it still gets the whole chain" {
+    assert play_all(100, 1000, 60, 3, []) == ""
+}
+
+test "one bad peer of each sort doesn't stop it" {
+    for nature in BAD_NATURES {
+        let trouble = play_all(20, 2000, 60, 0, [nature])
+        if trouble != "" { assert "$nature: $trouble" == "" }
+    }
+}
+
+test "many bad peers don't stop it" {
+    assert play_all(50, 3000, 60, 1, BAD_NATURES) == ""
+}
+
+/// Writes down who has got points.
+priv fn watch(mut w: World, s: Sync<u64>) {
+    let line = "".clone()
+    for b in s.forward.batches { line.push(" [${b.from} ${b.to} ${b.state} of ${b.source} ${b.units.len()}${if b.is_linked { " linked" } else { "" }}${if b.is_extra { " extra" } else { "" }} before ${b.before} fails ${b.fails} doubts ${b.doubts}]") }
+    if line != "" { w.log.push("     $line") }
+    while w.points.len() < w.hosts.len() { w.points.push(0) }
+    for h in 0..w.hosts.len() {
+        let points: u64 = if place_of(s.d.peers, w.hosts[h].id) is .Some(i) { s.d.peers.list[i].points } else { 999 }
+        if points == w.points[h] { continue }
+        w.log.push("${w.now}: ${w.hosts[h].id} ${w.hosts[h].nature} ${w.points[h]} to $points")
+        w.points[h] = points
+    }
+}
+
+/// Tells what happened in one world.
+priv fn story(seed: u64, length: u64, restarts: u64, bad: [Nature]) -> str {
+    let w = new_world(seed, length, bad)
+    w.is_watched = true
+    let trouble = play(mut w, restarts)
+    let all = "\n".clone()
+    for host in w.hosts { all.push("${host.id} ${host.nature} chain ${host.chain} height ${host.height} earliest ${host.earliest} columns ${host.columns.count_ones()}\n") }
+    for i in w.log.len().saturating_sub(5000)..w.log.len() { all.push("${w.log[i]}\n") }
+    all.push(trouble)
+    all
+}
+

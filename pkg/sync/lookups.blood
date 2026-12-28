@@ -1,0 +1,262 @@
+/// Single blocks that the node hears of: a new block whose parent isn't here, a block that votes
+/// name, and envelopes or columns that didn't come by themselves.
+///
+/// A name costs nothing, so anyone can make up as many as they like. That's why everything here has
+/// a limit, for each peer and for all, and whoever named a block has to have it first.
+namespace sync
+
+/// The most searches at once. In a quiet network there is one now and then, and with many missed
+/// blocks and branches there are some tens.
+const MOST_LOOKUPS: u64 = 64
+/// How many of them one peer can begin.
+const MOST_NAMED: u64 = 8
+/// How many blocks a search goes back. A longer branch is found from the last final block on.
+const MOST_DEPTH: u64 = 32
+/// How many peers are asked for a block before it counts as made up.
+const MOST_TRIES: u64 = 8
+/// How long a search may take. By then the chain has gone on without it.
+const LOOKUP_MS: u64 = 60_000
+/// How long a root that nobody had isn't looked for again, and how many of those are known.
+const LOST_MS: u64 = 30_000
+const MOST_LOST: u64 = 512
+/// How long columns and envelopes may still come by themselves before a peer is asked.
+const GRACE_MS: u64 = 1_500
+/// The bytes that may wait here: with the largest blocks there are, six of them.
+const MOST_LOOKUP_BYTES: u64 = 67_108_864
+
+priv struct Lookup<T> {
+    batch: Batch<T>
+    /// The block that is asked for: the one that was named, or the parent of the first one here.
+    awaits: Option<[u8; 32]>
+    /// It has to be older than this slot.
+    below: u64
+    /// Who named it.
+    namers: Vec<u64>
+    born: u64
+    /// When to ask.
+    after: u64
+    tries: u64
+}
+
+priv struct Lookups<T> {
+    list: Vec<Lookup<T>>
+    lost: Recent
+    /// Whether some branch was too long.
+    has_long_branch: bool
+}
+
+priv fn new_lookups<T: std.Storable>(key: std.crypto.SipKey) -> Lookups<T> { Lookups { list: [], lost: new_recent(MOST_LOST, key), has_long_branch: false } }
+
+/// Whether a block is already looked for, or waits here. Notes who names it.
+priv fn is_looked_for<T: std.Storable>(mut l: Lookups<T>, root: [u8; 32], peer: u64) -> bool {
+    for i in 0..l.list.len() {
+        let is_same = l.list[i].awaits is .Some(awaited) && awaited == root
+        if !is_same && find_in(l.list[i].batch, root).is_none() { continue }
+        if is_same && l.list[i].namers.len() < MOST_NAMED && !l.list[i].namers.contains(peer) { l.list[i].namers.push(peer) }
+        return true
+    }
+    false
+}
+
+/// Whether there may be one more search for a peer.
+priv fn may_begin<T: std.Storable>(l: Lookups<T>, peer: u64) -> bool {
+    if l.list.len() >= MOST_LOOKUPS { return false }
+    let count: u64 = 0
+    let bytes: u64 = 0
+    for one in l.list {
+        if one.namers.len() > 0 && one.namers[0] == peer { count += 1 }
+        bytes += bytes_of(one.batch)
+    }
+    count < MOST_NAMED && bytes < MOST_LOOKUP_BYTES
+}
+
+priv fn begin_lookup<T: std.Storable>(mut l: Lookups<T>, mut d: Desk, awaits: Option<[u8; 32]>, below: u64, peer: Option<u64>, after: u64, move units: Vec<Unit<T>>) {
+    let batch: Batch<T> = new_batch(new_id(mut d), 0, 0)
+    batch.units = move units
+    batch.state = .Here
+    let namers: Vec<u64> = if peer is .Some(one) { [one] } else { [] }
+    l.list.push(Lookup { batch: move batch, awaits, below, namers, born: d.now, after, tries: 0 })
+    wake_at(mut d, after)
+}
+
+/// Ends a search without a result.
+priv fn give_up<T: std.Storable>(mut l: Lookups<T>, mut d: Desk, i: u64) {
+    stop_all(mut d, .Lookup, l.list[i].batch.id)
+    if l.list[i].awaits is .Some(root) { note(mut l.lost, root, d.now) }
+    let _ = l.list.try_remove(i)
+}
+
+priv fn place_of_lookup<T: std.Storable>(l: Lookups<T>, id: u64) -> Option<u64> { l.list.find_index() { one => one.batch.id == id } }
+
+priv fn plan_lookups<T: std.Storable>(mut l: Lookups<T>, mut d: Desk, mut parts: Vec<Part<T>>) {
+    let i: u64 = 0
+    while i < l.list.len() {
+        if l.list[i].batch.state == .Out {
+            i += 1
+            continue
+        }
+        if d.now >= l.list[i].born + LOOKUP_MS || l.list[i].tries >= MOST_TRIES || l.list[i].batch.doubts >= MOST_DOUBTS {
+            give_up(mut l, mut d, i)
+            continue
+        }
+        wake_at(mut d, l.list[i].born + LOOKUP_MS)
+        if l.list[i].awaits is .Some(root) {
+            if !d.chain.has(root) {
+                look_for(mut l, mut d, i, root)
+                i += 1
+                continue
+            }
+            l.list[i].awaits = .None
+            stop_all(mut d, .Lookup, l.list[i].batch.id)
+            add_parents_payload(mut l, d, i)
+        }
+        if is_settled(l, d, i) {
+            stop_all(mut d, .Lookup, l.list[i].batch.id)
+            let _ = l.list.try_remove(i)
+            continue
+        }
+        if d.now < l.list[i].after {
+            wake_at(mut d, l.list[i].after)
+            i += 1
+            continue
+        }
+        set_needs(mut l.list[i].batch, d, .None)
+        fill(mut l.list[i].batch, mut d, .Lookup, MOST_OPEN)
+        if are_whole(l.list[i].batch) { hand_out(mut l.list[i].batch, mut d, .Lookup, mut parts) }
+        i += 1
+    }
+}
+
+/// Whether nothing is left to do, since all came by itself.
+priv fn is_settled<T: std.Storable>(l: Lookups<T>, d: Desk, i: u64) -> bool {
+    if l.list[i].batch.units.len() == 0 { return true }
+    l.list[i].batch.units.all() { unit =>
+        if is_side_only(unit) {
+            unit.needs.is_empty() && unit.envelope_need == .No
+        } else {
+            d.chain.has(unit.facts.root)
+        }
+    }
+}
+
+/// Adds the payload that the first block builds on, if the node doesn't have it.
+priv fn add_parents_payload<T: std.Storable>(mut l: Lookups<T>, d: Desk, i: u64) {
+    let .Some(first) = first_of(l.list[i].batch) else { return }
+    let .Some(parent) = find_known(d.chain, first.parent) else { return }
+    if is_side_only(l.list[i].batch.units[0]) || parent.has_payload || !builds_on_payload(first, parent.facts) { return }
+    let columns = if parent.facts.blobs > 0 && parent.facts.slot >= d.window.columns { d.columns } else { std.BitSet128.empty() }
+    l.list[i].batch.units.insert(0, unit_without_block(parent.facts, .Yes, columns)) ?? {}
+}
+
+/// Asks someone for the block that is awaited: whoever named it first of all.
+priv fn look_for<T: std.Storable>(mut l: Lookups<T>, mut d: Desk, i: u64, root: [u8; 32]) {
+    if d.now < l.list[i].after {
+        wake_at(mut d, l.list[i].after)
+        return
+    }
+    if l.list[i].batch.bodies > 0 || !has_room(d) { return }
+    let id = l.list[i].batch.id
+    // It may be on its way for another search.
+    for k in 0..l.list.len() {
+        if k == i { continue }
+        if find_in(l.list[k].batch, root).is_some() || k < i && l.list[k].awaits is .Some(other) && other == root { return }
+    }
+    let place = choose(d.peers, .BlockRoots, MOST_OPEN, d.now) { peer =>
+        if is_avoided(l.list[i].batch, peer.id, d.now) || is_asked(d, peer.id, id) { 0 } else if l.list[i].namers.contains(peer.id) { 32 } else { 1 }
+    }
+    let .Some(at) = place else {
+        wait_for_peers(l.list[i].batch, mut d)
+        return
+    }
+    l.list[i].batch.bodies += 1
+    ask(mut d, at, .BlockRoots, .Lookup, id, .Body, 0, 0, std.BitSet128.empty(), [Wanted { root, columns: std.BitSet128.empty() }])
+}
+
+/// Takes the answer to a request for a single block.
+priv fn put_single<T: std.Storable>(mut l: Lookups<T>, mut d: Desk, open: Open, move blocks: Vec<BlockItem<T>>, end: End) {
+    let count = blocks.len()
+    let is_right = count <= 1 && (count == 0 || blocks[0].facts.root == open.wanted[0].root)
+    settle(mut d, open, if is_right { end } else { .Broken }, count)
+    let .Some(i) = place_of_lookup(l, open.batch) else { return }
+    if !open.is_late { l.list[i].batch.bodies = l.list[i].batch.bodies.saturating_sub(1) }
+    let .Some(root) = l.list[i].awaits else { return }
+    if root != open.wanted[0].root { return }
+    if !is_right || count == 0 {
+        // Whoever names a block should have it.
+        if is_right && end == .Done && l.list[i].namers.contains(open.peer) { d.peers.blame(open.peer, .Slow, d.now) }
+        l.list[i].tries += 1
+        avoid_for(mut l.list[i].batch, open.peer, d.now)
+        return
+    }
+    let facts = blocks[0].facts
+    let is_impossible = facts.slot >= l.list[i].below || facts.slot <= d.chain.final_slot || d.chain.is_bad(root)
+    if is_impossible {
+        // It isn't in our chain, and then those that build on it aren't either.
+        condemn(mut d.chain, root, d.now)
+        condemn_all(mut l, mut d, i, 0)
+        return
+    }
+    stop_all(mut d, .Lookup, open.batch)
+    l.list[i].batch.bodies = 0
+    let units = units_of(move blocks, open.peer)
+    units.append_move(std.mem.replace(mut l.list[i].batch.units, []))
+    l.list[i].batch.units = move units
+    l.list[i].awaits = .Some(facts.parent)
+    l.list[i].below = facts.slot
+    l.list[i].tries = 0
+    l.list[i].batch.avoid.clear()
+    if !d.chain.has(facts.parent) && (l.list[i].batch.units.len() >= MOST_DEPTH || bytes_of(l.list[i].batch) > MOST_LOOKUP_BYTES / 2) {
+        l.has_long_branch = true
+        give_up(mut l, mut d, i)
+    }
+}
+
+/// Notes that the blocks of a search from one on are invalid, blames who sent them, and ends it.
+priv fn condemn_all<T: std.Storable>(mut l: Lookups<T>, mut d: Desk, i: u64, from: u64) {
+    let blamed: Vec<u64> = []
+    for k in from..l.list[i].batch.units.len() {
+        let (root, peer, has_block) = (l.list[i].batch.units[k].facts.root, l.list[i].batch.units[k].block_from, l.list[i].batch.units[k].block.is_some())
+        condemn(mut d.chain, root, d.now)
+        if has_block && !blamed.contains(peer) { blamed.push(peer) }
+    }
+    for peer in blamed { d.peers.blame(peer, .Wrong, d.now) }
+    stop_all(mut d, .Lookup, l.list[i].batch.id)
+    let _ = l.list.try_remove(i)
+}
+
+/// Takes the result of a part. False if there is no such part.
+priv fn end_lookup<T: std.Storable>(mut l: Lookups<T>, mut d: Desk, id: u64, done: u64, flaw: Option<Flaw>, move rest: Vec<Unit<T>>) -> bool {
+    let .Some(i) = place_of_lookup(l, id) else { return false }
+    if l.list[i].batch.state != .Out { return false }
+    let count = l.list[i].batch.kept.len()
+    let done = std.num.min<u64>(done, count)
+    for k in 0..done { note_applied(mut d, l.list[i].batch.kept[k]) }
+    if done == count {
+        let _ = l.list.try_remove(i)
+        return true
+    }
+    let why = flaw ?? .Unready
+    if why == .Block {
+        // Those after it build on it.
+        for k in done + 1..count { condemn(mut d.chain, l.list[i].batch.kept[k].facts.root, d.now) }
+    }
+    if take_back(mut l.list[i].batch, mut d, done, why, move rest) {
+        let _ = l.list.try_remove(i)
+        return true
+    }
+    l.list[i].tries += 1
+    if why == .Unready { l.list[i].after = d.now + PAUSE_MS }
+    true
+}
+
+/// Notes that an envelope or a column came by itself.
+priv fn drop_need<T: std.Storable>(mut l: Lookups<T>, root: [u8; 32], column: Option<u64>) {
+    for i in 0..l.list.len() {
+        let .Some(k) = find_unit(l.list[i].batch, root) else { continue }
+        if column is .Some(index) {
+            let _ = l.list[i].batch.units[k].needs.clear(index)
+        } else if l.list[i].batch.units[k].envelope.is_none() {
+            l.list[i].batch.units[k].envelope_need = .No
+        }
+    }
+}
