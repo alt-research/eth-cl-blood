@@ -3,99 +3,17 @@ namespace transition
 
 /// Adds a validator to the registry, to the columns and to the balances.
 priv fn enter(mut state: types.BeaconState, s: spec.Spec, mut c: Columns, mut balances: Vec<u64>, validator: types.Validator, balance: u64) {
-    state.validators.push(validator)
-    state.previous_epoch_participation.push(0)
-    state.current_epoch_participation.push(0)
-    state.inactivity_scores.push(0)
+    add_validator_to_registry(mut state, s, validator, balance)
     balances.push(balance)
     c.marks.push(if has_compounding_withdrawal_credential(validator) { COMPOUNDS } else { 0 })
     c.effective.push(validator.effective_balance)
     if s.has(.Izar) { c.limits.push(validator.max_effective_balance) }
 }
 
-/// A validator without a key or balance, that isn't active.
-priv fn nobody(s: spec.Spec) -> types.Validator {
-    let v = ssz.Ssz.zero<types.Validator>(s)
-    v.activation_eligibility_epoch = spec.FAR_FUTURE
-    v.activation_epoch = spec.FAR_FUTURE
-    v.exit_epoch = spec.FAR_FUTURE
-    v.withdrawable_epoch = spec.FAR_FUTURE
-    v
-}
-
-/// The validator that a deposit makes, before Izar.
-priv fn validator_of(deposit: types.PendingDeposit, s: spec.Spec) -> types.Validator {
-    let v = nobody(s)
-    v.pubkey = deposit.pubkey
-    v.withdrawal_credentials = deposit.withdrawal_credentials
-    v.effective_balance = compute_effective_balance(v, deposit.amount, s)
-    v
-}
-
-/// The same from Izar on. The credentials say how much of its balance counts at most. A deposit
-/// with a BLS key is from before Izar, and its validator can only leave (EIP-8530).
-priv fn pq_validator_of(deposit: types.PendingDeposit, s: spec.Spec, epoch: u64) -> types.Validator fails { Invalid } {
-    let v = nobody(s)
-    let credentials = deposit.withdrawal_credentials
-    v.pq_pubkey = deposit_key(deposit)
-    v.execution_address = address_of(credentials)
-    let wanted = std.bytes.load_u16_le(credentials, 1).to_u64() * s.effective_balance_increment
-    v.max_effective_balance = if wanted < s.min_activation_balance {
-        s.max_effective_balance_izar
-    } else {
-        std.num.min<u64>(wanted, s.max_effective_balance_izar)
-    }
-    v.effective_balance = compute_effective_balance(v, deposit.amount, s)
-    if is_bls_key(deposit.pubkey) {
-        v.vrf_root = stand_in(deposit.pubkey, [], STANDS_FOR_VRF_ROOT)
-        v.exit_epoch = epoch
-        v.withdrawable_epoch = add(epoch, s.min_validator_withdrawability_delay)?
-    } else {
-        let _ = std.slice.copy_bytes(mut v.vrf_root, deposit.signature[..40])
-    }
-    v
-}
-
-// What tells apart the numbers that stand in for the keys of those who registered none.
-priv const STANDS_FOR_VRF_ROOT: u8 = 1
-priv const STANDS_FOR_DEPOSIT: u8 = 2
-
-/// Whether the key of a deposit isn't one of the new ones, which come after eight zeros.
-priv fn is_bls_key(pubkey: [u8; 48]) -> bool { std.bytes.load_u64_le(pubkey, 0) != 0 }
-
-/// The number that stands in for a key which nobody has.
-priv fn stand_in(pubkey: [u8; 48], more: [u8], kind: u8) -> [u8; 40] {
-    let message: Vec<u8> = pubkey.to_vec()
-    message.push_bytes(more)
-    message.push(kind)
-    let padded: [u8; 40] = [0; 40]
-    let _ = std.slice.copy_bytes(mut padded, std.crypto.keccak256(message))
-    padded
-}
-
-/// Whom a deposit is for from Izar on. One with a BLS key is bound to its withdrawal credentials.
-priv fn deposit_key(deposit: types.PendingDeposit) -> [u8; 40] {
-    if is_bls_key(deposit.pubkey) { return stand_in(deposit.pubkey, deposit.withdrawal_credentials, STANDS_FOR_DEPOSIT) }
-    let key: [u8; 40] = [0; 40]
-    let _ = std.slice.copy_bytes(mut key, deposit.pubkey[8..])
-    key
-}
-
 /// The key by which `Context` knows the validator of a deposit.
 priv fn depositor_of(deposit: types.PendingDeposit, s: spec.Spec) -> [u8; 48] {
-    if s.has(.Izar) { name_of_pq(deposit_key(deposit)) } else { deposit.pubkey }
-}
-
-/// Whether the owner of a key made a deposit. Deposits are valid on every fork.
-priv fn is_deposit_signed(deposit: types.PendingDeposit, s: spec.Spec) -> bool needs { bls.Blst } {
-    if !s.checks_signatures { return true }
-    let message = types.DepositMessage {
-        pubkey: deposit.pubkey
-        withdrawal_credentials: deposit.withdrawal_credentials
-        amount: deposit.amount
-    }
-    let domain = compute_domain(DOMAIN_DEPOSIT, s.version_of(.Phase0), ssz.ZERO_ROOT, s)
-    is_signed(deposit.pubkey, compute_signing_root(message, domain, s), deposit.signature)
+    if !s.has(.Izar) { return deposit.pubkey }
+    name_of_pq(compute_deposit_pubkey(deposit.pubkey, deposit.withdrawal_credentials))
 }
 
 /// Lets in what waits in the queue of deposits, as far as the churn allows.
@@ -164,7 +82,25 @@ priv fn make_validator(deposit: types.PendingDeposit, s: spec.Spec, epoch: u64) 
     if s.has(.Heze) && deposit.withdrawal_credentials[0] == BLS_WITHDRAWAL_PREFIX { return .None }
     // From Izar on, nothing has to be signed.
     if s.has(.Izar) { return .Some(pq_validator_of(deposit, s, epoch)?) }
-    if is_deposit_signed(deposit, s) { .Some(validator_of(deposit, s)) } else { .None }
+    let message = types.DepositMessage {
+        pubkey: deposit.pubkey
+        withdrawal_credentials: deposit.withdrawal_credentials
+        amount: deposit.amount
+    }
+    if !is_valid_deposit_signature(message, deposit.signature, DOMAIN_DEPOSIT, s) { return .None }
+    .Some(get_validator_from_deposit(deposit.pubkey, deposit.withdrawal_credentials, deposit.amount, s))
+}
+
+/// A deposit with a BLS key is from before Izar, and its validator can only leave (EIP-8530).
+priv fn pq_validator_of(deposit: types.PendingDeposit, s: spec.Spec, epoch: u64) -> types.Validator fails { Invalid } {
+    let credentials = deposit.withdrawal_credentials
+    let key = compute_deposit_pubkey(deposit.pubkey, credentials)
+    let v = get_pq_validator_from_deposit(key, compute_deposit_vrf_root(deposit), credentials, deposit.amount, s)
+    if pq_key_in(deposit.pubkey) is .None {
+        v.exit_epoch = epoch
+        v.withdrawable_epoch = add(epoch, s.min_validator_withdrawability_delay)?
+    }
+    v
 }
 
 /// Where the context found a key before, if that is still right.
