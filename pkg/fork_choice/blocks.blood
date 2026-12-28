@@ -6,6 +6,7 @@ pub struct Begun {
     priv root: [u8; 32]
     priv unrealized_justified: types.Checkpoint
     priv unrealized_finalized: types.Checkpoint
+    priv targets: Option<Targets>
     /// What the execution layer has to check. Nothing if the block has no payload of its own.
     pub request: Option<types.NewPayloadRequest>
     priv state: types.BeaconState
@@ -69,20 +70,24 @@ priv fn check_place(store: Store, block: types.BeaconBlock) -> u64 fails { trans
 }
 
 /// The state that a block of a slot changes: that after its parent, moved on to the start of the
-/// slot's epoch. That one is kept, since it is also a checkpoint's.
-priv fn state_before(mut store: Store, parent: u64, slot: u64) -> (types.BeaconState, spec.Fork) needs { bls.Blst } fails { transition.Invalid } {
+/// slot's epoch. That one is kept, since it is also a checkpoint's. With its fork, and what is known of
+/// who attested.
+priv fn state_before(mut store: Store, parent: u64, slot: u64) -> (types.BeaconState, spec.Fork, Option<Targets>) needs { bls.Blst } fails { transition.Invalid } {
     let epoch = store.epoch_of(slot)
-    if store.epoch_of(store.blocks[parent].state_slot) >= epoch { return (ssz.Live.share(store.states[parent]), store.blocks[parent].fork) }
+    if store.epoch_of(store.blocks[parent].state_slot) >= epoch {
+        return (ssz.Live.share(store.states[parent]), store.blocks[parent].fork, store.blocks[parent].targets)
+    }
     let at = advance_to(mut store, types.Checkpoint { epoch, root: store.blocks[parent].root })?
-    (ssz.Live.share(store.advanced[at].state), store.advanced[at].fork)
+    let s = store.rules[store.advanced[at].fork.index()]
+    if store.advanced[at].targets is .None && has_flags(s) { store.advanced[at].targets = .Some(targets_of(store.advanced[at].state, s)?) }
+    (ssz.Live.share(store.advanced[at].state), store.advanced[at].fork, store.advanced[at].targets)
 }
 
 /// Looks at a new block: whether it fits here, and whether it leads to the state that it says, with
 /// all signatures. After that, the caller asks the execution layer about `request` if there is one,
 /// and calls `finish_block`. `is_data_available` says whether the block's blobs are there, which
-/// matters from Deneb until Fulu. `None` if the block is known
-/// already. Then only its votes count again, since blocks that some of them are for may have come later
-/// than it.
+/// matters from Deneb until Fulu. `None` if the block is known already. Then only its votes count
+/// again, since blocks that some of them are for may have come later than it.
 pub fn Store.begin_block(mut store: Store, signed: types.SignedBeaconBlock, is_data_available: bool) -> Option<Begun>
     needs { bls.Blst } fails { transition.Invalid } {
     let block = signed.message
@@ -101,24 +106,44 @@ pub fn Store.begin_block(mut store: Store, signed: types.SignedBeaconBlock, is_d
         transition.make_payload_request(block, store.rules[fork.index()])
     }
     if request is .Some(asked) { transition.check(transition.has_whole_transactions(asked.execution_payload), "a payload has an empty transaction")? }
-    let (state, from) = state_before(mut store, parent, block.slot)?
+    let (state, from, known) = state_before(mut store, parent, block.slot)?
     let s = store.rules[from.index()].clone()
     let seed = next_seed(mut store)
-    try {
+    let before = ssz.Live.share(state)
+    let outcome: Result<(types.Checkpoint, types.Checkpoint, Option<Targets>), transition.Invalid> = try {
         let s_new = store.rules[fork.index()]
         let was_merged = transition.is_merge_transition_complete(state, s_new)
         transition.state_transition(mut state, mut s, mut store.c, signed)?
         store.c.verify_claims(state, seed)?
         if fork == .Bellatrix && !was_merged && request is .Some(_) { check_merge(store, block)? }
-        let finality = transition.compute_unrealized_finality(state, s_new, mut store.c)?
-        .Some(Begun { root, unrealized_justified: finality.current_justified, unrealized_finalized: finality.finalized, request: move request, state: move state })
+        let slashes = !block.body.attester_slashings.items.is_empty() || !block.body.proposer_slashings.items.is_empty()
+        let targets: Option<Targets> = if !has_flags(s_new) { .None } else if known is .Some(old) && !slashes {
+            .Some(targets_after(old, before, state))
+        } else {
+            .Some(targets_of(state, s_new)?)
+        }
+        let finality = if targets is .Some(sums) { finality_from(sums, state, s_new)? } else { transition.compute_unrealized_finality(state, s_new, mut store.c)? }
+        .Ok((finality.current_justified, finality.finalized, targets))
     } catch {
-        transition.Invalid { why } => {
+        e => .Err(e),
+    }
+    ssz.Live.release(move before)
+    match outcome {
+        .Ok((unrealized_justified, unrealized_finalized, targets)) => .Some(Begun { root, unrealized_justified, unrealized_finalized, targets, request: move request, state: move state }),
+        .Err(e) => {
             store.c.drop_claims()
             ssz.Live.release(move state)
-            fail transition.Invalid { why }
+            fail e
         }
     }
+}
+
+/// Whether a block of a slot that comes now is in time for attesters, and for the payload committee.
+priv fn timeliness(store: Store, s: spec.Spec, slot: u64) -> (bool, bool) {
+    let is_now = store.current_slot() == slot
+    let time = store.time_into_slot_ms()
+    let is_timely = is_now && time < store.moment_ms(if s.has(.Gloas) { s.attestation_due_bps_gloas } else { s.attestation_due_bps })
+    (is_timely, is_now && time < store.moment_ms(s.payload_attestation_due_bps))
 }
 
 /// Adds a block that `begin_block` has passed, with what the execution layer says about its payload.
@@ -126,7 +151,7 @@ pub fn Store.begin_block(mut store: Store, signed: types.SignedBeaconBlock, is_d
 /// gone.
 pub fn Store.finish_block(mut store: Store, signed: types.SignedBeaconBlock, move begun: Begun, verdict: Verdict)
     needs { bls.Blst } fails { transition.Invalid } {
-    let Begun { root, unrealized_justified, unrealized_finalized, request, state } = move begun
+    let Begun { root, unrealized_justified, unrealized_finalized, targets, request, state } = move begun
     let block = signed.message
     let found = store.find(block.parent_root)
     if found is .None || store.find(root) is .Some(_) {
@@ -148,12 +173,11 @@ pub fn Store.finish_block(mut store: Store, signed: types.SignedBeaconBlock, mov
     let status = status_of_parent(store, parent, block.body.signed_execution_payload_bid.message.parent_block_hash)
     let new = new_block(s, state, block, root, .Some(parent), status)
     new.unrealized_justified = unrealized_justified
+    new.targets = targets
     if request is .Some(_) { new.payload = if verdict is .Valid { .Valid } else { .Optimistic } }
-    let is_now = store.current_slot() == block.slot
-    let time = store.time_into_slot_ms()
-    new.is_timely = is_now && time < store.moment_ms(if s.has(.Gloas) { s.attestation_due_bps_gloas } else { s.attestation_due_bps })
-    new.is_timely_for_ptc = is_now && time < store.moment_ms(s.payload_attestation_due_bps)
-    let is_timely = new.is_timely
+    let (is_timely, is_timely_for_ptc) = timeliness(store, s, block.slot)
+    new.is_timely = is_timely
+    new.is_timely_for_ptc = is_timely_for_ptc
     let justified = new.justified
     let finalized = new.finalized
     let is_valid = request is .Some(_) && verdict is .Valid
