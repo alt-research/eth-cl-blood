@@ -61,22 +61,68 @@ The generic tests of SSZ name their types at run time, so `apps/conformance` has
 
 ## Long lists in the state
 
-A state of a large network has more than a million validators. Fork choice keeps many states that differ in a few places, so a copy has to share what didn't change.
+A state of a large network has more than a million validators. Fork choice keeps many states that differ in a few places. So a copy has to share what didn't change, and a root has to hash only what did.
 
-Blood has no garbage collector and no copy-on-write. It has `std.sync.Shared`, a counted reference that is *linear*: the compiler refuses a program that forgets to release one. A list is a vector of such references to pages of 512 items. For a list of 1,000,000 numbers:
+Blood has no garbage collector and no copy-on-write. It has `std.sync.Shared`, a counted reference that is *linear*: the compiler refuses a program that forgets to release one. Whatever holds a linear value is linear too, so `types.BeaconState` is as well. It is made with `ssz.Live.zero` or `ssz.Live.read`, copied with `ssz.Live.share`, and given back with `ssz.Live.release`.
+
+There is one type for the state, and not a plain and a sharing one. Every rule of the transition would otherwise need two forms or a conversion, and the official encoding tests would check the type that nobody works with. `@derive(ssz.Live)` in `pkg/ssz/live.blood` writes its encoding and root from the same attributes as `ssz.Ssz`. A reader can't stop at the first fault, since the fields before it would have no owner. So it notes the fault, goes on with zeros, and gives the whole back at the end.
+
+`BeaconState` isn't marked `linear struct`, because Blood 0.0.25 refuses to put such a type behind `Shared`. Its lists make it linear all the same.
+
+### Pages
+
+`ssz.Pages<T>` has three levels: groups of pages, pages, and items. A page has about 2 KB: 256 numbers, or 8 validators. A copy of a list costs one count. A change copies the page, its group and the list of groups, each only if somebody else has it too.
+
+A plain list of pages needs one level less, but the first change to a copy then counts every page, and a registry has 125,000. With groups of 128 it is about 1,100 counts.
+
+Nobody can change a page by mistake that another state has: `Shared` lends its content only for reading, so the compiler refuses it.
+
+### Remembered hash trees
+
+`ssz.List<T, S>` has the same encoding, limits and roots as `ssz.Seq<T, S>`. It keeps the inner nodes of its hash tree, also in pages, and each change notes the chunk that it touched. The next root sorts the notes and goes up level by level, eight pairs at a time.
+
+- The nodes are kept apart from the items. From Gloas on, long lists are progressive (EIP-7916): they have subtrees of 1, 4, 16 and so on chunks, which don't line up with pages of items.
+- The lowest levels are left out, and hashed again where something changed. For numbers and roots these are three levels. Two take twice the memory and aren't faster. For containers it is their own root. Keeping that takes 65 MB in place of 32 for a million validators and isn't faster either, since finding a neighbour's root in memory costs about as much as its eight hashes. Only items with long lists inside keep theirs.
+- After a cut, the last chunk that is left counts as changed, because its neighbours are gone.
+- If more than a quarter of the chunks of a list of numbers changed, its tree is made anew. For 10,000 random changes to a million participation bytes, 27% of the chunks, following them took 3.3 ms and a new tree 2.9 ms.
+- A new fork can change the form of a list, and the roots of its items. The list remembers for which ones its tree stands.
+
+The two sync committees are `ssz.Held`: one shared value with its root, which saves 49 KB per copy and 2,000 hashes per root.
+
+### Times
+
+`speed state WHAT`, one thread, with a million validators, best of three rounds. Other programs used 3 to 10% of the machine's 32 threads at the time.
+
+| | Validators | Balances | Participation |
+|---|---|---|---|
+| Copy and release | 10 ns | 10 ns | 10 ns |
+| Copy, one change, release | 13 µs | 2.3 µs | 0.6 µs |
+| Root after 1 change to a copy | 28 µs | 10 µs | 8 µs |
+| Root after 100 random changes | 700 µs | 260 µs | 180 µs |
+| Root after 10,000 random changes | 36 ms | 9.8 ms | 3.8 ms (busy machine) |
+| Root made anew | 1,140 ms | 26 ms | 2.9 ms |
+| Memory of the items | 252 MB | 8 MB | 1 MB |
+| Memory of the tree | 32 MB | 2 MB | less than 1 MB |
+
+The one time marked as from a busy machine was taken later, best of six rounds. A new tree took 4.2 ms then.
+
+A whole state in the form of Fulu:
 
 | | Time |
 |---|---|
-| Copy that shares all pages, and its release | 18 µs |
-| Plain copy | 255 µs |
-| Change of one page that another copy still has | 0.12 µs |
-| Sum of all items, in pages | 0.66 ms |
-| Sum of all items, in one vector | 0.32 ms |
+| Copy and release | 0.6 µs |
+| A block's changes to a copy: 530 balances and 31,250 votes at random places, and three roots | 1.1 ms |
+| Root after them | 3.9 ms |
+| Release after them | 0.2 ms |
+| Root made anew | 1.2 s |
 
-A type with a linear part is linear too, which would reach into every function that touches a state, and into decoding, where each failure had to release what was read before. So there are two types:
+The participation takes most of the root after a block: so many random votes touch about 63% of its chunks, and a new tree for it takes 2.9 ms.
 
-- `types.BeaconState` is plain data, for encoding, decoding and small tests.
-- The transition works on a linear state, which holds the small fields as they are and the long lists in pages, together with the roots of these pages.
+### What could be better
+
+- A validator takes 232 bytes in memory, because the type has the keys of both of its forms. Until Izar, only 121 bytes of that are in use. A registry with one form at a time would need about half of the 252 MB. If keys and addresses were also apart from the numbers, a change of an epoch or balance would leave them shared. Neither is built or measured.
+- A changed validator is hashed alone. Eight changed ones side by side could use the vectors at every level.
+- Dropping the first items of a queue makes the whole list and its tree anew.
 
 ## Signatures
 
@@ -125,6 +171,33 @@ So a cell costs 0.18 ms to check among 128 and 0.87 ms among 6: columns that arr
 Recovery doesn't notice wrong cells. It gives back another blob, so cells have to be checked first.
 
 The official tests don't notice if only the first cell of a batch is checked, or if a batch has no random factors. The tests in `pkg/kzg` do.
+
+## Payloads
+
+A consensus client can check a payload's hash without running it, and has to before it asks the execution client. `payload_hash` computes the header of the payload's block and the roots of its two tries. All items of such a trie are known at once, so it is never built: the keys are sorted, and each node is made from its part of the list.
+
+The official tests don't say what a payload's hash is, but most of their payloads have the real one. `conformance payloads` compares 55,403 of them, in both presets and all forks from Bellatrix on. Another 118 have a made-up hash, and they are only in tests that change a payload after it was hashed, or that take a hash from a bid. The program knows the names of these tests, and fails if such a hash is right after all.
+
+An empty transaction isn't in the trie. The tests need that. In a real block there can't be one: `payload_hash.check` refuses it, as the specs do, before it looks at the hash.
+
+## The execution client
+
+`engine` has no connection, no clock and no files. Its functions make a `Call`, which holds the bytes to send, how long to wait, and the most bytes that a right answer has. Other functions read the bytes of the answer. So tests can give it any answer. `engine_link` adds the connection, which is an HTTP client from Blood's library.
+
+An error is never a verdict. Only the status `INVALID` or `INVALID_BLOCK_HASH` says that a payload is wrong. If the client refuses the call, is away, too late, or answers with something else, the caller gets an `Error` and knows no more than before.
+
+The answer has to repeat the number of its call, has to have every member of its fork, and every value in the only form that the Engine API allows. Members that it doesn't know are ignored in answers, since clients add some. Texts from the client are cut to one line of 200 characters, and errors have no other text from outside. The secret is in a type that can't be printed and that clears its memory.
+
+The link makes a new connection for each call. Blood's client with connections that stay open can take its place without a change here.
+
+| `apps/speed`, on one thread | 300 transactions, 171 KB | 3,000 transactions, 1.7 MB |
+|---|---|---|
+| Hash of the payload | 0.66 ms | 5.7 ms |
+| The payload as a call | 0.04 ms | 0.22 ms |
+| Read it from an answer with 6 blobs | 0.49 ms | 1.9 ms |
+
+Both payloads have a block access list of 64 KiB. The machine was busy with other work.
+
 ## Keys of the network
 
 Node records, discovery and libp2p use the curve secp256k1. `pkg/secp256k1` binds [libsecp256k1](https://github.com/bitcoin-core/secp256k1) for that, since secret keys are used on data that others choose, and that library is built and tested to take the same time for all of them. Its own test for this (`ctime_tests.c`, under MemorySanitizer) reports nothing for the build that `tools/get_secp256k1.sh` makes, except that this test has no assembly.

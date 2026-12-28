@@ -1,0 +1,268 @@
+/// The end of an epoch.
+///
+/// `process_epoch` does all of it in one go. The other functions here do one step each, with the
+/// names of the specifications. Both share the work of the rarer steps. For what concerns every
+/// validator, the single steps follow the specifications part by part, so that tests can compare
+/// the two.
+namespace transition
+
+/// All that happens at the end of the current epoch. It goes through the validators once, and
+/// then only through columns with what it needs of them.
+pub fn process_epoch(mut state: types.BeaconState, s: spec.Spec, mut ctx: Context) needs { bls.Blst } fails { Invalid } {
+    ctx.start()
+    let c = Columns.of(state, s)?
+    let votes = count_votes(state, s, mut ctx, mut c)?
+    learn_active(mut ctx, state, s, c)?
+    justify(mut state, s, votes)?
+
+    let balances = state.balances.to_vec()
+    if c.epoch > GENESIS_EPOCH {
+        if s.has(.Altair) {
+            let scores = state.inactivity_scores.to_vec()
+            let has_changed = settle(c, Terms.of(state, s, c, votes)?, s.effective_balance_increment, mut scores, mut balances)?
+            if has_changed { put_scores(mut state, scores) }
+        } else {
+            apply_parts(parts_of_records(state, s, c, votes)?, true, mut balances)?
+        }
+    }
+    let left = update_registry(mut state, s, mut ctx, c)?
+    pay_for_slashings(state, s, c.active_balance(s), c, who_pays(state, s, c, left), mut balances)?
+    if !s.has(.Heze) { process_eth1_data_reset(mut state, s) }
+    if s.has(.Electra) {
+        apply_deposits(mut state, s, mut ctx, mut c, mut balances)?
+        consolidate(mut state, c.epoch + 1, mut balances)?
+    }
+    if s.has(.Gloas) { process_builder_pending_payments(mut state, s, mut ctx)? }
+    let next = follow_balances(mut state, s, mut c, balances)?
+    state.balances.replace(balances)
+    process_slashings_reset(mut state, s)
+    process_randao_mixes_reset(mut state, s)
+    process_historical_update(mut state, s)
+    if s.has(.Altair) {
+        process_participation_flag_updates(mut state)
+        if !s.has(.Izar) { process_sync_committee_updates(mut state, s, mut ctx)? }
+    } else {
+        process_participation_record_updates(mut state)
+    }
+    if s.has(.Fulu) { process_proposer_lookahead(mut state, s)? }
+    if s.has(.Izar) { process_attesting_set_update(mut state, s, mut ctx)? }
+    if s.has(.Gloas) { process_ptc_window(mut state, s)? }
+    let _ = next
+}
+
+// ── Votes ──
+
+/// What becomes final at the end of the epoch.
+priv fn next_finality(state: types.BeaconState, s: spec.Spec, votes: Votes) -> Finality fails { Invalid } {
+    let old = Finality.of(state)
+    let epoch = get_current_epoch(state, s)
+    // The first checkpoints have no real roots.
+    if epoch <= GENESIS_EPOCH + 1 { return old }
+    let previous: Option<types.Checkpoint> = .None
+    let current: Option<types.Checkpoint> = .None
+    if is_two_thirds(votes.previous_target, votes.total)? {
+        previous = .Some(types.Checkpoint { epoch: epoch - 1, root: get_block_root(state, s, epoch - 1)? })
+    }
+    if is_two_thirds(votes.current_target, votes.total)? {
+        current = .Some(types.Checkpoint { epoch, root: get_block_root(state, s, epoch)? })
+    }
+    old.after(epoch, previous, current)
+}
+
+priv fn justify(mut state: types.BeaconState, s: spec.Spec, votes: Votes) fails { Invalid } {
+    next_finality(state, s, votes)?.write_to(mut state)
+}
+
+/// What would become final if the epoch ended now. The fork choice asks for it.
+pub fn compute_unrealized_finality(state: types.BeaconState, s: spec.Spec, mut ctx: Context) -> Finality fails { Invalid } {
+    let c = Columns.of(state, s)?
+    let votes = count_votes(state, s, mut ctx, mut c)?
+    next_finality(state, s, votes)?
+}
+
+pub fn process_justification_and_finalization(mut state: types.BeaconState, s: spec.Spec, mut ctx: Context) fails { Invalid } {
+    compute_unrealized_finality(state, s, mut ctx)?.write_to(mut state)
+}
+
+/// Counts how long validators have been offline while nothing was final.
+pub fn process_inactivity_updates(mut state: types.BeaconState, s: spec.Spec, mut ctx: Context) fails { Invalid } {
+    if get_current_epoch(state, s) == GENESIS_EPOCH { return }
+    let c = Columns.of(state, s)?
+    let votes = count_votes(state, s, mut ctx, mut c)?
+    let t = Terms.of(state, s, c, votes)?
+    let scores = state.inactivity_scores.to_vec()
+    if scores.len() != c.marks.len() { fail short() }
+    for i in 0..scores.len() {
+        if c.marks[i] & ELIGIBLE != 0 { scores[i] = t.score(scores[i], c.marks[i] & TARGET != 0)? }
+    }
+    put_scores(mut state, scores)
+}
+
+/// Writes only the scores that changed. While epochs become final, that's few.
+priv fn put_scores(mut state: types.BeaconState, scores: Vec<u64>) {
+    state.inactivity_scores.update { i, old => if scores[i] != old { .Some(scores[i]) } else { .None } }
+}
+
+pub fn process_rewards_and_penalties(mut state: types.BeaconState, s: spec.Spec, mut ctx: Context) fails { Invalid } {
+    // Nobody had a duty before the first epoch.
+    if get_current_epoch(state, s) == GENESIS_EPOCH { return }
+    let balances = state.balances.to_vec()
+    apply_parts(get_reward_parts(state, s, mut ctx)?, !s.has(.Altair), mut balances)?
+    state.balances.replace(balances)
+}
+
+// ── Validators ──
+
+pub fn process_registry_updates(mut state: types.BeaconState, s: spec.Spec, mut ctx: Context) fails { Invalid } {
+    let c = Columns.of(state, s)?
+    let _ = update_registry(mut state, s, mut ctx, c)?
+}
+
+/// Takes more from slashed validators the more there are.
+pub fn process_slashings(mut state: types.BeaconState, s: spec.Spec, mut ctx: Context) fails { Invalid } {
+    let c = Columns.of(state, s)?
+    let balances = state.balances.to_vec()
+    if balances.len() != c.marks.len() { fail short() }
+    pay_for_slashings(state, s, ctx.total_active_balance(state, s)?, c, c.punished, mut balances)?
+    state.balances.replace(balances)
+}
+
+pub fn process_pending_deposits(mut state: types.BeaconState, s: spec.Spec, mut ctx: Context) needs { bls.Blst } fails { Invalid } {
+    let c = Columns.of(state, s)?
+    let balances = state.balances.to_vec()
+    if balances.len() != c.marks.len() { fail short() }
+    apply_deposits(mut state, s, mut ctx, mut c, mut balances)?
+    state.balances.replace(balances)
+}
+
+pub fn process_pending_consolidations(mut state: types.BeaconState, s: spec.Spec) fails { Invalid } {
+    let balances = state.balances.to_vec()
+    if balances.len() != state.validators.len() { fail short() }
+    consolidate(mut state, get_current_epoch(state, s) + 1, mut balances)?
+    state.balances.replace(balances)
+}
+
+/// Lets effective balances follow the real ones.
+pub fn process_effective_balance_updates(mut state: types.BeaconState, s: spec.Spec) fails { Invalid } {
+    let c = Columns.of(state, s)?
+    let _ = follow_balances(mut state, s, mut c, state.balances.to_vec())?
+}
+
+// ── Builders ──
+
+/// How much balance has to attest to a block before its builder has to pay anyway.
+pub fn get_builder_payment_quorum_threshold(state: types.BeaconState, s: spec.Spec, mut ctx: Context) -> u64 fails { Invalid } {
+    let per_slot = ctx.total_active_balance(state, s)? / s.slots_per_epoch
+    scale(per_slot, BUILDER_PAYMENT_THRESHOLD_NUMERATOR, BUILDER_PAYMENT_THRESHOLD_DENOMINATOR)?
+}
+
+/// Builders of the previous epoch have to pay if enough attesters saw their blocks, even if their
+/// payloads didn't come.
+pub fn process_builder_pending_payments(mut state: types.BeaconState, s: spec.Spec, mut ctx: Context) fails { Invalid } {
+    let slots = s.slots_per_epoch
+    let quorum = get_builder_payment_quorum_threshold(state, s, mut ctx)?
+    let payments = state.builder_pending_payments.to_vec()
+    if payments.len() < slots { fail short() }
+    for i in 0..slots {
+        if payments[i].weight >= quorum { state.builder_pending_withdrawals.push(payments[i].withdrawal) }
+    }
+    let left = payments.slice(slots, payments.len())
+    for _ in 0..slots { left.push(ssz.Ssz.zero<types.BuilderPendingPayment>(s)) }
+    state.builder_pending_payments.replace(left)
+}
+
+// ── What starts anew ──
+
+/// Whether a period of some number of epochs ends with the current one.
+priv fn is_last_of(state: types.BeaconState, s: spec.Spec, period: u64) -> bool {
+    (get_current_epoch(state, s) + 1) % period == 0
+}
+
+/// Starts a new vote on the deposit contract's state.
+pub fn process_eth1_data_reset(mut state: types.BeaconState, s: spec.Spec) {
+    if is_last_of(state, s, s.epochs_per_eth1_voting_period) { state.eth1_data_votes.replace([]) }
+}
+
+pub fn process_slashings_reset(mut state: types.BeaconState, s: spec.Spec) {
+    state.slashings.set((get_current_epoch(state, s) + 1) % s.epochs_per_slashings_vector, 0)
+}
+
+pub fn process_randao_mixes_reset(mut state: types.BeaconState, s: spec.Spec) {
+    let epoch = get_current_epoch(state, s)
+    state.randao_mixes.set((epoch + 1) % s.epochs_per_historical_vector, get_randao_mix(state, s, epoch))
+}
+
+/// Keeps the roots of the block and state roots that are soon overwritten. The specifications call
+/// it `process_historical_roots_update`, and from Capella on `process_historical_summaries_update`.
+pub fn process_historical_update(mut state: types.BeaconState, s: spec.Spec) {
+    if !is_last_of(state, s, s.slots_per_historical_root / s.slots_per_epoch) { return }
+    let blocks = ssz.List.root(mut state.block_roots, s)
+    let states = ssz.List.root(mut state.state_roots, s)
+    if s.has(.Capella) {
+        state.historical_summaries.push(types.HistoricalSummary { block_summary_root: blocks, state_summary_root: states })
+    } else {
+        state.historical_roots.push(ssz.hash_pair(blocks, states))
+    }
+}
+
+/// Before Altair.
+pub fn process_participation_record_updates(mut state: types.BeaconState) {
+    let current = std.mem.replace(mut state.current_epoch_attestations, ssz.List.new())
+    let previous = std.mem.replace(mut state.previous_epoch_attestations, move current)
+    previous.release()
+}
+
+/// From Altair on.
+pub fn process_participation_flag_updates(mut state: types.BeaconState) {
+    let none: Vec<u8> = Vec.zeroed_u8(state.validators.len())
+    let current = std.mem.replace(mut state.current_epoch_participation, ssz.List.of(none))
+    let previous = std.mem.replace(mut state.previous_epoch_participation, move current)
+    previous.release()
+}
+
+// ── Duties ──
+
+pub fn process_sync_committee_updates(mut state: types.BeaconState, s: spec.Spec, mut ctx: Context) needs { bls.Blst } fails { Invalid } {
+    if !is_last_of(state, s, s.epochs_per_sync_committee_period) { return }
+    let new = get_next_sync_committee(state, s, mut ctx)?
+    let next = std.mem.replace(mut state.next_sync_committee, ssz.Held.new(move new))
+    let current = std.mem.replace(mut state.current_sync_committee, move next)
+    current.release()
+}
+
+/// The first epoch whose duties aren't known yet.
+priv fn epoch_to_fix(state: types.BeaconState, s: spec.Spec) -> u64 { get_current_epoch(state, s) + s.min_seed_lookahead + 1 }
+
+/// Adds the proposers of one more epoch (EIP-7917).
+pub fn process_proposer_lookahead(mut state: types.BeaconState, s: spec.Spec) fails { Invalid } {
+    let proposers = get_beacon_proposer_indices(state, s, epoch_to_fix(state, s))?
+    state.proposer_lookahead.items.drop_front(std.num.min<u64>(s.slots_per_epoch, state.proposer_lookahead.items.len()))
+    state.proposer_lookahead.items.append_copy(proposers)
+}
+
+/// Fixes who attests in the epoch after the next one, from Izar on (EIP-8558).
+pub fn process_attesting_set_update(mut state: types.BeaconState, s: spec.Spec, mut ctx: Context) fails { Invalid } {
+    let effective: Vec<u64> = Vec.with_capacity(state.validators.len())
+    state.validators.each { _, v => effective.push(v.effective_balance) }
+    // The effective balances have changed since the epoch started, and here the new ones count.
+    let known = ctx.active
+    ctx.active = .None
+    let result = try { draw_attesting_set(mut state, s, mut ctx, effective)?; "" } catch { Invalid { why } => why }
+    ctx.active = known
+    check(result == "", result)?
+}
+
+/// Adds the payload timeliness committees of one more epoch (EIP-7732).
+pub fn process_ptc_window(mut state: types.BeaconState, s: spec.Spec) fails { Invalid } {
+    let new = compute_ptcs(state, s, epoch_to_fix(state, s))?
+    state.ptc_window.drop_first(s.slots_per_epoch)
+    for ptc in move new { state.ptc_window.push(move ptc) }
+}
+
+/// Tells the context what the columns know of the current epoch.
+priv fn learn_active(mut ctx: Context, state: types.BeaconState, s: spec.Spec, c: Columns) fails { Invalid } {
+    if s.has(.Izar) { return }
+    let .Some(now) = moment_of(state, s) else { return }
+    let stake = c.active_balance(s)
+    ctx.active = .Some((now, Active { balance: stake, stake, count: c.active.count }))
+}

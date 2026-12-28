@@ -1,0 +1,136 @@
+/// Votes from attestations.
+namespace fork_choice
+
+/// Whether a vote can count now, and the place of its block. Those from blocks can be older.
+priv fn check_vote(store: Store, data: types.AttestationData, is_from_block: bool) -> u64 fails { transition.Invalid } {
+    let target = data.target
+    let current = store.current_epoch()
+    let is_recent = target.epoch == current || target.epoch == current.saturating_sub(1)
+    transition.check(is_from_block || is_recent, "an attestation is for another epoch")?
+    let counts = target.epoch >= store.rules[0].start_of(.Izar) || !counts_core(store)
+    transition.check(counts, "an attestation is from before Izar")?
+    transition.check(target.epoch == store.epoch_of(data.slot), "an attestation's slot isn't in its epoch")?
+    transition.check(store.find(target.root) is .Some(_), "an attestation's target isn't known")?
+    let .Some(place) = store.find(data.beacon_block_root) else { fail transition.Invalid { why: "an attestation's block isn't known" } }
+    let slot = store.blocks[place].slot
+    transition.check(slot <= data.slot, "an attestation is older than its block")?
+    if store.rules[0].fork_at(target.epoch) >= .Gloas {
+        let can_know = data.index == 0 || data.index == 1 && slot < data.slot
+        transition.check(can_know, "an attestation can't know the payload")?
+        let is_there = data.index == 0 || !store.blocks[place].has_late_payload() || store.has_payload(place)
+        transition.check(is_there, "an attestation's payload isn't known")?
+    }
+    transition.check(store.has_checkpoint(place, target), "an attestation's target isn't in its block's chain")?
+    transition.check(store.current_slot() > data.slot, "an attestation can't count before the next slot")?
+    place
+}
+
+/// Whether the state after a block knows the committees of an epoch, and the keys and rules for its
+/// votes. They are the same as at the epoch's checkpoint, whose state takes long to make.
+priv fn knows_attesters(store: Store, place: u64, epoch: u64) -> bool {
+    let fork = store.rules[0].fork_at(epoch)
+    let own = store.epoch_of(store.blocks[place].state_slot)
+    store.blocks[place].fork == fork && (own == epoch || own.saturating_add(1) == epoch && fork < .Izar)
+}
+
+priv fn read_attesters(
+    state: types.BeaconState,
+    s: spec.Spec,
+    mut c: transition.Context,
+    attestation: types.Attestation,
+    seed: Option<[u8; 32]>,
+) -> Vec<u64> needs { bls.Blst } fails { transition.Invalid } {
+    let .Some(fresh) = seed else { return transition.get_attesting_indices(state, s, mut c, attestation)? }
+    let indexed = transition.get_indexed_attestation(state, s, mut c, attestation)?
+    transition.is_valid_indexed_attestation(state, s, mut c, indexed)?
+    c.verify_claims(state, fresh)?
+    indexed.attesting_indices.items
+}
+
+/// Who voted with an attestation for the block at a place. Checks the signature if there is a seed.
+priv fn attesters_of(mut store: Store, attestation: types.Attestation, place: u64, seed: Option<[u8; 32]>) -> Vec<u64>
+    needs { bls.Blst } fails { transition.Invalid } {
+    let target = attestation.data.target
+    if find_advanced(store, target) is .None && knows_attesters(store, place, target.epoch) {
+        let s = store.rules[store.blocks[place].fork.index()]
+        return read_attesters(store.states[place], s, mut store.c, attestation, seed)?
+    }
+    let at = advance_to(mut store, target)?
+    let s = store.rules[store.advanced[at].fork.index()]
+    read_attesters(store.advanced[at].state, s, mut store.c, attestation, seed)?
+}
+
+/// Counts the votes of an attestation from the network.
+pub fn Store.on_attestation(mut store: Store, attestation: types.Attestation) needs { bls.Blst } fails { transition.Invalid } {
+    let seed = next_seed(mut store)
+    take_attestation(mut store, attestation, .Some(seed))?
+}
+
+/// The same if someone has already checked the signature, which takes far longer than the rest.
+pub fn Store.on_checked_attestation(mut store: Store, attestation: types.Attestation) needs { bls.Blst } fails { transition.Invalid } {
+    take_attestation(mut store, attestation, .None)?
+}
+
+priv fn take_attestation(mut store: Store, attestation: types.Attestation, seed: Option<[u8; 32]>) needs { bls.Blst } fails { transition.Invalid } {
+    let place = check_vote(store, attestation.data, false)?
+    let attesters: Vec<u64> = try { attesters_of(mut store, attestation, place, seed)? } catch {
+        transition.Invalid { why } => {
+            store.c.drop_claims()
+            fail transition.Invalid { why }
+        }
+    }
+    count_votes(mut store, attestation.data, place, attesters)
+}
+
+/// Counts the votes in a block that was just added, and stops counting the validators that it
+/// slashes. The block's own state has the committees, and applying the block has checked the
+/// signatures. Votes that can't count here are passed over.
+priv fn take_votes(mut store: Store, place: u64, body: types.BeaconBlockBody) needs { bls.Blst } {
+    for slashing in body.attester_slashings.items { exclude_attesters(mut store, slashing) }
+    // Those that can't count here have no place in this store.
+    for attestation in body.attestations.items { let _ = try count_block_vote(mut store, place, attestation) }
+}
+
+priv fn count_block_vote(mut store: Store, place: u64, attestation: types.Attestation) needs { bls.Blst } fails { transition.Invalid } {
+    let voted = check_vote(store, attestation.data, true)?
+    let s = store.rules[store.blocks[place].fork.index()]
+    let attesters = transition.get_attesting_indices(store.states[place], s, mut store.c, attestation)?
+    count_votes(mut store, attestation.data, voted, attesters)
+}
+
+/// Stops counting validators who signed what excludes each other.
+pub fn Store.on_attester_slashing(mut store: Store, slashing: types.AttesterSlashing) needs { bls.Blst } fails { transition.Invalid } {
+    let is_slashable = transition.is_slashable_attestation_data(slashing.attestation_1.data, slashing.attestation_2.data)
+    transition.check(is_slashable, "two attestations don't exclude each other")?
+    let seed = next_seed(mut store)
+    try {
+        if counts_core(store) {
+            // The state after the block can be from before Izar, without the new keys.
+            let at = advance_to(mut store, counted(store, store.justified))?
+            let s = store.rules[store.advanced[at].fork.index()]
+            check_slashing(store.advanced[at].state, s, mut store.c, slashing, seed)?
+        } else {
+            let .Some(place) = store.find(store.justified.root) else { fail transition.Invalid { why: "the justified block isn't known" } }
+            let s = store.rules[store.blocks[place].fork.index()]
+            check_slashing(store.states[place], s, mut store.c, slashing, seed)?
+        }
+    } catch {
+        transition.Invalid { why } => {
+            store.c.drop_claims()
+            fail transition.Invalid { why }
+        }
+    }
+    exclude_attesters(mut store, slashing)
+}
+
+priv fn check_slashing(
+    state: types.BeaconState,
+    s: spec.Spec,
+    mut c: transition.Context,
+    slashing: types.AttesterSlashing,
+    seed: [u8; 32],
+) needs { bls.Blst } fails { transition.Invalid } {
+    transition.is_valid_indexed_attestation(state, s, mut c, slashing.attestation_1)?
+    transition.is_valid_indexed_attestation(state, s, mut c, slashing.attestation_2)?
+    c.verify_claims(state, seed)?
+}

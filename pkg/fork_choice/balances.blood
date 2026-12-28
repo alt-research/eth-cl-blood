@@ -1,0 +1,148 @@
+/// How much each validator counts, and the states at checkpoints that say so.
+namespace fork_choice
+
+/// How many states of checkpoints are kept.
+priv const ADVANCED_KEPT: u64 = 8
+
+/// A part of what a slot's committees have.
+priv fn percent_of(per_slot: u64, percent: u64) -> u64 { per_slot.saturating_mul(percent) / 100 }
+
+/// Whether only votes from Izar on count, and only those of the core. A node that is far behind
+/// still counts as the chain did then.
+priv fn counts_core(store: Store) -> bool {
+    let start = store.rules[0].start_of(.Izar)
+    store.current_epoch() >= start && store.epoch_of(store.newest_slot).saturating_add(2) >= start
+}
+
+/// The checkpoint whose state says who counts. The core is only known from Izar on, so older ones
+/// are looked at as if nothing had happened until then.
+priv fn counted(store: Store, checkpoint: types.Checkpoint) -> types.Checkpoint {
+    let start = store.rules[0].start_of(.Izar)
+    if checkpoint.epoch < start && counts_core(store) { types.Checkpoint { epoch: start, root: checkpoint.root } } else { checkpoint }
+}
+
+priv fn find_advanced(store: Store, checkpoint: types.Checkpoint) -> Option<u64> {
+    for i in 0..store.advanced.len() { if store.advanced[i].checkpoint == checkpoint { return .Some(i) } }
+    .None
+}
+
+/// The place in `advanced` of a checkpoint's state, which is made if it isn't there yet.
+priv fn advance_to(mut store: Store, checkpoint: types.Checkpoint) -> u64 needs { bls.Blst } fails { transition.Invalid } {
+    if find_advanced(store, checkpoint) is .Some(i) { return i }
+    let .Some(place) = store.find(checkpoint.root) else { fail transition.Invalid { why: "a checkpoint's block isn't known" } }
+    let start = transition.multiply(checkpoint.epoch, store.rules[0].slots_per_epoch)?
+    let s = store.rules[store.blocks[place].fork.index()].clone()
+    let state = ssz.Live.share(store.states[place])
+    if state.slot < start {
+        let failure: Option<str> = .None
+        try {
+            transition.process_slots(mut state, mut s, mut store.c, start)?
+        } catch {
+            transition.Invalid { why } => { failure = .Some(why) }
+        }
+        store.c.drop_claims()
+        if failure is .Some(why) {
+            ssz.Live.release(move state)
+            fail transition.Invalid { why }
+        }
+    }
+    make_room(mut store)
+    store.advanced.push_linear(Advanced { checkpoint, fork: s.fork, state: move state })
+    store.advanced.len() - 1
+}
+
+/// Drops the oldest state of a checkpoint if there are too many. That of the justified one stays.
+priv fn make_room(mut store: Store) {
+    if store.advanced.len() < ADVANCED_KEPT { return }
+    let justified = counted(store, store.justified)
+    let oldest: u64 = 0
+    for i in 0..store.advanced.len() {
+        if store.advanced[i].checkpoint == justified { continue }
+        if store.advanced[oldest].checkpoint == justified || store.advanced[i].checkpoint.epoch < store.advanced[oldest].checkpoint.epoch {
+            oldest = i
+        }
+    }
+    keep_advanced(mut store) { i, _ => i != oldest }
+}
+
+/// Drops all states of checkpoints but those that `keep` says.
+priv fn keep_advanced(mut store: Store, keep: |u64, types.Checkpoint| -> bool) {
+    let old = std.mem.replace(mut store.advanced, Vec.new_linear())
+    let i: u64 = 0
+    std.Vec.drain_with(move old) { move one =>
+        if keep(i, one.checkpoint) { store.advanced.push_linear(move one) } else { release_advanced(move one) }
+        i += 1
+    }
+}
+
+/// How much each validator of a state counts, and all of them together. From Izar on, only the core
+/// counts.
+priv fn voting_balances(state: types.BeaconState, s: spec.Spec) -> (Vec<u64>, u64) {
+    let epoch = transition.get_current_epoch(state, s)
+    let each: Vec<u64> = Vec.with_capacity(state.validators.len())
+    let sum: u64 = 0
+    if s.has(.Izar) {
+        state.validators.each { _, _ => each.push(0) }
+        // Without the core, nobody counts.
+        let core: Vec<u64> = try { core_of(state, s, epoch)? } catch { transition.Invalid { .. } => [] }
+        for index in core {
+            if index >= each.len() { continue }
+            let balance = state.validators.with(index) { validator => if validator.slashed { 0 } else { validator.effective_balance } }
+            each[index] = balance
+        }
+        for balance in each { sum = sum.saturating_add(balance) }
+        return (each, sum)
+    }
+    state.validators.each { _, validator =>
+        let counts = !validator.slashed && transition.is_active_validator(validator, epoch)
+        let balance: u64 = if counts { validator.effective_balance } else { 0 }
+        each.push(balance)
+        sum = sum.saturating_add(balance)
+    }
+    (each, sum)
+}
+
+/// The validators whose votes decide in an epoch, from Izar on.
+priv fn core_of(state: types.BeaconState, s: spec.Spec, epoch: u64) -> Vec<u64> fails { transition.Invalid } {
+    let place = transition.check_attesting_set(state, s, epoch)?
+    state.attesting_sets.with(place) { set => set.core.items.clone() }
+}
+
+/// Finds out how much validators count now, if what is known isn't of the justified checkpoint.
+priv fn weigh_validators(mut store: Store) needs { bls.Blst } fails { transition.Invalid } {
+    let checkpoint = counted(store, store.justified)
+    if store.balances_at is .Some(known) && known == checkpoint { return }
+    let at = advance_to(mut store, checkpoint)?
+    let s = store.rules[store.advanced[at].fork.index()]
+    let (each, sum) = voting_balances(store.advanced[at].state, s)
+    store.per_slot = std.num.max<u64>(sum, s.effective_balance_increment) / s.slots_per_epoch
+    store.balances = move each
+    for i in 0..std.num.min<u64>(store.balances.len(), store.equivocating.len()) { if store.equivocating[i] { store.balances[i] = 0 } }
+    store.balances_at = .Some(checkpoint)
+    store.is_tallied = false
+}
+
+/// Makes the state at the start of the next epoch for the head, so that the first block there doesn't
+/// have to wait for it. A node calls it late in each epoch.
+pub fn Store.prepare_epoch(mut store: Store) needs { bls.Blst } fails { transition.Invalid } {
+    let head = store.head()?
+    let _ = advance_to(mut store, types.Checkpoint { epoch: store.current_epoch().saturating_add(1), root: store.blocks[head.place].root })?
+}
+
+/// Looks at the state of a block's chain in an epoch, which isn't before the block's own: that after the
+/// block, or else that at the start of the epoch. This is where duties are found. `look` also gets
+/// the rules of the state, and a place for what is computed from it, such as committees.
+pub fn Store.at_epoch<R>(
+    mut store: Store,
+    place: u64,
+    epoch: u64,
+    look: |types.BeaconState, spec.Spec, mut transition.Context| -> R fails E,
+) -> R needs { bls.Blst } fails { transition.Invalid, E } {
+    transition.check(place < store.blocks.len(), "there is no such block")?
+    let own = store.epoch_of(store.blocks[place].state_slot)
+    transition.check(epoch >= own, "an epoch is before its block")?
+    transition.check(epoch <= store.current_epoch().saturating_add(1), "an epoch is too far ahead")?
+    if own == epoch { return look(store.states[place], store.rules[store.blocks[place].fork.index()], mut store.c)? }
+    let at = advance_to(mut store, types.Checkpoint { epoch, root: store.blocks[place].root })?
+    look(store.advanced[at].state, store.rules[store.advanced[at].fork.index()], mut store.c)?
+}

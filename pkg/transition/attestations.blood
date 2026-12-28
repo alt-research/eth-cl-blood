@@ -1,0 +1,254 @@
+/// Attestations: votes of committees for blocks and checkpoints.
+namespace transition
+
+/// Marks who signed, of one committee whose first bit is at `offset`. Gives the offset of the next
+/// committee's bits.
+priv fn mark_signers(committees: Committees, slot: u64, index: u64, s: spec.Spec, bits: ssz.Bits<types.shape.AggregationBits>, offset: u64, mut marks: Marks) -> u64 {
+    let (from, to) = committee_span(committees, slot, index, s)
+    for i in from..to { if bits.get(offset + i - from) { mark(mut marks, committees.members[i].to_u64()) } }
+    offset + to - from
+}
+
+/// The validators who signed an attestation, in order. Checks that it has one bit for each member
+/// of its committees.
+pub fn get_attesting_indices(state: types.BeaconState, s: spec.Spec, mut c: Context, attestation: types.Attestation) -> Vec<u64> fails { Invalid } {
+    let slot = attestation.data.slot
+    let place = c.find_committees(state, s, compute_epoch_at_slot(slot, s))?
+    let per_slot = c.committees[place].per_slot
+    let marks = no_marks(state.validators.len())
+    let offset: u64 = 0
+    if s.has(.Electra) {
+        // EIP-7549 puts the votes of several committees together.
+        check(attestation.data.index < (if s.has(.Gloas) { 2 } else { 1 }), "an attestation's index is too large")?
+        for index in 0..attestation.committee_bits.len {
+            if !attestation.committee_bits.get(index) { continue }
+            check(index < per_slot, "there is no such committee")?
+            let before = marks.count
+            offset = mark_signers(c.committees[place], slot, index, s, attestation.aggregation_bits, offset, mut marks)
+            check(marks.count > before, "nobody in a committee attested")?
+        }
+    } else {
+        check(attestation.data.index < per_slot, "there is no such committee")?
+        offset = mark_signers(c.committees[place], slot, attestation.data.index, s, attestation.aggregation_bits, 0, mut marks)
+    }
+    check(attestation.aggregation_bits.len == offset, "an attestation's bits don't fit its committees")?
+    check(marks.count > 0, "an attestation has no attesters")?
+    marked(marks)
+}
+
+/// The attestation with its attesters' names.
+pub fn get_indexed_attestation(state: types.BeaconState, s: spec.Spec, mut c: Context, attestation: types.Attestation) -> types.IndexedAttestation fails { Invalid } {
+    types.IndexedAttestation {
+        attesting_indices: ssz.Seq { items: get_attesting_indices(state, s, mut c, attestation)? }
+        data: attestation.data
+        signature: attestation.signature
+        pq_signatures: attestation.pq_signatures.clone()
+    }
+}
+
+/// Notes that validators have to have signed attestation data: together before Izar, and each for
+/// itself from then on.
+priv fn expect_attesters(
+    state: types.BeaconState,
+    s: spec.Spec,
+    mut c: Context,
+    indices: Vec<u64>,
+    data: types.AttestationData,
+    signature: [u8; 96],
+    pq_signatures: ssz.Seq<ssz.Seq<u8, types.shape.PqSignature>, types.shape.PqSignatures>,
+) fails { Invalid } {
+    let message = compute_signing_root(data, get_domain(state, s, DOMAIN_BEACON_ATTESTER, data.target.epoch), s)
+    if !s.has(.Izar) {
+        for index in indices { check(index < state.validators.len(), "there is no such validator")? }
+        c.expect(s, Signers.Validators { indices: indices.clone() }, message, signature)
+        return
+    }
+    check(pq_signatures.items.len() == indices.len(), "an attestation doesn't have a signature of each attester")?
+    for i in 0..indices.len() {
+        c.expect_pq(s, get_validator(state, indices[i])?.pq_pubkey, message, pq_signatures.items[i].items)
+    }
+}
+
+/// Checks an attestation that names its attesters, except for its signature, which is left in the
+/// context.
+pub fn is_valid_indexed_attestation(state: types.BeaconState, s: spec.Spec, mut c: Context, attestation: types.IndexedAttestation) fails { Invalid } {
+    let indices = attestation.attesting_indices.items
+    check(!indices.is_empty(), "an attestation has no attesters")?
+    for i in 1..indices.len() { check(indices[i - 1] < indices[i], "an attestation's indices aren't in order")? }
+    expect_attesters(state, s, mut c, indices, attestation.data, attestation.signature, attestation.pq_signatures)?
+}
+
+/// Whether an attestation votes for a block in the block's own slot.
+pub fn is_attestation_same_slot(state: types.BeaconState, s: spec.Spec, data: types.AttestationData) -> bool fails { Invalid } {
+    if data.slot == 0 { return true }
+    let root = data.beacon_block_root
+    root == get_block_root_at_slot(state, s, data.slot)? && root != get_block_root_at_slot(state, s, data.slot - 1)?
+}
+
+/// The flags that an attestation earns, each as its bit. `parent_slot` is that of the block before
+/// the one that it's in, for Gloas.
+pub fn get_attestation_participation_flags(
+    state: types.BeaconState,
+    s: spec.Spec,
+    data: types.AttestationData,
+    inclusion_delay: u64,
+    parent_slot: u64,
+) -> u8 fails { Invalid } {
+    let is_current = data.target.epoch == get_current_epoch(state, s)
+    let justified = if is_current { state.current_justified_checkpoint } else { state.previous_justified_checkpoint }
+    check(data.source == justified, "an attestation's source isn't the justified checkpoint")?
+    let has_target = data.target.root == get_block_root(state, s, data.target.epoch)?
+    let has_head = has_target && data.beacon_block_root == get_block_root_at_slot(state, s, data.slot)?
+    if s.has(.Gloas) {
+        // It also has to be right about the block's payload (EIP-7732).
+        if is_attestation_same_slot(state, s, data)? {
+            check(data.index == 0, "an attestation to a new block can't know its payload")?
+        } else {
+            let was_there = state.execution_payload_availability.get(parent_slot % s.slots_per_historical_root)
+            has_head = has_head && (data.index == 1) == was_there
+        }
+    }
+    let flags: u8 = 0
+    if inclusion_delay <= integer_squareroot(s.slots_per_epoch) { flags = flags | flag(TIMELY_SOURCE_FLAG_INDEX) }
+    // EIP-7045 accepts late votes for the target.
+    if has_target && (s.has(.Deneb) || inclusion_delay <= s.slots_per_epoch) { flags = flags | flag(TIMELY_TARGET_FLAG_INDEX) }
+    if has_head && inclusion_delay == s.min_attestation_inclusion_delay { flags = flags | flag(TIMELY_HEAD_FLAG_INDEX) }
+    flags
+}
+
+/// The bit of a flag.
+pub fn flag(index: u64) -> u8 { 1u8 << index.to_u8() }
+
+/// What a validator earns in an epoch for each increment of its balance, from Altair on.
+pub fn get_base_reward_per_increment(state: types.BeaconState, s: spec.Spec, mut c: Context) -> u64 fails { Invalid } {
+    s.effective_balance_increment * s.base_reward_factor / integer_squareroot(c.active(state, s)?.stake)
+}
+
+pub fn process_attestation(mut state: types.BeaconState, s: spec.Spec, mut c: Context, attestation: types.Attestation, parent_slot: u64) fails { Invalid } {
+    let data = attestation.data
+    let is_current = data.target.epoch == get_current_epoch(state, s)
+    check(is_current || data.target.epoch == get_previous_epoch(state, s), "an attestation is for another epoch")?
+    check(data.target.epoch == compute_epoch_at_slot(data.slot, s), "an attestation's slot isn't in its epoch")?
+    check(add(data.slot, s.min_attestation_inclusion_delay)? <= state.slot, "an attestation is included too soon")?
+    let delay = state.slot - data.slot
+    check(s.has(.Deneb) || delay <= s.slots_per_epoch, "an attestation is included too late")?
+    let attesters = get_attesting_indices(state, s, mut c, attestation)?
+    if s.has(.Altair) {
+        let flags = get_attestation_participation_flags(state, s, data, delay, parent_slot)?
+        expect_attesters(state, s, mut c, attesters, data, attestation.signature, attestation.pq_signatures)?
+        count_attestation(mut state, s, mut c, data, attesters, flags, is_current)?
+        return
+    }
+    expect_attesters(state, s, mut c, attesters, data, attestation.signature, attestation.pq_signatures)?
+    let pending = types.PendingAttestation {
+        aggregation_bits: attestation.aggregation_bits.clone()
+        data
+        inclusion_delay: delay
+        proposer_index: c.proposer(state, s)?
+    }
+    let justified = if is_current { state.current_justified_checkpoint } else { state.previous_justified_checkpoint }
+    check(data.source == justified, "an attestation's source isn't the justified checkpoint")?
+    // A list that is full takes no more, so the block is invalid.
+    let count = if is_current { state.current_epoch_attestations.len() } else { state.previous_epoch_attestations.len() }
+    check(count < s.max_attestations * s.slots_per_epoch, "an epoch has as many attestations as a state can hold")?
+    if is_current { state.current_epoch_attestations.push(pending) } else { state.previous_epoch_attestations.push(pending) }
+}
+
+/// Sets the flags of the attesters, and rewards the proposer for new ones.
+priv fn count_attestation(
+    mut state: types.BeaconState,
+    s: spec.Spec,
+    mut c: Context,
+    data: types.AttestationData,
+    attesters: Vec<u64>,
+    earned: u8,
+    is_current: bool,
+) fails { Invalid } {
+    // Votes for a block in its own slot decide whether its builder pays.
+    let payment_place = data.slot % s.slots_per_epoch + (if is_current { s.slots_per_epoch } else { 0 })
+    let counts_for_builder = s.has(.Gloas)
+        && state.builder_pending_payments.at(payment_place).withdrawal.amount > 0
+        && is_attestation_same_slot(state, s, data)?
+    // From Izar on, votes of the orbit bring more, since it is seldom a validator's turn.
+    let orbit: Vec<u64> = []
+    let candidates: u64 = 0
+    if s.has(.Izar) {
+        let place = check_attesting_set(state, s, data.target.epoch)?
+        let set = state.attesting_sets.at(place)
+        orbit = set.orbit.items.clone()
+        candidates = set.orbit_candidate_count
+    }
+    let unit = get_base_reward_per_increment(state, s, mut c)?
+
+    // Each attester is there once, so the new flags can wait until the end.
+    let places: Vec<u64> = Vec.with_capacity(attesters.len())
+    // The increments of balance that gain each set of flags.
+    let gained: [u64; 8] = [0; 8]
+    let builder_weight: u64 = 0
+    let numerator: u64 = 0
+    for attester in attesters {
+        let old = if is_current { state.current_epoch_participation.at(attester) } else { state.previous_epoch_participation.at(attester) }
+        let gain = earned & ~old
+        if gain == 0 { continue }
+        places.push(attester)
+        let balance = state.validators.with(attester) { validator => validator.effective_balance }
+        let increments = balance / s.effective_balance_increment
+        if old == 0 { builder_weight = add(builder_weight, balance)? }
+        if s.has(.Izar) && has_number(orbit, attester) {
+            let base = scale(increments * unit, candidates, orbit.len())?
+            numerator = add(numerator, multiply(base, weight_of(gain, s))?)?
+        } else {
+            gained[gain.to_u64()] += increments
+        }
+    }
+    if is_current {
+        state.current_epoch_participation.edit_at(places) { _, mut flags => flags = flags | earned }
+    } else {
+        state.previous_epoch_participation.edit_at(places) { _, mut flags => flags = flags | earned }
+    }
+    for flags in 1..8u8 {
+        let base = multiply(gained[flags.to_u64()], unit)?
+        numerator = add(numerator, multiply(base, weight_of(flags, s))?)?
+    }
+    let denominator = (WEIGHT_DENOMINATOR - PROPOSER_WEIGHT) * WEIGHT_DENOMINATOR / PROPOSER_WEIGHT
+    let proposer = c.proposer(state, s)?
+    increase_balance(mut state, proposer, numerator / denominator)?
+    if counts_for_builder && builder_weight > 0 {
+        let weight = add(state.builder_pending_payments.at(payment_place).weight, builder_weight)?
+        state.builder_pending_payments.edit(payment_place) { mut payment => payment.weight = weight }
+    }
+}
+
+/// What a set of flags is worth.
+priv fn weight_of(flags: u8, s: spec.Spec) -> u64 {
+    let weights = if s.has(.Izar) { PARTICIPATION_FLAG_WEIGHTS_IZAR } else { PARTICIPATION_FLAG_WEIGHTS }
+    let sum: u64 = 0
+    for i in 0..3 { if flags & flag(i) != 0 { sum += weights[i] } }
+    sum
+}
+
+// ── Payload attestations ──
+
+/// The members of the payload committee who signed, in order. Someone can be there more than once.
+pub fn get_payload_attesting_indices(state: types.BeaconState, s: spec.Spec, attestation: types.PayloadAttestation) -> Vec<u64> fails { Invalid } {
+    let committee = get_ptc(state, s, attestation.data.slot)?
+    let indices: Vec<u64> = []
+    for i in 0..committee.len() { if attestation.aggregation_bits.get(i) { indices.push(committee[i]) } }
+    std.slice.sort(mut indices)
+    indices
+}
+
+/// Notes that members of a payload committee have to have signed.
+pub fn expect_payload_attesters(state: types.BeaconState, s: spec.Spec, mut c: Context, indices: Vec<u64>, data: types.PayloadAttestationData, signature: [u8; 96]) fails { Invalid } {
+    check(!indices.is_empty(), "a payload attestation has no attesters")?
+    let domain = get_domain(state, s, DOMAIN_PTC_ATTESTER, compute_epoch_at_slot(data.slot, s))
+    c.expect(s, Signers.Validators { indices: indices.clone() }, compute_signing_root(data, domain, s), signature)
+}
+
+pub fn process_payload_attestation(state: types.BeaconState, s: spec.Spec, mut c: Context, attestation: types.PayloadAttestation) fails { Invalid } {
+    let data = attestation.data
+    check(data.beacon_block_root == state.latest_block_header.parent_root, "a payload attestation isn't for the parent block")?
+    check(add(data.slot, 1)? == state.slot, "a payload attestation isn't for the last slot")?
+    let indices = get_payload_attesting_indices(state, s, attestation)?
+    expect_payload_attesters(state, s, mut c, indices, data, attestation.signature)?
+}

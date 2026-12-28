@@ -1,0 +1,124 @@
+/// Requests that come from the execution layer: deposits (EIP-6110), withdrawals (EIP-7002) and
+/// consolidations (EIP-7251). One that makes no sense is ignored, since the execution layer can't
+/// know.
+namespace transition
+
+/// The balance that a validator has asked for and not got yet.
+pub fn get_pending_balance_to_withdraw(state: types.BeaconState, index: u64) -> u64 fails { Invalid } {
+    let sum: Option<u64> = .Some(0)
+    state.pending_partial_withdrawals.each { _, it => if it.validator_index == index { sum = more(sum, it.amount) } }
+    let .Some(amount) = sum else { fail Invalid { why: "a number gets too large" } }
+    amount
+}
+
+pub fn process_deposit_request(mut state: types.BeaconState, s: spec.Spec, request: types.DepositRequest) {
+    if !s.has(.Fulu) && state.deposit_requests_start_index == UNSET_DEPOSIT_REQUESTS_START_INDEX {
+        state.deposit_requests_start_index = request.index
+    }
+    // From Izar on, a deposit with an old key is lost.
+    if s.has(.Izar) && pq_key_in(request.pubkey) is .None { return }
+    state.pending_deposits.push(types.PendingDeposit {
+        pubkey: request.pubkey
+        withdrawal_credentials: request.withdrawal_credentials
+        amount: request.amount
+        signature: request.signature
+        slot: state.slot
+    })
+}
+
+/// Whether the execution layer's account that a request came from owns a validator.
+priv fn is_owner(validator: types.Validator, source: [u8; 20], s: spec.Spec) -> bool {
+    has_execution_withdrawal_credential(validator, s) && withdrawal_address(validator, s) == source
+}
+
+/// Whether a validator is active and not about to leave.
+priv fn is_staying(validator: types.Validator, epoch: u64) -> bool {
+    is_active_validator(validator, epoch) && validator.exit_epoch == spec.FAR_FUTURE
+}
+
+/// Whether an active validator has been so for long enough to leave.
+priv fn has_served(validator: types.Validator, epoch: u64, s: spec.Spec) -> bool {
+    epoch >= validator.activation_epoch.saturating_add(s.shard_committee_period)
+}
+
+pub fn process_withdrawal_request(mut state: types.BeaconState, s: spec.Spec, mut c: Context, request: types.WithdrawalRequest) fails { Invalid } {
+    let is_full_exit = request.amount == FULL_EXIT_REQUEST_AMOUNT
+    if state.pending_partial_withdrawals.len() == s.pending_partial_withdrawals_limit && !is_full_exit { return }
+    let .Some(index) = c.find_validator(state, s, request.validator_pubkey) else { return }
+    let validator = get_validator(state, index)?
+    let epoch = get_current_epoch(state, s)
+    if !is_owner(validator, request.source_address, s) || !is_staying(validator, epoch) || !has_served(validator, epoch, s) { return }
+    let pending = get_pending_balance_to_withdraw(state, index)?
+    if is_full_exit {
+        if pending == 0 { initiate_validator_exit(mut state, s, mut c, index)? }
+        return
+    }
+    let can_split = s.has(.Izar) || has_compounding_withdrawal_credential(validator)
+    let balance = state.balances.at(index)
+    let bound = add(s.min_activation_balance, pending)?
+    if !can_split || validator.effective_balance < s.min_activation_balance || balance <= bound { return }
+    let amount = std.num.min<u64>(balance - bound, request.amount)
+    let exit_epoch = compute_exit_epoch_and_update_churn(mut state, s, mut c, amount)?
+    state.pending_partial_withdrawals.push(types.PendingPartialWithdrawal {
+        validator_index: index
+        amount
+        withdrawable_epoch: add(exit_epoch, s.min_validator_withdrawability_delay)?
+    })
+}
+
+/// Puts balance above the minimum back into the queue of deposits.
+pub fn queue_excess_active_balance(mut state: types.BeaconState, s: spec.Spec, index: u64) fails { Invalid } {
+    let least = s.min_activation_balance
+    let validator = get_validator(state, index)?
+    let balance = state.balances.at(index)
+    if balance <= least { return }
+    state.balances.set(index, least)
+    state.pending_deposits.push(types.PendingDeposit {
+        pubkey: validator.pubkey
+        withdrawal_credentials: validator.withdrawal_credentials
+        amount: balance - least
+        signature: INFINITY_SIGNATURE
+        slot: 0
+    })
+}
+
+/// Lets a validator have a larger effective balance.
+pub fn switch_to_compounding_validator(mut state: types.BeaconState, s: spec.Spec, index: u64) fails { Invalid } {
+    state.validators.edit(index) { mut validator => validator.withdrawal_credentials[0] = COMPOUNDING_WITHDRAWAL_PREFIX }
+    queue_excess_active_balance(mut state, s, index)?
+}
+
+/// Whether the queue of consolidations takes one more.
+priv fn takes_consolidations(state: types.BeaconState, s: spec.Spec, mut c: Context) -> bool fails { Invalid } {
+    if state.pending_consolidations.len() == s.pending_consolidations_limit { return false }
+    get_consolidation_churn_limit(state, s, mut c)? > s.min_activation_balance
+}
+
+pub fn process_consolidation_request(mut state: types.BeaconState, s: spec.Spec, mut c: Context, request: types.ConsolidationRequest) fails { Invalid } {
+    let epoch = get_current_epoch(state, s)
+    let is_izar = s.has(.Izar)
+    if request.source_pubkey == request.target_pubkey {
+        // It asks for a larger effective balance. From Izar on, everyone can have that.
+        if is_izar { return }
+        let .Some(index) = c.find_validator(state, s, request.source_pubkey) else { return }
+        let validator = get_validator(state, index)?
+        let can_switch = has_eth1_withdrawal_credential(validator) && is_owner(validator, request.source_address, s)
+        if can_switch && is_staying(validator, epoch) { switch_to_compounding_validator(mut state, s, index)? }
+        return
+    }
+    if !takes_consolidations(state, s, mut c)? { return }
+    let .Some(source_index) = c.find_validator(state, s, request.source_pubkey) else { return }
+    let .Some(target_index) = c.find_validator(state, s, request.target_pubkey) else { return }
+    let source = get_validator(state, source_index)?
+    let target = get_validator(state, target_index)?
+    if !is_owner(source, request.source_address, s) { return }
+    let has_room = if is_izar {
+        let sum = add(state.balances.at(source_index), state.balances.at(target_index))?
+        sum <= add(target.max_effective_balance, s.effective_balance_increment)?
+    } else {
+        has_compounding_withdrawal_credential(target)
+    }
+    if !has_room || !is_staying(source, epoch) || !is_staying(target, epoch) || !has_served(source, epoch, s) { return }
+    if get_pending_balance_to_withdraw(state, source_index)? > 0 { return }
+    initiate_validator_consolidation(mut state, s, mut c, source_index, target_index)?
+}
