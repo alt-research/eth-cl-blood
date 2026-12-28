@@ -1,0 +1,149 @@
+/// Reads the files of one test case, and the settings of the network that it is for.
+namespace conformance
+
+/// The content of a file such as `meta.yaml`, and its first node.
+pub struct Yaml {
+    pub doc: yaml.Doc
+    pub top: yaml.NodeId
+}
+
+pub fn read_yaml(place: str, name: str) -> Yaml
+    needs { std.sys.Fs } fails { std.sys.IoError, yaml.Error, BadInput } {
+    let doc = yaml.parse_bytes(std.sys.Fs.read("$place/$name")?)?
+    let .Some(top) = doc.root_id() else { fail BadInput { what: "content in $name" } }
+    Yaml { doc, top }
+}
+
+/// The value in a file such as `pre.ssz_snappy`, whose name comes without the ending.
+pub fn read_value<T: ssz.Ssz>(s: spec.Spec, place: str, name: str) -> T
+    needs { std.sys.Fs } fails { std.sys.IoError, snappy.Error, ssz.Fault } {
+    ssz.Ssz.read<T>(s, read_packed(place, name)?)?
+}
+
+/// The bytes in such a file.
+pub fn read_packed(place: str, name: str) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError, snappy.Error } {
+    snappy.decompress(std.sys.Fs.read("$place/$name.ssz_snappy")?, 1u64 << 30)?
+}
+
+/// The node of a key that a map has to have.
+pub fn node_at(doc: yaml.Doc, map: yaml.NodeId, key: str) -> yaml.NodeId fails { BadInput } {
+    let .Some(id) = doc.get(map, key) else { fail BadInput { what: key.clone() } }
+    id
+}
+
+pub fn name_at(doc: yaml.Doc, map: yaml.NodeId, key: str) -> str fails { BadInput } {
+    let .Some(text) = text_at(doc, map, key) else { fail BadInput { what: key.clone() } }
+    text
+}
+
+pub fn number_at(doc: yaml.Doc, map: yaml.NodeId, key: str) -> u64 fails { BadInput } {
+    let .Some(number) = digits_of(text_at(doc, map, key) ?? "") else { fail BadInput { what: key.clone() } }
+    number
+}
+
+/// The number in decimal digits.
+pub fn digits_of(text: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(text)?) } catch { _ => .None }
+}
+
+pub fn root_at(doc: yaml.Doc, map: yaml.NodeId, key: str) -> [u8; 32] fails { BadInput } {
+    let .Some(root) = array_32(bytes_at(doc, map, key) ?? []) else { fail BadInput { what: key.clone() } }
+    root
+}
+
+/// The four bytes of a fork's version or digest.
+pub fn version_at(doc: yaml.Doc, map: yaml.NodeId, key: str) -> [u8; 4] fails { BadInput } {
+    let bytes = bytes_at(doc, map, key) ?? []
+    if bytes.len() != 4 { fail BadInput { what: key.clone() } }
+    [bytes[0], bytes[1], bytes[2], bytes[3]]
+}
+
+/// The network of a case. Some have settings of their own in `config.yaml`. In the others, all
+/// forks up to the one of the case started with the network.
+pub fn read_network(s: spec.Spec, place: str) -> spec.Spec
+    needs { std.sys.Fs } fails { std.sys.IoError, yaml.Error, BadInput } {
+    let own = s.clone()
+    if std.sys.Fs.exists("$place/config.yaml")? {
+        let Yaml { doc, top } = read_yaml(place, "config.yaml")?
+        read_settings(mut own, doc, top)?
+    } else {
+        for fork in spec.FORKS {
+            if s.has(fork) { own.epochs[fork.index()] = 0 }
+        }
+    }
+    if std.sys.Fs.exists("$place/meta.yaml")? {
+        let Yaml { doc, top } = read_yaml(place, "meta.yaml")?
+        // 2 says that the signatures in the case are made up.
+        if text_at(doc, top, "bls_setting") is .Some(setting) { own.checks_signatures = setting != "2" }
+    }
+    own
+}
+
+/// Takes over the settings in the form of the specs' `configs/mainnet.yaml`. Names that this
+/// program doesn't use are passed over.
+priv fn read_settings(mut s: spec.Spec, doc: yaml.Doc, top: yaml.NodeId) fails { BadInput } {
+    for i in 0..doc.pair_count(top) {
+        let .Some(key) = doc.at(top, 2 * i) else { fail BadInput { what: "setting" } }
+        let name = std.text.ascii_lower_str(doc.as_str(key) ?? "")
+        let upper = doc.as_str(key) ?? ""
+        match name {
+            "blob_schedule" => { s.blob_schedule = read_schedule(doc, node_at(doc, top, upper)?, "MAX_BLOBS_PER_BLOCK")? }
+            "gas_limit_schedule" => { s.gas_limit_schedule = read_schedule(doc, node_at(doc, top, upper)?, "GAS_LIMIT")? }
+            "terminal_block_hash" => { s.terminal_block_hash = root_at(doc, top, upper)? }
+            "terminal_total_difficulty" => {
+                let .Some(number) = wide_number(name_at(doc, top, upper)?) else { fail BadInput { what: upper } }
+                s.terminal_total_difficulty = number
+            }
+            "deposit_contract_address" => {
+                let bytes = bytes_at(doc, top, upper) ?? []
+                if bytes.len() != 20 { fail BadInput { what: upper } }
+                let _ = std.slice.copy_bytes(mut s.deposit_contract_address, bytes)
+            }
+            _ => {
+                if fork_in(name, "_fork_epoch") is .Some(fork) {
+                    s.epochs[fork.index()] = number_at(doc, top, upper)?
+                } else if fork_in(name, "_fork_version") is .Some(fork) {
+                    s.versions[fork.index()] = version_at(doc, top, upper)?
+                } else if digits_of(text_at(doc, top, upper) ?? "") is .Some(number) {
+                    let _ = s.set(name, number)
+                }
+            }
+        }
+    }
+}
+
+/// The fork whose name stands before this ending.
+priv fn fork_in(name: str, ending: str) -> Option<spec.Fork> {
+    if !name.ends_with(ending) { return .None }
+    let start = name[..name.len() - ending.len()].clone()
+    if start == "genesis" { .Some(.Phase0) } else { spec.Fork.from_name(start) }
+}
+
+/// What changes at some epochs without a fork.
+priv fn read_schedule(doc: yaml.Doc, list: yaml.NodeId, name: str) -> Vec<(u64, u64)> fails { BadInput } {
+    let entries: Vec<(u64, u64)> = []
+    for i in 0..doc.child_count(list) {
+        let .Some(entry) = doc.at(list, i) else { fail BadInput { what: name.clone() } }
+        entries.push((number_at(doc, entry, "EPOCH")?, number_at(doc, entry, name)?))
+    }
+    entries
+}
+
+/// Decimal digits as 256 bits, little-endian. Nothing if there is anything else, or too much.
+priv fn wide_number(digits: str) -> Option<[u8; 32]> {
+    let number: [u8; 32] = [0; 32]
+    if digits.is_empty() { return .None }
+    for i in 0..digits.len() {
+        let digit = digits.byte(i)
+        if digit < '0' || digit > '9' { return .None }
+        let carry: u64 = (digit - '0').to_u64()
+        for k in 0..32 {
+            carry += number[k].to_u64() * 10
+            number[k] = (carry & 255).to_u8()
+            carry >>= 8
+        }
+        if carry != 0 { return .None }
+    }
+    .Some(number)
+}
