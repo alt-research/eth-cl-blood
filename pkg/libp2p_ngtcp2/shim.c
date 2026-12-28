@@ -95,6 +95,7 @@ typedef struct {
     uint64_t handshake;
     uint64_t idle;
     uint64_t keep_alive;
+    uint64_t memory; /* How many bytes ngtcp2 may keep for a connection. */
     uint8_t secret[32];
 } lq_settings;
 
@@ -110,6 +111,7 @@ typedef struct {
     uint64_t streams; /* How many streams this side may open now. */
     uint64_t patience; /* The time after which a packet without an answer is sent again. */
     uint64_t code;    /* Why it has ended, as the frame says that closes it. */
+    uint64_t memory;  /* How many bytes ngtcp2 keeps for it. */
     uint32_t is_done; /* The handshake is done. */
     uint32_t is_libp2p; /* Both sides named the protocol libp2p. */
     uint32_t is_application; /* The code is one of libp2p's, not of QUIC's. */
@@ -126,8 +128,8 @@ typedef struct {
     uint32_t unused;
 } lq_packet;
 
-_Static_assert(sizeof(size_t) == 8 && sizeof(lq_place) == 20 && sizeof(lq_settings) == 80, "layout");
-_Static_assert(sizeof(lq_event) == 32 && sizeof(lq_facts) == 72 && sizeof(lq_packet) == 40, "layout");
+_Static_assert(sizeof(size_t) == 8 && sizeof(lq_place) == 20 && sizeof(lq_settings) == 88, "layout");
+_Static_assert(sizeof(lq_event) == 32 && sizeof(lq_facts) == 80 && sizeof(lq_packet) == 40, "layout");
 
 enum { OPENED = 1, DATA, ENDED, RESET, STOPPED, GONE };
 
@@ -331,12 +333,15 @@ typedef struct {
     SSL *ssl;
     ngtcp2_crypto_conn_ref reference;
     ngtcp2_ccerr why; /* What to tell the other side after a failure. */
+    ngtcp2_mem memory; /* Counts what ngtcp2 keeps for this connection. */
+    size_t used, most_used;
     address local, remote;
     socklen_t local_size, remote_size;
     uint8_t secret[32];
     uint8_t is_server;
     uint8_t is_done;
     uint8_t has_no_random;
+    uint8_t has_no_memory; /* ngtcp2 can only be asked to forget the connection now. */
     uint32_t segment;
     uint64_t now; /* The latest time that was given. */
     stream *streams;
@@ -348,6 +353,54 @@ typedef struct {
     uint64_t *names; /* Those that packets to this side may have. Each has a 1 behind it if it is new. */
     size_t names_size, names_room, names_taken;
 } connection;
+
+/*
+ * The memory of ngtcp2. The windows alone don't limit it: whoever leaves a gap behind each byte that
+ * they send costs this side about 30 bytes for each byte of a window. If a connection has used up its
+ * share, it ends.
+ */
+typedef struct {
+    _Alignas(max_align_t) size_t size;
+} measure;
+
+static void *more_memory(size_t size, void *user) {
+    connection *c = user;
+    measure *m;
+    m = size > SIZE_MAX - sizeof(*m) || size + sizeof(*m) > c->most_used - c->used ? NULL : malloc(size + sizeof(*m));
+    if (m == NULL) {
+        c->has_no_memory = 1;
+        return NULL;
+    }
+    m->size = size + sizeof(*m);
+    c->used += m->size;
+    return m + 1;
+}
+
+static void less_memory(void *old, void *user) {
+    connection *c = user;
+    measure *m;
+    if (old == NULL) return;
+    m = (measure *)old - 1;
+    c->used -= m->size;
+    free(m);
+}
+
+static void *clean_memory(size_t count, size_t size, void *user) {
+    /* A product that is too large fails there too. */
+    int is_sane = size == 0 || count <= SIZE_MAX / size;
+    void *new = more_memory(is_sane ? count * size : SIZE_MAX, user);
+    if (new != NULL) memset(new, 0, count * size);
+    return new;
+}
+
+static void *other_memory(void *old, size_t size, void *user) {
+    void *new = more_memory(size, user);
+    if (new == NULL || old == NULL) return new;
+    size_t before = ((measure *)old - 1)->size - sizeof(measure);
+    memcpy(new, old, before < size ? before : size);
+    less_memory(old, user);
+    return new;
+}
 
 static int add_event(connection *c, uint64_t kind, int64_t id, uint64_t value, uint64_t size) {
     if (c->events_size == c->events_room) {
@@ -577,6 +630,8 @@ static connection *new_connection(SSL_CTX *tls, const lq_place *remote, const lq
     c->remote_size = write_address(&c->remote, remote);
     memcpy(c->secret, settings->secret, sizeof(c->secret));
     ngtcp2_ccerr_default(&c->why);
+    c->most_used = settings->memory;
+    c->memory = (ngtcp2_mem){c, more_memory, less_memory, clean_memory, other_memory};
     c->reference.get_conn = quic_of;
     c->reference.user_data = c;
     c->ssl = SSL_new(tls);
@@ -666,7 +721,7 @@ connection *lq_dial(SSL_CTX *tls, const lq_place *remote, const lq_settings *set
     theirs.datalen = 16;
     if (RAND_bytes(theirs.data, 16) != 1 || make_id(c, &ours, NULL) != 0 ||
         !finish_new(c, ngtcp2_conn_client_new(&c->quic, &theirs, &ours, &path, NGTCP2_PROTO_VER_V1, &calls, &options, &offer,
-                                              NULL, c), settings->keep_alive)) {
+                                              &c->memory, c), settings->keep_alive)) {
         lq_free(c);
         return NULL;
     }
@@ -705,7 +760,7 @@ connection *lq_listen(SSL_CTX *tls, const uint8_t *packet, size_t size, const ui
     offer.stateless_reset_token_present = 1;
     if (make_id(c, &ours, offer.stateless_reset_token) != 0 ||
         !finish_new(c, ngtcp2_conn_server_new(&c->quic, &head.scid, &ours, &path, head.version, &calls, &options, &offer,
-                                              NULL, c), settings->keep_alive)) {
+                                              &c->memory, c), settings->keep_alive)) {
         lq_free(c);
         return NULL;
     }
@@ -714,6 +769,7 @@ connection *lq_listen(SSL_CTX *tls, const uint8_t *packet, size_t size, const ui
 
 static int32_t outcome(connection *c, int result) {
     const ngtcp2_ccerr *said;
+    if (c->has_no_memory || ngtcp2_err_is_fatal(result)) return DROPPED;
     if (c->has_no_random) result = NGTCP2_ERR_INTERNAL;
     switch (result) {
     case 0:
@@ -755,13 +811,17 @@ int32_t lq_read(connection *c, const uint8_t *packet, size_t size, const lq_plac
     address remote;
     ngtcp2_path path = path_of(c);
     ngtcp2_pkt_info info = {0};
+    if (c->has_no_memory) return DROPPED;
     path.remote.addrlen = write_address(&remote, from);
     path.remote.addr = &remote.any;
     return outcome(c, ngtcp2_conn_read_pkt(c->quic, &path, &info, packet, size, later(c, now)));
 }
 
 /* Has to be called when the time has come that lq_look says. */
-int32_t lq_wake(connection *c, uint64_t now) { return outcome(c, ngtcp2_conn_handle_expiry(c->quic, later(c, now))); }
+int32_t lq_wake(connection *c, uint64_t now) {
+    if (c->has_no_memory) return DROPPED;
+    return outcome(c, ngtcp2_conn_handle_expiry(c->quic, later(c, now)));
+}
 
 /* What was taken into a packet. */
 static void advance(connection *c, stream *s, size_t taken, int is_last) {
@@ -819,6 +879,7 @@ int32_t lq_write(connection *c, uint8_t *out, size_t room, lq_place *to, size_t 
     size_t quantum = ngtcp2_conn_get_send_quantum2(c->quic);
     ngtcp2_ssize result;
     *written = 0;
+    if (c->has_no_memory) return DROPPED;
     if (room < least) return GOES_ON;
     now = later(c, now);
     ngtcp2_path_storage_zero(&path);
@@ -842,7 +903,7 @@ size_t lq_close(connection *c, uint32_t kind, uint64_t code, uint8_t *out, size_
     ngtcp2_path_storage path;
     ngtcp2_pkt_info info;
     ngtcp2_ssize result;
-    if (room < NGTCP2_MAX_UDP_PAYLOAD_SIZE) return 0;
+    if (c->has_no_memory || room < NGTCP2_MAX_UDP_PAYLOAD_SIZE) return 0;
     if (kind == 1) ngtcp2_ccerr_set_tls_alert(&c->why, (uint8_t)code, NULL, 0);
     if (kind == 2) ngtcp2_ccerr_set_application_error(&c->why, code, NULL, 0);
     ngtcp2_path_storage_zero(&path);
@@ -860,6 +921,7 @@ void lq_look(connection *c, lq_facts *out) {
     out->streams = ngtcp2_conn_get_streams_bidi_left2(c->quic);
     out->patience = ngtcp2_conn_get_pto2(c->quic);
     out->code = c->why.error_code;
+    out->memory = c->used;
     out->is_done = c->is_done;
     out->is_application = c->why.type == NGTCP2_CCERR_TYPE_APPLICATION;
     out->segment = c->segment;
@@ -917,7 +979,7 @@ int32_t lq_take(connection *c, uint64_t start, uint8_t *out, size_t size) {
 
 /* Opens a stream, and gives its number, or -1 if there may be no more now. */
 int64_t lq_open(connection *c) {
-    stream *s = add_stream(c);
+    stream *s = c->has_no_memory ? NULL : add_stream(c);
     if (s == NULL) return -1;
     if (ngtcp2_conn_open_bidi_stream(c->quic, &s->id, s) != 0) {
         free_stream(c, s);
@@ -989,11 +1051,13 @@ uint64_t lq_waiting(connection *c, int64_t id, uint64_t *room) {
 void lq_shut(connection *c, int64_t id) {
     stream *s = ngtcp2_conn_get_stream_user_data2(c->quic, id);
     if (s != NULL) stop_stream(c, s);
+    if (c->has_no_memory) return;
     ngtcp2_conn_shutdown_stream(c->quic, 0, id, 0);
 }
 
 /* Lets the other side send more on a stream, on all streams together, and open more streams. */
 void lq_allow(connection *c, int64_t id, uint64_t of_stream, uint64_t of_all, uint64_t streams) {
+    if (c->has_no_memory) return;
     if (of_stream > 0) ngtcp2_conn_extend_max_stream_offset(c->quic, id, of_stream);
     if (of_all > 0) ngtcp2_conn_extend_max_offset(c->quic, of_all);
     if (streams > 0) ngtcp2_conn_extend_max_streams_bidi(c->quic, (size_t)streams);

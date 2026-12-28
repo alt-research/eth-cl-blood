@@ -114,7 +114,7 @@ static int failures;
 
 static const lq_place HERE = {{10, 0, 0, 1}, 9000, 0};
 static const lq_place THERE = {{10, 0, 0, 2}, 9000, 0};
-static const lq_settings SETTINGS = {262144, 1048576, 16, 10 * SECOND, 30 * SECOND, 5 * SECOND, {7}};
+static const lq_settings SETTINGS = {262144, 1048576, 16, 10 * SECOND, 30 * SECOND, 5 * SECOND, 16777216, {7}};
 
 /* A certificate for a key, which another key may have signed. */
 static size_t certificate_of(EVP_PKEY *key, EVP_PKEY *signer, uint8_t *out) {
