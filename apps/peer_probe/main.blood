@@ -1,0 +1,161 @@
+/// Tries libp2p with a node of any client.
+///
+/// `peer_probe dial CHAIN SECONDS PEER...` talks with each peer for so many seconds, one after the
+/// other. A peer is an address such as `/ip4/127.0.0.1/tcp/9000/p2p/16Uiu2...` or a record
+/// (`enr:...`).
+/// `peer_probe listen CHAIN SECONDS` waits for peers at a port of 127.0.0.1 that the system picks,
+/// and shows the address and the record that they need to dial it.
+///
+/// CHAIN is what this program says that it knows, and it has to be true: the folder of a network
+/// with its `config.yaml` and `genesis.ssz`, or `hoodi,FOLDER,EPOCH` with a folder of blocks
+/// `SLOT.ssz` in a row and the last epoch that is final by them.
+namespace peer_probe
+
+/// How long a peer may take until requests can be made, in milliseconds.
+priv const PATIENCE: u64 = 20_000
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$text\n")? }
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: peer_probe dial CHAIN SECONDS PEER... | listen CHAIN SECONDS\nCHAIN: FOLDER | hoodi,BLOCKS,EPOCH")
+    2
+}
+
+/// The time in milliseconds since 1970.
+priv fn time() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+priv fn read_chain(text: str) -> Chain needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let parts = text.split(",")
+    if parts.len() == 1 {
+        let n = try { network_config.read_folder(text)? } catch { network_config.BadConfig { why } => fail Trouble { text: why } }
+        return from_genesis(mut n, text, time())?
+    }
+    if parts.len() != 3 { fail Trouble { text: "not a chain: $text" } }
+    let .Some(n) = network_config.built_in(parts[0]) else { fail Trouble { text: "no network is called ${parts[0]}" } }
+    let epoch = try { std.num.parse_u64(parts[2])? } catch { _ => fail Trouble { text: "not an epoch: ${parts[2]}" } }
+    from_blocks(n, parts[1], epoch, time())?
+}
+
+/// Where a peer is, and who.
+priv fn read_peer(text: str) -> Option<(std.sys.SocketAddr, Option<libp2p.PeerId>)> needs { secp256k1.Native } {
+    if text.starts_with("enr:") {
+        let .Ok(record) = try discv5.Record.from_text(text) else { return .None }
+        let .Some(address) = record.address_v4("tcp") else { return .None }
+        return .Some((address, .Some(libp2p.PublicKey { bytes: record.key().write() }.peer_id())))
+    }
+    let .Some(address) = libp2p.Multiaddr.parse(text) else { return .None }
+    let .Some(socket) = address.tcp_socket() else { return .None }
+    .Some((socket, address.peer()))
+}
+
+/// What a record says of the network: its digest, and the version and the epoch of its next fork.
+fn fork_entry(c: Chain) -> Vec<u8> {
+    let out = c.digest().to_vec()
+    let version = c.s.version_of(c.s.fork)
+    let epoch = std.u64.MAX
+    for fork in spec.FORKS {
+        let start = c.s.start_of(fork)
+        if fork <= c.s.fork || start == std.u64.MAX || start >= epoch { continue }
+        version = c.s.version_of(fork)
+        epoch = start
+    }
+    out.push_bytes(version)
+    out.push_bytes(number(epoch))
+    out
+}
+
+/// This program's record. It only names a port for TCP, so nobody tries QUIC.
+priv fn own_record(key: secp256k1.SecretKey, c: Chain, own: std.sys.SocketAddr) -> Option<str> needs { secp256k1.Native } {
+    let entries = discv5.Entries.new()
+    entries.set("eth2", fork_entry(c))
+    entries.set("attnets", [0; 8])
+    entries.set("syncnets", [0])
+    entries.set_number("cgc", c.s.custody_requirement)
+    for name in ["udp", "tcp"] { entries.set_address(name, own) }
+    let .Some(record) = entries.sign(key, 1) else { return .None }
+    .Some(record.text())
+}
+
+/// Talks with the peers of a node until some time by the node's clock. If `is_dialing`, it ends as
+/// soon as all of them have gone, else it takes new ones.
+priv fn talk(mut n: libp2p.node.Node, c: Chain, mut talks: Vec<Talk>, until: u64, is_dialing: bool)
+    needs {
+        std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, libp2p.node.Ends, secp256k1.Native,
+    } fails { std.sys.IoError } {
+    while !(is_dialing && talks.all({ t => t.ending.is_some() })) {
+        n.turn(200)?
+        let now = libp2p.node.clock()
+        for event in n.host.take_events() {
+            let conn = conn_of(event)
+            if !is_dialing && talks.all({ t => t.conn != conn }) { talks.push(Talk.new(conn, "peer ${talks.len() + 1}", now)) }
+            for i in 0..talks.len() {
+                if talks[i].conn == conn { talks[i].hear(mut n.host, c, event, now, time()) }
+            }
+        }
+        for i in 0..talks.len() {
+            if now >= until || !talks[i].is_connected && now - talks[i].since > PATIENCE { talks[i].leave(mut n.host, c, now) }
+            talks[i].close_in_time(mut n.host, now)
+            for line in std.mem.take(mut talks[i].lines) { say(line)? }
+        }
+        if now >= until && talks.all({ t => t.ending.is_some() }) { return }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, libp2p.node.Ends, secp256k1.Native } {
+        let args = std.os.args()
+        if args.len() < 3 || args[0] != "dial" && args[0] != "listen" { return usage() }
+        let is_dialing = args[0] == "dial"
+        if is_dialing != (args.len() > 3) { return usage() }
+        let .Some(seconds) = (try std.num.parse_u64(args[2])).ok() else { return usage() }
+        let peers: Vec<(std.sys.SocketAddr, Option<libp2p.PeerId>)> = []
+        for i in 3..args.len() {
+            let .Some(peer) = read_peer(args[i]) else {
+                std.sys.Stdio.eprintln("peer ${i - 2} isn't an address or a record with a port for TCP")
+                return 2
+            }
+            peers.push(peer)
+        }
+        let chain = try read_chain(args[1])
+        let .Ok(c) = chain else {
+            if chain is .Err(e) { std.sys.Stdio.eprintln(e.text) }
+            return 2
+        }
+        say("digest ${hex(c.digest())}, slot ${c.slot(time())}, own head at slot ${c.head.0}, epoch ${c.finalized.0} is final")?
+
+        let served: Vec<libp2p.reqresp.Protocol> = []
+        for protocol in SERVED { if protocol.is_served(c.s.fork) { served.push(protocol) } }
+        let settings = libp2p.node.Settings { agent: "peer_probe", served, most: 8 }
+        let pace = libp2p.gossip.Pace { slot: c.s.slot_duration_ms, slots_per_epoch: c.s.slots_per_epoch }
+        let .Some(key) = move secp256k1.SecretKey.read(libp2p.node.entropy()?) else { return 1 }
+        defer key.wipe()
+        let now = libp2p.node.clock()
+        let host = libp2p.node.Host.new(key, libp2p.node.entropy()?, settings, c.s, libp2p.gossip.Config.new(pace), now)
+        let id = host.id
+        host.gossip.digests = [c.digest()]
+        for topic in [libp2p.gossip.Topic.Block, .Aggregate] { let _ = host.gossip.subscribe(c.digest(), topic, topic.config(pace, 1.0), now) }
+        let n = move libp2p.node.Node.open(move host, if is_dialing { .None } else { .Some(std.sys.SocketAddr.localhost(0)) })?
+        defer n.close()
+        let talks: Vec<Talk> = []
+        let faults: u64 = 0
+        if is_dialing {
+            for i in 0..peers.len() {
+                let start = libp2p.node.clock()
+                let one: Vec<Talk> = [Talk.new(n.dial(peers[i].0, peers[i].1)?, "peer ${i + 1}", start)]
+                talk(mut n, c, mut one, start + seconds * 1000, true)?
+                for line in one[0].report() { say(line)? }
+                faults += one[0].faults.len()
+            }
+            return if faults == 0 { 0 } else { 1 }
+        }
+        let own = std.sys.SocketAddr.localhost(n.port() ?? 0)
+        say("${libp2p.Multiaddr.from_tcp(own).text()}/p2p/${id.text()}")?
+        if own_record(key, c, own) is .Some(record) { say(record)? }
+        talk(mut n, c, mut talks, libp2p.node.clock() + seconds * 1000, false)?
+        for t in talks {
+            for line in t.report() { say(line)? }
+            faults += t.faults.len()
+        }
+        if faults == 0 { 0 } else { 1 }
+    }
+}
