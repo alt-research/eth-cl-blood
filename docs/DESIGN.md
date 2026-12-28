@@ -150,6 +150,34 @@ With a million validators, on one thread of a busy machine (more programs than t
 
 The root after it is not in there. Izar changes every validator, so its whole registry has to be hashed anew.
 
+## The end of an epoch
+
+The specifications go through all validators once for each of many steps. `transition.process_epoch` does it once, and writes down what later steps need in a few columns: a byte of marks for each validator, its effective balance, who the registry has to look at, who pays for being slashed, and whose keys the waiting deposits have. The steps are there one by one as well, since the official tests call them alone, and our tests compare both ways on random states. As both share some code, the columns, votes, balances and the registry are also compared with plain definitions as the specifications have them.
+
+What made it faster:
+
+- **A light loop first.** Eight validators take about 2 KB of memory, so most of the time goes to waiting for memory. A loop that only copies a few numbers of 256 validators, and the work on these copies after it, was 9 to 36% faster than one loop with all the work.
+- **Rewards once for each effective balance.** A million validators have a few thousand different ones at most.
+- **A shuffle in vectors.** A list is shuffled eight pairs at a time, and the hashes for it are made eight at a time. A million validators take 32 ms instead of 112 ms.
+- **One shuffle for two uses.** From Gloas on, the committees that watch payloads come from those of the attesters two epochs later. The context keeps these for when they attest.
+- **Lots only for those who have a chance.** Izar ranks validators by their balance, and draws lots among equals, with a hash for each. Counting the balances first tells who can't get into the core.
+
+The context also learns the next epoch's balances here, so the first block of an epoch needn't go through the validators.
+
+An epoch of a million validators, on one thread of a machine that was a third busy, medians of nine runs:
+
+| `speed epochs` | The end of the epoch | The root after it |
+|---|---|---|
+| Altair | 55 ms | 29 ms |
+| Electra | 53 ms | 29 ms |
+| Fulu | 55 ms | 29 ms |
+| Gloas | 100 ms | 31 ms |
+| Izar | 81 ms | 30 ms |
+
+These states have random participation and empty queues, hardly any effective balance changes, and no new sync committee is due. In another run, with times of its own for each part, the pass over the validators took 36 to 42 ms of each. In Gloas, the committees that watch payloads took another 47 ms, most of it for the shuffle. In Izar, the proposers took 10 ms and the attesting set 19 ms. All rewards and scores together took 1 to 6 ms.
+
+What could be better: a registry whose epochs and balances lie apart from the keys would need less memory for the pass, and several threads could share it. Neither is built.
+
 ## Signatures
 
 BLS is [blst](https://github.com/supranational/blst), called through a narrow binding of our own. Blood's own package `bls` refuses every point at infinity and has no batches with random factors, and Ethereum needs both.
