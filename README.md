@@ -25,7 +25,7 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | Block hashes of execution payloads, Bellatrix to Izar | 55,403 of 55,403 payloads that have their real hash |
 | Signatures and key agreement on secp256k1, on top of [libsecp256k1](https://github.com/bitcoin-core/secp256k1) | 959 of 1,215 cases of [Project Wycheproof](https://github.com/C2SP/wycheproof), 256 not run |
 | Node records and discovery v5.1 | 8 of 8 vectors on [its page](https://github.com/ethereum/devp2p/blob/master/discovery/discv5/discv5-wire-test-vectors.md) |
-| Connections (Noise, yamux), gossipsub and the requests between nodes | the vectors of cacophony and snow for Noise, and messages from the tests of Lodestar and Lighthouse. Not tested with another libp2p yet |
+| Connections (Noise, yamux), gossipsub and the requests between nodes | the vectors of cacophony and snow for Noise, those of RFC 7748 and RFC 8439 for its ciphers, and messages from the tests of Lodestar and Lighthouse. Not tested with another libp2p yet |
 | Fork choice of all forks, with late payloads and optimistic sync | 980 of 980 cases of `fork_choice`, 10 of 10 of `sync`, and 10,304 of 10,304 of the specs' compliance tests (minimal, Altair to Gloas) |
 | Which messages from the gossip network a node passes on, of all forks | 3,629 of 3,629 `gossip_*` cases of `networking` |
 | What a validator must not sign (EIP-3076), with a record on disk | 38 of 38 cases |
