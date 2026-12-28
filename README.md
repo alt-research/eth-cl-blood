@@ -27,6 +27,7 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | Node records and discovery v5.1 | 8 of 8 vectors on [its page](https://github.com/ethereum/devp2p/blob/master/discovery/discv5/discv5-wire-test-vectors.md) |
 | Connections (Noise, yamux), gossipsub and the requests between nodes | the vectors of cacophony and snow for Noise, and messages from the tests of Lodestar and Lighthouse. Not tested with another libp2p yet |
 | Fork choice of all forks, with late payloads and optimistic sync | 980 of 980 cases of `fork_choice`, 10 of 10 of `sync`, and 10,304 of 10,304 of the specs' compliance tests (minimal, Altair to Gloas) |
+| Which messages from the gossip network a node passes on, of all forks | 3,629 of 3,629 `gossip_*` cases of `networking` |
 | What a validator must not sign (EIP-3076), with a record on disk | 38 of 38 cases |
 | Blocks, payloads, blobs, columns and states on disk, which survive a stop at any write | The blocks, states and sidecars of 1,888 of these tests come back as they were |
 | Keystores and keys from seeds (EIP-2333, 2334, 2335 and BIP-39) | the examples in these EIPs |
@@ -46,6 +47,7 @@ blood check
 blood test
 blood build conformance.main -o conformance
 ./conformance consensus PATH/TO/TESTS minimal fulu ssz_static
+./conformance consensus PATH/TO/TESTS minimal fulu networking
 ./conformance bls PATH/TO/BLS-TESTS
 ./conformance kzg PATH/TO/KZG-TESTS
 ./conformance payloads PATH/TO/TESTS
@@ -87,6 +89,7 @@ The program names each case that fails, and counts those that it can't run yet.
 | `pkg/libp2p_reqresp` | Requests and responses between nodes as bytes, and their limits |
 | `pkg/libp2p_node` | All connections of a node with their sockets |
 | `pkg/fork_choice` | Blocks, votes and payloads as a node learns of them, and the head that follows |
+| `pkg/gossip_rules` | Which messages from other nodes are right and new, so that a node passes them on |
 | `pkg/sidecars` | Which columns a node keeps, and whether blobs and columns are those of their block |
 | `pkg/slashing_protection` | What a validator has signed, on disk before it signs again |
 | `pkg/storage` | What a node keeps on disk |

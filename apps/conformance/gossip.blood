@@ -1,0 +1,206 @@
+/// Messages of the gossip network, and whether a node passes them on.
+namespace conformance
+
+/// Notes a block that the node of a case knows, in the way that the case describes it.
+priv fn import_block(s: spec.Spec, place: str, mut store: fork_choice.Store, mut gate: gossip_rules.Gate, doc: yaml.Doc, entry: yaml.NodeId)
+    needs { std.sys.Fs, bls.Blst }
+    fails { std.sys.IoError, snappy.Error, ssz.Fault, BadInput, transition.Invalid } {
+    let signed = read_value<types.SignedBeaconBlock>(s, place, name_at(doc, entry, "block")?)?
+    let block = signed.message
+    let root = ssz.Ssz.root(block, s)
+    let status = text_at(doc, entry, "payload_status") ?? ""
+    if text_at(doc, entry, "pending") == .Some("true") { return }
+    if text_at(doc, entry, "failed") == .Some("true") {
+        gate.on_failed_block(root, block.slot, status == "VALID" || status == "INVALIDATED")
+        return
+    }
+    if store.find(root) is .None {
+        // Blocks of one slot can come in any order.
+        let start = store.genesis_time_ms + block.slot * s.slot_duration_ms
+        store.on_tick(start)
+        store.time_ms = if text_at(doc, entry, "late") == .Some("true") { start + s.slot_duration_ms - 1 } else { start }
+        if store.begin_block(signed, true)? is .Some(begun) { store.finish_block(signed, move begun, .Unknown)? }
+    }
+    if text_at(doc, entry, "payload") is .Some(name) {
+        let begun = store.begin_payload(read_value<types.SignedExecutionPayloadEnvelope>(s, place, name)?)?
+        store.finish_payload(begun, .Unknown)?
+    }
+    let .Some(at) = store.find(root) else { fail BadInput { what: "block" } }
+    match status {
+        "VALID" => store.on_payload_info(store.blocks[at].block_hash, .Valid),
+        "INVALIDATED" => store.on_payload_info(store.blocks[at].block_hash, .Invalid(.None)),
+        _ => (),
+    }
+}
+
+/// Finishes a vote as a node does: together with others.
+priv fn settle(mut gate: gossip_rules.Gate, move left: gossip_rules.Unsettled) needs { bls.Blst } fails { gossip_rules.Refusal } {
+    let all: Vec<gossip_rules.Unsettled> = [move left]
+    let is_signed = gossip_rules.which_are_signed(all, CHAIN_SECRET)[0]
+    for one in move all { let _ = gate.settle(move one, is_signed)? }
+}
+
+/// Asks the gate about a message.
+priv fn ask(s: spec.Spec, setup: kzg.Setup, place: str, mut store: fork_choice.Store, mut gate: gossip_rules.Gate, doc: yaml.Doc, message: yaml.NodeId)
+    needs { std.sys.Fs, bls.Blst, kzg.Ckzg }
+    fails { std.sys.IoError, snappy.Error, ssz.Fault, BadInput, Unknown, gossip_rules.Refusal } {
+    let name = name_at(doc, message, "message")?
+    let kind = name.split("_0x")[0]
+    let subnet = digits_of(text_at(doc, message, "subnet_id") ?? "0") ?? 0
+    match kind {
+        "block" => {
+            let signed = read_value<types.SignedBeaconBlock>(s, place, name)?
+            gate.block(mut store, signed)?
+            // A node asks this about blocks whose parent it doesn't know.
+            if !gate.is_signed(mut store, signed) { fail gossip_rules.Refusal.Reject("a block that was accepted isn't signed") }
+            signed.message.state_root[0] = signed.message.state_root[0] ^ 1
+            if gate.is_signed(mut store, signed) { fail gossip_rules.Refusal.Reject("a changed block is signed") }
+        }
+        "attestation" => {
+            let left = gate.attestation(mut store, read_value<types.Attestation>(s, place, name)?, subnet)?
+            settle(mut gate, move left)?
+        }
+        "single_attestation" => {
+            let left = gate.single_attestation(mut store, read_value<types.SingleAttestation>(s, place, name)?, subnet)?
+            settle(mut gate, move left)?
+        }
+        "aggregate" => {
+            let left = gate.aggregate(mut store, read_value<types.SignedAggregateAndProof>(s, place, name)?)?
+            settle(mut gate, move left)?
+        }
+        "sync_committee_message" => {
+            let left = gate.sync_message(mut store, read_value<types.SyncCommitteeMessage>(s, place, name)?, subnet)?
+            settle(mut gate, move left)?
+        }
+        "contribution" => {
+            let left = gate.contribution(mut store, read_value<types.SignedContributionAndProof>(s, place, name)?)?
+            settle(mut gate, move left)?
+        }
+        "blob_sidecar" => gate.blob(mut store, read_value<types.BlobSidecar>(s, place, name)?, subnet, setup)?,
+        "data_column_sidecar" => {
+            let column = read_value<types.DataColumnSidecar>(s, place, name)?
+            let commitments = gate.column(mut store, column, subnet)?
+            gate.settle_column(store, column, sidecars.is_column_proved(setup, column, commitments))?
+        }
+        "partial_data_column_sidecar" => {
+            let part = read_value<types.PartialDataColumnSidecar>(s, place, name)?
+            let group = read_value<types.PartialDataColumnGroupId>(s, place, name_at(doc, message, "group_id")?)?
+            gate.partial_column(mut store, part, group, number_at(doc, message, "column_index")?, setup)?
+        }
+        "execution_payload_envelope" => { let _ = gate.envelope(mut store, read_value<types.SignedExecutionPayloadEnvelope>(s, place, name)?)? }
+        "payload_attestation_message" => {
+            let left = gate.payload_attestation(mut store, read_value<types.PayloadAttestationMessage>(s, place, name)?)?
+            settle(mut gate, move left)?
+        }
+        "proposer_preferences" => gate.proposer_preferences(mut store, read_value<types.SignedProposerPreferences>(s, place, name)?)?,
+        "execution_payload_bid" => gate.bid(mut store, read_value<types.SignedExecutionPayloadBid>(s, place, name)?)?,
+        "voluntary_exit" => gate.voluntary_exit(mut store, read_value<types.SignedVoluntaryExit>(s, place, name)?)?,
+        "proposer_slashing" => gate.proposer_slashing(mut store, read_value<types.ProposerSlashing>(s, place, name)?)?,
+        "attester_slashing" => gate.attester_slashing(mut store, read_value<types.AttesterSlashing>(s, place, name)?)?,
+        "bls_to_execution_change" => gate.credentials_change(mut store, read_value<types.SignedBlsToExecutionChange>(s, place, name)?)?,
+        _ => fail Unknown { what: name },
+    }
+}
+
+/// Asks about all messages of a case. Gives the first wrong answer.
+priv fn ask_all(s: spec.Spec, setup: kzg.Setup, planned: spec.Spec, place: str, mut store: fork_choice.Store, doc: yaml.Doc, top: yaml.NodeId) -> Option<str>
+    needs { std.sys.Fs, bls.Blst, kzg.Ckzg }
+    fails { std.sys.IoError, snappy.Error, ssz.Fault, BadInput, Unknown, transition.Invalid } {
+    let gate = gossip_rules.Gate.new(planned, CHAIN_SECRET)
+    let blocks = node_at(doc, top, "blocks")?
+    for i in 0..doc.child_count(blocks) {
+        let .Some(entry) = doc.at(blocks, i) else { fail BadInput { what: "block" } }
+        import_block(s, place, mut store, mut gate, doc, entry)?
+    }
+    if doc.get(top, "finalized_checkpoint") is .Some(entry) {
+        let root = if text_at(doc, entry, "block") is .Some(name) {
+            ssz.Ssz.root(read_value<types.SignedBeaconBlock>(s, place, name)?.message, s)
+        } else {
+            root_at(doc, entry, "root")?
+        }
+        store.assume_finalized(types.Checkpoint { epoch: number_at(doc, entry, "epoch")?, root })
+    }
+    if doc.get(top, "seen_partial_data_column_headers") is .Some(headers) {
+        for i in 0..doc.child_count(headers) {
+            let .Some(entry) = doc.at(headers, i) else { fail BadInput { what: "header" } }
+            let header = read_value<types.PartialDataColumnHeader>(s, place, name_at(doc, entry, "header")?)?
+            gate.on_partial_header(root_at(doc, entry, "block_root")?, header)
+        }
+    }
+    let messages = node_at(doc, top, "messages")?
+    let last_ms = store.time_ms
+    for i in 0..doc.child_count(messages) {
+        let .Some(message) = doc.at(messages, i) else { fail BadInput { what: "message" } }
+        let time_ms = if doc.get(message, "current_time_ms") is .Some(_) { number_at(doc, message, "current_time_ms")? } else { last_ms }
+        // The case says itself what is final, so the clock moves on without what `on_tick` does.
+        store.time_ms = time_ms
+        gate.start(time_ms)
+        let (ours, why) = try {
+            ask(s, setup, place, mut store, mut gate, doc, message)?
+            ("valid", "")
+        } catch {
+            gossip_rules.Refusal.Ignore(why) | gossip_rules.Refusal.Known(why) => ("ignore", why),
+            gossip_rules.Refusal.Reject(why) => ("reject", why),
+            e => fail e,
+        }
+        let theirs = name_at(doc, message, "expected")?
+        if ours != theirs {
+            let reason = text_at(doc, message, "reason") ?? ""
+            return .Some("message $i: $ours ($why), not $theirs ($reason)")
+        }
+    }
+    .None
+}
+
+priv fn run_gossip(s: spec.Spec, place: str, setup: kzg.Setup) -> Option<Option<str>>
+    needs { std.sys.Fs, bls.Blst, kzg.Ckzg }
+    fails { std.sys.IoError, snappy.Error, yaml.Error, ssz.Fault, BadInput } {
+    let planned = read_network(s, place)?
+    // The blocks have the form of the case's fork even if that is planned for a later epoch.
+    let own = planned.clone()
+    for fork in spec.FORKS { if s.has(fork) { own.epochs[fork.index()] = 0 } }
+    let Yaml { doc, top } = read_yaml(place, "meta.yaml")?
+    let .Some(first) = doc.at(node_at(doc, top, "blocks")?, 0) else { fail BadInput { what: "blocks" } }
+    let anchor = read_value<types.SignedBeaconBlock>(own, place, name_at(doc, first, "block")?)?
+    let state = ssz.Live.read<types.BeaconState>(own, read_packed(place, "state")?)?
+    match (try fork_choice.Store.new(own, move state, anchor.message, CHAIN_SECRET)) {
+        .Err(transition.Invalid { why }) => .Some(.Some("can't start: $why")),
+        .Ok(store) => {
+            let outcome: Option<Option<str>> = try {
+                .Some(ask_all(own, setup, planned, place, mut store, doc, top)?)
+            } catch {
+                Unknown { .. } => .None,
+                transition.Invalid { why } => .Some(.Some("a block doesn't fit: $why")),
+                std.sys.IoError { .. } => .Some(.Some("one of its files doesn't read")),
+                ssz.Fault { at } => .Some(.Some("a file doesn't read at $at")),
+                BadInput { what } => .Some(.Some("the test has no $what")),
+                e => .Some(.Some("one of its files doesn't unpack: $e")),
+            }
+            store.release()
+            outcome
+        }
+    }
+}
+
+/// `networking`: whether a node passes on what it gets. Cases with messages that this program doesn't
+/// know count as not run.
+pub fn check_gossip(s: spec.Spec, folder: str, mut tally: Tally)
+    needs { std.sys.Fs, std.sys.Stdio, bls.Blst, kzg.Ckzg } fails { std.sys.IoError, kzg.Error } {
+    let cases = std.sys.Fs.list(folder)?
+    let outcomes: Vec<Option<Option<str>>> = []
+    let setup = kzg.Setup.load(0)?
+    for case in cases {
+        let outcome: Option<Option<str>> = try { run_gossip(s, "$folder/${case.name}", setup)? } catch {
+            std.sys.IoError { .. } => .Some(.Some("one of its files doesn't read")),
+            ssz.Fault { at } => .Some(.Some("doesn't read at $at")),
+            BadInput { what } => .Some(.Some("the test has no $what")),
+            yaml.Error { .. } => .Some(.Some("one of its files isn't YAML")),
+            e => .Some(.Some("one of its files doesn't unpack: $e")),
+        }
+        outcomes.push(outcome)
+    }
+    setup.free()
+    for i in 0..cases.len() {
+        if outcomes[i] is .Some(wrong) { tally.note("$folder/${cases[i].name}", wrong)? } else { tally.not_run += 1 }
+    }
+}
