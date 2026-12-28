@@ -786,6 +786,8 @@ Blood's HTTP client looks up names before a request's time starts. A slow name s
 
 The builder specs have 19 examples, each in SSZ and JSON. Answers read from both are the same value, and requests come out as in the examples. A whole block goes from the bid to the state after it, in all forks from Bellatrix to Fulu, and direct bids that are taken also pass the transition in Gloas and Heze. Small builders on this machine are silent, send one byte at a time, flood, break off, redirect, or answer with something else. With eight of them at once, five of which misbehave, both good bids were found after half a second, which is the limit. Of 101 mistakes made on purpose, one at a time, each is noticed by a test.
 
+`apps/stall` is a relay and a builder that can be bad in the ways that come to mind. A node with a made-up chain sells blocks to it over real connections: in Electra and Fulu blinded ones, and in Gloas and Heze those that the validator names it for. One slot after another, its bids are missing, late, forged, for another block, too low, or with blobs that nobody has, and the block comes each time with the own payload. Then a good bid is taken, a payload is kept, a relay says that it can't bid, and four slots stay empty, after which nobody is asked. In private networks it stands beside each node: [PRIVATE_NET.md](PRIVATE_NET.md#with-builders).
+
 ## The validator client
 
 `pkg/validator_core` has everything that needs neither a network nor a clock: duties, times, signing roots, the checks of what a node gives, and the way to a signature. `apps/validator` adds the nodes, the clock, the files and the tasks.
