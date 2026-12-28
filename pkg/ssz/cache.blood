@@ -1,0 +1,282 @@
+/// The inner nodes of a list's hash tree, remembered from one root to the next.
+///
+/// They are kept by height, apart from the items: a progressive list (EIP-7916) hangs subtrees of
+/// 1, 4, 16 and so on chunks next to each other, and these don't line up with pages of items. The
+/// levels below `lowest` are left out and hashed again where a chunk changed, which saves most of
+/// the memory.
+namespace ssz
+
+/// The tree over a list's chunks.
+@derive(Copy, Eq)
+priv enum Outline {
+    /// One tree of this depth.
+    Single(u64)
+    /// Subtrees of depth 0, 2, 4 and so on, along a spine that a zero closes.
+    Growing
+}
+
+/// One of the subtrees: the first chunk, the depth, and the number of chunks in use.
+@derive(Copy)
+priv struct Part { start: u64, depth: u64, chunks: u64 }
+
+/// The first chunk of the subtree `k` of a progressive list, which is also how many chunks the
+/// ones before it have.
+priv fn part_start(k: u64) -> u64 { ((1u64 << (2 * k)) - 1) / 3 }
+
+priv fn part_total(outline: Outline, chunks: u64) -> u64 {
+    if chunks == 0 { return 0 }
+    match outline {
+        .Single(_) => 1,
+        .Growing => {
+            let k: u64 = 0
+            while part_start(k) < chunks { k += 1 }
+            k
+        }
+    }
+}
+
+priv fn part_at(outline: Outline, chunks: u64, k: u64) -> Part {
+    match outline {
+        .Single(depth) => Part { start: 0, depth, chunks },
+        .Growing => {
+            let start = part_start(k)
+            Part { start, depth: 2 * k, chunks: std.num.min(chunks - start, 1u64 << (2 * k)) }
+        }
+    }
+}
+
+/// The height at which the chunks in use come together in one node, if that is remembered. From
+/// there on, only zeros join.
+priv fn Part.height(p: Part, lowest: u64) -> u64 {
+    std.num.min(p.depth, std.num.max(lowest, depth_for(p.chunks)))
+}
+
+/// How many nodes of this height the subtrees before `k` have. Those of a smaller depth have none.
+priv fn nodes_before(outline: Outline, k: u64, height: u64) -> u64 {
+    if outline is .Single(_) { return 0 }
+    let first = (height + 1) / 2
+    if k <= first { 0 } else { (part_start(k) - part_start(first)) >> height }
+}
+
+/// What was remembered at the last root.
+priv struct Cache {
+    /// The nodes of each height from the `lowest` on: those of the first subtree, then those of
+    /// the next, and so on.
+    levels: Vec<Pages<[u8; 32]>>
+    /// The root of each subtree.
+    tops: Vec<[u8; 32]>
+    outline: Outline
+    lowest: u64
+}
+
+/// How many nodes go into a page, as a power of two.
+priv const NODES: u64 = 5
+/// How many chunks are hashed at once.
+priv const BATCH: u64 = 256
+
+priv fn new_cache(outline: Outline, lowest: u64) -> Cache {
+    Cache { levels: Vec.new_linear(), tops: [], outline, lowest }
+}
+
+priv fn share_cache(c: Cache) -> Cache {
+    let levels: Vec<Pages<[u8; 32]>> = Vec.with_capacity(c.levels.len())
+    for i in 0..c.levels.len() { levels.push_linear(c.levels[i].share()) }
+    Cache { levels: move levels, tops: c.tops.clone(), outline: c.outline, lowest: c.lowest }
+}
+
+priv fn drop_cache(move c: Cache) {
+    let Cache { levels, .. } = move c
+    std.Vec.drain_with(move levels) { move level => level.release() }
+}
+
+/// Replaces nodes by those `times` levels above them. Their number has to be a multiple of 2 to
+/// the power of `times`.
+priv fn climb(mut nodes: Vec<[u8; 32]>, times: u64) {
+    for _ in 0..times {
+        let pairs = nodes.len() / 2
+        let i: u64 = 0
+        while i + 8 <= pairs {
+            wide.hash_eight_pairs(mut nodes, 2 * i, i)
+            i += 8
+        }
+        while i < pairs {
+            nodes[i] = hash_pair(nodes[2 * i], nodes[2 * i + 1])
+            i += 1
+        }
+        nodes.truncate(pairs)
+    }
+}
+
+/// Appends the chunks under the nodes `from..to` of height `lowest` of a subtree, with zeros in the
+/// empty places. `chunks` appends the chunks `from..to` of the list.
+priv fn add_chunks(p: Part, from: u64, to: u64, lowest: u64, mut out: Vec<[u8; 32]>, chunks: |u64, u64, mut Vec<[u8; 32]>| -> ()) {
+    let end = out.len() + ((to - from) << lowest)
+    chunks(p.start + (from << lowest), p.start + std.num.min(to << lowest, p.chunks), mut out)
+    while out.len() < end { out.push(ZERO_ROOT) }
+}
+
+/// Appends the children of the nodes `from..to` of a height above the lowest. `first` is where the
+/// subtree's nodes start in the level below, and `count` how many there are.
+priv fn add_children(below: Pages<[u8; 32]>, first: u64, count: u64, from: u64, to: u64, height: u64, mut out: Vec<[u8; 32]>) {
+    below.append_to(first + 2 * from, first + std.num.min(2 * to, count), mut out)
+    if 2 * to > count { out.push(ZERO_ROOTS[height - 1]) }
+}
+
+/// The root of a subtree from its highest remembered node, or from its chunks if it has none.
+priv fn top_of(c: Cache, p: Part, k: u64, chunks: |u64, u64, mut Vec<[u8; 32]>| -> ()) -> [u8; 32] {
+    if p.depth < c.lowest {
+        let few: Vec<[u8; 32]> = []
+        chunks(p.start, p.start + p.chunks, mut few)
+        return root_at_depth(move few, p.depth)
+    }
+    let height = p.height(c.lowest)
+    let node = c.levels[height - c.lowest].at(nodes_before(c.outline, k, height))
+    for h in height..p.depth { node = hash_pair(node, ZERO_ROOTS[h]) }
+    node
+}
+
+/// How many nodes of this height the subtree has, which has to have some.
+priv fn Part.nodes(p: Part, height: u64) -> u64 { ((p.chunks - 1) >> height) + 1 }
+
+/// How many nodes of this height all subtrees have together.
+priv fn level_len(outline: Outline, lowest: u64, count: u64, height: u64) -> u64 {
+    if count == 0 { return 0 }
+    let last = part_total(outline, count) - 1
+    let p = part_at(outline, count, last)
+    let own = if p.depth < lowest || height > p.height(lowest) { 0 } else { p.nodes(height) }
+    nodes_before(outline, last, height) + own
+}
+
+/// Makes all nodes anew.
+priv fn renew(outline: Outline, lowest: u64, count: u64, chunks: |u64, u64, mut Vec<[u8; 32]>| -> ()) -> Cache {
+    let c = new_cache(outline, lowest)
+    let parts = part_total(outline, count)
+    let some: Vec<[u8; 32]> = []
+    let height = lowest
+    loop {
+        let level: Pages<[u8; 32]> = Pages.new(NODES, level_len(outline, lowest, count, height))
+        let step = std.num.max(BATCH >> (if height == lowest { lowest } else { 1 }), 1)
+        for k in 0..parts {
+            let p = part_at(outline, count, k)
+            if p.depth < lowest || height > p.height(lowest) { continue }
+            let nodes = p.nodes(height)
+            let from: u64 = 0
+            while from < nodes {
+                let to = std.num.min(from + step, nodes)
+                some.clear()
+                if height == lowest {
+                    add_chunks(p, from, to, lowest, mut some, chunks)
+                    climb(mut some, lowest)
+                } else {
+                    let first = nodes_before(outline, k, height - 1)
+                    add_children(c.levels[height - 1 - lowest], first, p.nodes(height - 1), from, to, height, mut some)
+                    climb(mut some, 1)
+                }
+                level.append(some)
+                from = to
+            }
+        }
+        if level.len() == 0 { level.release(); break }
+        c.levels.push_linear(move level)
+        height += 1
+    }
+    for k in 0..parts {
+        let top = top_of(c, part_at(outline, count, k), k, chunks)
+        c.tops.push(top)
+    }
+    move c
+}
+
+/// Takes places of one height to those `by` heights above, each once. They are in rising order.
+priv fn lift(mut places: Vec<u64>, by: u64) {
+    let n: u64 = 0
+    for i in 0..places.len() {
+        let place = places[i] >> by
+        if n == 0 || places[n - 1] != place { places[n] = place; n += 1 }
+    }
+    places.truncate(n)
+}
+
+/// The end of the run of neighbours that starts at `i`, with at most `most` of them.
+priv fn run_end(places: Vec<u64>, i: u64, most: u64) -> u64 {
+    let j = i + 1
+    while j < places.len() && j - i < most && places[j] == places[j - 1] + 1 { j += 1 }
+    j
+}
+
+/// Brings the nodes up to date after some chunks changed, came or went. `changed` has the places
+/// of the changed and the new ones in rising order, each once, and after a cut the last one that
+/// is left, whose neighbours are gone.
+priv fn refresh(mut c: Cache, count: u64, changed: Vec<u64>, chunks: |u64, u64, mut Vec<[u8; 32]>| -> ()) {
+    let height = c.lowest
+    loop {
+        let len = level_len(c.outline, c.lowest, count, height)
+        let i = height - c.lowest
+        if len == 0 { break }
+        if i == c.levels.len() { c.levels.push_linear(Pages.new(NODES, len)) }
+        c.levels[i].truncate(len)
+        c.levels[i].grow(len) { from, to, mut page => for _ in from..to { page.push(ZERO_ROOT) } }
+        height += 1
+    }
+    while c.levels.len() > height - c.lowest {
+        match move c.levels.try_pop() {
+            .Some(level) => level.release(),
+            .None => break,
+        }
+    }
+    let parts = part_total(c.outline, count)
+    c.tops.truncate(parts)
+    let at: u64 = 0
+    for k in 0..parts {
+        let p = part_at(c.outline, count, k)
+        let places: Vec<u64> = []
+        while at < changed.len() && changed[at] < p.start + p.chunks {
+            places.push(changed[at] - p.start)
+            at += 1
+        }
+        if places.len() > 0 {
+            if p.depth >= c.lowest { refresh_part(mut c, p, k, move places, chunks) }
+            let top = top_of(c, p, k, chunks)
+            if k < c.tops.len() { c.tops[k] = top } else { c.tops.push(top) }
+        }
+    }
+}
+
+priv fn refresh_part(mut c: Cache, p: Part, k: u64, move places: Vec<u64>, chunks: |u64, u64, mut Vec<[u8; 32]>| -> ()) {
+    let some: Vec<[u8; 32]> = []
+    let done: Vec<[u8; 32]> = []
+    lift(mut places, c.lowest)
+    for height in c.lowest..p.height(c.lowest) + 1 {
+        done.clear()
+        let i: u64 = 0
+        while i < places.len() {
+            some.clear()
+            while i < places.len() && some.len() < BATCH {
+                let j = run_end(places, i, BATCH >> 1)
+                if height == c.lowest {
+                    add_chunks(p, places[i], places[j - 1] + 1, height, mut some, chunks)
+                } else {
+                    let first = nodes_before(c.outline, k, height - 1)
+                    add_children(c.levels[height - 1 - c.lowest], first, p.nodes(height - 1), places[i], places[j - 1] + 1, height, mut some)
+                }
+                i = j
+            }
+            climb(mut some, if height == c.lowest { height } else { 1 })
+            done.append_copy(some)
+        }
+        c.levels[height - c.lowest].put(nodes_before(c.outline, k, height), places, done)
+        lift(mut places, 1)
+    }
+}
+
+/// The root of the whole list's tree, without its length.
+priv fn root_of(c: Cache) -> [u8; 32] {
+    match c.outline {
+        .Single(depth) => if c.tops.len() == 0 { ZERO_ROOTS[depth] } else { c.tops[0] },
+        .Growing => {
+            let root: [u8; 32] = ZERO_ROOT
+            for i in 0..c.tops.len() { root = hash_pair(c.tops[c.tops.len() - 1 - i], root) }
+            root
+        }
+    }
+}
