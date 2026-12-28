@@ -39,6 +39,16 @@ def rattle_beacon(net, node, files, friends):
     return line + (["--bootnodes", ",".join(friends)] if friends else [])
 
 
+def blood_beacon(net, node, files, friends):
+    # The first state is in the network's folder, and the numbers for blobs are in the program.
+    line = [files["blood-beacon"], "node", "--network", net.folder, "--data-dir", node.folder("beacon"),
+            "--gossipsub-port", str(node.tcp), "--discovery.port", str(node.udp), "--quic-port", str(node.quic),
+            "--listen-address", HOST, "--discovery.advertise-ip", HOST,
+            "--http-address", HOST, "--api-port", str(node.api),
+            "--execution-endpoint", f"http://{HOST}:{node.engine}", "--execution-jwt-secret", node.jwt]
+    return line + (["--bootnodes", ",".join(friends)] if friends else [])
+
+
 # ── Validator clients ──
 
 
@@ -55,5 +65,5 @@ def blood_validator(net, node, files):
 
 
 EXECUTION = {"eth-rattle": eth_rattle, "eth-blood": eth_blood}
-BEACON = {"rattle": rattle_beacon}
+BEACON = {"rattle": rattle_beacon, "blood": blood_beacon}
 VALIDATOR = {"rattle": rattle_validator, "blood": blood_validator}
