@@ -194,3 +194,119 @@ pub fn check_states(s: spec.Spec, runner: str, handler: str, folder: str, mut ta
     }
     true
 }
+
+// ── Blocks of a real network ──
+
+/// Where a block's time went, in nanoseconds.
+priv struct Times {
+    begins_epoch: bool
+    slots: u64
+    block: u64
+    root: u64
+    signatures: u64
+}
+
+priv fn total(t: Times) -> u64 { t.slots + t.block + t.root + t.signatures }
+
+/// Applies a block with all checks, one kind after the other.
+priv fn time_block(mut state: types.BeaconState, mut s: spec.Spec, mut c: transition.Context, signed: types.SignedBeaconBlock) -> Times
+    needs { bls.Blst } fails { transition.Invalid } {
+    let slot = signed.message.slot
+    let begins_epoch = state.slot / s.slots_per_epoch != slot / s.slots_per_epoch
+    let a = std.perf.now_ns()
+    transition.process_slots(mut state, mut s, mut c, slot)?
+    let b = std.perf.now_ns()
+    transition.verify_block_signature(state, s, mut c, signed)?
+    transition.process_block(mut state, s, mut c, signed.message)?
+    let d = std.perf.now_ns()
+    transition.check(ssz.Live.root(mut state, s) == signed.message.state_root, "a block has the wrong state root")?
+    let e = std.perf.now_ns()
+    c.verify_claims(state, FIXED_SEED)?
+    Times { begins_epoch, slots: b - a, block: d - b, root: e - d, signatures: std.perf.now_ns() - e }
+}
+
+priv fn millis(ns: u64) -> str { "${ns / 1_000_000}.${ns % 1_000_000 / 100_000}" }
+
+/// The middle and the ends of one kind of times, in milliseconds.
+priv fn describe(times: [Times], part: Times -> u64) -> str {
+    let all: Vec<u64> = []
+    for t in times { all.push(part(t)) }
+    if all.is_empty() { return "none" }
+    all.sort_by { a, b => a.cmp(b) }
+    "${millis(all[all.len() / 2])} (${millis(all[0])} to ${millis(all[all.len() - 1])})"
+}
+
+priv fn print_times(name: str, times: [Times]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let all = describe(times, { t => total(t) })
+    let slots = describe(times, { t => t.slots })
+    let block = describe(times, { t => t.block })
+    let root = describe(times, { t => t.root })
+    let signatures = describe(times, { t => t.signatures })
+    std.sys.Stdio.write_out("$name, ${times.len()} blocks, ms: all $all, slots $slots, block $block, root $root, signatures $signatures\n")?
+}
+
+/// `replay FOLDER STATE BLOCKS`: applies the blocks of a network, one after the other, to a state
+/// from before them. `FOLDER` has the network's `config.yaml`, and `BLOCKS` the blocks, each as
+/// `SLOT.ssz`. Each block is a case, which passes if all of it is right, its state root, too.
+pub fn replay(args: Vec<str>) -> Tally needs { std.sys.Fs, std.sys.Stdio, bls.Blst } fails { std.sys.IoError } {
+    let tally = Tally {}
+    let wrong: Option<str> = try {
+        replay_blocks(args, mut tally)?
+        .None
+    } catch {
+        std.sys.IoError { .. } => .Some("a file doesn't read"),
+        ssz.Fault { at } => .Some("a file doesn't decode at $at"),
+        BadInput { what } => .Some("there is no $what"),
+        yaml.Error { .. } => .Some("the configuration isn't YAML"),
+        e => .Some("a file doesn't unpack: $e"),
+    }
+    if wrong is .Some(_) { tally.note(args[1], wrong)? }
+    tally
+}
+
+priv fn replay_blocks(args: Vec<str>, mut tally: Tally)
+    needs { std.sys.Fs, std.sys.Stdio, bls.Blst }
+    fails { std.sys.IoError, snappy.Error, ssz.Fault, yaml.Error, BadInput } {
+    let network = read_network(spec.Spec.mainnet(.Phase0), args[1])?
+    let start = std.sys.Fs.read(args[2])?
+    if start.len() < 48 { fail BadInput { what: "state" } }
+    // The slot comes after the time and the root of the genesis.
+    let s = network.at(network.fork_at(std.bytes.load_u64_le(start, 40) / network.slots_per_epoch))
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(args[3])? { names.push(entry.name.clone()) }
+    names.sort_by { a, b => a.cmp(b) }
+    let files: Vec<Vec<u8>> = []
+    for name in names { files.push(std.sys.Fs.read("${args[3]}/$name")?) }
+
+    let state = ssz.Live.read<types.BeaconState>(s, start)?
+    let c = transition.Context.new(std.crypto.SipKey.from_bytes(FIXED_KEY))
+    let begin = std.perf.now_ns()
+    let _ = ssz.Live.root(mut state, s)
+    let hashed = std.perf.now_ns() - begin
+    let count = state.validators.len()
+    let times: Vec<Times> = []
+    let first_wrong: Option<str> = .None
+    for i in 0..files.len() {
+        // The slot comes first in the block, which starts after the place of it and the signature.
+        let rules = network.at(network.fork_at(std.bytes.load_u64_le(files[i], 100) / network.slots_per_epoch))
+        first_wrong = try {
+            let signed = ssz.Ssz.read<types.SignedBeaconBlock>(rules, files[i])?
+            times.push(time_block(mut state, mut s, mut c, signed)?)
+            .None
+        } catch {
+            ssz.Fault { at } => .Some("doesn't decode at $at"),
+            transition.Invalid { why } => .Some(why),
+        }
+        if first_wrong is .Some(_) { break }
+        tally.passed += 1
+    }
+    ssz.Live.release(move state)
+    std.sys.Stdio.write_out("$count validators, first root in ${millis(hashed)} ms\n")?
+    if first_wrong is .Some(why) { tally.note("${args[3]}/${names[times.len()]}", .Some(why))? }
+    // The first blocks read public keys, which are remembered.
+    let firsts: Vec<Times> = []
+    let others: Vec<Times> = []
+    for i in 32..times.len() { if times[i].begins_epoch { firsts.push(times[i].clone()) } else { others.push(times[i].clone()) } }
+    print_times("first of an epoch", firsts)?
+    print_times("others", others)?
+}
