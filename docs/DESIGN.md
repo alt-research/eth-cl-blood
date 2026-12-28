@@ -157,14 +157,26 @@ The specifications go through all validators once for each of many steps. `trans
 What made it faster:
 
 - **A light loop first.** Eight validators take about 2 KB of memory, so most of the time goes to waiting for memory. A loop that only copies a few numbers of 256 validators, and the work on these copies after it, was 9 to 36% faster than one loop with all the work.
-- **Rewards once for each effective balance.** There are few different ones.
+- **Rewards once for each effective balance.** A million validators have a few thousand different ones at most.
 - **A shuffle in vectors.** A list is shuffled eight pairs at a time, and the hashes for it are made eight at a time. A million validators take 32 ms instead of 112 ms.
 - **One shuffle for two uses.** From Gloas on, the committees that watch payloads come from those of the attesters two epochs later. The context keeps these for when they attest.
 - **Lots only for those who have a chance.** Izar ranks validators by their balance, and draws lots among equals, with a hash for each. Counting the balances first tells who can't get into the core.
 
 The context also learns the next epoch's balances here, so the first block of an epoch needn't go through the validators.
 
-TIMES
+An epoch of a million validators, on one thread of a machine that was half busy, medians of nine runs:
+
+| `speed epochs` | The end of the epoch | The root after it |
+|---|---|---|
+| Altair | 58 ms | 30 ms |
+| Electra | 53 ms | 29 ms |
+| Fulu | 54 ms | 29 ms |
+| Gloas | 103 ms | 31 ms |
+| Izar | 86 ms | 30 ms |
+
+These states have random participation and empty queues, hardly any effective balance changes, and no new sync committee is due. The pass over the validators takes 36 to 42 ms of each. In Gloas, the committees that watch payloads take another 47 ms, most of it for the shuffle. In Izar, the proposers take 10 ms and the attesting set 19 ms. All rewards and scores together take 1 to 6 ms.
+
+What could be better: a registry whose epochs and balances lie apart from the keys would need less memory for the pass, and several threads could share it. Neither is built.
 
 ## Signatures
 
