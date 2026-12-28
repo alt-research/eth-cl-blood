@@ -1,0 +1,277 @@
+/// A chain through all forks, whose blocks are made here from random pools and then judged by the
+/// whole state transition with all signatures.
+namespace produce
+
+/// The deposit contract as blocks could see it in a slot: first with the deposits that the state
+/// has, then with a few more in each period.
+priv fn possible_votes(w: World, slot: u64) -> Vec<types.Eth1Data> {
+    let votes: Vec<types.Eth1Data> = []
+    for period in 0..slot / 32 + 1 {
+        for count in [VALIDATORS + 7 * period, VALIDATORS + 7 * (period + 1)] {
+            if count > w.deposits.count { continue }
+            votes.push(types.Eth1Data { deposit_root: w.deposits.root(count) ?? [0; 32], deposit_count: count, block_hash: [count.to_u8(); 32] })
+        }
+    }
+    votes
+}
+
+/// Checks a blinded block for the payload, and that it is the same block.
+priv fn check_blinded(mut w: World, state: types.BeaconState, wish: Wish, contents: pools.Contents, built: engine.BuiltPayload, made: Made) needs { bls.Blst } fails { transition.Invalid } {
+    let s = w.s.clone()
+    let copy = ssz.Live.share(state)
+    let offer = Offer { header: transition.header_of(built.payload, s), commitments: built.blobs.commitments.clone(), requests: built.requests.clone() }
+    let blinded = try { make_blinded_block(mut copy, s, mut w.c, wish, contents, offer, [6; 32])? } catch {
+        transition.Invalid { why } => {
+            ssz.Live.release(move copy)
+            fail transition.Invalid { why }
+        }
+    }
+    assert blinded.root == made.root
+    assert blinded.kept == made.kept
+    assert ssz.Ssz.root(blinded.block, s) == made.root
+    let root = ssz.Live.root(mut copy, s)
+    assert root == made.block.state_root
+    ssz.Live.release(move copy)
+    let signed = ssz.Ssz.zero<types.SignedBlindedBeaconBlock>(s)
+    signed.message = blinded.block.clone()
+    let whole = unblind(signed, built.payload, s)
+    let is_same = if whole is .Some(it) { ssz.Ssz.root(it.message, s) == made.root } else { false }
+    assert is_same
+    let other = built.payload.clone()
+    other.gas_used += 1
+    assert unblind(signed, other, s) is .None
+}
+
+/// Checks the block that comes out if some things in the pools aren't signed right.
+priv fn check_with_wrong_signatures(mut w: World, state: types.BeaconState, wish: Wish, source: Source) needs { bls.Blst } fails { transition.Invalid } {
+    let s = w.s.clone()
+    let waiting = w.waiting.clone()
+    let last = state.slot - 1
+    if s.has(.Izar) { return }
+    let data = types.AttestationData {
+        slot: last
+        index: 0
+        beacon_block_root: w.head
+        source: state.current_justified_checkpoint
+        target: types.Checkpoint { epoch: transition.get_current_epoch(state, s), root: [0; 32] }
+    }
+    let start = transition.compute_start_slot_at_epoch(data.target.epoch, s)?
+    if last < start { return }
+    data.target.root = transition.get_block_root_at_slot(state, s, start)?
+    let place = w.c.find_committees(state, s, data.target.epoch)?
+    let members: Vec<u64> = []
+    w.c.add_committee(place, last, 0, s, mut members)
+    let duty = pools.Duty { decision: transition.decision_root(state, s, data.target.epoch) ?? [0; 32], committee: 0, length: members.len() }
+    let bits: ssz.Bits<types.shape.AggregationBits> = ssz.Bits { bytes: Vec.zeroed_u8((members.len() + 7) / 8), len: members.len() }
+    for i in 0..members.len() { transition.set_bit(mut bits, i, true) }
+    let _ = waiting.attestations.add_sum(data, duty, bits, sign_with(5, b"something else, of thirty-two b."))
+    if s.has(.Altair) {
+        let contribution = ssz.Ssz.zero<types.SyncCommitteeContribution>(s)
+        contribution.slot = last
+        contribution.beacon_block_root = w.head
+        contribution.subcommittee_index = 2
+        for i in 0..s.sync_committee_size / 4 { transition.set_bit(mut contribution.aggregation_bits, i, true) }
+        let _ = waiting.sync.add_contribution(s, contribution, sign_with(9, b"something else, of thirty-two b."))
+    }
+    let contents = choose_contents(state, s, mut w.c, mut waiting, wish.parent_requests)?
+    for is_sample in [false, true] {
+        let copy = ssz.Live.share(state)
+        let careful = wish.clone()
+        careful.checks_all = true
+        if is_sample { careful.randao_reveal = transition.INFINITY_SIGNATURE }
+        let made = try { make_block(mut copy, s, mut w.c, careful, contents, source, [8; 32])? } catch {
+            transition.Invalid { why } => {
+                ssz.Live.release(move copy)
+                fail transition.Invalid { why }
+            }
+        }
+        ssz.Live.release(move copy)
+        assert made.block.body.attestations.items.len() <= contents.attestations.len()
+        if is_sample {
+            assert made.block.body.randao_reveal == transition.INFINITY_SIGNATURE
+            continue
+        }
+        assert made.kept == .Signed || contents.attestations.is_empty()
+        let signed = sign_block(w, state, made)
+        assert is_accepted(mut w, state, signed)
+    }
+}
+
+/// Whether the whole transition takes the block, with all signatures.
+priv fn is_accepted(mut w: World, state: types.BeaconState, signed: types.SignedBeaconBlock) -> bool needs { bls.Blst } {
+    let copy = ssz.Live.share(state)
+    let rules = w.s.clone()
+    w.judge.drop_claims()
+    let is_valid = try { transition.state_transition(mut copy, mut rules, mut w.judge, signed)?; true } catch { transition.Invalid { .. } => false }
+    let is_good = is_valid && are_signed(mut w.judge, copy)
+    ssz.Live.release(move copy)
+    is_good
+}
+
+/// Whether the payload that belongs to the state's last block is right, with its signature.
+priv fn is_payload_accepted(mut w: World, state: types.BeaconState, envelope: types.ExecutionPayloadEnvelope, made: Made, key: u64) -> bool needs { bls.Blst } {
+    let s = w.s.clone()
+    let signed = ssz.Ssz.zero<types.SignedExecutionPayloadEnvelope>(s)
+    signed.message = envelope.clone()
+    let message = message_for(state, s, signed.message, transition.DOMAIN_BEACON_BUILDER, transition.get_current_epoch(state, s))
+    if s.has(.Izar) {
+        let own = if envelope.builder_index == 0 { [66u8; 40] } else { state.validators.at(made.block.proposer_index).pq_pubkey }
+        signed.pq_signature.items = made_up_signature(own, message)
+    } else { signed.signature = sign_with(key, message).write() }
+    w.judge.drop_claims()
+    let is_valid = try {
+        let _ = transition.verify_execution_payload_envelope(state, s, mut w.judge, signed, made.root, made.block.parent_root, made.block.slot)?
+        true
+    } catch { transition.Invalid { .. } => false }
+    is_valid && are_signed(mut w.judge, state)
+}
+
+/// Counts what the block has of each kind.
+priv fn count_contents(mut seen: [u64; 12], block: types.BeaconBlock) {
+    let body = block.body
+    seen[0] += body.attestations.items.len()
+    seen[1] += body.proposer_slashings.items.len()
+    seen[2] += body.attester_slashings.items.len()
+    seen[3] += body.voluntary_exits.items.len()
+    seen[4] += body.bls_to_execution_changes.items.len()
+    seen[5] += body.deposits.items.len()
+    seen[6] += transition.count_bits(body.sync_aggregate.sync_committee_bits)
+    seen[7] += body.payload_attestations.items.len()
+    let requests = body.execution_requests
+    let late = body.parent_execution_requests
+    seen[8] += requests.deposits.items.len() + requests.withdrawals.items.len() + requests.consolidations.items.len()
+    seen[9] += late.deposits.items.len() + late.withdrawals.items.len() + late.consolidations.items.len()
+    seen[10] += body.blob_kzg_commitments.items.len() + body.signed_execution_payload_bid.message.blob_kzg_commitments.items.len()
+}
+
+/// Makes and checks the block of one slot, which the state becomes the one after.
+priv fn make_next(mut w: World, mut state: types.BeaconState, before: types.BeaconState, rules_before: spec.Spec) needs { bls.Blst } fails { transition.Invalid } {
+    let s = w.s.clone()
+    let proposer = w.c.proposer(state, s)?
+    let wish = Wish.new()
+    reveal_of(w, state, proposer, mut wish)
+    wish.graffiti = some_bytes(mut w)
+    let vote = choose_eth1_vote(state, possible_votes(w, state.slot))
+    if !s.has(.Heze) { wish.eth1_data = .Some(vote) }
+    wish.deposits = missing_deposits(state, s, vote, w.deposits, VALIDATORS, w.deposit_data) ?? fail transition.Invalid { why: "no deposits" }
+    if s.has(.Gloas) && w.has_payload { wish.parent_requests = .Some(w.requests.clone()) }
+    let contents = choose_contents(state, s, mut w.c, mut w.waiting, wish.parent_requests)?
+
+    let source: Source = .Missing
+    let requests = ssz.Ssz.zero<types.ExecutionRequests>(s)
+    let built_for_bid: Option<engine.BuiltPayload> = .None
+    if s.has(.Bellatrix) {
+        let order = payload_attributes(state, s, mut w.c, wish.parent_requests, [5; 20], 30_000_000)?
+        let parent = parent_hash(state, s, wish.parent_requests is .Some(_))
+        let built = build_payload(mut w, state, parent, order)
+        requests = built.requests.clone()
+        source = .Own { built: built.clone() }
+        // A builder can only bid once its deposit is final.
+        if s.has(.Gloas) && state.finalized_checkpoint.epoch > 0 && roll(mut w, 3) == 0 {
+            let signed = bid_for(w, state, built, roll(mut w, 2) * 1_000_000)
+            assert w.waiting.bids.add(signed) == .New
+            let highest = w.waiting.bids.highest(state.slot, parent, ssz.Ssz.root(state.latest_block_header, s))
+            assert highest is .Some(_)
+            source = .Bid { signed }
+            built_for_bid = .Some(built)
+            w.seen[11] += 1
+        }
+    }
+
+    if state.slot % 5 == 0 { check_with_wrong_signatures(mut w, state, wish, source)? }
+    let pre = ssz.Live.share(state)
+    let made = try { make_block(mut state, s, mut w.c, wish, contents, source, [8; 32])? } catch {
+        transition.Invalid { why } => {
+            ssz.Live.release(move pre)
+            fail transition.Invalid { why }
+        }
+    }
+    assert made.kept == .All
+    assert ssz.Ssz.root(made.block, s) == made.root
+    let signed = sign_block(w, pre, made)
+    let is_fine = is_accepted(mut w, before, signed)
+    assert is_fine
+    let has_blinded = s.has(.Bellatrix) && !s.has(.Gloas)
+    let is_same = !has_blinded || try {
+        if source is .Own { built } { check_blinded(mut w, pre, wish, contents, built, made)? }
+        true
+    } catch { transition.Invalid { .. } => false }
+    assert is_same
+    let key = secret_of(w, pre.validators.at(proposer).pubkey)
+    ssz.Live.release(move pre)
+    assert rules_before.fork <= s.fork
+    count_contents(mut w.seen, made.block)
+
+    w.head = made.root
+    w.head_slot = state.slot
+    w.requests = requests
+    w.has_payload = true
+    if !s.has(.Gloas) {
+        assert made.envelope is .None
+        return
+    }
+    if made.envelope is .Some(envelope) { assert is_payload_accepted(mut w, state, envelope, made, key) } else {
+        let .Some(built) = built_for_bid else {
+            assert false
+            return
+        }
+        let envelope = types.ExecutionPayloadEnvelope {
+            payload: built.payload.clone(), execution_requests: built.requests.clone(), builder_index: 0
+            beacon_block_root: made.root, parent_beacon_block_root: made.block.parent_root
+        }
+        assert is_payload_accepted(mut w, state, envelope, made, KEYS)
+    }
+    w.has_payload = roll(mut w, 4) != 0
+}
+
+/// Everything that happens in a slot.
+priv fn live_through(mut w: World, mut state: types.BeaconState, slot: u64) needs { bls.Blst } fails { transition.Invalid } {
+    let before = ssz.Live.share(state)
+    let rules = w.s.clone()
+    let is_done = try {
+        let now = w.s.clone()
+        transition.process_slots(mut state, mut now, mut w.c, slot)?
+        w.s = now
+        if prepare(w, mut state) {
+            let changed = ssz.Live.share(state)
+            std.mem.swap(mut before, mut changed)
+            ssz.Live.release(move changed)
+            rules = w.s.clone()
+        }
+        w.waiting.on_slot(w.s, slot)
+        if slot % w.s.slots_per_epoch == 0 { w.waiting.on_finalized(state, w.s) }
+        for (data, duty, bits, signature) in std.mem.take(mut w.late) { let _ = w.waiting.attestations.add_sum(data, duty, bits, signature) }
+        if w.head_slot > 0 { sign_for_next(mut w, state)? }
+        let is_slashed = state.validators.at(w.c.proposer(state, w.s)?).slashed
+        if !is_slashed && (slot == 1 || roll(mut w, 9) != 0) { make_next(mut w, mut state, before, rules)? }
+        vote(mut w, state)?
+        add_operations(mut w, state)
+        true
+    } catch {
+        transition.Invalid { why } => {
+            assert why == ""
+            false
+        }
+    }
+    ssz.Live.release(move before)
+    transition.check(is_done, "a slot went wrong")?
+}
+
+test "blocks of every fork pass the whole transition with all signatures" {
+    provide { bls.Blst } {
+        let (w, state) = genesis()
+        w.head = ssz.Ssz.root(state.latest_block_header, w.s)
+        let is_fine = true
+        let slot: u64 = 1
+        while is_fine && slot < 20 * w.s.slots_per_epoch {
+            is_fine = try { live_through(mut w, mut state, slot)?; true } catch { transition.Invalid { .. } => false }
+            slot += 1
+        }
+        assert is_fine
+        assert w.s.fork == .Izar
+        // The votes in the blocks finalized something in the last fork too.
+        assert state.finalized_checkpoint.epoch >= 16
+        for count in w.seen { assert count > 0 }
+        ssz.Live.release(move state)
+    }
+}

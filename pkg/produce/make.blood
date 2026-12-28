@@ -1,0 +1,350 @@
+/// A block from its parts. From Gloas on, its payload comes apart from it (EIP-7732), and the block
+/// only has a bid for it.
+namespace produce
+
+/// What the proposer has to say, and what isn't in the pools.
+pub struct Wish {
+    /// Until Izar. With `transition.INFINITY_SIGNATURE`, the block is made without a check of this.
+    /// Nobody would accept it, but it shows what a block would be like.
+    pub randao_reveal: [u8; 96]
+    /// From Izar on: the secret of the slot and its path. Nothing stands for a missing one.
+    pub vrf_reveal: Vec<[u8; 40]>
+    pub graffiti: [u8; 32]
+    /// The vote on the deposit contract. `None` repeats what the state has, which is all that is
+    /// needed once deposits come from the execution layer (EIP-6110).
+    pub eth1_data: Option<types.Eth1Data>
+    /// The deposits that the state still waits for, as `missing_deposits` says.
+    pub deposits: Vec<types.Deposit>
+    /// What the parent's payload requested, from Gloas on, if the block builds on that payload.
+    /// `None` if it builds on the one before.
+    pub parent_requests: Option<types.ExecutionRequests>
+    /// Whether to check all signatures from the pools again. Each was checked when it came, so this
+    /// only costs time, unless there is a mistake somewhere.
+    pub checks_all: bool
+}
+
+/// Nothing special, and no reveal yet.
+pub fn Wish.new() -> Wish {
+    Wish {
+        randao_reveal: transition.INFINITY_SIGNATURE, vrf_reveal: [], graffiti: [0; 32], eth1_data: .None, deposits: []
+        parent_requests: .None, checks_all: false
+    }
+}
+
+/// Where the block's payload comes from.
+pub enum Source {
+    /// There is none before the merge.
+    Missing
+    /// The proposer's own execution client made it.
+    Own { built: engine.BuiltPayload }
+    /// A builder promised one, from Gloas on. It publishes the payload after the block.
+    Bid { signed: types.SignedExecutionPayloadBid }
+}
+
+/// Which of the contents a block has.
+@derive(Copy, Eq, Show)
+pub enum Kept {
+    All
+    /// Those with a wrong signature are left out.
+    Signed
+    /// None of them, since they didn't go together.
+    Nothing
+}
+
+/// A block that isn't signed yet.
+pub struct Made {
+    pub block: types.BeaconBlock
+    /// The block's root, which the proposer signs with its domain.
+    pub root: [u8; 32]
+    pub kept: Kept
+    /// The payload, which the proposer signs and publishes after the block, if it is its own. From
+    /// Gloas on.
+    pub envelope: Option<types.ExecutionPayloadEnvelope>
+}
+
+// ── Before the block ──
+
+/// Whether the state's last block had a payload that didn't come yet, as far as the state knows.
+priv fn is_payload_missing(state: types.BeaconState, s: spec.Spec) -> bool {
+    s.has(.Gloas) && state.latest_block_hash != state.latest_execution_payload_bid.block_hash
+}
+
+/// The payload that the next one builds on, for a state in the block's slot. `builds_on_parent` is
+/// whether the block takes the payload of its parent, from Gloas on.
+pub fn parent_hash(state: types.BeaconState, s: spec.Spec, builds_on_parent: bool) -> [u8; 32] {
+    if !s.has(.Gloas) { return state.latest_execution_payload_header.block_hash }
+    if builds_on_parent { state.latest_execution_payload_bid.block_hash } else { state.latest_block_hash }
+}
+
+/// A copy of the state that knows what the parent's payload did, if the block builds on that. The
+/// caller has to release it.
+priv fn after_parent(state: types.BeaconState, s: spec.Spec, mut c: transition.Context, requests: Option<types.ExecutionRequests>) -> types.BeaconState needs { bls.Blst } fails { transition.Invalid } {
+    let after = ssz.Live.share(state)
+    if !s.has(.Gloas) { return move after }
+    let .Some(some) = requests else { return move after }
+    try {
+        c.start()
+        transition.apply_parent_execution_payload(mut after, s, mut c, some)?
+        move after
+    } catch {
+        transition.Invalid { why } => {
+            ssz.Live.release(move after)
+            fail transition.Invalid { why }
+        }
+    }
+}
+
+/// What an execution client has to know to build the payload of a block for the state's slot. The
+/// state is that of the block's parent, moved on to the slot. `parent_requests` is as in `Wish`, and
+/// `target_gas_limit` counts from Gloas on.
+pub fn payload_attributes(
+    state: types.BeaconState,
+    s: spec.Spec,
+    mut c: transition.Context,
+    parent_requests: Option<types.ExecutionRequests>,
+    fee_recipient: [u8; 20],
+    target_gas_limit: u64,
+) -> engine.PayloadAttributes needs { bls.Blst } fails { transition.Invalid } {
+    let after = after_parent(state, s, mut c, parent_requests)?
+    let withdrawals = try {
+        // The balances don't have these any more, but no payload has paid them out.
+        if is_payload_missing(after, s) { after.payload_expected_withdrawals.items.clone() } else if s.has(.Capella) {
+            transition.get_expected_withdrawals(after, s)?.withdrawals
+        } else { [] }
+    } catch {
+        transition.Invalid { why } => {
+            ssz.Live.release(move after)
+            fail transition.Invalid { why }
+        }
+    }
+    ssz.Live.release(move after)
+    engine.PayloadAttributes {
+        timestamp: transition.compute_time_at_slot(state.genesis_time, state.slot, s)?
+        prev_randao: transition.get_randao_mix(state, s, transition.get_current_epoch(state, s))
+        suggested_fee_recipient: fee_recipient
+        withdrawals
+        parent_beacon_block_root: ssz.Ssz.root(state.latest_block_header, s)
+        slot_number: state.slot
+        target_gas_limit
+    }
+}
+
+/// The best that the pools have for a block for the state's slot. This can be done while the
+/// execution client builds.
+pub fn choose_contents(
+    state: types.BeaconState,
+    s: spec.Spec,
+    mut c: transition.Context,
+    mut waiting: pools.Pools,
+    parent_requests: Option<types.ExecutionRequests>,
+) -> pools.Contents needs { bls.Blst } fails { transition.Invalid } {
+    let after = after_parent(state, s, mut c, parent_requests)?
+    try {
+        let contents = waiting.choose(after, s, mut c)?
+        ssz.Live.release(move after)
+        contents
+    } catch {
+        transition.Invalid { why } => {
+            ssz.Live.release(move after)
+            fail transition.Invalid { why }
+        }
+    }
+}
+
+/// Checks the proposer's reveal alone, for a state in the block's slot. It's better to say at once
+/// if it is wrong.
+pub fn check_reveal(state: types.BeaconState, s: spec.Spec, mut c: transition.Context, wish: Wish) needs { bls.Blst } fails { transition.Invalid } {
+    let proposer = transition.get_validator(state, c.proposer(state, s)?)?
+    if s.has(.Izar) {
+        transition.check(transition.is_valid_vrf_proof(proposer.vrf_root, state.slot, wish.vrf_reveal), "a proposer revealed the wrong secret")?
+        return
+    }
+    if wish.randao_reveal == transition.INFINITY_SIGNATURE { return }
+    let epoch = transition.get_current_epoch(state, s)
+    let message = transition.compute_signing_root(epoch, transition.get_domain(state, s, transition.DOMAIN_RANDAO, epoch), s)
+    transition.check(transition.is_signed(proposer.pubkey, message, wish.randao_reveal), "a randao reveal has the wrong signature")?
+}
+
+// ── The block ──
+
+/// The bid of a proposer who builds the payload itself. It pays nothing, and nobody has to sign it.
+priv fn own_bid(s: spec.Spec, slot: u64, parent_root: [u8; 32], built: engine.BuiltPayload) -> types.SignedExecutionPayloadBid {
+    let signed = ssz.Ssz.zero<types.SignedExecutionPayloadBid>(s)
+    signed.message = types.ExecutionPayloadBid {
+        parent_block_hash: built.payload.parent_hash
+        parent_block_root: parent_root
+        block_hash: built.payload.block_hash
+        prev_randao: built.payload.prev_randao
+        fee_recipient: built.payload.fee_recipient
+        gas_limit: built.payload.gas_limit
+        builder_index: transition.BUILDER_INDEX_SELF_BUILD
+        slot
+        value: 0
+        execution_payment: 0
+        blob_kzg_commitments: ssz.Seq { items: built.blobs.commitments.clone() }
+        execution_requests_root: ssz.Ssz.root(built.requests, s)
+    }
+    if !s.has(.Izar) { signed.signature = transition.INFINITY_SIGNATURE }
+    signed
+}
+
+/// The block without its state root.
+priv fn assemble(state: types.BeaconState, s: spec.Spec, proposer: u64, wish: Wish, contents: pools.Contents, source: Source) -> types.BeaconBlock {
+    let block = ssz.Ssz.zero<types.BeaconBlock>(s)
+    block.slot = state.slot
+    block.proposer_index = proposer
+    block.parent_root = ssz.Ssz.root(state.latest_block_header, s)
+    if s.has(.Izar) { block.body.vrf_reveal.items = wish.vrf_reveal.clone() } else { block.body.randao_reveal = wish.randao_reveal }
+    if !s.has(.Heze) { block.body.eth1_data = wish.eth1_data ?? state.eth1_data }
+    block.body.graffiti = wish.graffiti
+    block.body.proposer_slashings.items = contents.proposer_slashings.clone()
+    block.body.attester_slashings.items = contents.attester_slashings.clone()
+    block.body.attestations.items = contents.attestations.clone()
+    block.body.deposits.items = wish.deposits.clone()
+    block.body.voluntary_exits.items = contents.voluntary_exits.clone()
+    block.body.sync_aggregate = contents.sync_aggregate.clone()
+    block.body.bls_to_execution_changes.items = contents.bls_to_execution_changes.clone()
+    if s.has(.Gloas) {
+        block.body.payload_attestations.items = contents.payload_attestations.clone()
+        if wish.parent_requests is .Some(requests) { block.body.parent_execution_requests = requests.clone() }
+    }
+    match source {
+        .Missing => {},
+        .Bid { signed } => { block.body.signed_execution_payload_bid = signed.clone() },
+        .Own { built } => {
+            if s.has(.Gloas) {
+                block.body.signed_execution_payload_bid = own_bid(s, block.slot, block.parent_root, built)
+            } else {
+                block.body.execution_payload = built.payload.clone()
+                block.body.blob_kzg_commitments.items = built.blobs.commitments.clone()
+                block.body.execution_requests = built.requests.clone()
+            }
+        }
+    }
+    block
+}
+
+/// The payload of a block, for its proposer to sign. `state` is the one after the block. Fails if
+/// others would refuse the payload, though not for what only an execution client can see: it's
+/// better to have no block than one whose payload can't come.
+priv fn own_envelope(state: types.BeaconState, s: spec.Spec, block: types.BeaconBlock, root: [u8; 32], built: engine.BuiltPayload) -> types.ExecutionPayloadEnvelope fails { transition.Invalid } {
+    let signed = ssz.Ssz.zero<types.SignedExecutionPayloadEnvelope>(s)
+    signed.message = types.ExecutionPayloadEnvelope {
+        payload: built.payload.clone()
+        execution_requests: built.requests.clone()
+        builder_index: transition.BUILDER_INDEX_SELF_BUILD
+        beacon_block_root: root
+        parent_beacon_block_root: block.parent_root
+    }
+    let unsigned = s.clone()
+    unsigned.checks_signatures = false
+    let c = transition.Context.new(std.crypto.SipKey.from_bytes([0; 16]))
+    let _ = transition.verify_execution_payload_envelope(state, unsigned, mut c, signed, root, block.parent_root, block.slot)?
+    signed.message
+}
+
+/// Applies the block to a copy of the state, and fills in the root of the result. If that works,
+/// `state` becomes the result. With a header, the block's payload only stands in for the one that
+/// the header is of, and the state becomes what that one would give.
+priv fn finish(
+    mut state: types.BeaconState,
+    s: spec.Spec,
+    mut c: transition.Context,
+    move block: types.BeaconBlock,
+    kept: Kept,
+    source: Source,
+    header: Option<types.ExecutionPayloadHeader>,
+    seed: Option<[u8; 32]>,
+) -> Made needs { bls.Blst } fails { transition.Invalid } {
+    let after = ssz.Live.share(state)
+    let made = try {
+        c.drop_claims()
+        transition.process_block(mut after, s, mut c, block)?
+        if header is .Some(own) {
+            after.latest_execution_payload_header = own.clone()
+            after.latest_block_header.body_root = ssz.Ssz.root(blind(block, own, s).body, s)
+        }
+        if seed is .Some(number) { c.verify_claims(after, number)? }
+        block.state_root = ssz.Live.root(mut after, s)
+        // The header in the state has all but the state's root.
+        let header_of_block = after.latest_block_header
+        header_of_block.state_root = block.state_root
+        let root = ssz.Ssz.root(header_of_block, s)
+        let envelope: Option<types.ExecutionPayloadEnvelope> = .None
+        if source is .Own { built } && s.has(.Gloas) { envelope = .Some(own_envelope(after, s, block, root, built)?) }
+        Made { block: move block, root, kept, envelope }
+    } catch {
+        transition.Invalid { why } => {
+            c.drop_claims()
+            ssz.Live.release(move after)
+            fail transition.Invalid { why }
+        }
+    }
+    std.mem.swap(mut state, mut after)
+    ssz.Live.release(move after)
+    made
+}
+
+/// Makes a block for the state's slot. The state is that of the block's parent, moved on to the
+/// slot, and `s` has the rules of its fork. Afterwards it is the state after the block, or as before
+/// if this fails.
+///
+/// The block goes through the whole state transition, so nobody can refuse it for anything but its
+/// payload's transactions and blobs. If something from the pools is wrong, a block without it is
+/// better than none. `seed` has to be new and secret, as for `transition.Context.verify_claims`.
+pub fn make_block(
+    mut state: types.BeaconState,
+    s: spec.Spec,
+    mut c: transition.Context,
+    wish: Wish,
+    contents: pools.Contents,
+    source: Source,
+    seed: [u8; 32],
+) -> Made needs { bls.Blst } fails { transition.Invalid } {
+    make(mut state, s, mut c, wish, contents, source, .None, seed)?
+}
+
+priv fn make(
+    mut state: types.BeaconState,
+    s: spec.Spec,
+    mut c: transition.Context,
+    wish: Wish,
+    contents: pools.Contents,
+    source: Source,
+    header: Option<types.ExecutionPayloadHeader>,
+    seed: [u8; 32],
+) -> Made needs { bls.Blst } fails { transition.Invalid } {
+    if source is .Bid { signed } {
+        let is_for_this = s.has(.Gloas) && signed.message.slot == state.slot && signed.message.builder_index != transition.BUILDER_INDEX_SELF_BUILD
+        transition.check(is_for_this, "a bid is for another slot, or isn't a builder's")?
+    }
+    let proposer = c.proposer(state, s)?
+    check_reveal(state, s, mut c, wish)?
+    // A block without a reveal can't have all signatures, so what it has is checked before.
+    let is_sample = !s.has(.Izar) && wish.randao_reveal == transition.INFINITY_SIGNATURE
+    let rules = s.clone()
+    rules.checks_signatures = s.checks_signatures && wish.checks_all && !is_sample
+    let kept_contents = contents.clone()
+    if s.checks_signatures && wish.checks_all && is_sample { keep_signed(state, s, mut c, wish, mut kept_contents, seed)? }
+    let last = ""
+    for kept in [Kept.All, .Signed, .Nothing] {
+        if kept == .Signed {
+            // Something is wrong, so now all signatures are looked at one by one.
+            rules.checks_signatures = s.checks_signatures && !is_sample
+            if s.checks_signatures { keep_signed(state, s, mut c, wish, mut kept_contents, seed)? }
+        }
+        if kept == .Nothing { kept_contents = pools.Contents.none(s) }
+        let block = assemble(state, s, proposer, wish, kept_contents, source)
+        try {
+            return finish(mut state, rules, mut c, move block, kept, source, header, if rules.checks_signatures { .Some(seed) } else { .None })?
+        } catch { transition.Invalid { why } => { last = why } }
+    }
+    fail transition.Invalid { why: last }
+}
+
+/// Leaves out what isn't signed right. It is judged by the state that the pools chose for.
+priv fn keep_signed(state: types.BeaconState, s: spec.Spec, mut c: transition.Context, wish: Wish, mut contents: pools.Contents, seed: [u8; 32]) needs { bls.Blst } fails { transition.Invalid } {
+    let after = after_parent(state, s, mut c, wish.parent_requests)?
+    contents.keep_signed(after, s, mut c, seed)
+    ssz.Live.release(move after)
+}
