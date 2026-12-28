@@ -226,6 +226,44 @@ test "a flood from one address" {
     }
 }
 
+test "handshakes that ended a moment ago count too" {
+    provide { Native, secp256k1.Native } {
+        let e = endpoint_of(0, Limits { proof_from: 3, proof_from_one: 2 })
+        let dialer = endpoint_of(5, Limits { most: 1000 })
+        let asked: Vec<bool> = []
+        // The last one comes when the others are forgotten.
+        for (from, now) in [(50u64, 1u64), (50, 1), (50, 1), (51, 1), (52, 1), (50, 6)] {
+            let now = now * SECOND
+            if e.due() <= now { e.wake(now) }
+            let number: Option<Number> = .None
+            for packet in greeting(mut dialer, 0, now) {
+                if e.receive(address_of_node(from), packet, now) is .Some(new) { number = .Some(new) }
+            }
+            asked.push(e.take_packets().any({ packet => asks_for_proof(packet.bytes) }))
+            assert asked[asked.len() - 1] == number.is_none()
+            if number is .Some(number) { e.refuse(number, now) }
+            assert e.len() == 0
+        }
+        assert asked == [false, false, true, false, true, false]
+        e.close()
+        dialer.close()
+    }
+}
+
+test "as many open handshakes as allowed" {
+    provide { Native, secp256k1.Native } {
+        let e = endpoint_of(0, Limits { most_unready: 2, proof_from: 100 })
+        let dialer = endpoint_of(5, Limits { most: 1000 })
+        for from in 50..54u64 {
+            let taken = e.len()
+            for packet in greeting(mut dialer, 0, SECOND) { let _ = e.receive(address_of_node(from), packet, SECOND) }
+            assert e.len() == std.num.min<u64>(taken + 1, 2)
+        }
+        e.close()
+        dialer.close()
+    }
+}
+
 test "as many connections as allowed" {
     provide { Native, secp256k1.Native } {
         let w = world(3, Limits { most: 3, most_from_one: 2 }, Weather {})
@@ -344,6 +382,26 @@ test "a peer that was started again" {
     }
 }
 
+test "only the right peer can end a connection without a key" {
+    provide { Native, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        assert connect(mut w)
+        let names = w.nodes[1].endpoint.slots[0].names.clone()
+        let .Some(i) = names.find_index({ name => name.size == NAME_SIZE }) else { assert false }
+        let packet: Vec<u8> = Vec.filled(43, 0u8)
+        assert Native.forget(w.nodes[1].endpoint.resets, std.bytes.load_u64_be(names[i].bytes, 0), mut packet) == 1
+        // From any other address, the connection doesn't even get to see it.
+        let _ = w.nodes[0].endpoint.receive(address_of_node(50), packet, w.now)
+        assert !w.nodes[0].endpoint.has_touched()
+        run(mut w, SECOND)
+        assert w.nodes[0].links[0].ending == .None
+        let _ = w.nodes[0].endpoint.receive(address_of_node(1), packet, w.now)
+        run(mut w, SECOND)
+        assert w.nodes[0].links[0].ending == .Some(.Refused(0))
+        end(move w)
+    }
+}
+
 test "packets for connections that nobody knows" {
     provide { Native, secp256k1.Native } {
         let w = world(2, Limits {}, Weather {})
@@ -392,6 +450,75 @@ test "packets after the end" {
         }
         end(move w)
     }
+}
+
+test "the last packet goes out again, but ever more seldom" {
+    provide { Native, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        assert connect(mut w)
+        let names = w.nodes[1].endpoint.slots[0].names.clone()
+        let .Some(i) = names.find_index({ name => name.size == NAME_SIZE }) else { assert false }
+        w.nodes[1].endpoint.drop(mut w.nodes[1].links[0].connection, w.now)
+        let last = w.nodes[1].endpoint.take_packets()
+        assert last.len() == 1 && last[0].bytes.len() > 27
+        let packet: Vec<u8> = noise(40)
+        packet[0] = 0x40
+        let _ = std.slice.copy_bytes(mut packet[1..], names[i].bytes[..NAME_SIZE])
+        // Nothing for one that is so short that the answer would have more than three times its size.
+        assert w.nodes[1].endpoint.receive(address_of_node(0), packet[..9], w.now) == .None
+        assert w.nodes[1].endpoint.take_packets().len() == 0
+        let answered: Vec<u64> = []
+        for n in 2u64..70 {
+            assert w.nodes[1].endpoint.receive(address_of_node(0), packet, w.now) == .None
+            for answer in w.nodes[1].endpoint.take_packets() {
+                assert answer.bytes == last[0].bytes && answer.to == address_of_node(0)
+                answered.push(n)
+            }
+        }
+        assert answered.view_of().eq([2, 4, 8, 16, 32, 64])
+        end(move w)
+    }
+}
+
+test "more packets than there is room for" {
+    provide { Native, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        assert connect(mut w)
+        let .Some(stream) = w.nodes[0].links[0].connection.open([ECHO], 0) else { assert false }
+        assert w.nodes[0].links[0].connection.send(stream, b"later")
+        let stray: Vec<u8> = noise(100)
+        stray[0] = 0x40
+        let _ = w.nodes[0].endpoint.receive(address_of_node(50), stray, w.now)
+        assert w.nodes[0].endpoint.take_packets().len() == 1 && !w.nodes[0].endpoint.has_touched()
+        // As if the socket hadn't taken any for a long time.
+        w.nodes[0].endpoint.used = MOST_WAITING + 1
+        let _ = w.nodes[0].endpoint.receive(address_of_node(50), stray, w.now)
+        assert w.nodes[0].endpoint.packets.len() == 0
+        // The connection isn't forgotten, and goes on when there is room.
+        flush(mut w, 0, 0)
+        assert w.nodes[0].endpoint.packets.len() == 0 && w.nodes[0].endpoint.has_touched()
+        assert w.nodes[0].endpoint.take_packets().len() == 0
+        run(mut w, SECOND)
+        assert data_of(w.nodes[1].links[0].events, stream).view_of().eq(b"later")
+        end(move w)
+    }
+}
+
+test "who counts as one peer" {
+    let groups: Vec<(u64, bool)> = []
+    for octets in [[32u8, 1, 13, 184, 0, 0, 0, 1], [32, 1, 13, 184, 0, 0, 0, 2]] {
+        for last in [1u8, 2] {
+            let ip: [u8; 16] = [0; 16]
+            let _ = std.slice.copy_bytes(mut ip, octets)
+            ip[15] = last
+            groups.push(group_of(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(ip), 9000 + last.to_u16())))
+        }
+    }
+    assert groups[0] == groups[1] && groups[2] == groups[3] && groups[0] != groups[2]
+    let one = std.sys.Ipv4Addr.from_octets([10, 0, 0, 1])
+    let other = std.sys.Ipv4Addr.from_octets([10, 0, 0, 2])
+    assert group_of(std.sys.SocketAddr.v4(one, 1)) == group_of(std.sys.SocketAddr.v4(one, 2))
+    assert group_of(std.sys.SocketAddr.v4(one, 1)) != group_of(std.sys.SocketAddr.v4(other, 1))
 }
 
 test "no more than some ended connections are remembered" {
@@ -443,6 +570,23 @@ test "a peer whose address changes" {
         w.nodes[0].at = 9
         assert exchange(mut w, 3, 50_000, 5 * SECOND) == ""
         assert w.nodes[1].endpoint.address(w.nodes[1].links[0].connection.number) == .Some(address_of_node(9))
+        end(move w)
+    }
+}
+
+test "a name that the other side gives back" {
+    provide { Native, secp256k1.Native } {
+        let w = world(2, Limits {}, Weather {})
+        assert connect(mut w)
+        let names = w.nodes[1].endpoint.slots[0].names.clone()
+        let count = w.nodes[1].endpoint.routes.len()
+        assert names.len() > 2 && count == names.len()
+        // The last one, since the first one is in use.
+        forget_name(mut w.nodes[1].endpoint, 0, names[names.len() - 1])
+        assert w.nodes[1].endpoint.slots[0].names.len() == count - 1 && w.nodes[1].endpoint.routes.len() == count - 1
+        assert w.nodes[1].endpoint.routes.get_cloned(names[names.len() - 1]) == .None
+        forget_name(mut w.nodes[1].endpoint, 0, names[names.len() - 1])
+        assert w.nodes[1].endpoint.routes.len() == count - 1 && exchange(mut w, 1, 1000, SECOND) == ""
         end(move w)
     }
 }

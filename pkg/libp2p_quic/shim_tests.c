@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 #include <openssl/param_build.h>
 #include <openssl/rand.h>
@@ -18,7 +19,14 @@
 /* Every so many calls something fails, if that isn't 0. */
 static unsigned long memory_left, random_left;
 
-static int is_now(unsigned long *left) { return *left > 0 && --*left == 0; }
+static int has_failed; /* One of them has. */
+
+static int is_now(unsigned long *left) {
+    if (*left == 0 || --*left > 0) return 0;
+    has_failed = 1;
+    return 1;
+}
+
 static void *test_malloc(size_t size) { return is_now(&memory_left) ? NULL : malloc(size); }
 static void *test_calloc(size_t count, size_t size) { return is_now(&memory_left) ? NULL : calloc(count, size); }
 static void *test_realloc(void *old, size_t size) { return is_now(&memory_left) ? NULL : realloc(old, size); }
@@ -179,6 +187,9 @@ static void look(side *s) {
     lq_look(s->c, &facts);
 }
 
+/* Whether a side has said that it can't go on. */
+static int has_ended;
+
 /* Lets both sides exchange packets for some time. Of a thousand, so many get lost or have a byte
  * that is another one. */
 static uint64_t talk(side *a, side *b, uint64_t now, uint64_t time, uint64_t lost, uint64_t changed) {
@@ -193,25 +204,27 @@ static uint64_t talk(side *a, side *b, uint64_t now, uint64_t time, uint64_t los
             size_t written = 0;
             if (from->c == NULL) continue;
             lq_look(from->c, &facts);
-            if (facts.due <= now && lq_wake(from->c, now) != GOES_ON) return now;
+            if (facts.due <= now && lq_wake(from->c, now) != GOES_ON) goto end;
             for (;;) {
-                if (lq_write(from->c, out, sizeof(out), &place, &written, now) != GOES_ON) return now;
+                if (lq_write(from->c, out, sizeof(out), &place, &written, now) != GOES_ON) goto end;
                 if (written == 0) break;
                 lq_look(from->c, &facts);
                 for (size_t at = 0; at < written; at += facts.segment) {
                     size_t size = written - at < facts.segment ? written - at : facts.segment;
                     if (chance(1000) < lost) continue;
                     if (chance(1000) < changed) out[at + chance(size)] ^= (uint8_t)(1 + chance(255));
-                    if (to->c == NULL) to->c = lq_listen(to->tls, out + at, size, NULL, 0, &THERE, &HERE, &SETTINGS, now);
-                    if (to->c != NULL) {
-                        int32_t result = lq_read(to->c, out + at, size, turn == 0 ? &HERE : &THERE, now);
-                        if (result == UNPROVED || result == DROPPED) {
-                            lq_free(to->c);
-                            to->c = NULL;
-                        } else if (result != GOES_ON) {
-                            look(to);
-                            return now;
-                        }
+                    if (to->c == NULL) to->c = lq_listen(to->tls, out + at, size, NULL, 0, &HERE, &SETTINGS, now);
+                    if (to->c == NULL) {
+                        has_ended = 1;
+                        continue;
+                    }
+                    int32_t result = lq_read(to->c, out + at, size, turn == 0 ? &HERE : &THERE, now);
+                    if (result == UNPROVED || result == DROPPED) {
+                        lq_free(to->c);
+                        to->c = NULL;
+                    } else if (result != GOES_ON) {
+                        look(to);
+                        goto end;
                     }
                 }
             }
@@ -220,6 +233,33 @@ static uint64_t talk(side *a, side *b, uint64_t now, uint64_t time, uint64_t los
         now += 5000000;
     }
     return now;
+end:
+    has_ended = 1;
+    return now;
+}
+
+static int choose_other(SSL *ssl, const uint8_t **out, uint8_t *size, const uint8_t *offered, unsigned int offered_size,
+                        void *unused) {
+    (void)ssl;
+    (void)offered;
+    (void)offered_size;
+    (void)unused;
+    *out = (const uint8_t *)"libp2x";
+    *size = 6;
+    return SSL_TLSEXT_ERR_OK;
+}
+
+/* The other side says that it speaks something for which nobody has asked. */
+static void other_answer(void) {
+    side a = new_side(0), b = new_side(1);
+    lq_facts facts;
+    SSL_CTX_set_alpn_select_cb(b.tls, choose_other, NULL);
+    a.c = lq_dial(a.tls, &THERE, &SETTINGS, SECOND);
+    talk(&a, &b, SECOND, SECOND, 0, 0);
+    lq_look(a.c, &facts);
+    CHECK(!facts.is_libp2p);
+    free_side(&a);
+    free_side(&b);
 }
 
 static uint64_t push_all(connection *c, int64_t id, const uint8_t *bytes, size_t size) {
@@ -235,12 +275,16 @@ static void whole(uint64_t lost, uint64_t changed) {
     uint8_t first[8192];
     size_t size = 0;
     for (size_t i = 0; i < sizeof(bytes); i++) sum += bytes[i] = (uint8_t)chance(256);
-    a.c = lq_dial(a.tls, &HERE, &THERE, &SETTINGS, now);
+    a.c = lq_dial(a.tls, &THERE, &SETTINGS, now);
     now = talk(&a, &b, now, 9 * SECOND, lost, changed);
     if (a.c != NULL && b.c != NULL && a.c->is_done && b.c->is_done) {
         CHECK(lq_certificate(a.c, first, sizeof(first), &size) == 1 && size > 200);
         CHECK(lq_certificate(b.c, first, sizeof(first), &size) == 1 && size > 200);
-        CHECK(lq_certificate(b.c, first, 10, &size) == 1 && size > 200);
+        {
+            uint8_t *small = malloc(10);
+            CHECK(lq_certificate(b.c, small, 10, &size) == 1 && size > 200);
+            free(small);
+        }
         for (int round = 0; round < 3; round++) {
             for (int i = 0; i < 10; i++) {
                 int64_t id = lq_open(a.c);
@@ -320,7 +364,7 @@ static void stolen_certificate(void) {
     thief.tls = lq_tls_new(mixed, certificate, size, 1);
     CHECK(thief.tls != NULL);
     /* The thief listens. */
-    honest.c = lq_dial(honest.tls, &HERE, &THERE, &SETTINGS, SECOND);
+    honest.c = lq_dial(honest.tls, &THERE, &SETTINGS, SECOND);
     talk(&honest, &thief, SECOND, SECOND, 0, 0);
     CHECK(!honest.c->is_done && honest.c->why.type == NGTCP2_CCERR_TYPE_TRANSPORT && honest.c->why.error_code == 0x133);
     lq_free(honest.c);
@@ -329,7 +373,7 @@ static void stolen_certificate(void) {
     /* The thief dials. */
     lq_tls_free(thief.tls);
     thief.tls = lq_tls_new(mixed, certificate, size, 0);
-    thief.c = lq_dial(thief.tls, &HERE, &THERE, &SETTINGS, SECOND);
+    thief.c = lq_dial(thief.tls, &THERE, &SETTINGS, SECOND);
     talk(&thief, &owner, SECOND, SECOND, 0, 0);
     CHECK(owner.c != NULL && !owner.c->is_done && owner.c->why.error_code == 0x133);
     /* A key that isn't the certificate's is refused here. */
@@ -350,16 +394,141 @@ static void new_keys(void) {
     side a = new_side(0), b = new_side(1);
     static uint8_t bytes[5000];
     uint64_t now = SECOND;
-    a.c = lq_dial(a.tls, &HERE, &THERE, &SETTINGS, now);
+    a.c = lq_dial(a.tls, &THERE, &SETTINGS, now);
     now = talk(&a, &b, now, SECOND, 0, 0);
     for (int i = 0; i < 4; i++) {
         CHECK(ngtcp2_conn_initiate_key_update((i % 2 ? a.c : b.c)->quic, now) == 0);
         push_all(a.c, lq_open(a.c), bytes, sizeof(bytes));
         now = talk(&a, &b, now, 12 * SECOND, 0, 0);
         CHECK(b.came == (i + 1u) * sizeof(bytes));
+        /* What the other side has got is kept no longer. */
+        for (stream *s = a.c->streams; s != NULL; s = s->next) CHECK(s->first == NULL && s->last == NULL);
     }
     free_side(&a);
     free_side(&b);
+}
+
+/* Several streams at once, and how much of them is written when. */
+static void turns(void) {
+    static uint8_t bytes[2 * MOST_AHEAD], out[65536];
+    side a = new_side(0), b = new_side(1);
+    uint64_t now = SECOND, room = 0;
+    int64_t first, second;
+    lq_place place;
+    lq_facts facts;
+    size_t written;
+    a.c = lq_dial(a.tls, &THERE, &SETTINGS, now);
+    now = talk(&a, &b, now, SECOND, 0, 0);
+    /* Little of many streams goes into one packet. */
+    for (int i = 0; i < 10; i++) push_all(a.c, lq_open(a.c), bytes, 20);
+    CHECK(lq_write(a.c, out, 100, &place, &written, now) == GOES_ON && written == 0);
+    CHECK(lq_write(a.c, out, sizeof(out), &place, &written, now) == GOES_ON && written > 200 && written < 500);
+    CHECK(lq_read(b.c, out, written, &HERE, now) == GOES_ON);
+    look(&b);
+    CHECK(b.came == 200 && b.ended == 10);
+    /* No more is kept than some, and then the end isn't there yet. */
+    first = lq_open(a.c);
+    CHECK(lq_push(a.c, first, bytes, sizeof(bytes), 1) == MOST_AHEAD && lq_push(a.c, first, bytes, 5, 1) == 0);
+    CHECK(lq_waiting(a.c, first, &room) == MOST_AHEAD && room == SETTINGS.stream_window);
+    now = talk(&a, &b, now, SECOND, 0, 0);
+    CHECK(b.came == 200 + MOST_AHEAD && b.ended == 10 && lq_push(a.c, first, bytes, MOST_AHEAD, 0) == MOST_AHEAD);
+    now = talk(&a, &b, now, SECOND, 0, 0);
+    /* Two streams with much to say take turns. Not all goes at once, though it might. */
+    second = lq_open(a.c);
+    lq_push(a.c, first, bytes, MOST_AHEAD, 0);
+    lq_push(a.c, second, bytes, MOST_AHEAD, 0);
+    CHECK(lq_write(a.c, out, sizeof(out), &place, &written, now) == GOES_ON && written > 5000);
+    CHECK(lq_waiting(a.c, first, &room) < MOST_AHEAD - 2000 && lq_waiting(a.c, second, &room) < MOST_AHEAD - 2000);
+    CHECK(lq_write(a.c, out, sizeof(out), &place, &written, now) == GOES_ON && written == 0);
+    lq_look(a.c, &facts);
+    CHECK(facts.due > now && facts.due < now + SECOND / 100);
+    now = talk(&a, &b, now, SECOND, 0, 0);
+    /* The other side wants no more of one, which this side knows as soon as it is told. */
+    lq_shut(b.c, second);
+    CHECK(lq_write(b.c, out, sizeof(out), &place, &written, now) == GOES_ON && written > 0);
+    CHECK(lq_read(a.c, out, written, &THERE, now) == GOES_ON && lq_push(a.c, second, bytes, 1, 0) == -1);
+    CHECK(lq_push(a.c, first, bytes, 1, 0) == 1);
+    /* Bytes that no event has. */
+    CHECK(lq_take(a.c, 0, out, sizeof(out)) == 0 && lq_take(a.c, 1ull << 40, out, 1) == 0);
+    free_side(&a);
+    free_side(&b);
+}
+
+/* All streams together have more to send than the other side takes, and go on once it takes more. */
+static void all_full(void) {
+    static uint8_t bytes[MOST_AHEAD];
+    side a = new_side(0), b = new_side(1);
+    lq_settings small = SETTINGS;
+    small.window = 100000;
+    a.c = lq_dial(a.tls, &THERE, &small, SECOND);
+    talk(&a, &b, SECOND, SECOND, 0, 0);
+    for (int i = 0; i < 2; i++) CHECK(push_all(b.c, lq_open(b.c), bytes, sizeof(bytes)) == sizeof(bytes));
+    talk(&a, &b, 2 * SECOND, SECOND, 0, 0);
+    CHECK(a.came == 2 * sizeof(bytes) && a.ended == 2);
+    free_side(&a);
+    free_side(&b);
+}
+
+/* The other side takes another name for this one and gives the old one back, as it may at any time. */
+static void other_names(void) {
+    static uint8_t bytes[1000];
+    side a = new_side(0), b = new_side(1);
+    uint64_t now, first, name;
+    int32_t kind;
+    int is_back = 0, is_new = 0;
+    ngtcp2_path path;
+    a.c = lq_dial(a.tls, &THERE, &SETTINGS, SECOND);
+    now = talk(&a, &b, SECOND, SECOND, 0, 0);
+    first = b.c->names[0];
+    /* ngtcp2 does this only for a side that moves, which the other one has asked it not to do. */
+    ((ngtcp2_transport_params *)(uintptr_t)ngtcp2_conn_get_remote_transport_params(a.c->quic))->disable_active_migration = 0;
+    a.c->local.v4.sin_port = htons(5);
+    path = path_of(a.c);
+    CHECK(ngtcp2_conn_initiate_immediate_migration(a.c->quic, &path, now) == 0);
+    for (int i = 0; i < 20; i++) {
+        static uint8_t out[65536];
+        lq_place place;
+        size_t written;
+        now += SECOND / 20;
+        if (i == 0) push_all(a.c, lq_open(a.c), bytes, sizeof(bytes));
+        CHECK(lq_wake(a.c, now) == GOES_ON && lq_write(a.c, out, sizeof(out), &place, &written, now) == GOES_ON);
+        if (written > 0) CHECK(lq_read(b.c, out, written, &HERE, now) == GOES_ON);
+        CHECK(lq_wake(b.c, now) == GOES_ON && lq_write(b.c, out, sizeof(out), &place, &written, now) == GOES_ON);
+        if (written > 0) CHECK(lq_read(a.c, out, written, &THERE, now) == GOES_ON);
+        while ((kind = lq_name(b.c, &name)) != 0) {
+            if (kind == 2 && name == first) is_back = 1;
+            if (kind == 1) is_new = 1;
+        }
+    }
+    look(&b);
+    CHECK(is_back && is_new && b.came == sizeof(bytes));
+    free_side(&a);
+    free_side(&b);
+}
+
+/* Lists of protocols that somebody offers. OpenSSL has checked before that the sizes fit. */
+static void offers(void) {
+    static const struct {
+        const char *bytes;
+        unsigned int size;
+        int has_ours;
+    } list[] = {
+        {"\6libp2p", 7, 1},          {"\2h3\6libp2p", 10, 1}, {"\2h3", 3, 0}, {"\7libp2p2", 8, 0}, {"\5libp2", 6, 0},
+        {"\6libp2q\6libp2p", 14, 1}, {"", 0, 0},
+    };
+    for (size_t i = 0; i < sizeof(list) / sizeof(list[0]); i++) {
+        /* A copy of the exact size, so that a look behind its end is noticed. */
+        uint8_t *offered = malloc(list[i].size + (list[i].size == 0)), size = 0;
+        const uint8_t *chosen = NULL;
+        memcpy(offered, list[i].bytes, list[i].size);
+        if (list[i].has_ours) {
+            CHECK(choose_protocol(NULL, &chosen, &size, offered, list[i].size, NULL) == SSL_TLSEXT_ERR_OK);
+            CHECK(size == 6 && memcmp(chosen, "libp2p", 6) == 0);
+        } else {
+            CHECK(choose_protocol(NULL, &chosen, &size, offered, list[i].size, NULL) == SSL_TLSEXT_ERR_ALERT_FATAL);
+        }
+        free(offered);
+    }
 }
 
 /* The clock was set back between two calls. */
@@ -369,7 +538,7 @@ static void time_goes_back(void) {
     lq_place place;
     size_t written;
     uint64_t now = talk(&a, &b, SECOND, SECOND, 0, 0);
-    a.c = lq_dial(a.tls, &HERE, &THERE, &SETTINGS, now);
+    a.c = lq_dial(a.tls, &THERE, &SETTINGS, now);
     now = talk(&a, &b, now, SECOND, 0, 0);
     push_all(a.c, lq_open(a.c), out, 1000);
     CHECK(lq_write(a.c, out, sizeof(out), &place, &written, now - SECOND) == GOES_ON && written > 1000);
@@ -386,7 +555,7 @@ static void noise(void) {
     side a = new_side(0), b = new_side(1);
     uint64_t now = SECOND;
     lq_place place;
-    a.c = lq_dial(a.tls, &HERE, &THERE, &SETTINGS, now);
+    a.c = lq_dial(a.tls, &THERE, &SETTINGS, now);
     now = talk(&a, &b, now, SECOND, 0, 0);
     for (int i = 0; i < 20000; i++) {
         size_t size = chance(sizeof(bytes) + 1);
@@ -402,7 +571,7 @@ static void noise(void) {
             if (bytes[7 + first + second] > 0) bytes[8 + first + second] = NGTCP2_CRYPTO_TOKEN_MAGIC_RETRY2;
         }
         CHECK(lq_token(bytes, &HERE, bytes, size, out, SECOND, now) <= 0);
-        c = lq_listen(b.tls, bytes, size, bytes, chance(30), &THERE, &HERE, &SETTINGS, now);
+        c = lq_listen(b.tls, bytes, size, bytes, chance(30), &HERE, &SETTINGS, now);
         if (c != NULL) {
             CHECK(lq_read(c, bytes, size, &HERE, now) != GOES_ON || !c->is_done);
             lq_free(c);
@@ -431,8 +600,9 @@ static void nothing_left(unsigned long *left) {
         static uint8_t bytes[60000];
         side a = new_side(0), b = new_side(1);
         uint64_t now = SECOND;
+        has_failed = has_ended = 0;
         *left = at;
-        a.c = lq_dial(a.tls, &HERE, &THERE, &SETTINGS, now);
+        a.c = lq_dial(a.tls, &THERE, &SETTINGS, now);
         if (a.c != NULL) now = talk(&a, &b, now, SECOND / 2, 0, 0);
         for (int i = 0; i < 5 && a.c != NULL && a.c->is_done && b.c != NULL; i++) {
             int64_t id = lq_open(a.c);
@@ -440,19 +610,21 @@ static void nothing_left(unsigned long *left) {
             now = talk(&a, &b, now, SECOND / 20, 0, 0);
         }
         *left = 0;
+        /* Without memory it may also go on. */
+        CHECK(left == &memory_left || !has_failed || a.c == NULL || has_ended);
         free_side(&a);
         free_side(&b);
     }
 }
 
 static void tokens(void) {
-    uint8_t secret[32] = {1}, name[20] = {9, 9, 9, 9, 9, 9, 9, 9}, retry[300], out[20];
+    uint8_t secret[32] = {1}, name[20] = {9, 9, 9, 9, 9, 9, 9, 9}, retry[300], out[100];
     side a = new_side(0);
     static uint8_t packet[65536];
     lq_place place;
     lq_facts facts;
     size_t written = 0, size;
-    a.c = lq_dial(a.tls, &HERE, &THERE, &SETTINGS, SECOND);
+    a.c = lq_dial(a.tls, &THERE, &SETTINGS, SECOND);
     lq_write(a.c, packet, sizeof(packet), &place, &written, SECOND);
     CHECK(written >= 1200 && lq_token(secret, &HERE, packet, 1200, out, SECOND, SECOND) == 0);
     memcpy(name, packet + 6, packet[5]);
@@ -465,7 +637,80 @@ static void tokens(void) {
     CHECK(lq_token(secret, &HERE, packet, facts.segment, out, SECOND, 3 * SECOND) == -1);
     secret[0]++;
     CHECK(lq_token(secret, &HERE, packet, facts.segment, out, SECOND, SECOND + 5) == -1);
+    /* No answer is better than one that can be guessed. */
+    random_left = 1;
+    CHECK(lq_retry(secret, &HERE, 1, packet, 8, name, 16, retry, sizeof(retry), SECOND) == 0);
+    random_left = 1;
+    CHECK(lq_forget(secret, 5, out, 40) == 0 && lq_forget(secret, 5, out, 40) == 1);
+    CHECK(lq_forget(secret, 5, out, 20) == 0 && lq_forget(secret, 5, out, 81) == 0);
     free_side(&a);
+}
+
+/* Signs a text as OpenSSL would for a certificate. */
+static size_t sign(EVP_PKEY *key, const EVP_MD *digest, int salt, const uint8_t *text, size_t size, uint8_t *out) {
+    EVP_MD_CTX *context = EVP_MD_CTX_new();
+    EVP_PKEY_CTX *details = NULL;
+    size_t length = 512;
+    CHECK(EVP_DigestSignInit(context, &details, digest, NULL, key) == 1);
+    if (salt > 0) {
+        EVP_PKEY_CTX_set_rsa_padding(details, RSA_PKCS1_PSS_PADDING);
+        EVP_PKEY_CTX_set_rsa_pss_saltlen(details, salt);
+    }
+    CHECK(EVP_DigestSign(context, out, &length, text, size) == 1);
+    EVP_MD_CTX_free(context);
+    return length;
+}
+
+static void signatures(void) {
+    static const uint8_t text[100] = {1, 2, 3};
+    EVP_PKEY *strong = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
+    EVP_PKEY *weak = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)1024);
+    EVP_PKEY *curve = lq_key_new(), *edwards = EVP_PKEY_Q_keygen(NULL, NULL, "ED25519");
+    uint8_t key[600], signature[512], *at = key;
+    size_t key_size = (size_t)i2d_PUBKEY(strong, &at), size;
+    key[key_size] = 0;
+    size = sign(strong, EVP_sha256(), 0, text, 100, signature);
+    CHECK(lq_verify(3, 256, key, key_size, text, 100, signature, size) == 1);
+    CHECK(lq_verify(3, 256, key, key_size, text, 99, signature, size) == 0);
+    CHECK(lq_verify(3, 384, key, key_size, text, 100, signature, size) == 0);
+    CHECK(lq_verify(4, 256, key, key_size, text, 100, signature, size) == 0);
+    /* Something behind the key, and a hash that nobody named. */
+    CHECK(lq_verify(3, 256, key, key_size + 1, text, 100, signature, size) == 0);
+    CHECK(lq_verify(3, 0, key, key_size, text, 100, signature, size) == 0);
+    size = sign(strong, EVP_sha256(), 32, text, 100, signature);
+    CHECK(lq_verify(4, 256, key, key_size, text, 100, signature, size) == 1);
+    CHECK(lq_verify(3, 256, key, key_size, text, 100, signature, size) == 0);
+    size = sign(strong, EVP_sha256(), 20, text, 100, signature);
+    CHECK(lq_verify(4, 256, key, key_size, text, 100, signature, size) == 0);
+    at = key;
+    key_size = (size_t)i2d_PUBKEY(weak, &at);
+    size = sign(weak, EVP_sha256(), 0, text, 100, signature);
+    CHECK(lq_verify(3, 256, key, key_size, text, 100, signature, size) == 0);
+    at = key;
+    key_size = (size_t)i2d_PUBKEY(curve, &at);
+    size = sign(curve, EVP_sha256(), 0, text, 100, signature);
+    CHECK(lq_verify(1, 256, key, key_size, text, 100, signature, size) == 1);
+    CHECK(lq_verify(1, 0, key, key_size, text, 100, signature, size) == 0);
+    CHECK(lq_verify(3, 256, key, key_size, text, 100, signature, size) == 0);
+    at = key;
+    key_size = (size_t)i2d_PUBKEY(edwards, &at);
+    size = sign(edwards, NULL, 0, text, 100, signature);
+    CHECK(lq_verify(2, 0, key, key_size, text, 100, signature, size) == 1);
+    CHECK(lq_verify(2, 256, key, key_size, text, 100, signature, size) == 0);
+    EVP_PKEY_free(strong);
+    EVP_PKEY_free(weak);
+    EVP_PKEY_free(curve);
+    EVP_PKEY_free(edwards);
+}
+
+/* More bytes at once than there is room for twice. */
+static void much_data(void) {
+    static uint8_t bytes[60000];
+    connection c = {0};
+    CHECK(add_data(&c, 4, bytes, 3000) == 0 && add_data(&c, 4, bytes, sizeof(bytes)) == 0);
+    CHECK(c.events_size == 1 && c.events[0].size == 63000 && c.bytes_size == 63000 && c.bytes_room >= 63000);
+    free(c.events);
+    free(c.bytes);
 }
 
 static void addresses(void) {
@@ -522,6 +767,23 @@ static void sockets(void) {
     answers_left = 0;
 }
 
+/* What a socket is asked for, as far as the system has it. */
+static void options(void) {
+    int v4 = socket(AF_INET, SOCK_DGRAM, 0), v6 = socket(AF_INET6, SOCK_DGRAM, 0), value = -1;
+    socklen_t size = sizeof(value);
+    if (v4 >= 0) {
+        lq_socket(v4, 0, 4096);
+        CHECK(getsockopt(v4, IPPROTO_IP, IP_MTU_DISCOVER, &value, &size) == 0 && value == IP_PMTUDISC_PROBE);
+        close(v4);
+    }
+    if (v6 >= 0) {
+        lq_socket(v6, 1, 4096);
+        CHECK(getsockopt(v6, IPPROTO_IP, IP_MTU_DISCOVER, &value, &size) == 0 && value == IP_PMTUDISC_PROBE);
+        CHECK(getsockopt(v6, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &value, &size) == 0 && value == IPV6_PMTUDISC_PROBE);
+        close(v6);
+    }
+}
+
 int main(void) {
     whole(0, 0);
     for (int i = 0; i < 5; i++) {
@@ -532,14 +794,22 @@ int main(void) {
     stolen_certificate();
     new_keys();
     time_goes_back();
+    turns();
+    all_full();
+    other_names();
+    offers();
+    other_answer();
     noise();
     printf("noise\n");
     nothing_left(&memory_left);
     nothing_left(&random_left);
     printf("nothing left\n");
     tokens();
+    signatures();
+    much_data();
     addresses();
     sockets();
+    options();
     printf(failures == 0 ? "all is well\n" : "%d failures\n", failures);
     return failures != 0;
 }

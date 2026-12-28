@@ -575,12 +575,13 @@ void lq_free(connection *c) {
     free(c);
 }
 
-static connection *new_connection(SSL_CTX *tls, const lq_place *local, const lq_place *remote, const lq_settings *settings,
-                                  uint8_t is_server) {
+static connection *new_connection(SSL_CTX *tls, const lq_place *remote, const lq_settings *settings, uint8_t is_server) {
+    /* The system knows the address of the only socket, and ngtcp2 just wants it to stay the same. */
+    const lq_place local = {.is_v6 = remote->is_v6};
     connection *c = calloc(1, sizeof(connection));
     if (c == NULL) return NULL;
     c->is_server = is_server;
-    c->local_size = write_address(&c->local, local);
+    c->local_size = write_address(&c->local, &local);
     c->remote_size = write_address(&c->remote, remote);
     memcpy(c->secret, settings->secret, sizeof(c->secret));
     ngtcp2_ccerr_default(&c->why);
@@ -661,8 +662,8 @@ static ngtcp2_path path_of(connection *c) {
 }
 
 /* A connection of the side that dials. */
-connection *lq_dial(SSL_CTX *tls, const lq_place *local, const lq_place *remote, const lq_settings *settings, uint64_t now) {
-    connection *c = new_connection(tls, local, remote, settings, 0);
+connection *lq_dial(SSL_CTX *tls, const lq_place *remote, const lq_settings *settings, uint64_t now) {
+    connection *c = new_connection(tls, remote, settings, 0);
     ngtcp2_callbacks calls;
     ngtcp2_settings options;
     ngtcp2_transport_params offer;
@@ -687,7 +688,7 @@ connection *lq_dial(SSL_CTX *tls, const lq_place *local, const lq_place *remote,
  * before it, else it is empty. Nothing if such a packet can't start a connection.
  */
 connection *lq_listen(SSL_CTX *tls, const uint8_t *packet, size_t size, const uint8_t *original, size_t original_size,
-                      const lq_place *local, const lq_place *remote, const lq_settings *settings, uint64_t now) {
+                      const lq_place *remote, const lq_settings *settings, uint64_t now) {
     connection *c;
     ngtcp2_callbacks calls;
     ngtcp2_settings options;
@@ -696,7 +697,7 @@ connection *lq_listen(SSL_CTX *tls, const uint8_t *packet, size_t size, const ui
     ngtcp2_cid ours;
     ngtcp2_path path;
     if (ngtcp2_accept(&head, packet, size) != 0 || original_size > NGTCP2_MAX_CIDLEN) return NULL;
-    c = new_connection(tls, local, remote, settings, 1);
+    c = new_connection(tls, remote, settings, 1);
     if (c == NULL) return NULL;
     fill(c, &calls, &options, &offer, settings, now);
     path = path_of(c);
@@ -763,11 +764,9 @@ int32_t lq_read(connection *c, const uint8_t *packet, size_t size, const lq_plac
     address remote;
     ngtcp2_path path = path_of(c);
     ngtcp2_pkt_info info = {0};
-    int result;
     path.remote.addrlen = write_address(&remote, from);
     path.remote.addr = &remote.any;
-    result = ngtcp2_conn_read_pkt(c->quic, &path, &info, packet, size, later(c, now));
-    return outcome(c, result == NGTCP2_ERR_DISCARD_PKT ? 0 : result);
+    return outcome(c, ngtcp2_conn_read_pkt(c->quic, &path, &info, packet, size, later(c, now)));
 }
 
 /* Has to be called when the time has come that lq_look says. */
@@ -830,7 +829,6 @@ int32_t lq_write(connection *c, uint8_t *out, size_t room, lq_place *to, size_t 
     *written = 0;
     if (room < least) return GOES_ON;
     now = later(c, now);
-    if (quantum < 1452) quantum = 1452;
     ngtcp2_path_storage_zero(&path);
     result = ngtcp2_conn_write_aggregate_pkt2(c->quic, &path.path, &info, out, room < quantum ? room : quantum, &segment,
                                               write_one, 0, now);
