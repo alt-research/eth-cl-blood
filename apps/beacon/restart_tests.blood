@@ -1,0 +1,292 @@
+/// A node that is stopped at any moment, with a disk that then loses what it didn't sync.
+namespace beacon
+
+/// What the disk has surely got: the blocks and payloads that the last journal on it names.
+priv struct Safe {
+    blocks: Vec<[u8; 32]>
+    payloads: Vec<[u8; 32]>
+    final_epoch: u64
+}
+
+/// A chain that gets final, now and then with a block beside it, and with votes that come alone.
+/// The last block has the number that is given back.
+priv fn long_world(fork: spec.Fork, last_slot: u64) -> (World, u64) needs { bls.Blst } fails { transition.Invalid } {
+    let w = World.new(fork)
+    errdefer World.release(move w)
+    let last: u64 = 0
+    for slot in 8..last_slot + 1 {
+        // No block now and then, and in the epoch's first slot, too.
+        if slot % 11 == 5 { continue }
+        if slot % 9 == 3 { let _ = w.build(last, slot, Wish { mark: 9, ..plain_wish() })? }
+        let is_full = fork >= .Gloas && w.made[last].slot < slot - 1
+        let votes: Vec<types.Attestation> = if slot == 8 { [] } else { w.all_votes(last, slot - 1, is_full)? }
+        if slot > 8 {
+            for vote in w.votes(last, slot - 1, is_full)? { for place in 0..2 { w.gossip.push((slot - 1, w.alone(vote, place))) } }
+        }
+        last = w.build(last, slot, Wish { votes, ..plain_wish() })?
+    }
+    (move w, last)
+}
+
+/// Works on what the disk has to do: the oldest write, or a state. Whether the disk still goes.
+pub fn Crew.write_one(mut crew: Crew, mut d: Desk, mut disk: storage.Store, mut safe: Safe) -> bool needs { bls.Blst, std.sys.Fs } {
+    if crew.states.try_pop() is .Some(checkpoint) {
+        let .Some(job) = move d.state_job(checkpoint) else { return true }
+        let StateJob { state, block } = move job
+        let s = d.rules_at(state.slot).to_owned()
+        let state_root = ssz.Live.root(mut state, s)
+        let written: Result<Option<storage.Draft>, storage.Trouble> = try disk.reader.write_state(s, block, state_root, state)
+        ssz.Live.release(move state)
+        return match move written {
+            .Ok(.Some(draft)) => (try disk.put_state(move draft)) is .Ok(_),
+            .Ok(.None) => true,
+            .Err(_) => false,
+        }
+    }
+    let .Some(write) = crew.writes.try_remove(0) else { return true }
+    let named: Option<Vec<u8>> = match write {
+        .Values(values) => .Some(values[0].1.clone()),
+        .Final { values, .. } => .Some(values[0].1.clone()),
+        _ => .None,
+    }
+    let group: Vec<Save> = Vec.new_linear()
+    group.push_linear(.Write(move write))
+    if (try write_group(mut disk, move group)) is .Err(_) { return false }
+    crew.answers.push(.Stored { writes: 1 })
+    if named is .Some(bytes) {
+        let .Ok((journal, _)) = try read_journal(bytes) else { return false }
+        safe.blocks = []
+        safe.payloads = []
+        for noted in journal.list {
+            match noted.entry {
+                .Block { root, .. } => safe.blocks.push(root),
+                .Payload { root, .. } => safe.payloads.push(root),
+                _ => {}
+            }
+        }
+        safe.final_epoch = d.final_epoch
+    }
+    true
+}
+
+/// Lets everyone work until nothing is left to do or the disk stops. What went wrong, or "stopped".
+pub fn Crew.play_with(mut crew: Crew, w: World, mut d: Desk, inbox: Inbox, mut disk: storage.Store, mut safe: Safe) -> str needs { bls.Blst, std.tasks.Tasks, std.sys.Fs } {
+    for _ in 0..100_000 {
+        let turn = crew.roll(4)
+        if turn == 0 && !crew.news.is_empty() {
+            let i = crew.roll(crew.news.len())
+            if crew.news.try_remove(i) is .Some(news) && inbox.tell_at(news, 0) != .Taken { return "a queue is full" }
+            continue
+        }
+        if turn == 1 && !crew.answers.is_empty() {
+            let i = crew.roll(crew.answers.len())
+            if crew.answers.try_remove(i) is .Some(answer) { d.take_answer(answer) }
+            continue
+        }
+        if turn == 2 && (!crew.writes.is_empty() || !crew.states.is_empty()) {
+            if !crew.write_one(mut d, mut disk, mut safe) { return "stopped" }
+            continue
+        }
+        d.tick(crew.now_ms)
+        let was_busy = d.step(inbox)
+        d.save_journal(false)
+        crew.take(w, mut d)
+        if d.trouble is .Some(why) { return why.clone() }
+        if was_busy || d.is_moved || !crew.news.is_empty() || !crew.answers.is_empty() || !crew.writes.is_empty() || !crew.states.is_empty() { continue }
+        return ""
+    }
+    "it never ends"
+}
+
+/// How one life of the node went: "" if it came to the end, "stopped" if the disk did, and else what
+/// is wrong.
+priv struct Life {
+    end: str
+    /// The slot in which it ended.
+    slot: u64
+    head: Head
+    is_optimistic: bool
+    final_epoch: u64
+    /// How many states are on disk.
+    states: u64
+    /// How many blocks fork choice still has, and how long the journal is.
+    blocks: u64
+    entries: u64
+}
+
+/// Opens the folder and lives on from a slot. Everything up to that slot comes at once, as far as the
+/// node doesn't have it, and then each block in its slot.
+priv fn live(w: World, last: u64, seed: u64, from: u64, to: u64, mut safe: Safe) -> Life
+    needs { bls.Blst, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { transition.Invalid } {
+    let life = Life { end: "stopped", slot: from, head: Head { root: [0; 32], status: 0 }, is_optimistic: true, final_epoch: 0, states: 0, blocks: 0, entries: 0 }
+    let anchor = Anchor { state: share_state(w.made[0].state), block: w.made[0].signed.clone() }
+    let opened = match (try open_folder("/node", test_settings(w), .Some(move anchor), [seed.to_u8(); 32])) {
+        .Ok(value) => value,
+        .Err(.Disk(why)) => {
+            life.end = "stopped: $why"
+            return life
+        }
+        .Err(.Nothing) => {
+            life.end = "there was nothing to start from"
+            return life
+        }
+        .Err(.Start(why)) => {
+            life.end = why
+            return life
+        }
+    }
+    let Opened { disk, desk, lines } = move opened
+    defer storage.Store.close(move disk)
+    defer Desk.release(move desk)
+    let inbox = Inbox.new()
+    defer Inbox.release(move inbox)
+    if !lines.is_empty() {
+        life.end = std.text.join(lines, "; ")
+        return life
+    }
+    let missing = missing_from(desk, w, safe)
+    if missing != "" {
+        life.end = missing
+        return life
+    }
+    let crew = Crew.new(seed, 0)
+    crew.has_disk = true
+    for slot in from..to + 1 {
+        life.slot = slot
+        crew.now_ms = w.time_of(slot, 100 + crew.roll(3000))
+        for i in 1..w.made.len_linear() {
+            let is_due = w.made[i].slot == slot || slot == from && w.made[i].slot < slot && w.made[i].slot > desk.store.finalized.epoch * 8
+            if !is_due { continue }
+            if desk.store.find(w.made[i].root) is .None { let _ = crew.send(.Asked, .Block(w.made[i].signed.clone())) }
+            if w.made[i].envelope is .Some(envelope) { let _ = crew.send(.Asked, .Envelope(envelope.clone())) }
+        }
+        // Half of the votes of the slot before come alone, although the next block has them all.
+        for (number, vote) in w.gossip { if number + 1 == slot { let _ = crew.send(.Gossip, vote.clone()) } }
+        let end = crew.play_with(w, mut desk, inbox, mut disk, mut safe)
+        if end != "" {
+            life.end = end
+            return life
+        }
+    }
+    // A stop in order: what isn't on disk yet is written.
+    desk.save_journal(true)
+    crew.take(w, mut desk)
+    while !crew.writes.is_empty() { if !crew.write_one(mut desk, mut disk, mut safe) { return life } }
+    life.end = ""
+    life.head = desk.journal_head()
+    life.is_optimistic = desk.head.is_optimistic
+    life.final_epoch = desk.final_epoch
+    life.states = disk.reader.states().len()
+    life.blocks = desk.store.blocks.len()
+    life.entries = desk.journal.list.len()
+    life
+}
+
+/// What should be there after a restart, and isn't.
+priv fn missing_from(d: Desk, w: World, safe: Safe) -> str {
+    if d.final_epoch < safe.final_epoch { return "epoch ${safe.final_epoch} was final, and now it is only ${d.final_epoch}" }
+    for root in safe.blocks { if d.store.find(root) is .None { return "${w.name_of(root)} was there, and isn't now" } }
+    for root in safe.payloads { if d.store.find(root) is .Some(place) && d.store.blocks[place].payload == .Missing { return "the payload of ${w.name_of(root)} was there, and isn't now" } }
+    ""
+}
+
+/// Lives until the disk stops at a step, and then once more to the end, and a third time only to look.
+/// What is wrong, and how many steps the disk made.
+priv fn stop_at_step(w: World, last: u64, step: u64, seed: u64) -> (str, u64)
+    needs { bls.Blst, std.sim.Disk, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { transition.Invalid, std.sys.IoError } {
+    let to = w.made[last].slot + 1
+    let _ = std.sim.Disk.run(.Reset)?
+    let _ = std.sim.Disk.run(.Cut { at: step, before: seed % 2 == 0 })?
+    let safe = Safe { blocks: [], payloads: [], final_epoch: 0 }
+    let first = live(w, last, seed, 8, to, mut safe)?
+    let (steps, hit) = match std.sim.Disk.run(.CutState)? { .Cut { edges, hit } => (edges, hit), _ => (0u64, false) }
+    if hit != first.end.starts_with("stopped") { return ("the disk stopped: $hit, and the node said '${first.end}'", steps) }
+    if hit { let _ = std.sim.Disk.run(.CutCrash { seed })? }
+    let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+    let second = live(w, last, seed + 1, first.slot, to, mut safe)?
+    if second.end != "" { return ("after the stop in slot ${first.slot}: ${second.end}", steps) }
+    if second.head.root != w.made[last].root { return ("after the stop the head is ${w.name_of(second.head.root)}", steps) }
+    if !hit && (first.head != second.head || first.final_epoch != second.final_epoch) { return ("a stop in order changes something", steps) }
+    // The clock doesn't move, and nothing comes: all is as it was.
+    let third = live(w, last, seed + 2, to + 1, to, mut safe)?
+    if third.end != "" { return ("the third time: ${third.end}", steps) }
+    if third.head != second.head || third.final_epoch != second.final_epoch { return ("the third time, the head is ${w.name_of(third.head.root)}", steps) }
+    if third.is_optimistic != second.is_optimistic { return ("the third time, the payloads aren't as they were", steps) }
+    if third.states < 2 { return ("only ${third.states} states are on disk", steps) }
+    ("", steps)
+}
+
+test "a node that stops at any step of its disk goes on where it was" {
+    provide { bls.Blst, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Electra, .Gloas] {
+            let (w, last) = long_world(fork, 44)?
+            defer World.release(move w)
+            let (trouble, steps) = stop_at_step(w, last, 0, 1)?
+            std.r#test.assert_msg(trouble == "", "$fork, without a stop: $trouble")
+            std.r#test.assert_msg(steps > 200, "$fork: only $steps steps")
+            for i in 0..16 {
+                let step = 1 + (i * 7919 + 13) % steps
+                let (wrong, _) = stop_at_step(w, last, step, 2 + i)?
+                std.r#test.assert_msg(wrong == "", "$fork, stopped at step $step: $wrong")
+            }
+        }
+    }
+}
+
+/// Starts a node from a block and a state in an empty folder, and sends it all later blocks. Why it
+/// can't start, or its head.
+priv fn start_from(w: World, last: u64, move state: types.BeaconState, block: types.SignedBeaconBlock) -> str
+    needs { bls.Blst, std.sim.Disk, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { transition.Invalid, std.sys.IoError } {
+    let _ = try std.sim.Disk.run(.Reset)
+    let opened = match move (try open_folder("/node", test_settings(w), .Some(Anchor { state: move state, block: block.clone() }), [1; 32])) {
+        .Ok(value) => value,
+        .Err(.Start(why)) => return why,
+        .Err(.Disk(why)) => return "the disk: $why",
+        .Err(.Nothing) => return "nothing",
+    }
+    let Opened { disk, desk, .. } = move opened
+    storage.Store.close(move disk)
+    defer Desk.release(move desk)
+    let inbox = Inbox.new()
+    defer Inbox.release(move inbox)
+    let crew = Crew.new(block.message.slot, w.time_of(w.made[last].slot + 1, 100))
+    for i in 1..last + 1 {
+        if w.made[i].slot <= block.message.slot { continue }
+        let _ = crew.send(.Asked, .Block(w.made[i].signed.clone()))
+        if w.made[i].envelope is .Some(envelope) { let _ = crew.send(.Asked, .Envelope(envelope.clone())) }
+    }
+    let trouble = crew.play(w, mut desk, inbox)
+    if trouble != "" { trouble } else { w.name_of(desk.head.root) }
+}
+
+test "a node starts from a checkpoint whose first slot was empty" {
+    provide { bls.Blst, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Electra, .Gloas] {
+            let (w, last) = long_world(fork, 31)?
+            defer World.release(move w)
+            // Slot 16 has no block, so that of slot 15 is the checkpoint of epoch 2.
+            let place: u64 = 0
+            let first: u64 = 0
+            for i in 1..last {
+                if w.made[i].slot == 15 { place = i }
+                if w.made[i].slot == 24 { first = i }
+            }
+            assert w.made[place + 1].slot == 17
+            let block = w.made[place].signed.clone()
+            let head = w.name_of(w.made[last].root)
+            for slot in [15u64, 16, 17] {
+                std.r#test.assert_eq_str("$fork, the state of slot $slot", start_from(w, last, w.state_at(place, slot)?, block)?, head)
+            }
+            // The state of slot 24, with the block there.
+            std.r#test.assert_eq_str("$fork, slot 24", start_from(w, last, w.state_at(first, 24)?, w.made[first].signed)?, head)
+            // States that don't belong to the block.
+            let wrong = "the state isn't the one that its block leads to"
+            for (other, slot) in [(place - 1, 14u64), (place - 1, 15), (place - 1, 16), (place + 1, 17)] {
+                std.r#test.assert_eq_str("$fork, another state of slot $slot", start_from(w, last, w.state_at(other, slot)?, block)?, wrong)
+            }
+            // The checkpoint of the first epoch of a fork, without a block of that fork.
+            let early = start_from(w, last, w.state_at(0, 8)?, w.made[0].signed)?
+            std.r#test.assert_eq_str("$fork", early, "the state's checkpoint is of another fork than its block: start from another one")
+        }
+    }
+}

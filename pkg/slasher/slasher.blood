@@ -1,0 +1,485 @@
+/// A slasher gets votes and headers whose signatures were checked, compares them in batches with all
+/// that it has seen in the last epochs, and gives out slashings that a block can take.
+///
+/// ```blood
+/// let slasher = slasher.Slasher.open(folder, network, s.slots_per_epoch, slasher.Config {})?
+/// slasher.take_vote(indexed_attestation)
+/// slasher.take_header(signed_header)
+/// slasher.step(epoch)?                                      // once in a slot
+/// for finding in slasher.take_found(state, s, mut c, seed, 4) { … }
+/// slasher.Slasher.close(move slasher)
+/// ```
+///
+/// **How votes are found that exclude each other.** For each target, a page says which kept vote each
+/// validator is in. If the new one has other data, that's a double vote. For surrounding votes,
+/// `Search` and `head_of` say why only the validator's votes next to the new one count, and that
+/// for a vote that comes in order this is its newest one, which is in memory.
+///
+/// **What strangers can do.** Every vote has the signature of a validator, so somebody needs many
+/// validators to send much. A validator that goes back in time makes a search in older epochs. All
+/// searches together go through the history like a lift, a few epochs in each step, so more of
+/// them take hardly more time.
+namespace slasher
+
+/// A vote or a header that no step has compared yet. The lists of the votes are in one row of bytes.
+priv struct Waiting {
+    votes: Vec<Vote>
+    lists: Vec<u8>
+    headers: Vec<Header>
+}
+
+/// A page on disk.
+@derive(Copy)
+priv struct PageFile {
+    epoch: u64
+    writing: u64
+    size: u64
+}
+
+/// An open slasher. One at a time can be open in a folder, also among all programs.
+pub linear struct Slasher {
+    priv lock: std.os.Fd
+    priv folder: str
+    priv config: Config
+    priv slots: u64
+    priv tag: u64
+    priv key: std.crypto.SipKey
+    /// The number of the last writing.
+    priv writing: u64
+    /// The epoch of the last writing.
+    priv written_epoch: u64
+    priv log_length: u64
+    priv state_length: u64
+    /// Pages on disk, in the order of their epochs.
+    priv files: Vec<PageFile>
+    /// Pages in memory.
+    priv pages: Vec<Page>
+    priv uses: u64
+    /// Its `epoch` is the epoch now.
+    priv memory: Memory
+    priv waiting: Waiting
+    /// What this step kept, for the log.
+    priv batch: Vec<u8>
+    /// Where searches go on, in both directions.
+    priv up_from: u64
+    priv down_from: u64
+    /// The epochs where votes and headers go on that had to wait for reads.
+    priv votes_from: u64
+    priv headers_from: u64
+    /// Only for the time of one vote.
+    priv list: Vec<u32>
+    priv counts: Counts
+    priv has_stopped: bool
+}
+
+// ── Opening ──
+
+/// Opens a folder, or makes a new one, and compares what the last batches had. `network` is the root
+/// of the network's first validators. The folder must be the slasher's own.
+pub fn Slasher.open(folder: str, network: [u8; 32], slots_per_epoch: u64, config: Config) -> Slasher
+    needs { std.sys.Fs, std.sys.Random } fails { Trouble } {
+    check_config(config)?
+    if slots_per_epoch == 0 { fail .Settings { why: "an epoch has to have slots" } }
+    try { open_folder(folder, network, slots_per_epoch, config)? } catch {
+        std.sys.IoError { path, kind } => fail .Disk { error: std.sys.IoError { path, kind } }
+        trouble => fail trouble
+    }
+}
+
+priv fn open_folder(folder: str, network: [u8; 32], slots: u64, config: Config) -> Slasher
+    needs { std.sys.Fs, std.sys.Random } fails { Trouble, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    sync_folder(std.path.parent(folder) ?? ".")?
+    let random = try { std.sys.Random.bytes(24)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "random numbers")
+    }
+    let secret: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut secret, random[8..24])
+    let slasher = Slasher {
+        lock: take_lock(folder)?, folder: folder.clone(), config, slots, tag: 0, key: std.crypto.SipKey.from_bytes(secret)
+        writing: 0, written_epoch: 0, log_length: 0, state_length: 0, files: [], pages: [], uses: 0, memory: no_memory()
+        waiting: Waiting { votes: [], lists: [], headers: [] }, batch: [], up_from: 0, down_from: 0, votes_from: 0, headers_from: 0, list: []
+        counts: Counts {}, has_stopped: false
+    }
+    errdefer Slasher.close(move slasher)
+    slasher.tag = open_format(folder, network, std.bytes.load_u64_le(random, 0))?
+    let opened = read_folder(folder, slasher.tag)?
+    slasher.writing = opened.writing
+    slasher.written_epoch = opened.memory.epoch
+    slasher.log_length = opened.log.len()
+    slasher.state_length = opened.state_length
+    slasher.files = opened.files
+    slasher.memory = opened.memory
+    slasher.counts.damaged = opened.damaged
+    let is_clean = opened.state_length > 0 && !opened.has_no_state && opened.newest == opened.writing && opened.log.len() == HEAD
+    if is_clean { return slasher }
+    if opened.has_no_state { rebuild(mut slasher)? }
+    if !opened.log.is_empty() { replay(mut slasher, opened.log)? }
+    // The last batches are written once more in other files: after a failed `fsync`, a system may show
+    // bytes that it has given up putting on disk.
+    slasher.writing = opened.newest
+    write_all(mut slasher)?
+    slasher
+}
+
+/// What a folder has in it.
+priv struct Opened {
+    /// The highest number of a writing, and that of the last one that ended.
+    newest: u64
+    writing: u64
+    memory: Memory
+    /// Whether the state that belongs to the pages is damaged.
+    has_no_state: bool
+    files: Vec<PageFile>
+    state_length: u64
+    /// The whole log. Empty if there is none.
+    log: Vec<u8>
+    damaged: u64
+}
+
+/// Reads the newest state, and finds the files that belong to it.
+priv fn read_folder(folder: str, tag: u64) -> Opened needs { std.sys.Fs } fails { std.sys.IoError } {
+    let states: Vec<u64> = []
+    let logs: Vec<u64> = []
+    let files: Vec<PageFile> = []
+    let newest: u64 = 0
+    for entry in std.sys.Fs.list(folder)? {
+        // A file that was never finished.
+        if entry.name.ends_with(".part") { std.sys.Fs.remove("$folder/${entry.name}")?; continue }
+        let .Some(label) = label_from(entry.name) else { continue }
+        newest = std.num.max<u64>(newest, label.writing)
+        if label.kind == STATE { states.push(label.writing) }
+        if label.kind == LOG { logs.push(label.writing) }
+        if label.kind == PAGE {
+            files.push(PageFile { epoch: label.epoch, writing: label.writing, size: std.sys.Fs.stat("$folder/${entry.name}")?.len })
+        }
+    }
+    // Pages of a later writing than the newest state don't count, since that writing never ended.
+    let writing = if states.is_empty() { newest } else { states[0] }
+    for other in states { writing = std.num.max<u64>(writing, other) }
+    let opened = Opened { newest, writing, memory: no_memory(), has_no_state: !files.is_empty() || !states.is_empty(), files: [], state_length: 0, log: [], damaged: 0 }
+    if !states.is_empty() {
+        let label = Label { kind: STATE, epoch: 0, writing }
+        let bytes = std.sys.Fs.read("$folder/${name_of(label)}")?
+        opened.state_length = bytes.len()
+        if is_whole(bytes, label, tag) {
+            if read_memory(bytes, HEAD) is .Some(memory) {
+                opened.memory = memory
+                opened.has_no_state = false
+            }
+        }
+    }
+    if opened.has_no_state { opened.damaged += 1 }
+    files.sort_by { a, b => if a.epoch == b.epoch { b.writing.cmp(a.writing) } else { a.epoch.cmp(b.epoch) } }
+    for file in files {
+        if file.writing > writing { continue }
+        if opened.files.is_empty() || opened.files[opened.files.len() - 1].epoch != file.epoch { opened.files.push(file) }
+    }
+    if logs.contains(writing) {
+        let label = Label { kind: LOG, epoch: 0, writing }
+        opened.log = std.sys.Fs.read("$folder/${name_of(label)}")?
+        if !has_head(opened.log, label, tag) {
+            opened.log = []
+            opened.damaged += 1
+        }
+    }
+    opened
+}
+
+/// Compares what a log has in it.
+priv fn replay(mut slasher: Slasher, log: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = log.view_of()
+    let (batches, damaged) = read_batches(bytes, log_seed(slasher.writing, slasher.tag))
+    slasher.counts.damaged += damaged
+    for (from, to) in batches {
+        slasher.memory.epoch = std.num.max<u64>(slasher.memory.epoch, std.bytes.load_u64_le(bytes, from))
+        let at = from + 8
+        while at < to {
+            if bytes[at] == FINDING {
+                // These come before any comparing, so that nothing is found twice.
+                let .Some((way, pair)) = read_finding(bytes[..to], mut at) else { break }
+                let _ = note_found(mut slasher, way, pair)
+            } else if bytes[at] == HEADER {
+                let .Some(header) = read_header(bytes[..to], mut at) else { break }
+                slasher.waiting.headers.push(Header { is_logged: true, ..header })
+            } else {
+                let .Some(vote) = read_vote(bytes[..to], mut at) else { break }
+                add_vote(mut slasher, Vote { is_logged: true, ..vote }, bytes[vote.from..vote.to])
+            }
+        }
+    }
+    let reads = std.u64.MAX
+    compare_all(mut slasher, mut reads)?
+}
+
+/// Finds each validator's newest vote again in all pages, if the state was damaged.
+priv fn rebuild(mut slasher: Slasher) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let epochs = [file.epoch for file in slasher.files]
+    for epoch in epochs {
+        slasher.memory.epoch = std.num.max<u64>(slasher.memory.epoch, epoch)
+        let reads: u64 = 1
+        let .Some(at) = find_page(mut slasher, epoch, mut reads)? else { continue }
+        let heads = std.mem.take(mut slasher.memory.heads)
+        let cells = slasher.pages[at].cells.len()
+        while heads.len() < cells { heads.push(0) }
+        for i in 0..cells {
+            if vote_by(slasher.pages[at], i.to_u32()) is .Some(vote) { heads[i] = head_of(vote.data.source.epoch, epoch) }
+        }
+        slasher.memory.heads = heads
+    }
+}
+
+/// Lets go of the folder. What no step has compared is lost, and everything else is on disk.
+pub fn Slasher.close(move slasher: Slasher) needs { std.sys.Fs } {
+    let Slasher { lock, .. } = move slasher
+    std.sys.Fs.close_quiet(move lock)
+}
+
+// ── Taking in ──
+
+/// Takes a vote whose signature is right, from a block or from gossip. It is compared in the next
+/// step. False if it isn't taken: its validators aren't in order, it has signatures of Izar, or too
+/// many votes wait.
+pub fn Slasher.take_vote(mut slasher: Slasher, vote: types.IndexedAttestation) -> bool {
+    let indices = vote.attesting_indices.items
+    let (source, target) = (vote.data.source.epoch, vote.data.target.epoch)
+    let room = waiting_size(slasher) + indices.len() * 2
+    let from = slasher.waiting.lists.len()
+    let fits = !indices.is_empty() && source <= target && target < INDICES && vote.pq_signatures.items.is_empty()
+        && room <= waiting_room(slasher.config)
+        && push_list(mut slasher.waiting.lists, indices, std.num.min<u64>(slasher.config.most_validators, INDICES))
+    if !fits {
+        slasher.counts.dropped += 1
+        return false
+    }
+    let to = slasher.waiting.lists.len()
+    slasher.waiting.votes.push(Vote { data: vote.data, signature: vote.signature, count: indices.len(), is_logged: false, from, to })
+    true
+}
+
+priv fn waiting_size(slasher: Slasher) -> u64 { slasher.waiting.lists.len() + slasher.waiting.votes.len() * VOTE_SIZE }
+
+
+/// Adds a vote whose list is ready.
+priv fn add_vote(mut slasher: Slasher, vote: Vote, list: [u8]) {
+    let from = slasher.waiting.lists.len()
+    slasher.waiting.lists.push_bytes(list)
+    slasher.waiting.votes.push(Vote { from, to: slasher.waiting.lists.len(), ..vote })
+}
+
+/// Takes the header of a block whose proposer's signature is right.
+pub fn Slasher.take_header(mut slasher: Slasher, signed: types.SignedBeaconBlockHeader) -> bool {
+    let has_room = slasher.waiting.headers.len() * 208 <= waiting_room(slasher.config) / 8
+    if !has_room || !signed.pq_signature.items.is_empty() || signed.message.proposer_index >= slasher.config.most_validators {
+        slasher.counts.dropped += 1
+        return false
+    }
+    slasher.waiting.headers.push(Header { message: signed.message, is_logged: false, signature: signed.signature })
+    true
+}
+
+pub fn Slasher.counts(slasher: Slasher) -> Counts { slasher.counts }
+
+pub fn Slasher.sizes(slasher: Slasher) -> Sizes {
+    let memory = slasher.memory.heads.cap() * 8 + (slasher.memory.attesters.cap() + slasher.memory.proposers.cap()) * 8
+        + slasher.memory.searches.cap() * SEARCH_SIZE + found_size(slasher) + pages_size(slasher, false)
+        + slasher.waiting.lists.cap() + slasher.waiting.votes.cap() * VOTE_SIZE + slasher.waiting.headers.cap() * 208
+        + slasher.files.cap() * 24 + slasher.batch.cap() + slasher.list.cap() * 4
+    let disk = slasher.log_length + slasher.state_length
+    for file in slasher.files { disk += file.size }
+    Sizes {
+        memory, disk, epochs: slasher.files.len(), first_epoch: first_epoch(slasher)
+        waiting: slasher.waiting.votes.len() + slasher.waiting.headers.len(), searches: slasher.memory.searches.len()
+    }
+}
+
+// ── Steps ──
+
+/// Compares what came since the last step, and returns when it's on disk what was kept of it and what
+/// was found. `epoch` is the epoch now. In the first step of an epoch, all changes are written.
+///
+/// If this fails, the slasher takes nothing more, and has to be opened again.
+pub fn Slasher.step(mut slasher: Slasher, epoch: u64) needs { std.sys.Fs } fails { Trouble } {
+    if slasher.has_stopped { fail .Stopped }
+    try { do_step(mut slasher, epoch)? } catch {
+        std.sys.IoError { path, kind } => {
+            slasher.has_stopped = true
+            fail .Disk { error: std.sys.IoError { path, kind } }
+        }
+    }
+}
+
+priv fn do_step(mut slasher: Slasher, epoch: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    slasher.memory.epoch = std.num.min<u64>(std.num.max<u64>(slasher.memory.epoch, epoch), INDICES - 2)
+    let reads = slasher.config.most_reads
+    compare_all(mut slasher, mut reads)?
+    if slasher.memory.epoch > slasher.written_epoch || slasher.log_length + slasher.batch.len() > log_room(slasher.config) {
+        write_all(mut slasher)?
+        return
+    }
+    if slasher.batch.is_empty() { return }
+    let batch = std.mem.take(mut slasher.batch)
+    let body: Vec<u8> = Vec.with_capacity(batch.len() + 8)
+    body.push_u64_le(slasher.memory.epoch)
+    body.push_bytes(batch)
+    let out: Vec<u8> = Vec.with_capacity(body.len() + BATCH_HEAD)
+    push_batch(mut out, body, log_seed(slasher.writing, slasher.tag), slasher.log_length)
+    let label = Label { kind: LOG, epoch: 0, writing: slasher.writing }
+    append("${slasher.folder}/${name_of(label)}", slasher.log_length, out)?
+    slasher.log_length += out.len()
+    slasher.counts.written += out.len()
+}
+
+/// The first epoch whose votes and headers are compared.
+priv fn first_epoch(slasher: Slasher) -> u64 {
+    std.num.max<u64>(slasher.memory.first, (slasher.memory.epoch + 1).saturating_sub(slasher.config.history))
+}
+
+// ── Pages ──
+
+/// The memory of all pages, or only of those that changed.
+priv fn pages_size(slasher: Slasher, only_changed: bool) -> u64 {
+    let sum: u64 = 0
+    for page in slasher.pages { if page.is_changed || !only_changed { sum += page_size(page) } }
+    sum
+}
+
+/// Where the page of an epoch is in `pages`.
+priv fn page_place(slasher: Slasher, epoch: u64) -> Option<u64> {
+    for i in 0..slasher.pages.len() { if slasher.pages[i].epoch == epoch { return .Some(i) } }
+    .None
+}
+
+/// The page of an epoch: from memory, from the disk, or a new one. Nothing if it is on the disk and no
+/// more reads are allowed. Pages that were used before the last one may leave the memory.
+priv fn find_page(mut slasher: Slasher, epoch: u64, mut reads: u64) -> Option<u64>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    slasher.uses += 1
+    if page_place(slasher, epoch) is .Some(at) {
+        slasher.pages[at].used = slasher.uses
+        return .Some(at)
+    }
+    let page: Option<Page> = .None
+    let validators = slasher.memory.heads.len()
+    if slasher.files.find_index({ file => file.epoch == epoch }) is .Some(place) {
+        if reads == 0 { return .None }
+        reads -= 1
+        slasher.counts.reads += 1
+        let file = slasher.files[place]
+        let label = Label { kind: PAGE, epoch, writing: file.writing }
+        let bytes = std.sys.Fs.read("${slasher.folder}/${name_of(label)}")?
+        if is_whole(bytes, label, slasher.tag) { page = read_page(epoch, slasher.key, validators, bytes, HEAD) }
+        if page is .None {
+            // What it had is lost. The file goes with the next writing.
+            slasher.counts.damaged += 1
+            let _ = try slasher.files.remove(place)
+        }
+    }
+    let found = move page ?? new_page(epoch, slasher.key, validators)
+    found.used = slasher.uses
+    make_room(mut slasher, page_size(found))
+    slasher.pages.push(move found)
+    .Some(slasher.pages.len() - 1)
+}
+
+/// Lets pages go that were not used for the longest time, but none that has to be written, and not the
+/// one that was used last.
+priv fn make_room(mut slasher: Slasher, size: u64) {
+    let room = pages_room(slasher.config)
+    while pages_size(slasher, false) + size > room {
+        let oldest: Option<u64> = .None
+        for i in 0..slasher.pages.len() {
+            let page = slasher.pages[i]
+            if page.is_changed || page.used + 1 >= slasher.uses { continue }
+            let is_older = match oldest { .Some(other) => page.used < slasher.pages[other].used, .None => true }
+            if is_older { oldest = .Some(i) }
+        }
+        let .Some(at) = oldest else { return }
+        let _ = try slasher.pages.swap_remove(at)
+    }
+}
+
+// ── Writing ──
+
+/// Writes all that changed, and removes what is too old.
+priv fn write_all(mut slasher: Slasher) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let writing = slasher.writing + 1
+    let first = first_epoch(slasher)
+    // Pages that came from a file have been used, and others are new.
+    let written: Vec<PageFile> = []
+    for i in 0..slasher.pages.len() {
+        if !slasher.pages[i].is_changed || slasher.pages[i].epoch < first { continue }
+        shorten(mut slasher.pages[i])
+        let label = Label { kind: PAGE, epoch: slasher.pages[i].epoch, writing }
+        let out = new_file(slasher.pages[i].lists.len() + slasher.pages[i].votes.len() * 233 + slasher.pages[i].headers.len() * 209)
+        push_page(mut out, slasher.pages[i])
+        write_sealed(mut slasher, label, mut out)?
+        written.push(PageFile { epoch: label.epoch, writing, size: out.len() })
+    }
+    // What still waits begins the new log.
+    let log = new_file(0)
+    if waiting_size(slasher) + slasher.waiting.headers.len() > 0 {
+        let batch: Vec<u8> = []
+        batch.push_u64_le(slasher.memory.epoch)
+        for vote in mut slasher.waiting.votes { vote.is_logged = true }
+        for header in mut slasher.waiting.headers { header.is_logged = true }
+        for vote in slasher.waiting.votes { push_vote(mut batch, vote, slasher.waiting.lists.view_range(vote.from, vote.to)) }
+        for header in slasher.waiting.headers { push_header(mut batch, header) }
+        push_batch(mut log, batch, log_seed(writing, slasher.tag), HEAD)
+    }
+    write_sealed(mut slasher, Label { kind: LOG, epoch: 0, writing }, mut log)?
+    sync_folder(slasher.folder)?
+    // The files as they will be. If they take too much, the oldest go.
+    let files = [file for file in slasher.files if file.epoch >= first && !written.any({ other => other.epoch == file.epoch })]
+    files.append_copy(written)
+    files.sort_by { a, b => a.epoch.cmp(b.epoch) }
+    let sum: u64 = 0
+    for file in files { sum += file.size }
+    let gone: u64 = 0
+    while gone + 1 < files.len() && sum > history_room(slasher.config) {
+        sum -= files[gone].size
+        gone += 1
+        slasher.memory.first = files[gone].epoch
+    }
+    files.drop_front(gone)
+    forget_found(mut slasher)
+    let state = new_file(slasher.memory.heads.len() * 2)
+    push_memory(mut state, slasher.memory)
+    write_sealed(mut slasher, Label { kind: STATE, epoch: 0, writing }, mut state)?
+    sync_folder(slasher.folder)?
+    // From here on, the new files count.
+    slasher.files = files
+    slasher.writing = writing
+    slasher.written_epoch = slasher.memory.epoch
+    slasher.log_length = log.len()
+    slasher.state_length = state.len()
+    slasher.batch.clear()
+    slasher.counts.writings += 1
+    let first = first_epoch(slasher)
+    for page in mut slasher.pages { page.is_changed = false }
+    slasher.pages.retain { page => page.epoch >= first }
+    for entry in std.sys.Fs.list(slasher.folder)? {
+        let is_ours = entry.name.ends_with(".part") || label_from(entry.name) is .Some(_)
+        if is_ours && !counts_now(slasher, entry.name) { std.sys.Fs.remove("${slasher.folder}/${entry.name}")? }
+    }
+}
+
+priv fn write_sealed(mut slasher: Slasher, label: Label, mut out: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    seal(mut out, label, slasher.tag)
+    write_file(slasher.folder, name_of(label), out)?
+    slasher.counts.written += out.len()
+}
+
+/// Whether a file of this name is one of those that count.
+priv fn counts_now(slasher: Slasher, name: str) -> bool {
+    let .Some(label) = label_from(name) else { return false }
+    if label.kind != PAGE { return label.writing == slasher.writing }
+    // They are in order.
+    let low: u64 = 0
+    let high = slasher.files.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if slasher.files[middle].epoch < label.epoch { low = middle + 1 } else { high = middle }
+    }
+    low < slasher.files.len() && slasher.files[low].epoch == label.epoch && slasher.files[low].writing == label.writing
+}

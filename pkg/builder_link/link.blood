@@ -1,0 +1,307 @@
+/// Sends requests to builders, and goes the whole way from the questions to bids that are checked.
+///
+/// None of the functions here waits longer than it was told, whatever a builder does, if a program
+/// provides `http.Client` like this:
+///
+///     provide { http.LiteralLookup } {
+///         provide { http.HostLookup.FromCache(names), http.Client.Reactor(client_config(..)) } { .. }
+///     }
+///
+/// The `Reactor` has many requests under way at once. With a client that sends them in turn, a slow
+/// builder would hold up the others. It looks up names before a request's time starts, and a slow
+/// name server would hold up everything. So `names` has those that `look_up` found before, and any
+/// other name fails at once.
+namespace builder_link
+
+/// How `names` has to be set up: `http.HostCache.new(names_config())`. What was found counts until
+/// `look_up` finds something newer.
+pub fn names_config() -> http.HostCacheConfig { http.HostCacheConfig { ttl_ns: std.u64.MAX, stale_ns: 0, max_entries: 1024 } }
+
+/// Looks up the names of builders' hosts, and gives those that weren't found. It takes as long as
+/// the name server does, so a task of its own calls it, for example every few minutes and when there
+/// is a new builder, with `http.DnsLookup` or a network's own `http.HostLookup`.
+pub fn look_up(names: http.HostCache, builders: [Address]) -> Vec<str> needs { http.HostLookup, std.sys.Clock } {
+    let missing: Vec<str> = []
+    let done: Vec<str> = []
+    for builder in builders {
+        if done.contains(builder.host) { continue }
+        done.push(builder.host.clone())
+        if (try names.prewarm([builder.host.clone()])) is .Err(_) { missing.push(builder.host.clone()) }
+    }
+    missing
+}
+
+/// How `http.Client.Reactor` has to be set up. A builder that a validator client names shouldn't
+/// lead into this machine or its network, so private addresses are only for a relay or MEV-Boost
+/// that the node's owner has chosen, and for tests.
+pub fn client_config(may_be_private: bool) -> http.ClientReactorConfig {
+    let config = http.ClientReactorConfig.default()
+    config.allow_http = true
+    config.allow_private_ips = may_be_private
+    config.max_head_bytes = MOST_WORD
+    config
+}
+
+/// The time in milliseconds since 1970.
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.num.max<i64>(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64() }
+
+/// A time in nanoseconds of the clock that never jumps, for one in milliseconds since 1970.
+priv fn deadline_of(until_ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_add(until_ms.saturating_sub(now_ms()).saturating_mul(1_000_000)) }
+
+/// How many milliseconds are left until a deadline, but no more than `most`.
+priv fn time_left(deadline: u64, most: u64) -> u64 needs { std.sys.Clock } { std.num.min(deadline.saturating_sub(std.sys.Clock.now()) / 1_000_000, most) }
+
+priv fn request_of(call: Call) -> http.ClientRequest fails { http.InvalidHeader } {
+    // Zero would mean that there is no limit.
+    let time = std.num.max<u64>(call.timeout_ms, 1)
+    let request = if call.is_post { http.ClientRequest.post(call.url).with_bytes_body(call.body.clone()) } else { http.ClientRequest.get(call.url) }
+    let request = request.with_max_response_bytes(call.most_answer)
+        .with_timeout(http.ClientTimeout { connect_ms: time, headers_ms: time, total_ms: time, idle_ms: time })
+    for (name, value) in call.fields { request = request.with_header(name, value)? }
+    request
+}
+
+/// Sends requests all at once, and gives an answer or its trouble for each, in their order. It
+/// takes as long as the longest of their timeouts at most.
+pub fn send_all(calls: [Call]) -> Vec<Result<Answer, Trouble>> needs { http.Client } {
+    let results: Vec<Result<Answer, Trouble>> = []
+    let requests: Vec<http.ClientRequest> = []
+    let places: Vec<u64> = []
+    for i in 0..calls.len() {
+        results.push(.Err(.Away { why: "the request can't be written" }))
+        let written = try request_of(calls[i])
+        if move written is .Ok(request) {
+            requests.push(move request)
+            places.push(i)
+        }
+    }
+    if requests.is_empty() { return results }
+    let answers = http.Client.execute_all(requests, requests.len())
+    let i: u64 = 0
+    for answer in answers {
+        let place = places[i]
+        results[place] = match answer {
+            .Ok(response) => .Ok(answer_of(response)),
+            .Err(error) => reason_of(error, calls[place].most_answer),
+        }
+        i += 1
+    }
+    results
+}
+
+/// Sends one request and gives its answer.
+pub fn send(call: Call) -> Answer needs { http.Client } fails { Trouble } {
+    let request = try { request_of(call)? } catch { _ => fail Trouble.Away { why: "the request can't be written" } }
+    let result: Result<Answer, Trouble> = try {
+        let response = http.Client.execute(request)?
+        .Ok(answer_of(response))
+    } catch { error => reason_of(error, call.most_answer) }
+    match result {
+        .Ok(answer) => answer,
+        .Err(trouble) => fail trouble,
+    }
+}
+
+priv fn answer_of(response: http.ClientResponse) -> Answer {
+    let kind = std.text.ascii_lower_str(response.header("Content-Type") ?? "")
+    Answer {
+        status: response.status.to_u64()
+        form: if kind.starts_with("application/octet-stream") { Form.Ssz } else { Form.Json }
+        version: response.header("Eth-Consensus-Version")
+        body: response.bytes().to_vec()
+    }
+}
+
+/// What an error of HTTP means here. Nothing that a builder wrote is in it.
+priv fn reason_of(error: http.ClientError, limit: u64) -> Result<Answer, Trouble> {
+    .Err(match error {
+        .Response { kind: .BodyTooLarge { .. }, .. } => .TooLong { limit },
+        .Response { .. } => .Strange { why: "the answer isn't proper HTTP" },
+        .Request { kind, .. } => match kind {
+            .Timeout { .. } => .TooLate,
+            .Connect { .. } => .Away { why: "no connection" },
+            .Dns { .. } => .Away { why: "no such host" },
+            .Tls { .. } => .Away { why: "TLS failed" },
+            .Insecure | .PrivateAddress { .. } => .Away { why: "the address isn't allowed" },
+            .Cancelled => .Away { why: "the request was cancelled" },
+            .InvalidUrl { .. } | .InvalidHeader { .. } => .Away { why: "the request can't be written" },
+            _ => .Away { why: "the connection broke" },
+        },
+    })
+}
+
+/// Why there's no bid, for the log.
+@derive(Eq, Show)
+pub enum NoBid {
+    /// The builder said that it has none.
+    Nothing
+    Trouble { trouble: Trouble }
+    Unfit { why: str }
+    /// It was too late to ask.
+    TooLate
+}
+
+/// A bid that a block can take.
+pub struct GoodBid {
+    pub signed: types.SignedBuilderBid
+    /// The form in which `submit` can send the block.
+    pub form: Form
+    pub value: Wei
+}
+
+/// Asks a relay or MEV-Boost for a bid and checks it. It is done by `until_ms`, a time in
+/// milliseconds since 1970, but for a check that has begun, which takes some milliseconds.
+pub fn find_bid(relay: Address, s: spec.Spec, slot: u64, wanted: Wanted, until_ms: u64) -> GoodBid
+    needs { http.Client, std.sys.Clock, bls.Blst } fails { NoBid } {
+    let time = time_left(deadline_of(until_ms), HEADER_MS)
+    if time == 0 { fail .TooLate }
+    let call = ask_header(relay, slot, wanted.parent_hash, wanted.registration.pubkey, now_ms(), time)
+    let (found, form) = try {
+        let answer = send(call)?
+        (read_bid(s, answer)?, answer.form)
+    } catch { trouble => fail NoBid.Trouble { trouble } }
+    let .Some(signed) = found else { fail .Nothing }
+    try { check_bid(s, signed, wanted)? } catch { Unfit { why } => fail NoBid.Unfit { why } }
+    let value = Wei.of_bytes(signed.message.value)
+    GoodBid { signed, form, value }
+}
+
+/// How long to wait before a signed block is sent again, in milliseconds.
+priv const PAUSE_MS: u64 = 100
+
+/// Sends a signed blinded block until the builder has taken it, and gives its answer. The same
+/// block can be sent again and again, and it is the only one that this slot can have now. A builder
+/// that refuses it gets it once more as JSON, if it was in SSZ.
+priv fn hand_in(relay: Address, s: spec.Spec, signed: types.SignedBlindedBeaconBlock, form: Form, until_ms: u64) -> Answer
+    needs { http.Client, std.sys.Clock } fails { Trouble } {
+    let deadline = deadline_of(until_ms)
+    let last: Trouble = .TooLate
+    let how = form
+    while true {
+        let call = submit(relay, s, signed, how)
+        call.timeout_ms = time_left(deadline, REVEAL_MS)
+        if call.timeout_ms == 0 { break }
+        let result = try send(call)
+        match move result {
+            .Ok(answer) => {
+                if answer.status >= 200 && answer.status < 300 { return answer }
+                last = refusal(answer)
+                // 408 and 429 only mean that it is too early.
+                if answer.status >= 400 && answer.status < 500 && answer.status != 408 && answer.status != 429 {
+                    if how == .Json { break }
+                    how = .Json
+                    continue
+                }
+            }
+            .Err(trouble) => { last = trouble }
+        }
+        if time_left(deadline, PAUSE_MS) < PAUSE_MS { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: PAUSE_MS.to_i64() * 1_000_000 })
+    }
+    fail last
+}
+
+/// What came of a signed blinded block.
+pub enum Outcome {
+    /// Before Fulu: this node has to publish the block and its blobs.
+    Payload(Revealed)
+    /// From Fulu on: the builder publishes it.
+    Published
+}
+
+/// Gives a signed blinded block to the builder. If this fails, the slot is lost: note it in
+/// `Grudges`, and never sign another block for it.
+pub fn reveal(relay: Address, s: spec.Spec, signed: types.SignedBlindedBeaconBlock, form: Form, until_ms: u64) -> Outcome
+    needs { http.Client, std.sys.Clock } fails { Trouble } {
+    let answer = hand_in(relay, s, signed, form, until_ms)?
+    if s.has(.Fulu) { .Published } else { .Payload(read_revealed(s, answer, signed)?) }
+}
+
+/// A bid that a builder gave when it was asked.
+pub struct DirectBid {
+    pub signed: types.SignedExecutionPayloadBid
+    /// The address of the builder, which gets the block if it takes this bid.
+    pub address: str
+    pub offer: Offer
+}
+
+/// What came of asking some builders.
+pub struct DirectBids {
+    pub good: Vec<DirectBid>
+    /// Addresses of builders without a good bid, and why.
+    pub others: Vec<(str, NoBid)>
+}
+
+/// What a builder's answer is worth.
+priv fn judge(
+    state: types.BeaconState, s: spec.Spec, mut c: transition.Context, seed: [u8; 32], question: Question, entry: types.BuilderEntry
+    move answer: Result<Answer, Trouble>,
+) -> DirectBid needs { bls.Blst } fails { NoBid } {
+    let given = match move answer {
+        .Ok(given) => given,
+        .Err(trouble) => fail NoBid.Trouble { trouble },
+    }
+    let found = try { read_direct_bid(s, given)? } catch { trouble => fail NoBid.Trouble { trouble } }
+    let .Some(signed) = move found else { fail .Nothing }
+    let total = try { check_direct_bid(state, s, mut c, seed, question, entry, signed)? } catch { Unfit { why } => fail NoBid.Unfit { why } }
+    DirectBid { signed, address: entry.url.text.clone(), offer: Offer { total, boost: entry.builder_boost_factor } }
+}
+
+/// How much of the time is kept for the checks, in milliseconds. Otherwise one silent builder could use
+/// up all of it, and the bids of the others would be too late.
+priv const CHECKS_MS: u64 = 100
+
+/// Asks all builders that a proposer has named, all at once, and checks their bids as
+/// `check_direct_bid` says. `choose` then says which one the block takes. It is done by `until_ms`,
+/// but for a check that has begun.
+pub fn find_direct_bids(
+    state: types.BeaconState,
+    s: spec.Spec,
+    mut c: transition.Context,
+    seed: [u8; 32],
+    question: Question,
+    entries: [types.BuilderEntry],
+    grudges: Grudges,
+    until_ms: u64,
+) -> DirectBids needs { http.Client, std.sys.Clock, bls.Blst } {
+    let found = DirectBids { good: [], others: [] }
+    let calls: Vec<Call> = []
+    let asked: Vec<u64> = []
+    let deadline = deadline_of(until_ms)
+    let time = std.num.min(time_left(deadline, std.u64.MAX).saturating_sub(CHECKS_MS), DIRECT_BID_MS)
+    let start = now_ms()
+    for i in 0..entries.len() {
+        let text = entries[i].url.text.clone()
+        // Its bid could never be taken.
+        if entries[i].builder_boost_factor == 0 { continue }
+        if time == 0 {
+            found.others.push((text, .TooLate))
+            continue
+        }
+        let builder = try { Address.of_builder(text)? } catch { BadAddress { why } => {
+            found.others.push((text, .Unfit { why }))
+            continue
+        } }
+        if !grudges.allows(text, question.slot) {
+            found.others.push((text, .Unfit { why: "it kept the payload of an earlier block" }))
+            continue
+        }
+        calls.push(ask_direct(builder, s, question, entries[i].auth, start, time))
+        asked.push(i)
+    }
+    let answers = send_all(calls)
+    let i: u64 = 0
+    for answer in move answers {
+        let place = asked[i]
+        i += 1
+        // Whoever sends much that is hard to check doesn't hold up the block.
+        let result = if time_left(deadline, 1) == 0 { Result.Err<DirectBid, NoBid>(.TooLate) } else {
+            try judge(state, s, mut c, seed, question, entries[place], move answer)
+        }
+        match move result {
+            .Ok(bid) => { found.good.push(bid) }
+            .Err(why) => { found.others.push((entries[place].url.text.clone(), why)) }
+        }
+    }
+    found
+}

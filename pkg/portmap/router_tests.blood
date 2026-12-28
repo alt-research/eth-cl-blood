@@ -1,0 +1,571 @@
+/// Tests with a made-up router on 127.0.0.1. Nothing goes to any network.
+namespace portmap
+
+/// What the router is like. A datagram that begins with `!` changes it.
+priv struct Made {
+    /// The service of UPnP, or nothing if it has none.
+    kind: str
+    has_pmp: bool
+    /// Its address outside.
+    address: str
+    /// Ports outside that somebody else has.
+    taken: Vec<u16>
+    /// The code with which it refuses a lease, or 0.
+    lease_code: u64
+    /// The code with which it refuses every mapping, or 0.
+    code: u64
+    /// Where it says that its description is, or nothing for where it really is.
+    location: str
+    /// How it answers over HTTP.
+    manner: str
+    /// The port of NAT-PMP's grants follows from the wish by this, and for so many seconds.
+    more: u16
+    lifetime: u64
+    age: u64
+}
+
+priv fn made(kind: str) -> Made {
+    Made { kind: kind.clone(), has_pmp: false, address: "5.6.7.8", taken: [], lease_code: 0, code: 0, location: "", manner: "", more: 0, lifetime: 3600, age: 100 }
+}
+
+/// What a test does.
+priv enum Act {
+    /// The mapper's step at this time.
+    Step(u64)
+    /// Tells the router something.
+    Tell(str)
+    Stop(u64)
+    /// Later acts may take so many milliseconds.
+    Hurry(u64)
+}
+
+/// How long a step may take, in milliseconds: long where the router answers, since the machine may be
+/// busy, long enough for the search where only NAT-PMP answers, and short where nobody does.
+priv const PATIENT_MS: u64 = 10_000
+priv const SEARCHING_MS: u64 = 3000
+priv const SHORT_MS: u64 = 1000
+
+priv fn port_of(fd: std.os.Fd) -> u16 needs { std.sys.Net } { std.sys.Net.local_port(fd) ?? 0 }
+
+/// Runs a mapper with a router. Gives what each act came to, and what the router heard.
+priv fn play(router: Made, step_ms: u64, acts: Vec<Act>) -> (Vec<str>, Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let search = move std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move search)
+    let pmp = move std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move pmp)
+    let voice = move std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move voice)
+    std.sys.Net.set_nonblocking(search, true)?
+    std.sys.Net.set_nonblocking(pmp, true)?
+    let ear = std.sys.SocketAddr.localhost(port_of(search))
+    let config = Config.of(Ports { tcp: 9000, udp: 9000, quic: .Some(9001) })
+    config.gateway = .Some(std.sys.Ipv4Addr.LOCALHOST)
+    config.own = .Some(std.sys.Ipv4Addr.LOCALHOST)
+    config.search_at = ear
+    config.pmp_port = port_of(pmp)
+    let m = Mapper.new(config)
+    scope {
+        let running = fork { run_router(search, pmp, router) }
+        let told: Vec<str> = []
+        let step_ms = step_ms
+        for act in acts {
+            match act {
+                .Step(now) => {
+                    command(voice, ear, "step")
+                    let start = std.sys.Clock.now()
+                    let next = m.step(now, step_ms)
+                    let took = (std.sys.Clock.now() - start) / 1_000_000
+                    told.push("${m.status()} ${next} ${show_outside(m.outside(now))}${if took > step_ms + 1500 { " after $took ms" } else { "" }}")
+                }
+                .Hurry(ms) => { step_ms = ms }
+                .Tell(words) => {
+                    command(voice, ear, words)
+                }
+                .Stop(now) => {
+                    let left = m.stop(now, step_ms)
+                    told.push("$left left, ${m.status()} ${show_outside(m.outside(now))}")
+                }
+            }
+        }
+        command(voice, ear, "quit")
+        let heard = std.tasks.Task.join_ok(move running)
+        (told, heard)
+    }
+}
+
+/// Tells the router something, and waits until it has heard that.
+priv fn command(voice: std.os.Fd, router: std.sys.SocketAddr, words: str) needs { std.sys.Net } {
+    let _ = std.sys.Net.send_to(voice, router, std.bytes.of_str("!$words").view_of()) ?? 0
+    let _ = take_bytes(voice)
+}
+
+priv fn show_port(port: Option<u16>) -> str { if port is .Some(number) { "$number" } else { "-" } }
+
+priv fn show_outside(o: Outside) -> str {
+    "${if o.ip is .Some(ip) { ip.text() } else { "-" }} ${show_port(o.tcp)} ${show_port(o.udp)} ${show_port(o.quic)}"
+}
+
+priv struct Entry {
+    protocol: str
+    outside: u16
+    inside: u16
+    lease: u64
+}
+
+/// The state of the router.
+priv struct Desk {
+    made: Made
+    /// What is mapped.
+    maps: Vec<Entry>
+    log: Vec<str>
+    /// Whether it was searched in this step. A search is repeated, so how many come is a matter of time.
+    is_searched: bool
+    /// The last request with NAT-PMP in this step.
+    last: str
+}
+
+priv fn run_router(search: std.os.Fd, pmp: std.os.Fd, router: Made) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let desk = Desk { made: router.clone(), maps: [], log: [], is_searched: false, last: "" }
+    let door = move (std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 }) ?? { return ["no door"] })
+    defer std.sys.Net.close_quiet(move door)
+    let _ = try std.sys.Net.set_nonblocking(door, true)
+    while true {
+        let is_idle = true
+        if take_datagram(search) is .Some((from, text)) {
+            is_idle = false
+            // Whoever gives a command waits until it was heard.
+            if text.starts_with("!") { let _ = std.sys.Net.send_to(search, from, [1]) ?? 0 }
+            if text == "!quit" { break }
+            if text == "!move" {
+                // It was switched off and on.
+                let next = move (std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 }) ?? { return ["no door"] })
+                let last = std.mem.replace(mut door, move next)
+                std.sys.Net.close_quiet(move last)
+                let _ = try std.sys.Net.set_nonblocking(door, true)
+                desk.maps = []
+                continue
+            }
+            if text == "!step" { desk.is_searched = false; desk.last = ""; continue }
+            if text.starts_with("!") { change(mut desk.made, text[1..].clone()); continue }
+            if !desk.is_searched { desk.log.push("search") }
+            desk.is_searched = true
+            if desk.made.kind.len() > 0 && desk.made.manner != "mute" {
+                let location = if desk.made.location.len() > 0 { desk.made.location.replace("PORT", "${port_of(door)}") } else { "http://127.0.0.1:${port_of(door)}/d.xml" }
+                let _ = std.sys.Net.send_to(search, from, view("HTTP/1.1 200 OK\r\nST: ${GATEWAY_KIND}1\r\nLOCATION: $location\r\n\r\n")) ?? 0
+            }
+        }
+        if take_bytes(pmp) is .Some((from, bytes)) {
+            is_idle = false
+            if desk.made.has_pmp && desk.made.manner != "mute" {
+                // Somebody else's answer first, and then the right one.
+                let _ = std.sys.Net.send_to(pmp, from, [0, 200, 0, 0]) ?? 0
+                let _ = std.sys.Net.send_to(pmp, from, answer_pmp(mut desk, bytes)) ?? 0
+            }
+        }
+        let visit = move try std.sys.Net.accept(door)
+        match move visit {
+            .Ok(fd) => {
+                is_idle = false
+                if desk.made.manner != "mute" { serve_one(mut desk, fd) } else { std.sys.Clock.sleep(std.time.Duration { ns: 1_300_000_000 }) }
+                std.sys.Net.close_quiet(move fd)
+            }
+            .Err(_) => {}
+        }
+        if is_idle { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }) }
+    }
+    for entry in desk.maps { desk.log.push("left: ${entry.protocol} ${entry.outside}>${entry.inside} ${entry.lease}") }
+    desk.log
+}
+
+priv fn change(mut made: Made, words: str) {
+    let space = words.find(" ") ?? words.len()
+    let value: str = if space < words.len() { words[space + 1..].clone() } else { "" }
+    match words[..space] {
+        "manner" => { made.manner = value }
+        "address" => { made.address = value }
+        "age" => { made.age = std.num.parse_u64(value) ?? 0 }
+        "code" => { made.code = std.num.parse_u64(value) ?? 0 }
+        _ => {}
+    }
+}
+
+priv fn take_bytes(fd: std.os.Fd) -> Option<(std.sys.SocketAddr, Vec<u8>)> needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    let from = try { std.sys.Net.recv_from(fd, mut got, 2048)?.addr } catch { std.sys.IoError { .. } => return .None }
+    .Some((from, got.view_of().to_vec()))
+}
+
+priv fn take_datagram(fd: std.os.Fd) -> Option<(std.sys.SocketAddr, str)> needs { std.sys.Net } {
+    let .Some((from, bytes)) = take_bytes(fd) else { return .None }
+    .Some((from, std.bytes.Bytes.from_vec(bytes).to_str() ?? "?"))
+}
+
+/// Notes a request, but not again if it was only repeated in the same step: that is a matter of time.
+priv fn note_once(mut desk: Desk, line: str) {
+    if desk.last != line { desk.log.push(line.clone()) }
+    desk.last = line.clone()
+}
+
+priv fn answer_pmp(mut desk: Desk, request: Vec<u8>) -> Vec<u8> {
+    let answer: Vec<u8> = [0, request[1] + 128, 0, 0]
+    answer.push_u32_be(desk.made.age.to_u32())
+    if desk.made.manner == "younger" { desk.made.age -= 1000 }
+    if request[1] == 0 {
+        note_once(mut desk, "pmp address")
+        for part in (std.sys.Ipv4Addr.parse(desk.made.address) ?? std.sys.Ipv4Addr.LOCALHOST).octets() { answer.push(part) }
+        return answer
+    }
+    let (inside, wish, lifetime) = (number_at(request, 4, 2), number_at(request, 6, 2), number_at(request, 8, 4))
+    let protocol = if request[1] == 1 { "UDP" } else { "TCP" }
+    note_once(mut desk, "pmp $protocol $wish>$inside $lifetime")
+    if desk.made.code != 0 { return [0, request[1] + 128, 0, desk.made.code.to_u8()] }
+    desk.maps.retain { entry => !(entry.protocol == protocol && entry.inside.to_u64() == inside) }
+    // Whoever asks for its own port again gets it.
+    let outside = if lifetime == 0 { 0 } else if wish == inside { wish + desk.made.more.to_u64() } else { wish }
+    let granted = if lifetime == 0 { 0 } else { desk.made.lifetime }
+    if lifetime > 0 { desk.maps.push(Entry { protocol, outside: outside.to_u16(), inside: inside.to_u16(), lease: granted }) }
+    answer.push_u16_be(inside.to_u16())
+    answer.push_u16_be(outside.to_u16())
+    answer.push_u32_be(granted.to_u32())
+    answer
+}
+
+/// Reads one request over HTTP and answers it.
+priv fn serve_one(mut desk: Desk, fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(fd, false)
+    let got = std.bytes.Bytes.new()
+    let heard = ""
+    let body = ""
+    while true {
+        heard = got.to_str() ?? ""
+        let at = heard.find("\r\n\r\n") ?? 0
+        let length: u64 = 0
+        for line in heard.lower().split("\r\n") { if line.starts_with("content-length: ") { length = std.num.parse_u64(line[16..].clone()) ?? 0 } }
+        if at > 0 && heard.len() >= at + 4 + length { body = heard[at + 4..].clone(); break }
+        if (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) == 0 { return }
+    }
+    let line: str = heard[..heard.find("\r\n") ?? 0].clone()
+    // It hangs up when it is asked for some ports.
+    if desk.made.manner == "picky" && body.contains("UDP") { return }
+    let (status, answer) = match desk.made.manner {
+        "html" => ("200 OK", view("<html><p>Log in<br></html>")),
+        "elsewhere" => ("302 Found\r\nLocation: http://127.0.0.1:1/", view("")),
+        "gone" => ("404 Not Found", view("")),
+        "wordy" => ("200 OK\r\nX: ${std.text.repeat("x", 9000)}", view("")),
+        // An error counts, even with a good description.
+        _ => if line.starts_with("GET /d.xml ") { (if desk.made.manner == "ill" { "500 Internal Server Error" } else { "200 OK" }, view(description(desk.made.kind, "/ctl", ""))) } else { act_on(mut desk, line, heard, body) },
+    }
+    if line.starts_with("GET ") { desk.log.push(line[..line.len() - 9].clone()) }
+    if desk.made.manner == "flood" {
+        let spaces: Vec<u8> = [32u8 for _ in 0..65_536u64]
+        let _ = try std.sys.Net.send(fd, view("HTTP/1.1 200 OK\r\n\r\n"))
+        while (try std.sys.Net.send(fd, spaces)) is .Ok(_) {}
+        return
+    }
+    let whole = view("HTTP/1.1 $status\r\nContent-Type: text/xml\r\nContent-Length: ${answer.len()}\r\nConnection: close\r\n\r\n")
+    whole.push_bytes(answer)
+    let _ = try std.sys.Net.send(fd, whole)
+}
+
+/// A refusal with this code.
+priv fn refuse(code: u64) -> (str, Vec<u8>) { ("500 Internal Server Error", fault("$code")) }
+
+priv fn value_of(d: Document, name: str) -> str { find_text(d, name) ?? "" }
+
+priv fn port_in(d: Document, name: str) -> u16 { (std.num.parse_u64(value_of(d, name)) ?? 0).to_u16() }
+
+/// A time soon from now, for `hear`.
+priv fn soon() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + 50_000_000 }
+
+/// Does what a service of UPnP does.
+priv fn act_on(mut desk: Desk, line: str, heard: str, body: str) -> (str, Vec<u8>) {
+    let .Some(document) = read_document(view(body)) else { return refuse(402) }
+    if line != "POST /ctl HTTP/1.1" { return refuse(401) }
+    let head = heard.lower()
+    let protocol = value_of(document, "NewProtocol")
+    let outside = port_in(document, "NewExternalPort")
+    if head.contains("#getexternalipaddress\"\r\n") {
+        desk.log.push("address")
+        return ("200 OK", envelope("<u:R><NewExternalIPAddress>${desk.made.address}</NewExternalIPAddress></u:R>"))
+    }
+    if head.contains("#deleteportmapping\"\r\n") {
+        desk.log.push("delete $protocol $outside")
+        let before = desk.maps.len()
+        desk.maps.retain { entry => !(entry.protocol == protocol && entry.outside == outside) }
+        if desk.maps.len() == before { return refuse(714) }
+        return ("200 OK", envelope("<u:R></u:R>"))
+    }
+    let picks = head.contains("#addanyportmapping\"\r\n")
+    if !picks && !head.contains("#addportmapping\"\r\n") || (picks && !desk.made.kind.ends_with(":2")) { return refuse(401) }
+    let inside = port_in(document, "NewInternalPort")
+    let lease = std.num.parse_u64(value_of(document, "NewLeaseDuration")) ?? 0
+    desk.log.push("${if picks { "any" } else { "add" }} $protocol ${if outside >= 49_152 { "other" } else { "$outside" }}>$inside $lease")
+    if value_of(document, "NewInternalClient") != "127.0.0.1" || value_of(document, "NewEnabled") != "1" { return refuse(402) }
+    if desk.made.code != 0 { return refuse(desk.made.code) }
+    if desk.made.lease_code != 0 && lease != 0 { return refuse(desk.made.lease_code) }
+    let place = outside
+    while desk.made.taken.contains(place) || desk.maps.any({ entry => entry.protocol == protocol && entry.outside == place && entry.inside != inside }) {
+        if !picks { return refuse(TAKEN) }
+        place += 1
+    }
+    desk.maps.retain { entry => !(entry.protocol == protocol && entry.outside == place) }
+    desk.maps.push(Entry { protocol, outside: place, inside, lease })
+    ("200 OK", envelope(if picks { "<u:R><NewReservedPort>$place</NewReservedPort></u:R>" } else { "<u:R/>" }))
+}
+
+/// Compares lines, and shows them if they differ.
+priv fn expect_lines(what: str, got: Vec<str>, wanted: Vec<str>) needs { std.test.Asserts } {
+    std.test.assert_eq("$what:\n${std.text.join(got, "\n")}\n", got == wanted, true)
+}
+
+test "a router with UPnP, for an hour" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (told, heard) = play(made("${IP_KIND}1"), PATIENT_MS, [.Step(5000), .Step(6000), .Step(305_000), .Tell("address 192.168.7.7"), .Step(1_805_000), .Tell("address 5.5.5.5"), .Step(2_105_000), .Stop(2_106_000)])?
+        expect_lines("the mapper", told, [
+            "Status.Upnp 305000 5.6.7.8 9000 9000 9001", "Status.Upnp 305000 5.6.7.8 9000 9000 9001", "Status.Upnp 605000 5.6.7.8 9000 9000 9001"
+            // Behind another router, the address says nothing.
+            "Status.Upnp 2105000 - 9000 9000 9001", "Status.Upnp 2405000 5.5.5.5 9000 9000 9001", "0 left, Status.New - - - -",
+        ])
+        let adds = ["add TCP 9000>9000 3600", "add UDP 9000>9000 3600", "add UDP 9001>9001 3600"]
+        let wanted: Vec<str> = ["search", "GET /d.xml", "address"]
+        for add in adds { wanted.push(add.clone()) }
+        wanted.push("address")
+        wanted.push("address")
+        for add in adds { wanted.push(add.clone()) }
+        for line in ["address", "delete TCP 9000", "delete UDP 9000", "delete UDP 9001"] { wanted.push(line.clone()) }
+        expect_lines("the router", heard, wanted)
+    }
+}
+
+test "ports that somebody else has" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // A service of version 2 looks for others itself.
+        let router = made("${IP_KIND}2")
+        router.taken = [9000]
+        let (told, heard) = play(router, PATIENT_MS, [.Step(0), .Step(1_800_000), .Stop(1_800_001)])?
+        expect_lines("the mapper", told, ["Status.Upnp 300000 5.6.7.8 9001 9001 9002", "Status.Upnp 2100000 5.6.7.8 9001 9001 9002", "0 left, Status.New - - - -"])
+        expect_lines("the router", heard, [
+            "search", "GET /d.xml", "address", "add TCP 9000>9000 3600", "any TCP 9000>9000 3600", "add UDP 9000>9000 3600", "any UDP 9000>9000 3600", "add UDP 9001>9001 3600", "any UDP 9001>9001 3600"
+            // From now on it asks for what it got.
+            "address", "add TCP 9001>9000 3600", "add UDP 9001>9000 3600", "add UDP 9002>9001 3600", "delete TCP 9001", "delete UDP 9001", "delete UDP 9002",
+        ])
+        // For version 1, it takes a high one.
+        let router = made("${PPP_KIND}1")
+        router.taken = [9001]
+        let (told, heard) = play(router, PATIENT_MS, [.Step(0), .Step(1_800_000)])?
+        let port: str = told[0][std.text.rfind(told[0], " ") ?? 0..].clone()
+        assert std.num.parse_u64(std.text.trim(port))? >= 49_152
+        expect_lines("the mapper", told, ["Status.Upnp 300000 5.6.7.8 9000 9000$port", "Status.Upnp 2100000 5.6.7.8 9000 9000$port"])
+        expect_lines("the router", heard.view_of()[..11].to_vec(), [
+            "search", "GET /d.xml", "address", "add TCP 9000>9000 3600", "add UDP 9000>9000 3600", "add UDP 9001>9001 3600", "add UDP other>9001 3600", "address", "add TCP 9000>9000 3600", "add UDP 9000>9000 3600", "add UDP other>9001 3600",
+        ])
+    }
+}
+
+test "a router that only maps for good" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for code in [725u64, 402] {
+            let router = made("${IP_KIND}1")
+            router.lease_code = code
+            let (told, heard) = play(router, PATIENT_MS, [.Step(0), .Step(1_800_000), .Stop(900_000_000)])?
+            expect_lines("the mapper", told, ["Status.Upnp 300000 5.6.7.8 9000 9000 9001", "Status.Upnp 2100000 5.6.7.8 9000 9000 9001", "0 left, Status.New - - - -"])
+            expect_lines("the router", heard.view_of()[3..5].to_vec(), ["add TCP 9000>9000 3600", "add TCP 9000>9000 0"])
+            expect_lines("the end", heard.view_of()[heard.len() - 3..].to_vec(), ["delete TCP 9000", "delete UDP 9000", "delete UDP 9001"])
+        }
+    }
+}
+
+test "a gateway with NAT-PMP" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let router = made("")
+        router.has_pmp = true
+        router.more = 100
+        let (told, heard) = play(router, SEARCHING_MS, [.Step(0), .Tell("age 400"), .Step(300_000), .Tell("age 1"), .Step(600_000), .Tell("age 301"), .Step(900_000), .Stop(900_001)])?
+        expect_lines("the mapper", told, [
+            "Status.Pmp 300000 5.6.7.8 9100 9100 9101", "Status.Pmp 600000 5.6.7.8 9100 9100 9101", "Status.Pmp 900000 5.6.7.8 9100 9100 9101", "Status.Pmp 1200000 5.6.7.8 9100 9100 9101", "0 left, Status.New - - - -",
+        ])
+        let wanted: Vec<str> = ["search", "pmp address", "pmp TCP 9000>9000 3600", "pmp UDP 9000>9000 3600", "pmp UDP 9001>9001 3600", "pmp address"]
+        // At its new start, it lost all, so all are asked for at once, by the ports that were granted.
+        for line in ["pmp address", "pmp TCP 9100>9000 3600", "pmp UDP 9100>9000 3600", "pmp UDP 9101>9001 3600", "pmp address", "pmp TCP 0>9000 0", "pmp UDP 0>9000 0", "pmp UDP 0>9001 0"] { wanted.push(line.clone()) }
+        expect_lines("the router", heard, wanted)
+        // Shorter leases than asked for are renewed sooner.
+        for (lifetime, next) in [(300u64, 150_000u64), (20, 60_000)] {
+            router.lifetime = lifetime
+            let (told, _) = play(router, SEARCHING_MS, [.Step(0)])?
+            expect_lines("$lifetime", told, ["Status.Pmp $next 5.6.7.8 9100 9100 9101"])
+        }
+        // A longer one doesn't count: it is asked for again after half of what was asked for.
+        router.lifetime = 4_000_000_000
+        let (_, heard) = play(router, SEARCHING_MS, [.Step(0), .Tell("age 1900"), .Step(1_799_999), .Step(1_800_000)])?
+        assert heard.len() == 1 + 1 + 3 + 1 + 3 + 3
+    }
+}
+
+test "a mapping ends with its lease" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (told, heard) = play(made("${IP_KIND}1"), PATIENT_MS, [.Step(0), .Tell("code 501"), .Step(1_800_000), .Step(1_830_000), .Step(3_600_000), .Stop(3_600_000)])?
+        // Refused, it is asked for again after half a minute, then after a minute.
+        expect_lines("the mapper", told, [
+            "Status.Upnp 300000 5.6.7.8 9000 9000 9001", "Status.Upnp 1830000 5.6.7.8 9000 9000 9001", "Status.Upnp 1890000 5.6.7.8 9000 9000 9001", "Status.Upnp 3720000 5.6.7.8 - - -", "0 left, Status.New - - - -",
+        ])
+        assert heard.len() == 3 + 3 + 1 + 3 + 3 + 1 + 3 + 3
+    }
+}
+
+test "a router that starts anew at another port" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (told, heard) = play(made("${IP_KIND}1"), PATIENT_MS, [.Step(0), .Tell("move"), .Step(300_000), .Step(1_800_000), .Step(1_800_000), .Stop(1_800_001)])?
+        expect_lines("the mapper", told, [
+            // It asks for the address again in a minute, and then nobody answers three times.
+            "Status.Upnp 300000 5.6.7.8 9000 9000 9001", "Status.Upnp 360000 5.6.7.8 9000 9000 9001", "Status.NoRouter 1800000 5.6.7.8 9000 9000 9001"
+            "Status.Upnp 2100000 5.6.7.8 9000 9000 9001", "0 left, Status.New - - - -",
+        ])
+        assert heard.len() == 6 + 6 + 3
+    }
+}
+
+test "no router, and routers that don't map" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (told, heard) = play(made(""), SHORT_MS, [.Step(0), .Step(29_999), .Step(30_000), .Step(90_000), .Stop(90_000)])?
+        expect_lines("nobody", told, ["Status.NoRouter 30000 - - - -", "Status.NoRouter 30000 - - - -", "Status.NoRouter 90000 - - - -", "Status.NoRouter 210000 - - - -", "0 left, Status.New - - - -"])
+        expect_lines("nobody", heard, ["search", "search", "search"])
+    }
+}
+
+test "NAT-PMP helps where UPnP refuses" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let router = made("${IP_KIND}1")
+        router.code = 5
+        router.has_pmp = true
+        let (told, _) = play(router, SEARCHING_MS, [.Step(0)])?
+        expect_lines("both refuse", told, ["Status.NoRouter 30000 - - - -"])
+        router.code = 0
+        for manner in ["html", "elsewhere", "gone", "ill", "flood"] {
+            router.manner = manner.clone()
+            let (told, heard) = play(router, SEARCHING_MS, [.Step(0)])?
+            expect_lines(manner, told, ["Status.Pmp 300000 5.6.7.8 9000 9000 9001"])
+            expect_lines(manner, heard.view_of()[..3].to_vec(), ["search", "GET /d.xml", "pmp address"])
+        }
+    }
+}
+
+test "descriptions elsewhere aren't read" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for location in ["http://localhost:PORT/d.xml", "http://127.0.0.2:PORT/d.xml", "https://127.0.0.1:PORT/d.xml"] {
+            let router = made("${IP_KIND}1")
+            router.location = location.clone()
+            let (told, heard) = play(router, SHORT_MS, [.Step(0)])?
+            expect_lines(location, told, ["Status.NoRouter 30000 - - - -"])
+            expect_lines(location, heard, ["search"])
+        }
+    }
+}
+
+test "a router that falls silent" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (told, _) = play(made("${IP_KIND}1"), PATIENT_MS, [.Step(0), .Hurry(SHORT_MS), .Tell("manner mute"), .Step(1_800_000), .Step(1_800_000), .Step(1_800_000), .Step(1_800_000)])?
+        // Each step ends in time. After three without an answer, it searches, and finds nobody.
+        std.test.assert_eq(std.text.join(told, "\n"), told.len() == 5 && told[4] == "Status.NoRouter 1830000 - - - -" && !told.any({ line => line.contains(" after ") }), true)
+    }
+}
+
+/// Answers the next request.
+priv fn serve_next(door: std.os.Fd, router: Made) needs { std.sys.Net, std.sys.Clock } {
+    let desk = Desk { made: router.clone(), maps: [], log: [], is_searched: false, last: "" }
+    let visit = move try std.sys.Net.accept(door)
+    match move visit {
+        .Ok(fd) => {
+            serve_one(mut desk, fd)
+            std.sys.Net.close_quiet(move fd)
+        }
+        .Err(_) => {}
+    }
+}
+
+test "answers over HTTP have a limit" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let door = move std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move door)
+        let router = made("")
+        let place = Place { ip: std.sys.Ipv4Addr.LOCALHOST, port: port_of(door), path: "/" }
+        // The page has 26 bytes.
+        for (manner, most, is_read) in [("html", 26u64, true), ("html", 25, false), ("wordy", 100, false)] {
+            router.manner = manner.clone()
+            scope {
+                let serving = fork { serve_next(door, router) }
+                let end = std.sys.Clock.now() + 10_000_000_000
+                let result = try call_router(place, "GET", [], "", most, end)
+                let _ = std.tasks.Task.join_ok(move serving)
+                if is_read { assert result is .Ok((200, _)) } else { assert result is .Err(.Refused { why: .Strange }) }
+            }
+        }
+    }
+}
+
+test "datagrams of others don't count" {
+    provide { std.sys.Host } {
+        let ear = move open_ear(std.sys.Ipv4Addr.LOCALHOST)?
+        defer close_ear(move ear)
+        let to = std.sys.SocketAddr.localhost(port_of(ear.fd))
+        let first = move std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move first)
+        let second = move std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move second)
+        let _ = std.sys.Net.send_to(first, to, [1])?
+        assert hear(mut ear, std.sys.Ipv4Addr.from_octets([127, 0, 0, 2]), .None, soon()) is .None
+        let _ = std.sys.Net.send_to(first, to, [2])?
+        let _ = std.sys.Net.send_to(first, to, Vec.filled(3000, 3u8))?
+        let _ = std.sys.Net.send_to(second, to, [4])?
+        assert hear(mut ear, std.sys.Ipv4Addr.LOCALHOST, .Some(port_of(second)), soon()) == .Some([4])
+        let _ = std.sys.Net.send_to(first, to, [5])?
+        assert hear(mut ear, std.sys.Ipv4Addr.LOCALHOST, .None, soon()) == .Some([5])
+    }
+}
+
+test "when nothing has to be mapped, nobody is asked" {
+    provide { std.sys.Host } {
+        let config = Config.of(Ports { tcp: 9000, udp: 9000, quic: .None })
+        config.gateway = .Some(std.sys.Ipv4Addr.LOCALHOST)
+        config.own = .Some(std.sys.Ipv4Addr.parse("5.6.7.8")?)
+        config.search_at = .localhost(1)
+        let m = Mapper.new(config)
+        assert m.status() == .New && m.step(7, 1000) == 1_800_007 && m.status() == .NotNeeded && m.problems().is_empty()
+        assert show_outside(m.outside(7)) == "- - - -"
+    }
+}
+
+test "a gateway that gets younger with each answer" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let router = made("")
+        router.has_pmp = true
+        router.manner = "younger"
+        router.age = 1_000_000
+        let (told, heard) = play(router, SEARCHING_MS, [.Step(0), .Step(60_000), .Step(120_000)])?
+        // It is asked again once in a minute, and no more often.
+        expect_lines("the mapper", told, ["Status.Pmp 60000 5.6.7.8 9000 9000 9001", "Status.Pmp 120000 5.6.7.8 9000 9000 9001", "Status.Pmp 180000 5.6.7.8 9000 9000 9001"])
+        assert heard.len() == 1 + 1 + 3 + 3 + 3 + 3
+    }
+}
+
+test "a router that hangs up for some ports" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let router = made("${IP_KIND}1")
+        router.manner = "picky"
+        let (told, heard) = play(router, PATIENT_MS, [.Step(0), .Step(0), .Step(29_999), .Step(30_000), .Step(30_000)])?
+        // It is searched for again, but with pauses that grow.
+        expect_lines("the mapper", told, [
+            "Status.Upnp 0 5.6.7.8 9000 - -", "Status.NoRouter 30000 5.6.7.8 9000 - -", "Status.NoRouter 30000 5.6.7.8 9000 - -", "Status.Upnp 30000 5.6.7.8 9000 - -", "Status.NoRouter 90000 5.6.7.8 9000 - -",
+        ])
+        let round: Vec<str> = ["search", "GET /d.xml", "address", "add TCP 9000>9000 3600"]
+        let wanted = round.clone()
+        for line in round { wanted.push(line.clone()) }
+        wanted.push("left: TCP 9000>9000 3600")
+        expect_lines("the router", heard, wanted)
+    }
+}
+
+test "how long it waits" {
+    assert [pause_after(n) for n in [0u64, 1, 2, 3, 6, 7, 8, 1000]] == [30_000, 30_000, 60_000, 120_000, 960_000, 1_800_000, 1_800_000, 1_800_000]
+    assert [renewal_after(n) for n in [0u64, 1, 120, 122, 3600]] == [1_800_000, 60_000, 60_000, 61_000, 1_800_000]
+}
