@@ -1,0 +1,181 @@
+/// The public keys of validators as points.
+///
+/// Reading a key takes as long as adding more than a hundred, so all that were read are kept in a table, by the
+/// index of their validator. On another branch, someone else can have that index. To compare each
+/// key with the state's would take as long as the additions: both lie anywhere in hundreds of
+/// megabytes. But a validator never changes its place or its key, so all states that come after a
+/// block have the same ones as far as the block's own state goes. So the comparison is made once for
+/// such a block, and what is remembered is the block.
+namespace transition
+
+/// A block after which the table is right.
+@derive(Copy)
+priv struct Settled {
+    mark: Mark
+    /// How many validators had a place by then. For each of them the table has the key that it has
+    /// in all states after the block, or none.
+    count: u64
+}
+
+/// A block, by the last slot in which it was the newest. Without a slot, `root` is that of the
+/// first validators, with which the chain starts.
+@derive(Copy, Eq)
+priv struct Mark {
+    priv slot: Option<u64>
+    priv root: [u8; 32]
+}
+
+/// How many blocks are remembered, each of which is good for a branch.
+priv const SETTLED_KEPT: u64 = 8
+
+/// How many keys one thread reads or compares at a time.
+priv const READ_AT_ONCE: u64 = 64
+
+/// Whether a state comes after a block, as far as it still knows.
+priv fn comes_after(state: types.BeaconState, mark: Mark) -> bool {
+    let .Some(slot) = mark.slot else { return state.genesis_validators_root == mark.root }
+    let length = state.block_roots.len()
+    slot < state.slot && state.slot - slot <= length && state.block_roots.at(slot % length) == mark.root
+}
+
+/// Up to which validator the table needs no comparison with the state.
+priv fn settled_count(c: Context, state: types.BeaconState) -> u64 {
+    let count: u64 = 0
+    for known in c.settled { if known.count > count && comes_after(state, known.mark) { count = known.count } }
+    count
+}
+
+/// Enters what a state says of a validator's key.
+priv fn enter_key(mut c: Context, state: types.BeaconState, index: u64, entry: bls.Entry) {
+    if c.keys.get(index) == entry { return }
+    c.keys.set(index, entry)
+    // Someone else can have this place on another branch.
+    for i in 0..c.settled.len() {
+        if index < c.settled[i].count && !comes_after(state, c.settled[i].mark) { c.settled[i].count = index }
+    }
+}
+
+/// Whether an entry is what these bytes stand for.
+priv fn is_key_of(entry: bls.Entry, pubkey: [u8; 48]) -> bool needs { bls.Blst } {
+    match entry {
+        .Key { key } => key.write() == pubkey,
+        // The bytes that weren't valid aren't kept.
+        .Invalid => false,
+        .Unknown => false,
+    }
+}
+
+/// Makes sure that the table fits the members of some committees. False if the state doesn't come
+/// after the block that they were drawn from, which only is so if it isn't the one they are of.
+priv fn settle_keys(mut c: Context, state: types.BeaconState, at: u64) -> bool needs { bls.Blst, std.tasks.Tasks } {
+    let mark = Mark { slot: c.committees[at].decided_at, root: c.committees[at].decision }
+    let count = c.committees[at].reach
+    if !comes_after(state, mark) || count > state.validators.len() { return false }
+    let from: u64 = 0
+    for known in c.settled {
+        if known.mark == mark && known.count >= count { return true }
+        if comes_after(state, known.mark) { from = std.num.max<u64>(from, known.count) }
+    }
+    let to = std.num.min<u64>(count, c.keys.len())
+    if from < to {
+        // Anyone else's key is taken out, and read when it is needed.
+        let starts: Vec<u64> = Vec.from_fn((to - from + READ_AT_ONCE - 1) / READ_AT_ONCE) { i => from + i * READ_AT_ONCE }
+        let keys = c.keys
+        let found = std.tasks.par_map_dynamic(starts, 16) { start =>
+            let wrong: Vec<u64> = []
+            state.validators.each_in(start, std.num.min<u64>(start + READ_AT_ONCE, to)) { i, validator =>
+                let entry = keys.get(i)
+                if entry != .Unknown && !is_key_of(entry, validator.pubkey) { wrong.push(i) }
+            }
+            wrong
+        }
+        for wrong in found { for i in wrong { enter_key(mut c, state, i, .Unknown) } }
+    }
+    note_settled(mut c, Settled { mark, count })
+    true
+}
+
+/// Reads the keys of some validators that the table doesn't have.
+priv fn read_keys(mut c: Context, state: types.BeaconState, indices: Vec<u32>) needs { bls.Blst, std.tasks.Tasks } {
+    let entries = std.tasks.par_map_dynamic(indices, READ_AT_ONCE) { index =>
+        let pubkey = state.validators.with(index.to_u64()) { validator => validator.pubkey }
+        match bls.PublicKey.read(pubkey) {
+            .Some(key) => bls.Entry.Key { key },
+            .None => bls.Entry.Invalid,
+        }
+    }
+    for i in 0..indices.len() { enter_key(mut c, state, indices[i].to_u64(), entries[i]) }
+}
+
+/// The sums of some groups of validators, or `None` if someone's key isn't valid. What the table has
+/// for them has to be compared with the state before, by `settle_keys` or `point_of`.
+priv fn sum_groups(mut c: Context, state: types.BeaconState, groups: bls.Groups) -> Option<Vec<Option<bls.PublicKey>>>
+    needs { bls.Blst, std.tasks.Tasks } fails { Invalid } {
+    let sums = c.keys.sums_parallel(groups)
+    if sums is .Some(_) { return sums }
+    let missing: Vec<u32> = []
+    for g in 0..groups.len() {
+        for index in groups.members(g) {
+            if c.keys.get(index.to_u64()) != .Unknown { continue }
+            check(index.to_u64() < state.validators.len(), "there is no such validator")?
+            missing.push(index)
+        }
+    }
+    if missing.is_empty() { return .None }
+    missing.sort_unstable()
+    missing.dedup()
+    read_keys(mut c, state, missing)
+    c.keys.sums_parallel(groups)
+}
+
+/// Whether the table has a key for each member of a group.
+priv fn is_valid_group(c: Context, members: [u32]) -> bool {
+    for index in members { if c.keys.get(index.to_u64()) == .Invalid { return false } }
+    true
+}
+
+/// A validator's public key as a point, or `None` if it is none.
+pub fn Context.point_of(mut c: Context, state: types.BeaconState, index: u64) -> Option<bls.PublicKey> needs { bls.Blst } fails { Invalid } {
+    check(index < state.validators.len(), "there is no such validator")?
+    let entry = c.keys.get(index)
+    let is_settled = entry != .Unknown && index < settled_count(c, state)
+    if !is_settled {
+        let pubkey = state.validators.with(index) { validator => validator.pubkey }
+        if !is_key_of(entry, pubkey) {
+            entry = match bls.PublicKey.read(pubkey) {
+                .Some(key) => .Key { key },
+                .None => .Invalid,
+            }
+            enter_key(mut c, state, index, entry)
+        }
+    }
+    if entry is .Key { key } { .Some(key) } else { .None }
+}
+
+/// Reads the public keys of all validators who can still sign something, on all threads. Without
+/// this, each is read when it is first needed, which takes much longer than adding it up. A client
+/// calls this once at its start, with a state of its chain.
+pub fn Context.learn_keys_parallel(mut c: Context, state: types.BeaconState, s: spec.Spec) needs { bls.Blst, std.tasks.Tasks } {
+    let epoch = get_current_epoch(state, s)
+    let settled = settled_count(c, state)
+    let are_all_right = true
+    // Whoever is active by the next epoch joined long before this one.
+    let count: u64 = 0
+    let missing: Vec<u32> = []
+    state.validators.each { i, validator =>
+        if validator.activation_epoch <= epoch + 1 { count = i + 1 }
+        if c.keys.get(i) != .Unknown {
+            if i >= settled { are_all_right = false }
+        } else if validator.exit_epoch > epoch {
+            missing.push(i.to_u32())
+        }
+    }
+    read_keys(mut c, state, missing)
+    if are_all_right && root_before(state, s, epoch) is .Some(root) { note_settled(mut c, Settled { mark: Mark { slot: slot_before(s, epoch), root }, count }) }
+}
+
+/// Remembers a block after which the table is right.
+priv fn note_settled(mut c: Context, known: Settled) {
+    if c.settled.len() >= SETTLED_KEPT { c.settled.drop_front(1) }
+    c.settled.push(known)
+}

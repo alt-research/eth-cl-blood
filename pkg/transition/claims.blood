@@ -58,7 +58,7 @@ pub fn Context.expect_validator(
     if s.has(.Izar) {
         c.expect_pq(s, validator.pq_pubkey, message, pq_signature)
     } else {
-        c.expect(s, Signers.Keys { pubkeys: [validator.pubkey] }, message, signature)
+        c.expect(s, Signers.Validators { indices: [index] }, message, signature)
     }
 }
 
@@ -78,31 +78,112 @@ pub fn Context.expect_builder(mut c: Context, s: spec.Spec, builder: types.Build
 /// Turns all BLS signatures so far into what `bls.verify_batch` takes, and forgets them. `state` is
 /// the one that they are about, or a later one.
 pub fn Context.take_sets(mut c: Context, state: types.BeaconState) -> Vec<bls.SignatureSet> needs { bls.Blst } fails { Invalid } {
+    provide { std.tasks.Tasks.Deterministic } { c.take_sets_parallel(state)? }
+}
+
+/// The same with the work split over all threads.
+pub fn Context.take_sets_parallel(mut c: Context, state: types.BeaconState) -> Vec<bls.SignatureSet> needs { bls.Blst, std.tasks.Tasks } fails { Invalid } {
     let claims = std.mem.take(mut c.claims)
+    if claims.is_empty() { return [] }
+    let keys = keys_of(mut c, state, claims)?
+    let signatures = std.tasks.par_map_dynamic(claims, 1) { claim => bls.Signature.read(claim.signature) }
     let sets: Vec<bls.SignatureSet> = Vec.with_capacity(claims.len())
-    let points: Vec<bls.PublicKey> = []
+    for i in 0..claims.len() {
+        let .Some(key) = keys[i] else { fail Invalid { why: "a signature has no signers" } }
+        let .Some(signature) = signatures[i] else { fail Invalid { why: "a signature is no valid point" } }
+        sets.push(bls.SignatureSet { key, message: claims[i].message, signature })
+    }
+    sets
+}
+
+/// Compares the table with the state for the committees that some claims are about. Gives the places
+/// of those for which that worked. The others are of another branch than the state, or too old for
+/// it, so their sums say nothing about it, and it says nothing about their sums.
+priv fn settle_claims(mut c: Context, state: types.BeaconState, claims: Vec<Claim>) -> Vec<u64> needs { bls.Blst, std.tasks.Tasks } {
+    let settled: Vec<u64> = []
+    let others: Vec<u64> = []
     for claim in claims {
-        points.clear()
+        let .Committees { parts } = claim.signers else { continue }
+        for part in parts {
+            let .Some(at) = committees_of(part, c) else { continue }
+            if settled.contains(at) || others.contains(at) { continue }
+            if settle_keys(mut c, state, at) { settled.push(at) } else { others.push(at) }
+        }
+    }
+    settled
+}
+
+/// The sum of the keys of each claim.
+priv fn keys_of(mut c: Context, state: types.BeaconState, claims: Vec<Claim>) -> Vec<Option<bls.PublicKey>> needs { bls.Blst, std.tasks.Tasks } fails { Invalid } {
+    let settled = settle_claims(mut c, state, claims)
+    // Someone's key can be invalid, which doesn't matter if they didn't sign. Then there is no sum of
+    // their whole committee.
+    let plan = plan_sums(mut c, state, claims, settled, true)?
+    let known = sum_groups(mut c, state, plan.groups)?
+    if known is .None {
+        plan = plan_sums(mut c, state, claims, settled, false)?
+        known = sum_groups(mut c, state, plan.groups)?
+    }
+    let .Some(sums) = known else { fail Invalid { why: "a public key is no valid point" } }
+    // Few additions are left, and all of them share their divisions, too.
+    let points: Vec<bls.PublicKey> = Vec.with_capacity(plan.terms.len() + 2 * plan.wholes.len())
+    let ends: Vec<u32> = Vec.with_capacity(claims.len() + plan.wholes.len())
+    let at: u64 = 0
+    for end in plan.ends {
+        for i in at..end {
+            match plan.terms[i] {
+                .Plus { group } => { if sums[group] is .Some(sum) { points.push(sum) } }
+                .Minus { group } => { if sums[group] is .Some(sum) { points.push(sum.negative()) } }
+                .Key { key } => points.push(key),
+            }
+        }
+        at = end
+        ends.push(points.len().to_u32())
+    }
+    for whole in plan.wholes {
+        for group in [whole.signed, whole.others] { if sums[group] is .Some(sum) { points.push(sum) } }
+        ends.push(points.len().to_u32())
+    }
+    let keys = bls.PublicKey.sums(points, ends)
+    for i in 0..plan.wholes.len() { c.committees[plan.wholes[i].committees].sums[plan.wholes[i].place] = keys[claims.len() + i] }
+    keys.truncate(claims.len())
+    keys
+}
+
+/// What has to be added up for some claims. Sums of whole committees are only used, and only kept, for
+/// those at the places in `settled`. Without `keeps_sums`, what is added up is only the keys of who
+/// signed.
+priv fn plan_sums(mut c: Context, state: types.BeaconState, claims: Vec<Claim>, settled: Vec<u64>, keeps_sums: bool) -> Plan needs { bls.Blst } fails { Invalid } {
+    let plan = Plan { groups: bls.Groups.new(), terms: [], ends: [], wholes: [] }
+    let known = settled_count(c, state)
+    for claim in claims {
         match claim.signers {
             .Validators { indices } => {
+                let members: Vec<u32> = Vec.with_capacity(indices.len())
                 for index in indices {
-                    let .Some(point) = c.point_of(state, index)? else { fail Invalid { why: "a public key is no valid point" } }
-                    points.push(point)
+                    check(index < state.validators.len(), "there is no such validator")?
+                    if index >= known { let _ = c.point_of(state, index)? }
+                    members.push(index.to_u32())
+                }
+                plan.terms.push(.Plus { group: plan.groups.add(members) })
+            }
+            .Committees { parts } => {
+                for part in parts {
+                    let is_settled = committees_of(part, c) is .Some(at) && settled.contains(at)
+                    if !is_settled { for index in part.signed { let _ = c.point_of(state, index.to_u64())? } }
+                    plan_part(mut plan, c, part, keeps_sums && is_settled)
                 }
             }
-            .Committees { parts } => { for part in parts { add_part(state, mut c, part, mut points)? } }
             .Keys { pubkeys } => {
                 for pubkey in pubkeys {
-                    let .Some(point) = bls.PublicKey.read(pubkey) else { fail Invalid { why: "a public key is no valid point" } }
-                    points.push(point)
+                    let .Some(key) = bls.PublicKey.read(pubkey) else { fail Invalid { why: "a public key is no valid point" } }
+                    plan.terms.push(.Key { key })
                 }
             }
         }
-        let .Some(key) = bls.PublicKey.sum(points) else { fail Invalid { why: "a signature has no signers" } }
-        let .Some(signature) = bls.Signature.read(claim.signature) else { fail Invalid { why: "a signature is no valid point" } }
-        sets.push(bls.SignatureSet { key, message: claim.message, signature })
+        plan.ends.push(plan.terms.len())
     }
-    sets
+    plan
 }
 
 /// Whether one key signed a message.
@@ -115,10 +196,16 @@ pub fn is_signed(pubkey: [u8; 48], message: [u8; 32], signature: [u8; 96]) -> bo
 /// Checks all signatures so far at once, and forgets them. `state` is the one that they are about,
 /// or a later one. The seed has to be new, and nobody may know it before.
 pub fn Context.verify_claims(mut c: Context, state: types.BeaconState, seed: [u8; 32]) needs { bls.Blst } fails { Invalid } {
+    provide { std.tasks.Tasks.Deterministic } { c.verify_claims_parallel(state, seed)? }
+}
+
+/// The same with the work split over all threads.
+pub fn Context.verify_claims_parallel(mut c: Context, state: types.BeaconState, seed: [u8; 32]) needs { bls.Blst, std.tasks.Tasks } fails { Invalid } {
     let pq_claims = std.mem.take(mut c.pq_claims)
-    let sets = c.take_sets(state)?
-    for claim in pq_claims { check(xmss.verify(claim.key, padded(claim.message), claim.signature), "a signature is wrong")? }
-    if !sets.is_empty() { check(bls.verify_batch(sets, seed), "a signature is wrong")? }
+    let sets = c.take_sets_parallel(state)?
+    let are_right = std.tasks.par_map_dynamic(pq_claims, 1) { claim => xmss.verify(claim.key, padded(claim.message), claim.signature) }
+    for is_right in are_right { check(is_right, "a signature is wrong")? }
+    if !sets.is_empty() { check(bls.verify_batch_parallel(sets, seed), "a signature is wrong")? }
 }
 
 /// Forgets all signatures that are still to be checked, such as those of a block that was refused.
