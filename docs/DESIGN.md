@@ -536,12 +536,12 @@ If a block's parent is from before these two epochs, everyone's balance counts a
 
 Then 63 mistakes were made on purpose, one at a time, and at least one test notices each. The first version of the tests had missed 15 of the first 43. The comparison of all numbers, and tests that set up single conditions, came from that. One of the 15 changed nothing at all, because the code was of no use, and that code is gone.
 
-Times with a million validators in Fulu, `speed confirmation`, one thread of a machine on which other programs were busy, the middle of each kind of slot over two epochs, in the best and the worst of five runs:
+Times with a million validators in Fulu, `speed confirmation`, one thread of a machine on which other programs were busy, the middle of each kind of slot over two epochs, in the best and the worst of seven runs:
 
 | Call | Time |
 |---|---|
 | In most slots | 14 to 15 ms |
 | In the first slot of an epoch, with the balances of a new checkpoint, and confirming the chain again | 44 to 73 ms |
-| In the slot after it, with the seats of a new epoch and the balances of the head | 55 to 64 ms |
+| In the slot after it, with the seats of a new epoch and the balances of the head | 55 to 76 ms |
 
 What could be better: the votes for each block are in fork choice already, if they are weighed with the same checkpoint. Then most slots would only need the seats. That isn't built.
