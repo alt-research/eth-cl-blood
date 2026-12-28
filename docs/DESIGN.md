@@ -190,11 +190,22 @@ What keeps others from using or stopping a node:
 - **No amplification.** A packet that can't be decrypted is answered with 63 bytes, and is itself at least that long. Everything longer goes only to a node that has answered a challenge from its address.
 - **Floods.** Each IPv4 address, and each 64 bits of IPv6, may send 50 packets per second and 100 at once. That is checked before anything is decrypted. At most 8192 addresses are watched, and all others then share one limit. Answers to our own questions always get in.
 - **A bound for everything.** 1000 sessions, 1024 open challenges, 256 open questions, 8 of them to one node and 16 to one public address, 8 lookups with at most 64 questions each, and 16 nodes in each of the 256 buckets. The oldest goes first.
-- **Packets in another node's name.** A session belongs to a node and its address. It stays when a packet can't be decrypted, and a wrong handshake doesn't end the challenge. Somebody who can send with a false address can still start a challenge that the real node then can't answer, which holds up a new session between the two for up to three seconds each time. go-ethereum has the same.
+- **Packets in another node's name.** A session belongs to a node and its address. It stays when a packet can't be decrypted, and a wrong handshake doesn't end the challenge. Somebody who can send with a false address can still start a challenge that the real node then can't answer, which holds up a new session between the two for up to three seconds each time. That is so in go-ethereum too.
 - **False nodes.** A node is named to others only after it has answered us. Nodes that others name count only at the distances that were asked for, with an address that the sender can know, and with a port above 1024. At most 2 nodes of one network (24 bits of IPv4, 64 of IPv6) are in a bucket and 10 in the table, except in private networks.
 
 A node sends the same packet again after a second without an answer. If that was a handshake, the message follows it in the new session, since the handshake may have come and only its answer may be lost.
 
 The mask over the header isn't a secret, because everybody knows the node ID that is its key. So that part of AES uses a table. The messages are encrypted with `std.crypto`'s AES-GCM.
+
+Times, the best of five runs while other programs kept the machine busy (`speed discovery`):
+
+| | |
+|---|---|
+| A ping with the handshake for it, four packets, both nodes together | 0.30 to 0.33 ms |
+| A ping and its answer in a session, both nodes together | 3.4 to 5.6 µs |
+| Write or read one packet, from a ping to 1280 bytes | 0.4 to 1.4 µs |
+| Challenge an unknown node | 0.7 to 1.1 µs |
+| Read a node record | 46 to 61 µs |
+| Sign, verify, agree on a point | 38 to 48, 46 to 65, 45 to 54 µs |
 
 Not written: the topics that the specification sketches, whose messages are ignored.
