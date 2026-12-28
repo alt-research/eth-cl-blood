@@ -1,7 +1,7 @@
 #!/bin/sh
 # Fetches c-kzg-4844 v2.1.8 into .native/ckzg and builds it with the blst that tools/get_blst.sh has
-# put into .native/blst. Then build this repository with
-#   export LIBRARY_PATH="$PWD/.native/ckzg:$PWD/.native/blst"
+# put into .native/blst. Then build this repository
+# as README.md says.
 set -eu
 cd "$(dirname "$0")/.."
 commit=e125905e5e01186e6ccb7a0ced4845bf7eddbcfe
