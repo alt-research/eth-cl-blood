@@ -393,7 +393,7 @@ On orb-devnet-1, a public test network with all forks up to Izar from the start,
 
 An equal head means an equal state, since a block names the root of its state and the node checks it. In one of the two slots with another head, the public node stayed on the block before one that later lost. In the other, the slot was over between the two looks, and both nodes went back to the block before when the slot's votes counted, this one 27 ms into the next slot and the other one 29.
 
-The line about a slot is written when the next one begins, before the votes of the slot count. So the node also says when the head goes to another branch, and when that was. In a second run, a block came after 2.94 seconds here and after 3.29 there. Three seconds are the limit for the bonus of a block that comes on time, so for the rest of that slot this node had it as the head and the other one didn't.
+The line about a slot is written when the next one begins, before the votes of the slot count. So the node also says when the head goes to another branch, and when that was. In a second run of 23 minutes, 113 of 115 heads were those of the other node. The two others are blocks that came after 2.94 and 2.85 seconds here, and that the other node named after 3.29 and 3.37. Three seconds are the limit for the bonus of a block that comes on time, so for the rest of those slots this node had them as the head and the other one didn't. Both blocks lost.
 
 ### Saved blocks through the queues
 
