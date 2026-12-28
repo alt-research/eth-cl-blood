@@ -32,9 +32,9 @@ priv const PINGED_AFTER: u64 = 36_000
 priv const SEQUENCE: u64 = 1
 
 /// The requests that this program answers.
-const SERVED: [libp2p.reqresp.Protocol; 11] = [
+const SERVED: [libp2p.reqresp.Protocol; 12] = [
     .StatusV1, .StatusV2, .Goodbye, .Ping, .MetaDataV2, .MetaDataV3, .MetaDataV4, .BlocksByRange, .BlocksByRoot,
-    .PayloadsByRange, .PayloadsByRoot,
+    .BlocksByHead, .PayloadsByRange, .PayloadsByRoot,
 ]
 
 /// The messages of one topic.
@@ -72,6 +72,8 @@ struct Talk {
     last: Option<Summary> = .None
     links: u64 = 0
     heard: Vec<Heard> = []
+    /// How many votes came for each slot, and how many of them before the next slot began.
+    votes: Vec<(u64, u64, u64)> = []
     /// All that it has sent, if that is wanted.
     tape: Option<Vec<u8>> = .None
     /// What the peer has asked for.
@@ -262,8 +264,8 @@ priv fn Talk.end_found(mut t: Talk, request: u64) {
     let wanted = if request == PAYLOAD_BY_ROOT { t.payloads[t.payloads.len() - 1] } else { t.blocks[t.blocks.len() - 1].root }
     let is_right = match request {
         BY_ROOT | PAYLOAD_BY_ROOT => found.len() == 1 && found[0].1 == wanted,
-        // From the newest on, each is the parent of the one before.
-        BY_HEAD => found.len() == 2 && found[0].1 == wanted && found[1].1 == found[0].2,
+        // From the newest on, each is the parent of the one before. There may be no more than one.
+        BY_HEAD => found.len() > 0 && found.len() < 3 && found[0].1 == wanted && (found.len() == 1 || found[1].1 == found[0].2),
         // A block without blobs has no columns.
         _ => found.all({ one => t.blocks.any({ block => block.root == one.1 }) }),
     }
@@ -316,6 +318,13 @@ priv fn Talk.end_answer(mut t: Talk, request: u64) {
     t.praise(name_of(request))
 }
 
+priv fn Talk.count_vote(mut t: Talk, slot: u64, is_in_time: bool) {
+    let place = t.votes.find_index({ v => v.0 == slot }) ?? t.votes.len()
+    if place == t.votes.len() { t.votes.push((slot, 0, 0)) }
+    t.votes[place].1 += 1
+    if is_in_time { t.votes[place].2 += 1 }
+}
+
 /// Takes a message of gossip. It isn't passed on, since nobody has checked its signatures.
 priv fn Talk.take_message(mut t: Talk, topic: libp2p.gossip.Topic, bytes: [u8], c: Chain, time: u64) {
     let now = c.slot(time)
@@ -335,6 +344,7 @@ priv fn Talk.take_message(mut t: Talk, topic: libp2p.gossip.Topic, bytes: [u8], 
     let start = (c.genesis.time * 1000) + slot * c.s.slot_duration_ms
     let delay = if time < start { 0 } else { time - start }
     t.heard[place].delays.push(delay)
+    if topic is .Vote(_) { t.count_vote(slot, delay < c.s.slot_duration_ms) }
     if topic != .Block { return }
     t.say("block of slot $slot, ${bytes.len()} bytes, $delay ms after the slot began")
     let .Some(block) = summary_of(bytes, c.s) else { return }
@@ -379,6 +389,20 @@ priv fn Talk.answer(mut t: Talk, mut h: libp2p.node.Host, c: Chain, stream: u32,
                 let root = bytes[i * 32..i * 32 + 32]
                 let .Some(place) = c.blocks.find_index({ held => held.block.root.eq(root) }) else { continue }
                 let held = c.blocks[place]
+                if !h.respond(t.conn, stream, c.digest_at(held.block.slot), held.ssz) { return h.cut_response(t.conn, stream) }
+            }
+        }
+        .BlocksByHead => {
+            let read: Result<libp2p.reqresp.BlocksByHead, ssz.Fault> = try ssz.Ssz.read(c.s, bytes)
+            let .Ok(wanted) = read else { return h.refuse(t.conn, stream, .InvalidRequest, []) }
+            t.say("it wants ${wanted.count} blocks up to one that it names")
+            // All blocks here are in a row, so those before one are its ancestors.
+            let before = match c.blocks.find_index({ held => held.block.root == wanted.beacon_root }) {
+                .Some(place) => place + 1,
+                .None => 0,
+            }
+            for i in 0..std.num.min<u64>(std.num.min<u64>(wanted.count, before), MOST_SERVED) {
+                let held = c.blocks[before - 1 - i]
                 if !h.respond(t.conn, stream, c.digest_at(held.block.slot), held.ssz) { return h.cut_response(t.conn, stream) }
             }
         }
@@ -481,6 +505,10 @@ priv fn Heard.text(h: Heard) -> str {
 fn Talk.report(t: Talk) -> Vec<str> {
     let report = ["== ${t.name}: ${t.agent}, ${t.way()}", "   worked: ${std.text.join(t.worked, ", ")}"]
     for h in t.heard { report.push("   ${h.kind} from gossip: ${h.text()}") }
+    if t.votes.len() > 0 {
+        let counts = t.votes.map({ v => if v.1 == v.2 { "slot ${v.0}: ${v.1}" } else { "slot ${v.0}: ${v.1}, but only ${v.2} before the next" } })
+        report.push("   votes for ${std.text.join(counts, "; ")}")
+    }
     report.push("   ${t.links} blocks from gossip are children of the one before")
     report.push("   it asked for: ${std.text.join(t.asked, ", ")}")
     if t.lacks.len() > 0 { report.push("   it doesn't know: ${std.text.join(t.lacks, ", ")}") }
