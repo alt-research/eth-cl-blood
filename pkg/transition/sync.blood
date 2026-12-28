@@ -11,22 +11,53 @@ pub fn get_sync_rewards(state: types.BeaconState, s: spec.Spec, mut c: Context) 
     (reward, reward * PROPOSER_WEIGHT / (WEIGHT_DENOMINATOR - PROPOSER_WEIGHT))
 }
 
-/// The indices of the current sync committee's members, who may be there more than once.
-pub fn get_sync_committee_indices(state: types.BeaconState, s: spec.Spec, mut c: Context) -> Vec<u64> fails { Invalid } {
-    let pubkeys = state.current_sync_committee.with { committee => committee.pubkeys.items.clone() }
-    c.look_for(state, s, pubkeys)
-    let indices: Vec<u64> = Vec.with_capacity(pubkeys.len())
-    for pubkey in pubkeys {
-        let .Some(index) = c.find_validator(state, s, pubkey) else { fail Invalid { why: "a member of the sync committee is no validator" } }
-        indices.push(index)
-    }
-    indices
+/// Who sits where in a sync committee. Looking for 512 keys takes longer than all their rewards, and the
+/// same members stay for a day.
+priv struct Seats {
+    pubkeys: Vec<[u8; 48]>
+    /// The validators with these keys, in all states after this block.
+    indices: Vec<u64>
+    mark: Mark
+    /// The seats by validator, first those of the one with the lowest index.
+    order: Vec<(u64, u64)>
 }
 
-pub fn process_sync_aggregate(mut state: types.BeaconState, s: spec.Spec, mut c: Context, aggregate: types.SyncAggregate) fails { Invalid } {
-    let committee = get_sync_committee_indices(state, s, mut c)?
+/// The indices of the current sync committee's members, who may be there more than once.
+pub fn get_sync_committee_indices(state: types.BeaconState, s: spec.Spec, mut c: Context) -> Vec<u64> fails { Invalid } {
+    let seats = find_seats(state, s, mut c)?
+    seats.indices
+}
+
+priv fn find_seats(state: types.BeaconState, s: spec.Spec, mut c: Context) -> Seats fails { Invalid } {
+    if c.seats is .Some(known) && comes_after(state, known.mark) {
+        let is_same = state.current_sync_committee.with { committee => committee.pubkeys.items == known.pubkeys }
+        if is_same { return known.clone() }
+    }
+    let pubkeys = state.current_sync_committee.with { committee => committee.pubkeys.items.clone() }
+    c.look_for(state, s, pubkeys)
+    let epoch = get_current_epoch(state, s)
+    let seats = Seats { pubkeys: move pubkeys, indices: [], mark: Mark { slot: slot_before(s, epoch), root: ssz.ZERO_ROOT }, order: [] }
+    let are_old = true
+    for i in 0..seats.pubkeys.len() {
+        let .Some(index) = c.find_validator(state, s, seats.pubkeys[i]) else { fail Invalid { why: "a member of the sync committee is no validator" } }
+        seats.indices.push(index)
+        seats.order.push((index, i))
+        // Whoever is active joined long before this epoch, so they are the same in all states after its start.
+        are_old = are_old && state.validators.with(index) { validator => validator.activation_epoch <= epoch }
+    }
+    seats.order.sort()
+    if are_old && root_before(state, s, epoch) is .Some(root) {
+        seats.mark.root = root
+        c.seats = .Some(seats.clone())
+    }
+    seats
+}
+
+/// Notes that the members with a bit have to have signed the last block. Returns who sits where.
+priv fn expect_sync_committee(state: types.BeaconState, s: spec.Spec, mut c: Context, aggregate: types.SyncAggregate) -> Seats fails { Invalid } {
+    let seats = find_seats(state, s, mut c)?
     let participants: Vec<u64> = []
-    for i in 0..committee.len() { if aggregate.sync_committee_bits.get(i) { participants.push(committee[i]) } }
+    for i in 0..seats.indices.len() { if aggregate.sync_committee_bits.get(i) { participants.push(seats.indices[i]) } }
     let previous_slot = state.slot.saturating_sub(1)
     let root = get_block_root_at_slot(state, s, previous_slot)?
     let domain = get_domain(state, s, DOMAIN_SYNC_COMMITTEE, compute_epoch_at_slot(previous_slot, s))
@@ -37,22 +68,46 @@ pub fn process_sync_aggregate(mut state: types.BeaconState, s: spec.Spec, mut c:
     } else {
         c.expect(s, Signers.Validators { indices: participants }, signing_root_of(root, domain), aggregate.sync_committee_signature)
     }
+    seats
+}
 
+pub fn process_sync_aggregate(mut state: types.BeaconState, s: spec.Spec, mut c: Context, aggregate: types.SyncAggregate) fails { Invalid } {
+    let seats = expect_sync_committee(state, s, mut c, aggregate)?
     let (reward, proposer_reward) = get_sync_rewards(state, s, mut c)?
     let proposer = c.proposer(state, s)?
-    // The proposer's part can wait, unless its own balance is looked at.
-    let waiting: u64 = 0
-    for i in 0..committee.len() {
-        if committee[i] == proposer {
-            increase_balance(mut state, proposer, waiting)?
-            waiting = 0
-        }
-        if aggregate.sync_committee_bits.get(i) {
-            increase_balance(mut state, committee[i], reward)?
-            waiting = add(waiting, proposer_reward)?
+    check(proposer < state.balances.len(), "there is no such validator")?
+    let bits = aggregate.sync_committee_bits
+    let places: Vec<u64> = Vec.with_capacity(seats.order.len())
+    for (index, _) in seats.order {
+        check(index < state.balances.len(), "there is no such validator")?
+        places.push(index)
+    }
+    // Each one's balance only depends on their own seats, in their order, so it is changed once and for
+    // all. The proposer gets something for each signature, too.
+    let next: u64 = 0
+    let is_too_much = false
+    state.balances.edit_at(places) { index, mut balance =>
+        let (_, seat) = seats.order[next]
+        next += 1
+        if index == proposer { return }
+        if !bits.get(seat) {
+            balance = balance.saturating_sub(reward)
+        } else if balance > std.u64.MAX - reward {
+            is_too_much = true
         } else {
-            decrease_balance(mut state, committee[i], reward)?
+            balance += reward
         }
     }
-    increase_balance(mut state, proposer, waiting)?
+    check(!is_too_much, "a number gets too large")?
+    let balance = state.balances.at(proposer)
+    for i in 0..seats.indices.len() {
+        let is_own = seats.indices[i] == proposer
+        if bits.get(i) {
+            balance = add(balance, if is_own { reward } else { 0 })?
+            balance = add(balance, proposer_reward)?
+        } else if is_own {
+            balance = balance.saturating_sub(reward)
+        }
+    }
+    state.balances.set(proposer, balance)
 }

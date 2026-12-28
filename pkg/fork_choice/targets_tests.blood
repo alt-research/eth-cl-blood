@@ -1,7 +1,7 @@
 /// The sums of votes that go from block to block.
 namespace fork_choice
 
-priv const NO_SUMS: Targets = Targets { active: 0, previous: 0, current: 0 }
+priv fn no_sums() -> Targets { Targets { active: 0, previous: 0, current: 0, slashed: [] } }
 
 /// A state with validators of all kinds: some slashed, some not active yet or no longer.
 priv fn mixed_state(s: spec.Spec, mut dice: Dice, count: u64) -> types.BeaconState {
@@ -37,15 +37,20 @@ test "sums that follow each block are those of all votes" {
     let dice = Dice { state: 11 }
     for count in [1u64, 7, 8, 9, 64, 131] {
         let state = mixed_state(s, mut dice, count)
-        let sums = sums_of(state, s) ?? NO_SUMS
+        let sums = sums_of(state, s) ?? no_sums()
         for _ in 0..20 {
             let before = ssz.Live.share(state)
+            let counted = transition.Counted { attesters: [], previous_target: 0, current_target: 0 }
             for i in 0..count {
                 let is_active = state.current_epoch_participation.at(i) != 0
+                let balance = state.validators.at(i).effective_balance
+                let had = (has_target(state.previous_epoch_participation.at(i)), has_target(state.current_epoch_participation.at(i)))
                 if is_active && dice.roll(7) == 0 { state.current_epoch_participation.set(i, state.current_epoch_participation.at(i) | dice.roll(8).to_u8()) }
                 if is_active && dice.roll(7) == 0 { state.previous_epoch_participation.set(i, state.previous_epoch_participation.at(i) | dice.roll(8).to_u8()) }
+                if has_target(state.previous_epoch_participation.at(i)) && !had.0 { counted.previous_target += balance }
+                if has_target(state.current_epoch_participation.at(i)) && !had.1 { counted.current_target += balance }
             }
-            sums = targets_after(sums, before, state)
+            sums = targets_after(sums, counted, before, state)
             let all = sums_of(state, s)
             assert all is .Some(right) && sums == right
             ssz.Live.release(move before)
@@ -90,5 +95,114 @@ test "whoever isn't active or is slashed never counts, whatever the flags say" {
     }
     let sums = sums_of(state, s)
     ssz.Live.release(move state)
-    assert sums == .Some(Targets { active: 1001, previous: 101, current: 1 })
+    assert sums == .Some(Targets { active: 1001, previous: 101, current: 1, slashed: [3] })
+}
+
+test "the sums are the same for more validators than one task looks at" {
+    let s = network(.Fulu)
+    let dice = Dice { state: 13 }
+    let count = LOOKED_AT_ONCE + 77
+    let state = mixed_state(s, mut dice, count)
+    let ours = sums_of(state, s) ?? no_sums()
+    let sums = no_sums()
+    for i in 0..count {
+        let v = state.validators.at(i)
+        let is_active = v.activation_epoch <= 5 && v.exit_epoch > 5
+        let was_active = v.activation_epoch <= 4 && v.exit_epoch > 4
+        if is_active { sums.active += v.effective_balance }
+        if v.slashed {
+            if is_active || was_active { sums.slashed.push(i.to_u32()) }
+            continue
+        }
+        if was_active && state.previous_epoch_participation.at(i) & 2 != 0 { sums.previous += v.effective_balance }
+        if is_active && state.current_epoch_participation.at(i) & 2 != 0 { sums.current += v.effective_balance }
+    }
+    // One without flags.
+    state.validators.push(ssz.Ssz.zero<types.Validator>(s))
+    let is_refused = sums_of(state, s) is .None
+    ssz.Live.release(move state)
+    assert ours == sums && sums.slashed.len() > 1000 && is_refused
+}
+
+priv fn begin_quietly(mut store: Store, signed: types.SignedBeaconBlock) -> Option<Begun> needs { bls.Blst } {
+    match move (try store.begin_block(signed, true)) { .Ok(begun) => move begun, .Err(_) => .None }
+}
+
+/// What is wrong with how the votes in blocks are counted. In the second store, nobody says who voted.
+priv fn try_block_votes(mut all: Store, mut few: Store) -> str needs { bls.Blst } fails { transition.Invalid } {
+    let _ = grow_both(mut all, mut few, 3, 64)?
+    all.on_tick(6 * 6000)
+    few.on_tick(6 * 6000)
+    let votes: Vec<types.Attestation> = []
+    for place in 1..4 { votes.push(lone_vote(mut all, place, place, place != 2)?) }
+    let full = block_after(mut all, 3, 4) { mut b => for vote in votes { b.body.attestations.items.push(vote.clone()) } }?
+    // A refused block with votes, and then one without any.
+    let wrong = full.clone()
+    wrong.message.state_root = [1; 32]
+    let empty = block_after(mut all, 3, 4) { mut _b => () }?
+    let later = block_after(mut all, 3, 5) { mut b => for vote in votes { b.body.attestations.items.push(vote.clone()) } }?
+    for signed in [wrong, empty, later] {
+        if move begin_quietly(mut all, signed) is .Some(begun) { all.finish_block(signed, move begun, .Valid)? }
+        if move begin_quietly(mut few, signed) is .Some(begun) {
+            begun.attesters = []
+            few.finish_block(signed, move begun, .Valid)?
+        }
+    }
+    if all.blocks.len() != 6 || few.blocks.len() != 6 { return "${all.blocks.len()} blocks" }
+    for place in 4..6 {
+        let right = targets_of(all.state(place), all.rules[all.blocks[place].fork.index()])?
+        if (right.current > 0) != (place == 5) { return "the test has no votes" }
+        if all.blocks[place].targets != .Some(right) { return "the sums after block $place are wrong" }
+    }
+    let heard: [u64; 6] = [0; 6]
+    for i in 0..few.messages.len() {
+        if all.messages[i] != few.messages[i] { return "the vote of validator $i is another one" }
+        if few.messages[i].place < 6 { heard[few.messages[i].place.to_u64()] += 1 }
+    }
+    if all.messages.len() != few.messages.len() || heard[1] < 2 || heard[2] != 1 || heard[3] < 2 { return "votes for ${heard[1]}, ${heard[2]} and ${heard[3]}" }
+    if all.head()? == few.head()? && all.tally == few.tally { "" } else { "another head or another sum" }
+}
+
+test "a block's votes count as if someone looked up who voted" {
+    provide { bls.Blst } {
+        for fork in [spec.Fork.Deneb, .Electra, .Fulu] {
+            let why = with_two(fork) { mut all, mut few => try try_block_votes(mut all, mut few) }?
+            std.r#test.assert_eq_str("$fork", why, "")
+        }
+    }
+}
+
+/// What is wrong with the balances that are read before an epoch ends. `is_same` says whether the checkpoint
+/// that they are for is the one that becomes justified.
+priv fn try_weighing(mut plain: Store, mut ready: Store, is_same: bool) -> str needs { bls.Blst } fails { transition.Invalid } {
+    let _ = grow_both(mut plain, mut ready, 10, 64)?
+    let first = types.Checkpoint { epoch: 1, root: ready.blocks[8].root }
+    let other = types.Checkpoint { epoch: 1, root: ready.blocks[7].root }
+    ready.unrealized_justified = first
+    let _ = ready.head()?
+    ready.prepare_epoch()?
+    let .Some(weighed) = std.mem.replace(mut ready.next_balances, .None) else { return "nothing is read ahead" }
+    if weighed.checkpoint != first || weighed.each != ready.balances || weighed.sum != 64 * GWEI_32 { return "the wrong balances are read" }
+    // One that is seen again if this list is taken.
+    weighed.each[5] = 77
+    ready.next_balances = .Some(move weighed)
+    plain.unrealized_justified = if is_same { first } else { other }
+    ready.unrealized_justified = plain.unrealized_justified
+    plain.on_tick(16 * 6000)
+    ready.on_tick(16 * 6000)
+    if plain.justified.epoch != 1 { return "nothing is justified" }
+    if plain.head()? != ready.head()? || plain.per_slot != ready.per_slot || plain.balances_at != ready.balances_at { return "another head or another sum" }
+    if ready.next_balances is .Some(_) { return "the list stays" }
+    if (ready.balances[5] == 77) != is_same { return "the list is taken: ${ready.balances[5] == 77}" }
+    ready.balances[5] = GWEI_32
+    if ready.balances == plain.balances { "" } else { "another balance" }
+}
+
+test "balances that are read ahead count only for their own checkpoint" {
+    provide { bls.Blst } {
+        for is_same in [true, false] {
+            let why = with_two(.Deneb) { mut plain, mut ready => try try_weighing(mut plain, mut ready, is_same) }?
+            std.r#test.assert_eq_str("$is_same", why, "")
+        }
+    }
 }

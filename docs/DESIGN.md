@@ -82,7 +82,7 @@ Nobody can change a page by mistake that another state has: `Shared` lends its c
 `ssz.List<T, S>` has the same encoding, limits and roots as `ssz.Seq<T, S>`. It keeps the inner nodes of its hash tree, also in pages, and each change notes the chunk that it touched. The next root sorts the notes and goes up level by level, eight pairs at a time.
 
 - The nodes are kept apart from the items. From Gloas on, long lists are progressive (EIP-7916): they have subtrees of 1, 4, 16 and so on chunks, which don't line up with pages of items.
-- The lowest levels are left out, and hashed again where something changed. For numbers and roots these are three levels. Two take twice the memory and aren't faster. For containers it is their own root. Keeping that takes 65 MB in place of 32 for a million validators and isn't faster either, since finding a neighbour's root in memory costs about as much as its eight hashes. Only items with long lists inside keep theirs.
+- The lowest levels are left out, and hashed again where something changed. For roots these are three levels, for numbers four, and for flags five. Up to 16 chunks of numbers are hashed again faster than a page of nodes is copied for one of them, and a block changes flags on nearly every page, so their lower nodes would be new each time anyway. With three levels for all, a state after a usual block of Hoodi had 4.0 MiB of its own, and has 3.2 now, with the same times. For containers it is their own root. Keeping that takes 65 MB in place of 32 for a million validators and isn't faster either, since finding a neighbour's root in memory costs about as much as its eight hashes. Only items with long lists inside keep theirs.
 - After a cut, the last chunk that is left counts as changed, because its neighbours are gone.
 - If more than a quarter of the chunks of a list of numbers changed, its tree is made anew. For 10,000 random changes to a million participation bytes, 27% of the chunks, following them took 3.3 ms and a new tree 2.9 ms.
 - A new fork can change the form of a list, and the roots of its items. The list remembers for which ones its tree stands.
@@ -126,15 +126,15 @@ The participation takes most of the root after a block: so many random votes tou
 
 | | Validators | Balances | Scores | Participation, epoch before | Participation, this epoch |
 |---|---|---|---|---|---|
-| The first state | 386 + 53 | 13 + 3.3 | 13 + 3.3 | 1.7 + 0.4 | 1.7 + 0.4 |
-| Added by a usual block | 0 | 0.9 + 1.3 | 0 | 0 | 1.3 + 0.4 |
-| Added by the first of an epoch | 0.04 | 13 + 3.3 | 0 | 1.3 + 0.4 | 1.7 + 0.4 |
+| The first state | 386 + 53 | 13 + 1.7 | 13 + 1.7 | 1.7 + 0.1 | 1.7 + 0.1 |
+| Added by a usual block | 0 | 0.9 + 0.9 | 0 | 0 | 1.3 + 0.1 |
+| Added by the first of an epoch | 0.04 | 13 + 1.7 | 0 | 1.3 + 0.1 | 1.7 + 0.1 |
 
-So a state takes about 480 MiB, each further one after a usual block about 4, and one at the start of an epoch about 21. A block changes few balances, but they lie anywhere, so each has a page of 2 KB for itself, and more in the tree. All 403 states together, over 12 epochs, added 1,971 MiB to the program. With one state it had 796 MiB after its start, of which the points of all public keys are 159, and at most 1,151 MiB later, since the end of an epoch needs room to work in.
+So a state takes about 475 MiB, each further one after a usual block 3.2, and one at the start of an epoch about 19. A block changes few balances, but they lie anywhere, so each has a page of 2 KB for itself, and more in the tree. Pages of 512 bytes were tried: copies with such changes then took 4% less memory together, for the pages need a larger tree of their own, but a change with its root took 5.0 to 7.0 ms in place of 3.8 to 6.1. So they stayed. All 403 states together, over 12 epochs, added 1,642 MiB to the program. With one state it had 791 MiB after its start, of which the points of all public keys are 159. Without copies it has at most 1,151 MiB later, since the end of an epoch needs room to work in.
 
 ### What could be better
 
-- A validator takes 232 bytes in memory, because the type has the keys of both of its forms. Until Izar, only 121 bytes of that are in use. A registry with one form at a time would need about half of the 252 MB. If keys and addresses were also apart from the numbers, a change of an epoch or balance would leave them shared. Neither is built or measured.
+- A validator takes 232 bytes in memory, because the type has the keys of both of its forms. Until Izar, only 121 bytes of that are in use. On Hoodi, the registry is 386 of the 475 MiB of a state, so one with one form at a time would save about 185. If keys and addresses were also apart from the numbers, a change of an epoch or balance would leave them shared. Neither is built or measured, and both would change all code that reads validators.
 - A changed validator is hashed alone. Eight changed ones side by side could use the vectors at every level.
 - Dropping the first items of a queue makes the whole list and its tree anew.
 
@@ -154,6 +154,15 @@ The official tests only have updates that are right. The refusals are tested on 
 
 Processing doesn't check signatures. It leaves claims in the context, each with who signed what, and `Context.verify_claims` checks all of them in one batch. A caller that refuses a block drops them.
 
+`apply_block_parallel` does all of it for a block from someone else, with its signatures and its state's root. With six threads, a block of Hoodi and its root took 8 ms, and then its signatures 6. Now both run at the same time:
+
+- The proposer's signature comes first and alone, since that is the cheapest way to refuse a block.
+- What else a block claims depends only on the state before it, for nearly all kinds: the RANDAO, votes, the sync committee, votes about payloads, the bid. These claims are made ahead. Other threads check them while this one applies the block.
+- What needs the block's own changes or comes seldom, such as exits and slashings, is checked after it.
+- If something among the claims ahead is wrong, that only counts if the block has then made exactly these claims. Otherwise all of its claims are checked again, in the block's order. So work ahead can take longer, but can't change which blocks are valid, or the reason that is given. Tests compare both ways for each kind of signature, for mistakes that leave no claim, and for claims that were made up ahead.
+
+If a block is refused, its state is of no more use, and the caller goes on with a copy that it shared before. `apply_known_block_parallel` is for blocks whose signatures were right before. It still checks the signatures of deposits: a block with a wrong one is valid, but the deposit is lost, so they decide what the state is.
+
 Most of that check goes into adding up public keys, since a block of a large network has votes of more than 30,000 validators. What makes it faster:
 
 - **Whole committees.** The sum of a whole committee is kept, and the keys of those who didn't vote are taken off it. `Context.learn_committees` makes the sums of a slot while a client waits for the block.
@@ -165,31 +174,33 @@ A function whose name ends in `_parallel` needs `std.tasks.Tasks`, and splits it
 
 Made up states are small, so `conformance replay` also applies the blocks of a real network and compares each state root. It found two mistakes in what the context keeps from one epoch to the next, before the official tests ran again on that version. They notice the first one, with old effective balances, in 20 cases. The second one, in `learn_committees`, only shows when a client works ahead.
 
-All 403 blocks of Hoodi (1.74 million validators) and 423 of Sepolia (2,089) give the right state roots, with one thread and with six. Medians in milliseconds, without the first 32 blocks. The first of an epoch includes the end of the epoch before it. Where there are several numbers, each is another run:
+All 403 blocks of Hoodi (1.74 million validators) and 423 of Sepolia (2,089) give the right state roots, with one thread and with six. Each block of these was also tried with a wrong signature first, and refused without a trace. Medians in milliseconds, without the first 32 blocks. The first of an epoch includes the end of the epoch before it. Where there are several numbers, each is another run:
 
 | `conformance replay` | Threads | Hoodi, a block | Hoodi, first of an epoch | Sepolia, a block | Sepolia, first of an epoch |
 |---|---|---|---|---|---|
-| Before | 1 | 32, 32 | 298, 298 | 5.7, 5.8 | 38, 39 |
-| Now | 1 | 31 | 183 | 5.8 | 22 |
-| Before | 6 | 18, 18, 17 | 284, 284, 272 | 3.0, 3.0, 3.3 | 36, 36, 37 |
-| Now | 6 | 14, 27, 14 | 80, 164, 83 | 3.0, 3.0, 3.5 | 7.7, 7.8, 8.7 |
-| Before, with the committees added up ahead | 6 | 16, 18, 16 | 283, 331, 277 | 3.0, 3.0, 3.2 | 36, 36, 36 |
-| Now, with the committees and the next epoch made ahead | 6 | 12, 13, 12 | 14, 13, 13 | 2.9, 2.9, 3.6 | 3.0, 3.0, 3.7 |
+| Before | 1 | 32 | 187 | 5.7 | 22 |
+| Now | 1 | 24 | 167 | 5.9 | 21 |
+| Before | 6 | 14.8, 14.6, 14.5 | 84, 89, 83 | 3.8, 2.9, 2.9 | 9.8, 7.6, 7.7 |
+| Now | 6 | 8.1, 8.3, 8.3 | 77, 80, 80 | 3.4, 2.8, 2.7 | 7.4, 6.5, 6.3 |
+| Before | 16 | 13.6, 13.9, 14.3 | 75, 75, 77 | 3.1, 3.2, 3.4 | 7.2, 7.6, 7.5 |
+| Now | 16 | 6.8, 6.2, 6.6 | 70, 69, 70 | 2.7, 3.3, 2.9 | 5.8, 5.9, 6.0 |
 
-"Before" is the version that first added up keys on several threads. The one before that, with one thread, took 64 ms for a block of Hoodi. An EPYC 7B12 with 32 threads on 16 cores ran these at the lowest priority. With six threads, the old and the new program took turns three times within seven minutes. The load average was between 2 and 5 at first, counting ours, and between 4 and 22 from the second round on, which the numbers of that round show. With one thread, each took turns with a version between them, which was as fast in both hours.
+"Before" had the block and its signatures one after the other. An EPYC 7B12 with 32 threads on 16 cores ran these at the lowest priority, and both programs took turns three times within ten minutes, each only when the load average was below 3. With one thread there was one run each.
 
-The parts of one run each, on Hoodi:
+With the committees and the next epoch made ahead, six threads took 12.9 and 12.7 ms for a usual block before, and take 6.6 and 6.8 now. The first of an epoch took 13.3 and 13.9, and takes 6.8 and 7.1.
+
+The parts of a block of Hoodi with the program from before, which did one after the other, medians in milliseconds:
 
 | | A block, 1 thread | A block, 6 threads | First of an epoch, 1 thread | First of an epoch, 6 threads |
 |---|---|---|---|---|
-| Slots before it | 0 | 0.1 | 98 | 53 |
-| The block itself | 3.8 | 4.1 | 4.0 | 4.3 |
-| Root of the state | 7.4 | 3.7 | 61 | 17 |
+| Slots before it | 0 | 0.1 | 97 | 54 |
+| The block itself | 4.0 | 4.2 | 4.2 | 4.4 |
+| Root of the state | 7.5 | 3.7 | 62 | 18 |
 | Public keys | 14 | 3.9 | 14 | 3.9 |
-| The same, if the committees were added up ahead | | 1.9 | | 2.1 |
-| Signatures | 5.7 | 2.2 | 5.9 | 2.1 |
+| The same, if the committees were added up ahead | | 2.0 | | 2.2 |
+| Signatures | 5.7 | 2.3 | 5.7 | 2.3 |
 
-What can be done before a block comes: `Context.learn_committees_parallel` adds up a slot's committees, 3.2 ms with six threads. `Store.prepare_epoch_parallel` takes the head's state over the end of its epoch, and hashes it there. That took 74 to 78 ms with six threads, so a node can do it late in the epoch's last slot. A block only gets that state if it builds on the block that was the head then, and the state root in the block is still compared. If another block comes after all, its epoch's end is done as always.
+What can be done before a block comes: `Context.learn_committees_parallel` adds up a slot's committees, 3.5 ms with six threads. `Store.prepare_epoch_parallel` takes the head's state over the end of its epoch, and hashes it there. That took 78 ms with six threads, so a node can do it late in the epoch's last slot. A block only gets that state if it builds on the block that was the head then, and the state root in the block is still compared. If another block comes after all, its epoch's end is done as always.
 
 ### The keys at the start
 
@@ -208,7 +219,24 @@ What is still slow:
 
 - **The first root** of a state that was just read. It takes 2.1 s for Hoodi on one thread and 0.44 s on six.
 - **The first block of an epoch**, if nobody prepared it. The longest single steps are the shuffle, which has one thread, and writing the balances back.
-- **Usual blocks of a large network.** Our Rattle client's newest version applies a block of Hoodi in about 7 ms with 16 threads, says its own [page of tests](https://github.com/alt-research/eth-cl-rattle/blob/main/docs/TESTS.md), so it is still faster than this one. The block itself has one thread here, and its signatures wait for that. On one thread, its v0.5.1 took 60 and 66 ms, as measured below.
+- **One thread.** Adding up keys takes 14 ms of a usual block of Hoodi, nearly all of it in blst's multiplications.
+- **Small networks.** A block of Sepolia has few keys and few changes. Nearly all of its time are the pairings of two batches, the proposer's and all others, so more threads change little.
+- **Hashes of SHA-256** are made one pair at a time or eight at once in vectors, which take 113 and 84 ns for a pair. Two at once with the processor's own instructions for it, as some libraries do, could be faster than both. That isn't built.
+
+Our Rattle client's newest version applies a block of Hoodi in 6.9 to 7.0 ms with 16 threads, says its own [page of tests](https://github.com/alt-research/eth-cl-rattle/blob/main/docs/TESTS.md) about 109 blocks. That was at another time, and the table above has all blocks, so the two are about as fast. On one thread, its v0.5.1 took 60 and 66 ms, as measured below.
+
+### Real blocks from Izar on
+
+`orb-devnet-1` is a public network that has Izar from its first slot. Its first 600 blocks (slots 1 to 640, 45,216 validators) all give the right roots, with one thread and with six. Medians in milliseconds, without the first 32 blocks. The programs took turns three times on an EPYC 7B12 with 32 threads on 16 cores, at the lowest priority, with a load of 14 to 22 from others:
+
+| | Threads | A block | First of an epoch |
+|---|---|---|---|
+| Before | 1 | 21, 21, 22 | 44, 46, 48 |
+| Now | 1 | 15, 14, 13 | 33, 29, 28 |
+| Before | 6 | 10.9, 11.0, 10.6 | 33, 33, 32 |
+| Now | 6 | 5.8, 5.6, 6.1 | 19, 19, 20 |
+
+What made the difference: eight signatures are checked [side by side](#signatures), the attesting set of an epoch draws the hashes of its many lots together (1.7 ms in place of 7.7), and signatures are checked beside the block. With one thread, most of what is left is the root of the block's body, 2.2 ms for all its signatures, and Keccak. Our Rattle client took 35 ms for each of these blocks on one thread in an earlier run.
 
 ## The program
 
@@ -572,6 +600,8 @@ A `PublicKey` is always a point of the right group and never infinity, and a `Si
 
 A batch multiplies each signature with a random factor of 64 bits. Without the factors, two wrong signatures whose sum is right would pass. Signatures of the same message are added up after that, with their keys, so that all of them take one pairing.
 
+**From Izar on**, a signature is a leanXMSS one, and each vote brings its own. Checking one takes 126 Keccak hashes, each of which needs the one before. So `xmss.verify_all` checks eight signatures side by side, with a lane of each vector for one of them. The digits of every signature have the same sum, so all lanes take the same number of steps, though their chains differ in length: a lane begins its next chain when it is done with one. Eight took 151 to 165 µs like this and 338 to 355 one by one, on a busy EPYC 7B12. One or two are still checked one by one. A test puts wrong ones in each lane and compares with checks of single ones.
+
 ## Blobs and cells
 
 KZG commitments come from [c-kzg-4844](https://github.com/ethereum/c-kzg-4844), again through a narrow binding of our own. It is the reference code, its blobs were audited in 2023 and its cells in 2025, Prysm, Teku and Nimbus use it, and it is built on the same blst. We build it with our blst v0.3.17, which is one release newer than the one it names. Code of our own would have to do as much and would have had no audit. Blood's `kzg` has no cells.
@@ -606,10 +636,13 @@ The official tests don't notice if only the first cell of a batch is checked, or
 
 `pkg/fork_choice` keeps all blocks since the last final one in a list, each after the one that it builds on. So a few passes over the list take the place of walks from block to block, which the specifications describe.
 
-- **Votes.** Going through a million votes for each head takes longer than all the rest. So each node keeps the balance that votes for it, and a new vote only takes a balance from one node and gives it to another. If more than one in eight votes has moved since the last head, as while a node catches up, all are counted again in one pass instead.
+- **Votes.** Going through a million votes for each head takes longer than all the rest. So each node keeps the balance that votes for it, and a new vote only takes a balance from one node and gives it to another. If more than one in eight votes has moved since the last head, as while a node catches up, all are counted again in one pass instead. Who voted with a block's attestations comes from the state transition (`Context.take_counted`), which found it anyway. Messages and balances are in random places of the memory, so they are read in groups of 32 before they are changed, and many reads run at the same time.
 - **Nodes.** From Gloas on, a block has three nodes: itself, the chain with its payload, and the chain without it. Every block has room for all three, so that the older forks take the same way.
-- **What an epoch would justify.** This depends on all validators, and going through them took longer than the rest of a block. So each block keeps the balance of who attested to the right checkpoints, and the next one of the same epoch only adds those whose vote it brought. A block that slashes someone counts them anew. The official tests compare both ways after every block.
+- **What an epoch would justify.** This depends on all validators, and going through them took longer than the rest of a block. So each block keeps the balance of who attested to the right checkpoints, and the next one of the same epoch only adds those whose vote it brought. The state transition counts them while it sets their flags. Slashed ones don't count here, but they get flags, too, so the sums remember who they are. A block that slashes someone counts everything anew, on all threads. Own tests compare both ways after every block.
+- **The first block of an epoch** needs the state at the epoch's start with its root, these sums, and the balances of the checkpoint that becomes justified. All of that depends only on the head, so `prepare_epoch_parallel` makes it in the slot before. Each part is kept with the checkpoint that it is for, and a block of another branch doesn't get it.
 - **States.** Every block has its state, and they share all pages that didn't change. The states at the start of an epoch are made once and kept for all blocks and votes that need them.
+- **States that rest.** While the chain is well, the last final block is three or four epochs old. Without finality, blocks and their states only become more: Hoodi's take 4 MiB each. So after each block, `rest(head, most)` lets the states of older blocks go. It keeps those of the newest `most` blocks and their parents, the newest ones of the head's chain, the checkpoints, the last four that came back, and the first block's. Of the head's chain, the first state in every eight epochs stays as well, and fewer of them the older they are, so that a day without finality has about ten. Whoever needs another one gets the reason `RESTING`, and can come again after the next revival: `next_revival` gives the work, any thread can `run` it with the blocks from the disk, and `finish_revival` takes the state. Nothing waits for that in between.
+- **Who can ask for them.** A block on an old parent only counts if its proposer signed it, which the last final state is enough to tell. Then it costs one revival at most. Proposers together can wait for 4 states and ask for 16 in an epoch, and whatever nobody has checked for one and 4, so that strangers can't keep a node busy. The store itself always gets what it needs. All votes of an epoch and a branch need the same state, that of their target.
 - **Two halves of a block.** `begin_block` does all checks, and `finish_block` adds the block with the answer of the execution layer. In between, nothing waits.
 
 Times on one thread with a million validators and a chain of 320 blocks that isn't final. Signatures aren't checked here. Other programs used about a quarter of the machine's 32 threads at the time, and these are the best of ten.
@@ -625,6 +658,29 @@ Times on one thread with a million validators and a chain of 320 blocks that isn
 | Head after it | 18 µs |
 
 `speed choice` repeats this.
+
+Times with the same 374 real blocks of Hoodi, 6 threads, with all signatures checked. Before and after the sums came from the state transition, programs taking turns, three rounds, medians in ms. A shared cloud machine with about 20 other busy threads, so these are longer than on a quiet one.
+
+| Block | | Check | Add |
+| --- | --- | --- | --- |
+| Usual one | before | 27 to 35 | 4.7 to 5.4 |
+| | now | 13 to 14 | 2.3 to 2.5 |
+| First of an epoch, prepared | before | 90 to 129 | 62 to 75 |
+| | now | 14 | 8.1 to 8.6 |
+
+Without `prepare_epoch`, the first block of an epoch still takes about 160 and 80 ms there. `conformance store … most=64 ahead` repeats this.
+
+Memory of a store that gets 374 real blocks of Hoodi (1.74 million validators, 12 epochs) while nothing is dropped as final. One run each on a shared cloud machine with 3 threads, in MiB for the whole program, which also has all blocks in memory. `conformance store` repeats this.
+
+| Blocks | All states | `most` = 128 | `most` = 64 |
+| --- | --- | --- | --- |
+| 64 | 1,148 | 1,147 | 1,149 |
+| 128 | 1,394 | 1,393 | 1,245 |
+| 256 | 1,878 | 1,522 | 1,292 |
+| 374 | 2,372 | 1,554 | 1,299 |
+| States at the end | 375 | 131 | 68 |
+
+A state that has to be made again from 62 blocks took 1.7 to 2.0 seconds, about 30 ms for each. Each one that came back had the root that its block says. For states of the last 32 epochs, up to 256 blocks are needed, and for one from a day before up to 2,048, which would take about a minute at this pace. More states in between would take 30 MiB and more each. Fewer than two epochs of blocks (`most` below 64) would make votes on ordinary blocks wait.
 
 ## Gossip
 
