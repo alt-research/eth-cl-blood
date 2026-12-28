@@ -1,0 +1,194 @@
+/// Puts the largest numbers, and others at the edges, into what the official tests have from other
+/// nodes: at each place of an operation, of a block and of a message, one after the other. In this
+/// language a sum that doesn't fit stops the program, also in release builds. So nothing that a peer
+/// chooses may get into one unchecked.
+///
+/// Nobody checks signatures here, since a peer may sign what it likes. What comes out doesn't
+/// matter, only that something does.
+namespace conformance
+
+/// The numbers that are put everywhere, and only the first two of them into whole blocks, which take
+/// longer. The third is an epoch whose first slot is too large by a few.
+priv const EDGES: [u64; 5] = [0xffffffffffffffff, 0x8000000000000000, 0x07ffffffffffffff, 0xfffffffffffffff0, 0]
+
+/// How many places are tried from the start of a file, and from its end. The rest are signatures,
+/// cells and transactions.
+priv const FROM_START: u64 = 3000
+priv const FROM_END: u64 = 400
+
+/// The folder in memory that has the case.
+priv const CASE: str = "/case"
+
+/// Where a signed block has its slot. An honest node looks at that before it goes on to it.
+priv const SLOT_OF_BLOCK: u64 = 100
+
+/// How many numbers were tried, and after how many of them the state was still a right one.
+@derive(Copy)
+priv struct Tried { count: u64, taken: u64 }
+
+/// A file of a case.
+priv struct CaseFile { name: str, bytes: Vec<u8> }
+
+/// The file's bytes with a number at a place.
+priv fn with_number(bytes: Vec<u8>, at: u64, number: u64) -> Vec<u8> {
+    let changed = bytes.clone()
+    std.bytes.store_u64_le_slice(mut changed, at, number)
+    changed
+}
+
+/// The places in a file that get other numbers. Small files have them at each byte.
+priv fn places_in(size: u64, slot: Option<u64>) -> Vec<u64> {
+    let places: Vec<u64> = []
+    let step: u64 = if size <= 700 { 1 } else { 4 }
+    let at: u64 = 0
+    while at + 8 <= size {
+        let is_near = at < FROM_START || size - at <= FROM_END
+        let is_slot = slot is .Some(place) && at < place + 8 && place < at + 8
+        if is_near && !is_slot { places.push(at) }
+        at += step
+    }
+    places
+}
+
+/// Applies the operation or the blocks of the case in memory, and goes on for two epochs, which use
+/// what the state has now. True if it was taken.
+priv fn try_state(network: spec.Spec, runner: str, handler: str, before: types.BeaconState) -> bool
+    needs { std.sys.Fs, bls.Blst, std.tasks.Tasks } {
+    let s = network.clone()
+    let state = ssz.Live.share(before)
+    let is_taken = try {
+        match apply_case(runner, handler, CASE, mut state, mut s)? {
+            .Done => {
+                let c = transition.Context.new(std.crypto.SipKey.from_bytes(FIXED_KEY))
+                let _ = try transition.process_slots(mut state, mut s, mut c, state.slot + 2 * s.slots_per_epoch + 1)
+                true
+            }
+            _ => false,
+        }
+    } catch { _ => false }
+    ssz.Live.release(move state)
+    is_taken
+}
+
+/// The messages that a case of the gossip network asks about, if they aren't also blocks from before.
+priv fn messages_of(place: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, yaml.Error, BadInput } {
+    let Yaml { doc, top } = read_yaml(place, "meta.yaml")?
+    let names: Vec<str> = []
+    let messages = node_at(doc, top, "messages")?
+    for i in 0..doc.child_count(messages) {
+        if doc.at(messages, i) is .Some(message) { names.push(name_at(doc, message, "message")?) }
+    }
+    let blocks = node_at(doc, top, "blocks")?
+    for i in 0..doc.child_count(blocks) {
+        if doc.at(blocks, i) is .Some(entry) {
+            let known = name_at(doc, entry, "block")?
+            names.retain { name => name != known }
+        }
+    }
+    names
+}
+
+/// The state that a case starts from, except for one of the gossip network, which makes it itself.
+priv fn read_before(s: spec.Spec, place: str, is_gossip: bool) -> Option<types.BeaconState>
+    needs { std.sys.Fs } fails { std.sys.IoError, snappy.Error, ssz.Fault } {
+    if is_gossip { return .None }
+    .Some(ssz.Live.read<types.BeaconState>(s, read_packed(place, "pre")?)?)
+}
+
+priv fn release_before(move before: Option<types.BeaconState>) {
+    if move before is .Some(state) { ssz.Live.release(move state) }
+}
+
+/// Tries all places of all files of a case that come from others.
+priv fn try_case(s: spec.Spec, runner: str, handler: str, place: str, setup: kzg.Setup, says_all: bool) -> Tried
+    needs { std.sys.Fs, std.sys.Stdio, bls.Blst, kzg.Ckzg, std.tasks.Tasks }
+    fails { std.sys.IoError, snappy.Error, ssz.Fault, yaml.Error, BadInput } {
+    let is_gossip = runner == "networking"
+    let network = if is_gossip { s.clone() } else { read_network(s, place)? }
+    network.checks_signatures = false
+    let files: Vec<CaseFile> = []
+    for entry in std.sys.Fs.list(place)? { files.push(CaseFile { name: entry.name.clone(), bytes: std.sys.Fs.read("$place/${entry.name}")? }) }
+    let targets: Vec<str> = []
+    if is_gossip {
+        targets = messages_of(place)?
+    } else {
+        for file in files {
+            if file.name.ends_with(".ssz_snappy") && !file.name.starts_with("pre.") && !file.name.starts_with("post.") {
+                targets.push(file.name[..file.name.len() - ".ssz_snappy".len()].clone())
+            }
+        }
+    }
+    let before = move read_before(network, place, is_gossip)?
+    defer release_before(move before)
+    let tried = Tried { count: 0, taken: 0 }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(CASE)?
+        for file in files { std.sys.Fs.write("$CASE/${file.name}", file.bytes)? }
+        for target in targets {
+            let right = read_packed(CASE, target)?
+            let path = "$CASE/$target.ssz_snappy"
+            let slot: Option<u64> = if runner == "sanity" { .Some(SLOT_OF_BLOCK) } else { .None }
+            for at in places_in(right.len(), slot) {
+                for number in EDGES[..if runner == "sanity" { 2 } else { EDGES.len() }] {
+                    if says_all { std.sys.Stdio.write_out("$target at $at: $number\n")? }
+                    std.sys.Fs.write(path, snappy.compress(with_number(right, at, number))?)?
+                    tried.count += 1
+                    if before is .Some(state) {
+                        if try_state(network, runner, handler, state) { tried.taken += 1 }
+                    } else {
+                        let _answer: Option<Option<Option<str>>> = try run_gossip(network, CASE, setup)
+                    }
+                }
+            }
+            std.sys.Fs.write(path, snappy.compress(right)?)?
+        }
+    }
+    tried
+}
+
+/// Tries the operations, the blocks and the messages of the consensus specs' tests, which `args[1..]`
+/// may narrow down. With the name of one case, it says each place before it tries it.
+pub fn run_numbers(args: Vec<str>) -> Tally
+    needs { std.sys.Fs, std.sys.Stdio, bls.Blst, kzg.Ckzg, std.tasks.Tasks } fails { std.sys.IoError, kzg.Error } {
+    let sum = Tally {}
+    let setup = kzg.Setup.load(0)?
+    defer setup.free()
+    for preset in wanted(args[1], args, 2)? {
+        for name in wanted("${args[1]}/$preset", args, 3)? {
+            let .Some(fork) = spec.Fork.from_name(name) else { continue }
+            let s = if preset == "mainnet" { spec.Spec.mainnet(fork) } else { spec.Spec.minimal(fork) }
+            for runner in ["operations", "sanity", "networking"] {
+                let folder = "${args[1]}/$preset/$name/$runner"
+                if args.len() > 4 && args[4] != runner || !std.sys.Fs.exists(folder)? { continue }
+                let all = Tried { count: 0, taken: 0 }
+                for handler in std.sys.Fs.list(folder)? {
+                    if runner == "sanity" && handler.name != "blocks" || runner == "networking" && !handler.name.starts_with("gossip_") { continue }
+                    for suite in std.sys.Fs.list("$folder/${handler.name}")? {
+                        for case in std.sys.Fs.list("$folder/${handler.name}/${suite.name}")? {
+                            if args.len() > 5 && args[5] != case.name { continue }
+                            let place = "$folder/${handler.name}/${suite.name}/${case.name}"
+                            // The last line of a run that stops says where to look.
+                            if args.len() > 4 { std.sys.Stdio.write_out("$place\n")? }
+                            let wrong: Option<str> = try {
+                                let tried = try_case(s, runner, handler.name, place, setup, args.len() > 5)?
+                                all.count += tried.count
+                                all.taken += tried.taken
+                                .None
+                            } catch {
+                                std.sys.IoError { .. } => .Some("one of its files doesn't read"),
+                                ssz.Fault { at } => .Some("the state doesn't decode at $at"),
+                                BadInput { what } => .Some("the test has no $what"),
+                                yaml.Error { .. } => .Some("one of its files isn't YAML"),
+                                e => .Some("one of its files doesn't unpack: $e"),
+                            }
+                            sum.note(place, wrong)?
+                        }
+                    }
+                }
+                let taken = if runner == "networking" { "" } else { ", ${all.taken} of them taken" }
+                std.sys.Stdio.write_out("$preset $name $runner: ${all.count} numbers$taken\n")?
+            }
+        }
+    }
+    sum
+}
