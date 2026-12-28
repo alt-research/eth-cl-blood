@@ -29,6 +29,7 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | Which messages from the gossip network a node passes on, of all forks | 3,629 of 3,629 `gossip_*` cases of `networking` |
 | What a validator must not sign (EIP-3076), with a record on disk | 38 of 38 cases |
 | Who breaks the rules: two blocks for a slot, two votes for a target, votes that surround others | There are none for this. In 268,800 random histories, it found the same as a slow search |
+| Payloads from builders: MEV-Boost and relays up to Fulu, and builders asked directly from Gloas on | 19 of 19 examples of the [builder API](https://github.com/ethereum/builder-specs), in SSZ and JSON |
 | Blocks, payloads, blobs, columns and states on disk, which survive a stop at any write | The blocks, states and sidecars of 1,888 of these tests come back as they were |
 | Keystores and keys from seeds (EIP-2333, 2334, 2335 and BIP-39) | the examples in these EIPs |
 | The Beacon API for validators, explorers and light clients, on an HTTP server of its own. No node stands behind it yet | 751 of 751 chains of `sanity`, `finality` and `random` (minimal) are answered as the files say, and the JSON of all containers agrees with the values of 63,482 of 63,482 cases of `ssz_static` (minimal) |
@@ -81,6 +82,7 @@ The program names each case that fails, and counts those that it can't run yet.
 | `pkg/payload_hash` | The block hash of an execution payload, and the blobs that it names |
 | `pkg/engine` | Calls to an execution client as bytes, and the reading of its answers |
 | `pkg/engine_link` | Sends these calls over HTTP |
+| `pkg/builder_link` | Bids from builders: asking, checking, choosing, and when to stop asking |
 | `pkg/secp256k1` | Signatures, recovery and key agreement for the network layer |
 | `pkg/discv5` | Node records and node discovery v5.1, without a socket |
 | `pkg/discv5_udp` | The socket and the clock for it |
@@ -102,4 +104,4 @@ The program names each case that fails, and counts those that it can't run yet.
 
 ## Licenses
 
-GPL-3.0-only, see [LICENSE](LICENSE). The folder `.claude/skills/blood` holds the instructions for coding agents from the [Blood repository](https://github.com/anomalyco/blood) at v0.0.25, under its MIT license. The text in `pkg/kzg/trusted_setup.blood` is the file `src/trusted_setup.txt` of c-kzg-4844 v2.1.8, under the Apache License 2.0. `pkg/engine/examples.jsonl` has the examples of the [Engine API](https://github.com/ethereum/execution-apis), and `pkg/engine/calls.jsonl` has calls from the tests of the [execution specs](https://github.com/ethereum/execution-specs), both CC0.
+GPL-3.0-only, see [LICENSE](LICENSE). The folder `.claude/skills/blood` holds the instructions for coding agents from the [Blood repository](https://github.com/anomalyco/blood) at v0.0.25, under its MIT license. The text in `pkg/kzg/trusted_setup.blood` is the file `src/trusted_setup.txt` of c-kzg-4844 v2.1.8, under the Apache License 2.0. `pkg/engine/examples.jsonl` has the examples of the [Engine API](https://github.com/ethereum/execution-apis), and `pkg/engine/calls.jsonl` has calls from the tests of the [execution specs](https://github.com/ethereum/execution-specs), both CC0. `pkg/builder_link/examples.jsonl` has the examples of the [builder API](https://github.com/ethereum/builder-specs), also CC0.

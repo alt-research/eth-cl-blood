@@ -342,6 +342,40 @@ The link makes a new connection for each call. Blood's client with connections t
 
 Both payloads have a block access list of 64 KiB. The machine was busy with other work.
 
+## Payloads from builders
+
+A builder is a stranger. It may be slow, silent, wrong or hostile, and all of that must cost no more than its bid. So `builder_link` works on one rule: if anything is in doubt, the block gets the node's own payload.
+
+Like `engine`, most of it has no connection: requests and answers are bytes, and the checks need only the state. `link.blood` sends them, and holds the time.
+
+### Up to Fulu
+
+A builder offers the header of a payload. The proposer signs a block with that header, and then the builder gives the payload, or publishes the block itself from Fulu on.
+
+`check_bid` compares all of the header that the state decides: the parent, the randomness, the time, the number, the withdrawals and the gas limit. Then come the number of blobs, the value and the signature. An empty payload is refused, since it would only take the slot away. `blind` runs the transition with a payload that has all that this looks at, puts the header in its place, and so gets the state's root without the payload.
+
+After the signature there is no way back. The builder can publish the block at any time, so a second one for the slot could be slashed. `Promises` remembers what was signed, and `reveal` sends the same block again until the builder takes it or the time is over. If the payload doesn't come, the slot is lost, and `Grudges` keeps the builder away from the next slots.
+
+### From Gloas on
+
+A bid is part of the chain. `find_direct_bids` asks all builders that the proposer named, at once, and checks each answer against the state: whether the builder is active, can pay, and has signed. What it promises to pay outside the chain counts only as far as the proposer says.
+
+### The choice
+
+`is_worth_more` has the rule of the Beacon API for the boost factor, in 256 bits. `choose` does the same for several offers. If both are worth the same, the own payload wins, and it also wins if the execution client advises against builders.
+
+`breaks` says when nobody should be asked: after more than 3 slots in a row without a payload, or more than a quarter of the last slots, or if the chain hasn't been final for more than 3 epochs. The number of slots that it looks at is random for each node, between one and two epochs, so a builder can't know when it may miss the next one.
+
+### Time
+
+A request's time covers the connection, the head and the whole body, so a builder that sends one byte at a time gains nothing. All requests are under way together. The last 100 ms are kept for the checks, or a silent builder could use up the time of the others. Once the time is over, no further check begins.
+
+Blood's HTTP client looks up names before a request's time starts. A slow name server would hold up the block, so names are looked up by a task of their own, and a request only uses what that has found.
+
+### Tests
+
+The builder specs have 19 examples, each in SSZ and JSON. Answers read from both are the same value, and requests come out as in the examples. A whole block goes from the bid to the state after it, in all forks from Bellatrix to Fulu, and direct bids that are taken also pass the transition in Gloas and Heze. Small builders on this machine are silent, send one byte at a time, flood, break off, redirect, or answer with something else. With eight of them at once, five of which misbehave, both good bids were found after half a second, which is the limit. Of 101 mistakes made on purpose, one at a time, each is noticed by a test.
+
 ## What a node keeps on disk
 
 `storage` keeps signed blocks, payload envelopes, blobs, data columns, states and small named values in files of its own. Blood has two databases, `kv` and `bsqlite`. Both write a large value at least twice, free the space of old ones only by writing the rest anew, and have one user at a time. What a node stores is mostly large, never changes, and gets old all at once. So files that only grow, and that go as a whole, are simpler and write less.
