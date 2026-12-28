@@ -1,0 +1,161 @@
+/// Builders: what our proposers want of them, who hears of it, and what is signed for that. Without
+/// `--builder-proposals`, nothing of this happens, and only the nodes' own payloads are taken.
+namespace validator
+
+/// The longest file about builders.
+priv const LONGEST_BUILDERS: u64 = 16_777_216
+/// How many registrations go into one request.
+priv const FEW_REGISTRATIONS: u64 = 500
+
+/// What our keys want of builders, or nothing if they want none.
+pub fn read_bargains(options: Options) -> Option<validator_core.Bargains> needs { std.sys.Fs } fails { Ending } {
+    if !options.has_builders { return .None }
+    let all = validator_core.Bargains.new(options.min_bid, options.boost_factor)
+    let path = options.builders.clone()
+    if path == "" { return .Some(all) }
+    try { all.read(std.sys.Fs.read_regular_bounded(path, LONGEST_BUILDERS)?.view_of())? } catch {
+        validator_core.BadAnswer { why } => fail Ending { why: "$path can't be used: $why" },
+        error => fail Ending { why: "$path can't be read: $error" },
+    }
+    .Some(all)
+}
+
+/// Whether we take builders' payloads.
+pub fn Desk.has_builders(desk: Desk) -> bool { desk.book.with { book => book.bargains.is_some() } }
+
+/// What a proposer wants of builders for its block in a slot, as the node is told.
+pub fn builders_for(desk: Desk, duty: validator_core.BlockDuty) -> types.BuilderConfig {
+    desk.book.with { book =>
+        let .Some(all) = book.bargains else { return validator_core.builder_config(validator_core.no_bargain(), duty.pubkey, duty.slot, []) }
+        validator_core.builder_config(all.of(duty.pubkey), duty.pubkey, duty.slot, book.auths)
+    }
+}
+
+/// What a builder was told, or couldn't be told yet.
+pub struct ToBuilder { entry: types.BuilderPreferencesEntry, tries: u64 }
+
+fn ToBuilder.slot(one: ToBuilder) -> u64 { one.entry.auth.message.slot }
+
+/// Whether both say the same to the same builder.
+priv fn says_the_same(a: types.BuilderPreferencesEntry, b: types.BuilderPreferencesEntry) -> bool {
+    a.proposer_pubkey == b.proposer_pubkey && a.url == b.url && a.max_execution_payment == b.max_execution_payment
+        && a.auth.message.slot == b.auth.message.slot && a.auth.message.data.items == b.auth.message.data.items
+}
+
+/// Tells the nodes, and through them the builders, who gets the fees of our validators' blocks and how much
+/// gas they may use, until Fulu. It's said again in each epoch, as nodes and builders forget it, but signed
+/// again only if something has changed.
+pub fn register(desk: Desk, mut planned: Planned, slot: u64, epoch: u64, until: u64)
+    needs { Nodes, validator_core.Signer, Diary, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let chain: view validator_core.Chain = desk.plan.chain
+    let s: view spec.Spec = chain.spec
+    if !desk.has_builders() || s.fork_at(epoch) >= spec.Fork.Gloas { return }
+    let wanted = desk.book.with { book => [(one.pubkey, book.per_key.wants(one.pubkey)) for one in book.ours if book.lookout.may_sign(one.pubkey)] }
+    if wanted.is_empty() || planned.registered == .Some((epoch, wanted.len())) { return }
+    // Relays don't take one from before the genesis.
+    let now = std.num.max(now_ms(), desk.plan.clock.genesis) / 1000
+    let all: Vec<types.SignedValidatorRegistration> = []
+    let new: Vec<types.ValidatorRegistration> = []
+    for i in 0..wanted.len() {
+        let (pubkey, wants) = wanted[i]
+        // Mostly they are the same validators as before, in the same order.
+        let known: view Vec<types.SignedValidatorRegistration> = planned.registrations
+        let old: Option<types.SignedValidatorRegistration> = if i < known.len() && known[i].message.pubkey == pubkey { .Some(known[i]) } else { known.find({ one => one.message.pubkey == pubkey }) }
+        if old is .Some(old) && old.message.fee_recipient == wants.fee_recipient && old.message.gas_limit == wants.gas_limit { all.push(old); continue }
+        // Of two, the later one counts, so a change within the same second needs another time.
+        let after = if old is .Some(old) { old.message.timestamp + 1 } else { 0 }
+        new.push(types.ValidatorRegistration { fee_recipient: wants.fee_recipient, gas_limit: wants.gas_limit, timestamp: std.num.max(now, after), pubkey })
+    }
+    let seals = sign_old(desk, [(one.pubkey, chain.registration(one)) for one in new])
+    for i in 0..new.len() {
+        let .Some(signature) = seals[i] else { continue }
+        all.push(types.SignedValidatorRegistration { message: new[i], signature })
+    }
+    let are_all_told = true
+    let from: u64 = 0
+    while from < all.len() {
+        let told = tell_all(desk, validator_core.send_registrations(s, all[from..std.num.min(from + FEW_REGISTRATIONS, all.len())]), until)
+        if told.count == 0 { are_all_told = false }
+        if told.why != "" { Diary.write("slot $slot: a node didn't take what builders should know of our validators: ${told.why}") }
+        from += FEW_REGISTRATIONS
+    }
+    planned.registrations = all
+    if are_all_told { planned.registered = .Some((epoch, wanted.len())) }
+}
+
+/// Signs what each builder needs that our next proposers ask themselves, from Gloas on, and has the nodes
+/// tell the builders how much they may pay outside the chain. Without the signature a builder isn't asked,
+/// but without the rest it is.
+pub fn tell_builders(desk: Desk, mut planned: Planned, slot: u64, epoch: u64, until: u64)
+    needs { Nodes, validator_core.Signer, Diary, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let chain: view validator_core.Chain = desk.plan.chain
+    planned.told_builders.retain { one => one.slot() > slot }
+    planned.to_builders.retain { one => one.slot() > slot }
+    desk.book.with { mut book => book.auths.retain { one => one.slot >= slot } }
+    if !desk.has_builders() { return }
+    for at in [epoch, epoch + 1] {
+        // Nobody has said yet how a post-quantum key would sign for a builder.
+        let fork = chain.spec.fork_at(at)
+        if fork < spec.Fork.Gloas || fork >= spec.Fork.Izar { continue }
+        for duty in desk.book.with({ book => book.duties.blocks_of(at) }).0 {
+            if duty.slot <= slot { continue }
+            sign_for_builders(desk, duty)
+            let entries = desk.book.with { book =>
+                let entries: Vec<types.BuilderPreferencesEntry> = []
+                let .Some(all) = book.bargains else { return entries }
+                for one in all.of(duty.pubkey).builders {
+                    if validator_core.builder_entry(one, duty.pubkey, duty.slot, book.auths) is .Some(entry) { entries.push(entry.clone()) }
+                }
+                entries
+            }
+            for entry in entries {
+                if planned.told_builders.any({ old => says_the_same(old.entry, entry) }) || planned.to_builders.any({ old => says_the_same(old.entry, entry) }) { continue }
+                planned.to_builders.push(ToBuilder { entry: entry.clone(), tries: 0 })
+            }
+        }
+    }
+    // A builder that is away hears of it now and then, and the others not again.
+    if !planned.to_builders.any({ one => one.tries < TRIES }) && slot % TRIES != 0 { return }
+    let still: Vec<ToBuilder> = []
+    for fork in [spec.Fork.Gloas, spec.Fork.Heze] {
+        let part = [one.clone() for one in planned.to_builders if chain.fork_of(one.slot()) == fork]
+        if part.is_empty() { continue }
+        let told = tell_all(desk, validator_core.send_builder_preferences(chain.spec.at(fork), [one.entry.clone() for one in part]), until)
+        let are_new = false
+        let count: u64 = 0
+        for i in 0..part.len() {
+            let one = part[i].clone()
+            let is_taken = if told.left is .Some(places) { !places.contains(i) } else { false }
+            one.tries += 1
+            if is_taken { planned.told_builders.push(one); continue }
+            if one.tries == 1 { are_new = true }
+            count += 1
+            still.push(one)
+        }
+        if are_new { Diary.write("slot $slot: $count of ${part.len()} times a builder wasn't told what a proposer wants: ${told.why}") }
+    }
+    planned.to_builders = still
+}
+
+/// Signs for the builders that a proposer asks for a slot, once for all that have the same data.
+priv fn sign_for_builders(desk: Desk, duty: validator_core.BlockDuty) needs { validator_core.Signer, Diary, std.sys.Fs } {
+    let missing = desk.book.with { book =>
+        let missing: Vec<Vec<u8>> = []
+        let .Some(all) = book.bargains else { return missing }
+        if !book.lookout.may_sign(duty.pubkey) { return missing }
+        for one in all.of(duty.pubkey).builders {
+            let has_one = book.auths.any({ old => old.slot == duty.slot && old.pubkey == duty.pubkey && old.auth_data == one.auth_data })
+            if !has_one && !missing.contains(one.auth_data) { missing.push(one.auth_data.clone()) }
+        }
+        missing
+    }
+    if missing.is_empty() { return }
+    let signatures = sign_old(desk, [(duty.pubkey, desk.plan.chain.request_auth(validator_core.auth_for(data, duty.slot))) for data in missing])
+    desk.book.with { mut book =>
+        for i in 0..missing.len() {
+            if signatures[i] is .Some(signature) {
+                book.auths.push(validator_core.SignedAuth { slot: duty.slot, pubkey: duty.pubkey, auth_data: missing[i].clone(), signature })
+            }
+        }
+    }
+}

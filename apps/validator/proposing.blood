@@ -1,4 +1,4 @@
-/// Blocks. A node makes each one, with a payload of its own.
+/// Blocks. A node makes each one, with a payload of its own or, if the user wants that, with a builder's.
 namespace validator
 
 /// How long one node may take for a block before the next one is asked as well, in milliseconds.
@@ -12,12 +12,69 @@ priv fn reveal(desk: Desk, duty: validator_core.BlockDuty) -> Option<validator_c
     .Some(.Signature(proof))
 }
 
+/// What a node has made for us.
+priv enum Made {
+    /// A block with the node's own payload.
+    Whole { contents: validator_core.Contents }
+    /// One with a builder's payload, until Fulu, of which it has only the header.
+    Blinded { blinded: validator_core.Blinded }
+    /// One that takes a builder's bid, from Gloas on. The builder is told if the node asked it itself.
+    Bid { contents: validator_core.Contents, url: str }
+}
+
+/// Which block it is, as slashing protection sees it.
+priv fn Made.promise(made: Made, chain: validator_core.Chain) -> validator_core.Slashable {
+    match made {
+        .Whole { contents } | .Bid { contents, .. } => chain.block(contents.block),
+        .Blinded { blinded } => chain.blinded_block(blinded.block),
+    }
+}
+
+/// Reads what a node has made, and checks that it's what we asked for. A builder's payload is only taken if
+/// the user wants that. `config` has the builders that we named.
+priv fn read_made(desk: Desk, s: spec.Spec, answer: Answer, duty: validator_core.BlockDuty, reveal: validator_core.Reveal, heads: validator_core.Heads, config: types.BuilderConfig) -> Result<Made, str> {
+    let is_bid = s.has(.Gloas) && answer.has_payload == .Some(false)
+    if (is_bid || answer.is_blinded) && !desk.has_builders() { return .Err("its block has no payload") }
+    if answer.fork is .Some(fork) && fork != s.fork { return .Err("its block is of the fork ${fork.name()}") }
+    try {
+        if answer.is_blinded {
+            let blinded = validator_core.Blinded.read(s, answer.body.clone())?
+            validator_core.check_blinded(blinded, duty, reveal, heads)?
+            return .Ok(.Blinded { blinded })
+        }
+        if is_bid {
+            let contents = validator_core.Contents.read_bid(s, answer.body.clone())?
+            validator_core.check_bid(s, contents, duty, reveal, recipient_for(desk, duty.slot, duty.pubkey, contents), heads)?
+            // It goes to all nodes, and each connects to it. So it has to be an address that the user has given.
+            let is_ours = config.builders.items.any({ entry => entry.url.text == answer.builder_url })
+            return .Ok(.Bid { contents, url: if is_ours { answer.builder_url.clone() } else { "" } })
+        }
+        let contents = validator_core.Contents.read(s, answer.body.clone())?
+        validator_core.check_block(s, contents, duty, reveal, recipient_for(desk, duty.slot, duty.pubkey, contents), heads)?
+        .Ok(.Whole { contents })
+    } catch { validator_core.Unfit { why } => .Err(why) }
+}
+
 /// Sends a block to all nodes, and from Gloas on also its payload to each that has taken the block. The
 /// payload is signed only then: the block shouldn't wait for that, as it takes a search from Izar on.
-priv fn publish(desk: Desk, duty: validator_core.BlockDuty, contents: validator_core.Contents, seal: validator_core.Seal, until: u64)
+priv fn publish(desk: Desk, duty: validator_core.BlockDuty, made: Made, seal: validator_core.Seal, until: u64)
     needs { Nodes, validator_core.Signer, Diary, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let slot = duty.slot
     let fork = desk.plan.chain.fork_of(slot)
+    let contents = match made {
+        .Whole { contents } => contents,
+        .Blinded { blinded } => {
+            let hash = std.enc.hex_str(blinded.block.body.execution_payload_header.block_hash)
+            say_told(desk, slot, "a block with the payload 0x$hash of a builder", tell_all(desk, validator_core.send_blinded(fork, blinded.signed(seal.bytes)), until))
+            return
+        }
+        .Bid { contents, url } => {
+            // Its builder publishes the payload once it has the block.
+            let bid = contents.block.body.signed_execution_payload_bid.message
+            say_told(desk, slot, "a block with the bid of builder ${bid.builder_index} for ${bid.value} gwei", tell_all(desk, validator_core.send_bid(fork, contents.signed(seal.bytes), url), until))
+            return
+        }
+    }
     let told = tell_all(desk, validator_core.send_block(fork, contents.signed(seal.bytes)), until)
     say_told(desk, slot, "a block", told)
     let .Some(envelope) = contents.envelope else { return }
@@ -81,19 +138,12 @@ priv fn propose(desk: Desk, duty: validator_core.BlockDuty)
     }
     let heads = desk.book.with { book => book.heads.clone() }
     let graffiti = desk.book.with { book => book.per_key.wants(duty.pubkey).graffiti }
-    let made = ask_any<validator_core.Contents>(desk, validator_core.ask_block(s, slot, reveal, graffiti), BLOCK_PATIENCE, end) { answer =>
-        if answer.is_blinded { return .Err("its block has no payload") }
-        if answer.fork is .Some(fork) && fork != s.fork { return .Err("its block is of the fork ${fork.name()}") }
-        try {
-            let contents = validator_core.Contents.read(s, answer.body.clone())?
-            validator_core.check_block(s, contents, duty, reveal, recipient_for(desk, slot, duty.pubkey, contents), heads)?
-            .Ok(contents)
-        } catch { validator_core.Unfit { why } => .Err(why) }
-    }
-    let contents = match made {
-        .Ok(contents) => contents,
+    let config = builders_for(desk, duty)
+    let answer = ask_any<Made>(desk, validator_core.ask_block(s, slot, reveal, graffiti, config), BLOCK_PATIENCE, end) { answer => read_made(desk, s, answer, duty, reveal, heads, config) }
+    let made = match answer {
+        .Ok(made) => made,
         .Err(why) => { Diary.write("slot $slot: no block of validator ${duty.validator_index}: $why"); return }
     }
-    let .Some(seal) = sign_slashable(desk, slot, [(duty.pubkey, chain.block(contents.block))])[0] else { return }
-    publish(desk, duty, contents, seal, end)
+    let .Some(seal) = sign_slashable(desk, slot, [(duty.pubkey, made.promise(chain))])[0] else { return }
+    publish(desk, duty, made, seal, end)
 }
