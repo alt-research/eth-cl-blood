@@ -185,19 +185,19 @@ What is still slow:
 
 With more than one thread, the state's root is worked out beside the signatures. Neither needs the other, and the copy that is hashed shares its memory with the state that the signatures are looked up in.
 
-Medians in milliseconds, without the first 32 blocks, one number for each run. The programs ran one after the other on an EPYC 7B12 with 32 threads on 16 cores, at the lowest priority beside other programs. The load average was between 10 and 27 where it was noted, so runs differ a lot:
+Medians in milliseconds, without the first 32 blocks, one number for each run. The programs ran one after the other on an EPYC 7B12 with 32 threads on 16 cores, at the lowest priority beside other programs. The load average was between 10 and 27 where it was noted, so runs differ a lot. Those of `beacon apply` are newer than those of the Rattle client, one run each at a load of 14 to 16:
 
 | 403 blocks of Hoodi, 423 of Sepolia, all valid | Threads | Hoodi, a block | Hoodi, first of an epoch | Sepolia, a block | Sepolia, first of an epoch |
 |---|---|---|---|---|---|
-| `beacon apply` | 6 | 57, 82, 81 | 270, 387, 501 | 6, 8, 8 | 41, 49, 52 |
-| `beacon apply` | 1 | 66, 73 | 338, 407 | 6, 10 | 40, 61 |
+| `beacon apply` | 6 | 21 | 411 | 5 | 45 |
+| `beacon apply` | 1 | 41 | 374 | 8 | 45 |
 | Our Rattle client v0.5.1, `beacon blocks` | 1 | 66, 60 | 490, 461 | 11, 10 | 149, 125 |
 
-So the first block of an epoch is faster here. Other blocks take less time on Sepolia, but as long or longer on Hoodi, which has 1.74 million validators. The Rattle client's command applies each block on one thread, however many it may use, so there is no row for six.
+So on one thread, blocks take less time here on both networks. The first block of an epoch gains nothing from more threads. Hoodi has 1.74 million validators. The Rattle client's command applies each block on one thread, however many it may use, so there is no row for six.
 
-The first 32 blocks of Hoodi are much slower here: 81 to 108 seconds, where the Rattle client takes 43 to 44 on one thread, and 16 to 20 if six read the public keys. Ours reads each key when a block first needs it, on one thread.
+The first 32 blocks of Hoodi took 102 seconds on one thread, where the Rattle client takes 43 to 44, and 19 on six, where it takes 16 to 20. `beacon apply` reads each key when a block first needs it. A node reads all of them before its first block.
 
-Of a block of Hoodi on one thread, adding up public keys takes 48 to 51 ms, the root 8, the signatures 6 to 8, and the block itself 4. Six threads don't help with the keys yet.
+Of a block of Hoodi on one thread, adding up public keys takes 17 ms, the root 10, the signatures 7, and the block itself 5. With six threads, the keys take 7 ms and the signatures 4, while the root is worked out beside them in 13.
 
 All these blocks are of Gloas, where payloads come apart from the blocks. So the payload's hash is only tested on a small chain that the tests make.
 
@@ -273,7 +273,9 @@ After each change of the head, the chain puts a new `View` on the board: the blo
 
 ### Ahead of time
 
-When nothing else is to do, the chain works for blocks that are still to come. It adds up the keys of the committees that vote in this slot, since the next block has their votes. After a start, their keys aren't points yet, which takes seconds for each slot in a large network. That is done 256 keys at a time, so a block never waits longer than for those. In the last quarter of an epoch's last slot, it makes the state of the next epoch.
+When nothing else is to do, the chain works for blocks that are still to come. It adds up the keys of the committees that vote in this slot, since the next block has their votes. In the last quarter of an epoch's last slot, it makes the state of the next epoch. If the head is more than four epochs behind the clock, it does neither, since going through many epochs would hold up everything else for minutes.
+
+All public keys become points before the chain starts (`Context.learn_keys_parallel`), so no block waits for them.
 
 ### The execution client
 
@@ -294,6 +296,18 @@ The state on disk is the one of the checkpoint: that at the first slot of its ep
 ### Saved blocks through the queues
 
 `beacon replay` gives saved blocks of a network to the same chain, with its tasks and its disk. `live` moves the clock, so that each block comes in its own slot and the chain has had the time before that. `fast` gives them in parts of 16, like a search. Files of blocks don't have the payloads that come apart from them, so it takes those for there (`Settings.believes_payloads`, which nothing else sets), and asks no execution client.
+
+One run each on an EPYC 7B12 with 32 threads on 16 cores, at the lowest priority beside other programs, which made a load of 11 to 16. These are medians in milliseconds, without the first 32 blocks. A block's time is that from its arrival in the queue to the event that names it as the new head, with the state's root and all signatures checked. All roots were right.
+
+| | Threads | A block | First of an epoch | `fast`, each block | Start | Most memory |
+|---|---|---|---|---|---|---|
+| Hoodi, 374 blocks | 6 | 40 | 159 | 76 | 21 s | 2.1 GB |
+| Hoodi, 374 blocks | 1 | 54 | 205 | | 135 s | 2.1 GB |
+| Sepolia, 394 blocks | 6 | 8 | 9 | 8 | 0.1 s | 71 MB |
+
+After the last block, the program had 1.4 GB for Hoodi. The start is that from a state in memory: it is written to disk, read again, and all keys become points. Votes from the network, columns and payloads are missing in these files, so this doesn't say what a node does under its usual load.
+
+`beacon apply` takes 41 ms for a block of Hoodi on one thread and 21 on six, so the way through the chain adds 13 and 19. Which part of it takes them hasn't been measured. It isn't only that `fork_choice.begin_block` checks signatures on one thread: with all threads there, one run gave 44 ms, at a load of 18. If the state of the next epoch were hashed when it is made ahead of time, the first block of an epoch would take 115 ms instead of 159.
 
 ## Upgrades
 
