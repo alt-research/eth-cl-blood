@@ -255,6 +255,7 @@ All but `Node` and `Service` are values that get bytes and the time and give byt
 - A stream has a window of 256 KiB, or 1 MiB for a response, and all streams of a connection may hold 32 MiB. A window grows again only when the caller has used the bytes. A peer that sends more than its window loses the connection.
 - 128 KiB are encrypted ahead for each connection. The rest waits as it is, so a small message can pass a large response, because the streams take turns.
 - A peer may have two requests of a kind open, and as many of ours. After ten seconds without progress a request has failed. A response has at most 32 MiB waiting for a slow reader, and then its caller hears that there is no room.
+- `libp2p.reqresp.Limiter` says how long an answer has to wait when a peer asks for more than its quota. The caller has to ask it, since only the caller knows how much an answer will be.
 - Gossip that waits for a peer is limited to 32 MiB and to two seconds, or five for our own messages. After that the peer has it from somebody else. Messages without a verdict and those that are kept for others have 128 MiB each.
 - What was announced as longer than its kind can be is refused before anything of it is unpacked.
 
@@ -279,4 +280,4 @@ Times, the best of five, from three runs on an AMD EPYC 7B12 with 32 threads and
 
 The times for gossip leave out encryption and the checks of the consensus layer. A long copy costs so much because its name is the hash of what is packed in it. IDONTWANT keeps most such copies away.
 
-Not written: mplex, QUIC, limits for how many requests a peer may send per minute, and exchange of peers through gossipsub, which the consensus layer doesn't use. No other libp2p program was at hand for a test together with ours.
+Not written: mplex, QUIC, and exchange of peers through gossipsub, which the consensus layer doesn't use. No other libp2p program was at hand for a test together with ours.

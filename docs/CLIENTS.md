@@ -40,9 +40,9 @@ The code here is written anew from the [consensus specs](https://github.com/ethe
 | Gossip | libp2p-rattle `crates/gossipsub` | The router and its limits in bytes for all that waits. Slow peers give up their place in a mesh to quicker ones. |
 | | [go-libp2p-pubsub](https://github.com/libp2p/go-libp2p-pubsub), rust-libp2p `protocols/gossipsub` | How many IHAVE, IWANT and IDONTWANT a peer may send between two heartbeats. Messages that waited for a peer for too long aren't sent any more. |
 | | Teku `networking/eth2` (`GossipScoringConfigurator`) | The weights and limits of the scores for each topic, in the formulas that Lighthouse has published. |
-| Requests and responses | eth-cl-rattle `crates/reqresp` | Limits for each kind of message from its SSZ type, and readers that take bytes in pieces of any size. |
+| Requests and responses | eth-cl-rattle `crates/reqresp` | Limits for each kind of message from its SSZ type, and readers that take bytes in pieces of any size. A bucket for each kind of request needs only the time at which it will be full. |
 | | Lighthouse `beacon_node/lighthouse_network/src/rpc` | The compressed bytes have a limit too, made from the length that was announced. |
-| | Lodestar `packages/reqresp` | Its messages for tests, with their bytes. |
+| | Lodestar `packages/reqresp`, `packages/beacon-node/src/network/reqresp/rateLimit.ts` | Its messages for tests, with their bytes, and the quotas for light clients. |
 | Nodes with their connections | eth-cl-rattle `crates/link` and `bin/beacon/src/network` | One table of streams for each connection, with a role for each stream. Two requests of a kind at once are the most. One connection for each peer, and gossip that comes before the router knows the peer has to wait. |
 | | go-libp2p-pubsub, rust-libp2p `protocols/gossipsub` | Only the newest stream with a peer's gossip is read. |
 | | Blood's `pkg/grpc/reactor_server.blood` | How to serve many sockets from one loop, and what to do when the system has none left. |
