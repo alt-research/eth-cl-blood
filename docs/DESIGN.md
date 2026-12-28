@@ -159,12 +159,12 @@ All 403 blocks of Hoodi (1.74 million validators) and 423 of Sepolia (2,089) giv
 |---|---|---|---|---|---|
 | Before | 1 | 32, 32 | 298, 298 | 5.7, 5.8 | 38, 39 |
 | Now | 1 | 31 | 183 | 5.8 | 22 |
-| Before | 6 | 18, 18, 18 | 275, 285, 283 | 2.9, 3.0, 2.9 | 36, 36, 36 |
-| Now | 6 | 14, 18, 15 | 81, 104, 82 | 3.1, 3.2, 3.2 | 7.8, 8.2, 7.8 |
-| Before, with the committees added up ahead | 6 | 16, 16, 16 | 280, 286, 284 | 2.9, 3.0, 3.0 | 37, 36, 36 |
-| Now, with the committees and the next epoch made ahead | 6 | 12, 14, 13 | 12, 14, 14 | 3.1, 3.3, 3.5 | 2.9, 3.3, 3.4 |
+| Before | 6 | 18, 18, 17 | 284, 284, 272 | 3.0, 3.0, 3.3 | 36, 36, 37 |
+| Now | 6 | 14, 27, 14 | 80, 164, 83 | 3.0, 3.0, 3.5 | 7.7, 7.8, 8.7 |
+| Before, with the committees added up ahead | 6 | 16, 18, 16 | 283, 331, 277 | 3.0, 3.0, 3.2 | 36, 36, 36 |
+| Now, with the committees and the next epoch made ahead | 6 | 12, 13, 12 | 14, 13, 13 | 2.9, 2.9, 3.6 | 3.0, 3.0, 3.7 |
 
-"Before" is the version that first added up keys on several threads. The one before that, with one thread, took 64 ms for a block of Hoodi. An EPYC 7B12 with 32 threads on 16 cores ran these at the lowest priority. "Before" and "now" each took turns with one version between them, which was as fast in both hours, so they can be compared. Other programs kept the load average between 0.4 and 4 in the first hour, and between 2 and 11 in the second, counting ours.
+"Before" is the version that first added up keys on several threads. The one before that, with one thread, took 64 ms for a block of Hoodi. An EPYC 7B12 with 32 threads on 16 cores ran these at the lowest priority. With six threads, the old and the new program took turns three times within seven minutes. The load average was between 2 and 5 at first, counting ours, and between 4 and 22 from the second round on, which the numbers of that round show. With one thread, each took turns with a version between them, which was as fast in both hours.
 
 The parts of one run each, on Hoodi:
 
@@ -177,11 +177,24 @@ The parts of one run each, on Hoodi:
 | The same, if the committees were added up ahead | | 1.9 | | 2.1 |
 | Signatures | 5.7 | 2.2 | 5.9 | 2.1 |
 
-What can be done before a block comes: `Context.learn_committees_parallel` adds up a slot's committees, 3.2 ms with six threads. `Store.prepare_epoch_parallel` takes the head's state over the end of its epoch, and hashes it there. That took 71 to 82 ms with six threads, so a node can do it late in the epoch's last slot. A block only gets that state if it builds on the block that was the head then, and the state root in the block is still compared. If another block comes after all, its epoch's end is done as always.
+What can be done before a block comes: `Context.learn_committees_parallel` adds up a slot's committees, 3.2 ms with six threads. `Store.prepare_epoch_parallel` takes the head's state over the end of its epoch, and hashes it there. That took 74 to 78 ms with six threads, so a node can do it late in the epoch's last slot. A block only gets that state if it builds on the block that was the head then, and the state root in the block is still compared. If another block comes after all, its epoch's end is done as always.
+
+### The keys at the start
+
+A state has only one coordinate of each key's point. The other one takes a square root, and another check says whether the point is in the right group. For 1.74 million validators, that is 102 s on one thread and 17 s on six. `Context.saved_keys_parallel` gives the second coordinates, 48 bytes for each validator, and `Store.save_keys` in `pkg/storage` keeps them in the file `keys`. `Context.learn_saved_keys_parallel` puts the points together from the state and the file.
+
+The file needs no trust. The first coordinate and the sign of the second are always the state's. blst checks that both numbers belong to a point of the curve, and there are only two with the same first one. So whoever can write the file can make the start slower, but can't give a validator another key. If a half doesn't fit or isn't there, that key is read as before. One thing is taken from the state without a new check: that its keys are points of the right group. The chain has made sure of that, since a deposit only makes a validator if its signature is right.
+
+| Hoodi's keys, on a busy EPYC 7B12 (load average 23 to 44) | 6 threads | 1 thread |
+|---|---|---|
+| From the state alone | 29 s, 40 s, 32 s | |
+| With the file | 1.0 s, 0.7 s, 0.5 s | 1.4 s |
+
+The file has 83 MB. Reading it took less than 0.1 s of that, from the system's cache, and making and writing it 0.6 s.
 
 What is still slow:
 
-- **The start.** Reading the public keys of 1.74 million validators takes 102 s on one thread and 17 s on six. Lighthouse stores the points on disk, and here nothing does yet. The first root of a state that was just read takes 2.1 s on one thread and 0.44 s on six.
+- **The first root** of a state that was just read. It takes 2.1 s for Hoodi on one thread and 0.44 s on six.
 - **The first block of an epoch**, if nobody prepared it. The longest single steps are the shuffle, which has one thread, and writing the balances back.
 - **Usual blocks of a large network.** Our Rattle client's newest version applies a block of Hoodi in about 7 ms with 16 threads, says its own [page of tests](https://github.com/alt-research/eth-cl-rattle/blob/main/docs/TESTS.md), so it is still faster than this one. The block itself has one thread here, and its signatures wait for that. On one thread, its v0.5.1 took 60 and 66 ms, as measured below.
 
@@ -466,6 +479,7 @@ Both payloads have a block access list of 64 KiB. The machine was busy with othe
     blocks/000015923200-000002.pack     final blocks, in the order of their slots, with an index
     envelopes/ blobs/ columns/          the same
     states/000015924256-52ad84…60.state one state
+    keys                                half of each validator's public key as a point
 
 A name has the first slot of the file, and then how often its slots were written anew. Blocks have 1,024 slots in a file and columns 64.
 
