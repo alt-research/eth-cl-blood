@@ -29,10 +29,13 @@ All 97,952 published cases that eth-cl-rattle is tested with pass here too.
 | Node records and discovery v5.1 | 8 of 8 vectors on [its page](https://github.com/ethereum/devp2p/blob/master/discovery/discv5/discv5-wire-test-vectors.md) |
 | Connections (Noise, yamux), gossipsub and the requests between nodes | the vectors of cacophony and snow for Noise, those of RFC 7748 and RFC 8439 for its ciphers, and messages from the tests of Lodestar and Lighthouse. Not tested with another libp2p yet |
 | The same connections over QUIC, on top of [ngtcp2](https://github.com/ngtcp2/ngtcp2) and [OpenSSL](https://github.com/openssl/openssl) | 4 of 4 certificates in [libp2p's specs](https://github.com/libp2p/specs/blob/master/tls/tls.md) and 15 of 15 in the tests of rust-libp2p, and handshakes in both directions with eth-cl-rattle v0.5.1 |
+| Port mapping with UPnP and NAT-PMP, for nodes in a home network | There are none for this. The tests use a made-up router, and no real one was asked yet |
 | Fork choice of all forks, with late payloads and optimistic sync | 980 of 980 cases of `fork_choice`, 10 of 10 of `sync`, and 10,304 of 10,304 of the specs' compliance tests (minimal, Altair to Gloas) |
 | Fast confirmation of all forks: which block can no longer be replaced if the network is well | 1,686 of 1,686 cases of `fast_confirmation` (minimal, Altair to Izar) |
 | Which messages from the gossip network a node passes on, of all forks | 3,629 of 3,629 `gossip_*` cases of `networking` |
 | What a validator must not sign (EIP-3076), with a record on disk | 38 of 38 cases |
+| Who breaks the rules: two blocks for a slot, two votes for a target, votes that surround others | There are none for this. In 268,800 random histories, it found the same as a slow search |
+| Payloads from builders: MEV-Boost and relays up to Fulu, and builders asked directly from Gloas on | 19 of 19 examples of the [builder API](https://github.com/ethereum/builder-specs), in SSZ and JSON |
 | Blocks, payloads, blobs, columns and states on disk, which survive a stop at any write | The blocks, states and sidecars of 1,888 of these tests come back as they were |
 | Keystores and keys from seeds (EIP-2333, 2334, 2335 and BIP-39) | the examples in these EIPs |
 | The deposit contract's tree, with its snapshots (EIP-4881) | 512 of 512 cases |
@@ -96,6 +99,7 @@ The program names each case that fails, and counts those that it can't run yet. 
 | `pkg/payload_hash` | The block hash of an execution payload, and the blobs that it names |
 | `pkg/engine` | Calls to an execution client as bytes, and the reading of its answers |
 | `pkg/engine_link` | Sends these calls over HTTP |
+| `pkg/builder_link` | Bids from builders: asking, checking, choosing, and when to stop asking |
 | `pkg/secp256k1` | Signatures, recovery and key agreement for the network layer |
 | `pkg/discv5` | Node records and node discovery v5.1, without a socket |
 | `pkg/discv5_udp` | The socket and the clock for it |
@@ -105,6 +109,7 @@ The program names each case that fails, and counts those that it can't run yet. 
 | `pkg/libp2p_node` | All connections of a node with their sockets, over TCP and QUIC |
 | `pkg/libp2p_quic` | The same connections over QUIC: certificates, packets without a socket, and the one socket for all of them |
 | `pkg/libp2p_ngtcp2` | The C code for it. Programs without QUIC don't contain it |
+| `pkg/portmap` | Asks the router of a home network to pass connections on, with UPnP or NAT-PMP |
 | `pkg/fork_choice` | Blocks, votes and payloads as a node learns of them, and the head that follows |
 | `pkg/fast_confirmation` | The last block that is sure to stay if votes arrive in time, long before it is final |
 | `pkg/pools` | What waits for a block: votes, sync committees, slashings, exits, payload votes and bids |
@@ -113,6 +118,7 @@ The program names each case that fails, and counts those that it can't run yet. 
 | `pkg/gossip_rules` | Which messages from other nodes are right and new, so that a node passes them on |
 | `pkg/sidecars` | Which columns a node keeps, and whether blobs and columns are those of their block |
 | `pkg/slashing_protection` | What a validator has signed, on disk before it signs again |
+| `pkg/slasher` | Finds validators that break the rules, and makes the slashings that prove it |
 | `pkg/storage` | What a node keeps on disk |
 | `pkg/keystore` | Files with secret keys, and keys from seeds and mnemonics |
 | `pkg/xmss` | The signatures from Izar on: checks, and keys that sign |
@@ -131,4 +137,4 @@ The program names each case that fails, and counts those that it can't run yet. 
 
 ## Licenses
 
-GPL-3.0-only, see [LICENSE](LICENSE). The folder `.claude/skills/blood` holds the instructions for coding agents from the [Blood repository](https://github.com/anomalyco/blood) at v0.0.25, under its MIT license. The text in `pkg/kzg/trusted_setup.blood` is the file `src/trusted_setup.txt` of c-kzg-4844 v2.1.8, under the Apache License 2.0. `pkg/libp2p_ngtcp2/shim.c` learns from the C layer of the package `quic` of the Blood repository, and has its notice (MIT). Programs that speak QUIC contain ngtcp2 (MIT) and OpenSSL (Apache License 2.0), whose licenses `tools/get_quic.sh` leaves beside the libraries. `pkg/engine/examples.jsonl` has the examples of the [Engine API](https://github.com/ethereum/execution-apis), and `pkg/engine/calls.jsonl` has calls from the tests of the [execution specs](https://github.com/ethereum/execution-specs), both CC0.
+GPL-3.0-only, see [LICENSE](LICENSE). The folder `.claude/skills/blood` holds the instructions for coding agents from the [Blood repository](https://github.com/anomalyco/blood) at v0.0.25, under its MIT license. The text in `pkg/kzg/trusted_setup.blood` is the file `src/trusted_setup.txt` of c-kzg-4844 v2.1.8, under the Apache License 2.0. `pkg/libp2p_ngtcp2/shim.c` learns from the C layer of the package `quic` of the Blood repository, and has its notice (MIT). Programs that speak QUIC contain ngtcp2 (MIT) and OpenSSL (Apache License 2.0), whose licenses `tools/get_quic.sh` leaves beside the libraries. `pkg/engine/examples.jsonl` has the examples of the [Engine API](https://github.com/ethereum/execution-apis), and `pkg/engine/calls.jsonl` has calls from the tests of the [execution specs](https://github.com/ethereum/execution-specs), both CC0. `pkg/builder_link/examples.jsonl` has the examples of the [builder API](https://github.com/ethereum/builder-specs), also CC0.

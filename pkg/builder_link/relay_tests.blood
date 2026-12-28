@@ -1,0 +1,366 @@
+/// Tests of a whole way with a builder up to Fulu, whose keys sign and whose payloads the transition
+/// takes, and of everything that can be wrong with a bid.
+namespace builder_link
+
+/// The rules of a network that started with a fork.
+priv fn started_with(fork: spec.Fork) -> spec.Spec {
+    let s = spec.Spec.minimal(fork)
+    for other in spec.FORKS { if s.has(other) { s.epochs[other.index()] = 0 } }
+    s
+}
+
+/// The key of the builder.
+priv const BUILDER: u8 = 200
+
+/// Signs with the secret key of this number.
+priv fn sign_with(number: u8, message: [u8; 32]) -> [u8; 96] needs { bls.Blst } {
+    let secret: [u8; 32] = [0; 32]
+    secret[31] = number
+    let signature: [u8; 96] = [0; 96]
+    if move bls.SecretKey.read(secret) is .Some(key) {
+        signature = key.sign(message).write()
+        bls.SecretKey.wipe(move key)
+    }
+    signature
+}
+
+priv fn key_of(number: u8) -> [u8; 48] needs { bls.Blst } {
+    let secret: [u8; 32] = [0; 32]
+    secret[31] = number
+    let pubkey: [u8; 48] = [0; 48]
+    if move bls.SecretKey.read(secret) is .Some(key) {
+        pubkey = key.public_key().write()
+        bls.SecretKey.wipe(move key)
+    }
+    pubkey
+}
+
+/// A state at the slot of the next block, whose last payload is number 41. A few validators have
+/// more than they need, and get it back.
+priv fn waiting_state(s: spec.Spec, mut c: transition.Context) -> types.BeaconState needs { bls.Blst } fails { transition.Invalid } {
+    let state = transition.example_state(s, 64)
+    errdefer ssz.Live.release(move state)
+    for i in 0..64u64 {
+        state.previous_epoch_participation.push(0)
+        state.current_epoch_participation.push(0)
+        state.inactivity_scores.push(0)
+        if i > 0 && i < 3 { state.validators.edit(i) { mut validator => validator.withdrawal_credentials = [1; 32] } }
+    }
+    let committee = ssz.Ssz.zero<types.SyncCommittee>(s)
+    committee.pubkeys.items = [[1; 48] for _ in 0..s.sync_committee_size]
+    state.current_sync_committee.set(move committee)
+    state.latest_execution_payload_header.block_hash = [7; 32]
+    state.latest_execution_payload_header.block_number = 41
+    state.latest_execution_payload_header.gas_limit = 30_000_000
+    let rules = s.clone()
+    let next = state.slot + 1
+    transition.process_slots(mut state, mut rules, mut c, next)?
+    state
+}
+
+priv fn test_context() -> transition.Context { transition.Context.new(std.crypto.SipKey.from_bytes([3; 16])) }
+
+/// A block without its payload, as a node has it before it asks builders.
+priv fn open_block(state: types.BeaconState, s: spec.Spec, mut c: transition.Context) -> types.BeaconBlock fails { transition.Invalid } {
+    let block = ssz.Ssz.zero<types.BeaconBlock>(s)
+    block.slot = state.slot
+    block.proposer_index = c.proposer(state, s)?
+    block.parent_root = ssz.Ssz.root(state.latest_block_header, s)
+    block.body.graffiti = [8; 32]
+    block.body.sync_aggregate.sync_committee_signature = transition.INFINITY_SIGNATURE
+    block
+}
+
+/// What the proposer told builders.
+priv const PROPOSER: types.ValidatorRegistration = types.ValidatorRegistration { fee_recipient: [6; 20], gas_limit: 36_000_000, timestamp: 5, pubkey: [9; 48] }
+
+/// A good payload, and the bid for it.
+priv fn offer_for(s: spec.Spec, wanted: Wanted) -> (types.ExecutionPayload, types.SignedBuilderBid) needs { bls.Blst } {
+    let payload = ssz.Ssz.zero<types.ExecutionPayload>(s)
+    payload.parent_hash = wanted.parent_hash
+    payload.fee_recipient = [0xee; 20]
+    payload.prev_randao = wanted.prev_randao
+    payload.block_number = 42
+    payload.gas_limit = 30_029_295
+    payload.gas_used = 21_000
+    payload.timestamp = wanted.timestamp
+    payload.block_hash = [3; 32]
+    payload.transactions.items.push(ssz.Seq { items: [1, 2, 3] })
+    payload.withdrawals = wanted.withdrawals.clone()
+    let signed = ssz.Ssz.zero<types.SignedBuilderBid>(s)
+    signed.message.header = transition.header_of(payload, s)
+    signed.message.value = Wei.of_gwei(50_000_000).to_bytes()
+    signed.message.pubkey = key_of(BUILDER)
+    if s.has(.Deneb) { signed.message.blob_kzg_commitments.items = [[0xc0; 48], [0xc1; 48]] }
+    if s.has(.Electra) {
+        let deposit = ssz.Ssz.zero<types.DepositRequest>(s)
+        deposit.amount = 32_000_000_000
+        signed.message.execution_requests.deposits.items.push(deposit)
+    }
+    (payload, sign_bid(s, signed))
+}
+
+/// The same bid, signed by the builder.
+priv fn sign_bid(s: spec.Spec, move signed: types.SignedBuilderBid) -> types.SignedBuilderBid needs { bls.Blst } {
+    signed.signature = sign_with(BUILDER, builder_root(signed.message, s))
+    signed
+}
+
+/// A state, its context, and what a bid for its block has to be.
+priv fn with_bid(fork: spec.Fork, act: |spec.Spec, types.BeaconState, mut transition.Context, Wanted| -> ())
+    needs { std.test.Asserts, bls.Blst } fails { transition.Invalid } {
+    let s = started_with(fork)
+    let c = test_context()
+    let state = waiting_state(s, mut c)?
+    defer ssz.Live.release(move state)
+    let .Some(wanted) = Wanted.of(state, s, PROPOSER, .Some(key_of(BUILDER)), Wei.of_gwei(1000))? else { assert false; return }
+    act(s, state, mut c, wanted)
+}
+
+priv const BUILDER_FORKS: [spec.Fork; 5] = [.Bellatrix, .Capella, .Deneb, .Electra, .Fulu]
+
+/// The answer of a builder, in one of the forms.
+priv fn answer_with<T: ssz.Ssz>(x: T, s: spec.Spec, form: Form) -> Answer {
+    let body = if form == .Ssz { body_of(x, s, .Ssz) } else {
+        std.bytes.of_str("{\"version\":\"${s.fork.name()}\",\"data\":${std.bytes.Bytes.from_vec(body_of(x, s, .Json)).to_str() ?? ""}}").view_of().to_vec()
+    }
+    Answer { status: 200, form, version: if form == .Ssz { .Some(s.fork.name()) } else { .None }, body }
+}
+
+priv fn test_blob() -> ssz.Seq<u8, types.shape.Blob> { ssz.Seq { items: [7u8 for _ in 0..131_072u64] } }
+
+test "a block with a builder's payload, from the bid to the state after it" {
+    provide { bls.Blst } {
+        for fork in BUILDER_FORKS {
+            with_bid(fork) { s, state, mut c, wanted =>
+                std.test.assert_eq("withdrawals of $fork", wanted.withdrawals.items.is_empty(), !s.has(.Capella))
+                let (payload, signed) = offer_for(s, wanted)
+                std.test.assert_eq("bid of $fork", try { check_bid(s, signed, wanted)?; "" } catch { Unfit { why } => why }, "")
+                let wrong = try {
+                    let block = open_block(state, s, mut c)?
+                    let blinded = blind(state, s, mut c, block, signed.message, wanted)?
+                    assert c.claims.is_empty()
+                    // The proposer signs, and gets the payload.
+                    let message = ssz.Ssz.root(blinded, s)
+                    let promise = types.SignedBlindedBeaconBlock { message: blinded, signature: [5; 96] }
+                    for form in [Form.Json, .Ssz] {
+                        let revealed = if s.has(.Deneb) {
+                            let blob = test_blob()
+                            let proofs = test_proofs(if s.has(.Fulu) { 2 * s.cells_per_ext_blob } else { 2 })
+                            let whole = PayloadAndBlobs {
+                                execution_payload: payload.clone()
+                                blobs_bundle: BlobsBundle {
+                                    commitments: ssz.Seq { items: signed.message.blob_kzg_commitments.items.clone() }
+                                    proofs: ssz.Seq { items: proofs }, blobs: ssz.Seq { items: [blob.clone(), blob] }
+                                }
+                            }
+                            let revealed = read_revealed(s, answer_with(whole, s, form), promise)?
+                            assert revealed.blobs.len() == 2 && revealed.proofs.len() == whole.blobs_bundle.proofs.items.len()
+                            revealed
+                        } else {
+                            read_revealed(s, answer_with(payload, s, form), promise)?
+                        }
+                        // It has the same root and signature, and the state after it is the one that was signed.
+                        assert ssz.Ssz.root(revealed.block.message, s) == message && revealed.block.signature == [5; 96]
+                        let after = ssz.Live.share(state)
+                        defer ssz.Live.release(move after)
+                        transition.process_block(mut after, s, mut c, revealed.block.message)?
+                        c.drop_claims()
+                        assert ssz.Live.root(mut after, s) == revealed.block.message.state_root
+                        assert after.latest_execution_payload_header.block_number == 42
+                    }
+                    ""
+                } catch {
+                    transition.Invalid { why } => why
+                    trouble => "$trouble"
+                }
+                std.test.assert_eq("block of $fork", wrong, "")
+            }?
+        }
+    }
+}
+
+/// Why a bid isn't taken after something in it was changed, with a new signature.
+priv fn why_not(s: spec.Spec, wanted: Wanted, change: |mut types.BuilderBid| -> ()) -> str needs { bls.Blst } {
+    let (_, signed) = offer_for(s, wanted)
+    change(mut signed.message)
+    let signed = sign_bid(s, signed)
+    try { check_bid(s, signed, wanted)?; "" } catch { Unfit { why } => why }
+}
+
+test "bids that no block takes" {
+    provide { bls.Blst } {
+        with_bid(.Electra) { s, state, mut c, wanted =>
+            assert why_not(s, wanted, { mut bid => bid.value[31] = 1 }) == ""
+            assert why_not(s, wanted, { mut bid => bid.header.parent_hash[0] ^= 1 }) == "it builds on another payload"
+            assert why_not(s, wanted, { mut bid => bid.header.block_hash = [0; 32] }) == "its payload has no hash of its own"
+            assert why_not(s, wanted, { mut bid => bid.header.block_hash = [7; 32] }) == "its payload has no hash of its own"
+            assert why_not(s, wanted, { mut bid => bid.header.prev_randao[31] ^= 1 }) == "it has the wrong randomness"
+            assert why_not(s, wanted, { mut bid => bid.header.timestamp += 1 }) == "it has the wrong time"
+            assert why_not(s, wanted, { mut bid => bid.header.block_number = 41 }) == "it has the wrong number"
+            assert why_not(s, wanted, { mut bid => bid.header.withdrawals_root[0] ^= 1 }) == "it has the wrong withdrawals"
+            assert why_not(s, wanted, { mut bid => bid.header.gas_limit -= 1 }) == "it has another gas limit than the proposer wants"
+            assert why_not(s, wanted, { mut bid => bid.header.gas_limit += 1 }) == "it has another gas limit than the proposer wants"
+            assert why_not(s, wanted, { mut bid => bid.header.gas_used = bid.header.gas_limit }) == ""
+            assert why_not(s, wanted, { mut bid => bid.header.gas_used = bid.header.gas_limit + 1 }) == "it uses more gas than it may"
+            assert why_not(s, wanted, { mut bid => bid.blob_kzg_commitments.items = [[1; 48] for _ in 0..9u64] }) == ""
+            assert why_not(s, wanted, { mut bid => bid.blob_kzg_commitments.items = [[1; 48] for _ in 0..10u64] }) == "it has too many blobs"
+            assert why_not(s, wanted, { mut bid => bid.header.transactions_root = transition.header_of(ssz.Ssz.zero<types.ExecutionPayload>(s), s).transactions_root })
+                == "its payload is empty"
+            assert why_not(s, wanted, { mut bid => bid.value = Wei.of_gwei(1000).to_bytes() }) == ""
+            assert why_not(s, wanted, { mut bid => bid.value = Wei.of_gwei(999).to_bytes() }) == "it pays too little"
+            assert why_not(s, wanted, { mut bid => bid.pubkey = [1; 48] }) == "it has another key than the address"
+            // Without a least value, it still has to pay something. Without a key in the address, any can sign.
+            let easy = Wanted { least: Wei.of_gwei(0), key: .None, ..wanted.clone() }
+            assert why_not(s, easy, { mut bid => bid.value = [0; 32] }) == "it pays too little"
+            assert why_not(s, easy, { mut bid => bid.value[0] = 1 }) == ""
+            assert why_not(s, easy, { mut bid => bid.pubkey = key_of_other() }) == "its signature is wrong"
+            let (_, signed) = offer_for(s, wanted)
+            signed.message.header.extra_data.items = [1]
+            assert (try check_bid(s, signed, wanted)) is .Err(Unfit { why: "its signature is wrong" })
+            // Bids of other forks can't be for this block.
+            assert (try check_bid(s.at(.Gloas), signed, wanted)) is .Err(Unfit { why: "the fork has no such bids" })
+        }?
+    }
+}
+
+/// The public key of the secret key 1.
+priv fn key_of_other() -> [u8; 48] {
+    let key: [u8; 48] = [0; 48]
+    let _ = std.slice.copy_bytes(mut key, ssz.digits_to_bytes(std.bytes.of_str("97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb").view_of()) ?? [])
+    key
+}
+
+test "who can be asked for a header" {
+    provide { bls.Blst } {
+        with_bid(.Capella) { s, state, mut c, wanted =>
+            assert wanted.block_number == 42 && wanted.parent_hash == [7; 32] && wanted.parent_gas_limit == 30_000_000
+            assert wanted.withdrawals.items.len() == 2
+            // Payloads haven't begun.
+            let before = ssz.Live.share(state)
+            defer ssz.Live.release(move before)
+            before.latest_execution_payload_header = ssz.Ssz.zero<types.ExecutionPayloadHeader>(s)
+            assert (try Wanted.of(before, s, PROPOSER, .None, Wei.of_gwei(0))) is .Ok(.None)
+            assert (try Wanted.of(state, s.at(.Altair), PROPOSER, .None, Wei.of_gwei(0))) is .Ok(.None)
+        }?
+    }
+    let s = started_with(.Gloas)
+    let state = transition.example_state(s, 16)
+    defer ssz.Live.release(move state)
+    state.latest_execution_payload_header.block_hash = [7; 32]
+    assert (try Wanted.of(state, s, PROPOSER, .None, Wei.of_gwei(0))) is .Ok(.None)
+}
+
+test "how far a gas limit moves" {
+    for (parent, target, next) in [
+        (30_000_000u64, 36_000_000u64, 30_029_295u64), (30_000_000, 30_000_001, 30_000_001), (30_000_000, 30_000_000, 30_000_000),
+        (30_000_000, 5000, 29_970_705), (30_000_000, 29_999_999, 29_999_999), (1023, 5000, 1023), (2048, 5000, 2049), (0, 5000, 0),
+        (std.u64.MAX, std.u64.MAX, std.u64.MAX), (std.u64.MAX - 1, std.u64.MAX, std.u64.MAX),
+    ] {
+        std.test.assert_eq("$parent $target", gas_limit_towards(parent, target), next)
+    }
+}
+
+test "registrations need the signature of their validator" {
+    provide { bls.Blst } {
+        for fork in [spec.Fork.Phase0, .Fulu] {
+            let s = spec.Spec.mainnet(fork)
+            let signed = types.SignedValidatorRegistration { message: PROPOSER, signature: [0; 96] }
+            signed.message.pubkey = key_of(17)
+            signed.signature = sign_with(17, builder_root(signed.message, s))
+            assert is_registration_signed(signed, s)
+            // The same in every fork.
+            assert is_registration_signed(signed, spec.Spec.mainnet(.Electra))
+            assert !is_registration_signed(signed, spec.Spec.minimal(fork))
+            signed.message.gas_limit += 1
+            assert !is_registration_signed(signed, s)
+        }
+    }
+}
+
+test "answers to a request for a header" {
+    let s = spec.Spec.minimal(.Electra)
+    let zero = ssz.Ssz.zero<types.SignedBuilderBid>(s)
+    assert bid_in(s, answer_with(zero, s, .Json)) == "a bid" && bid_in(s, answer_with(zero, s, .Ssz)) == "a bid"
+    assert bid_in(s, saying(204, "")) == "none"
+    assert bid_in(s, saying(400, "{\"code\":400,\"message\":\"Unknown hash\\nabc\"}")) == "Trouble.Refused { status: 400, words: Unknown hash\\nabc }"
+    assert bid_in(s, saying(500, "<html>")) == "Trouble.Refused { status: 500, words:  }"
+    assert bid_in(s, saying(202, "")) == "Trouble.Refused { status: 202, words:  }"
+    assert bid_in(s, saying(302, "")) == "Trouble.Refused { status: 302, words:  }"
+    assert bid_in(s, saying(200, "")) == "Trouble.Strange { why: the answer isn't JSON }"
+    assert bid_in(s, saying(200, "{\"version\":\"electra\",\"data\":{}} {}")) == "Trouble.Strange { why: the answer isn't JSON }"
+    assert bid_in(s, saying(200, "{\"version\":\"electra\"}")) == "Trouble.Strange { why: the answer has no data }"
+    assert bid_in(s, saying(200, "{\"data\":{}}")) == "Trouble.Strange { why: the answer doesn't say of which fork it is }"
+    assert bid_in(s, saying(200, "{\"version\":\"deneb\\u001b[31m\",\"data\":{}}")).starts_with("Trouble.Strange { why: the answer is for deneb")
+    assert bid_in(s, saying(200, "{\"version\":\"Electra\",\"data\":{\"message\":{\"header\":{\"parent_hash\":\"0x12\"}}}}")).starts_with("Trouble.Strange { why: the answer can't be read, at data")
+    // In SSZ, the fork stands in the head.
+    let binary = answer_with(zero, s, .Ssz)
+    binary.version = .None
+    assert bid_in(s, binary) == "Trouble.Strange { why: the answer doesn't say of which fork it is }"
+    binary.version = .Some("deneb")
+    assert bid_in(s, binary) == "Trouble.Strange { why: the answer is for deneb and not for electra }"
+    binary.version = .Some("electra")
+    let _ = binary.body.pop()?
+    assert bid_in(s, binary).starts_with("Trouble.Strange { why: the answer can't be read, at byte ")
+    // Words for the log are short, on one line, and only ASCII.
+    let long = bid_in(s, saying(400, "{\"message\":\"${std.text.repeat("\u{e4}\u{7f}x", 200)}\"}"))
+    assert long.len() < 260 && long.ends_with("... }")
+    for b in std.bytes.of_str(long).view_of() { assert b >= 32 && b < 127 }
+    assert (try read_done(saying(200, ""))) is .Ok(_)
+    assert (try read_done(saying(202, ""))) is .Ok(_)
+    assert (try read_done(saying(301, ""))) is .Err(_)
+}
+
+test "payloads that aren't those that were signed" {
+    let s = spec.Spec.minimal(.Fulu)
+    let blob = test_blob()
+    let whole = ssz.Ssz.zero<PayloadAndBlobs>(s)
+    whole.execution_payload.gas_used = 5
+    whole.blobs_bundle.commitments.items = [[1; 48]]
+    whole.blobs_bundle.proofs.items = [[2; 48] for _ in 0..s.cells_per_ext_blob]
+    whole.blobs_bundle.blobs.items = [blob.clone()]
+    let signed = ssz.Ssz.zero<types.SignedBlindedBeaconBlock>(s)
+    signed.message.body.execution_payload_header = transition.header_of(whole.execution_payload, s)
+    signed.message.body.blob_kzg_commitments.items = [[1; 48]]
+    assert payload_in(s, whole, signed) == "good"
+    let other = whole.clone()
+    other.execution_payload.gas_used = 6
+    assert payload_in(s, other, signed) == "Trouble.Strange { why: it is another payload than the one that was signed }"
+    let other = whole.clone()
+    other.blobs_bundle.commitments.items = [[3; 48]]
+    assert payload_in(s, other, signed) == "Trouble.Strange { why: the blobs aren't those of the block }"
+    let other = whole.clone()
+    other.blobs_bundle.blobs.items = []
+    assert payload_in(s, other, signed) == "Trouble.Strange { why: a blob is missing }"
+    other.blobs_bundle.blobs.items = [blob.clone(), blob]
+    assert payload_in(s, other, signed) == "Trouble.Strange { why: a blob is missing }"
+    let other = whole.clone()
+    let _ = other.blobs_bundle.proofs.items.pop()?
+    assert payload_in(s, other, signed) == "Trouble.Strange { why: a proof of a blob is missing }"
+    let refused = Answer { status: 400, form: .Json, version: .None, body: [] }
+    assert (try read_revealed(s, refused, signed)) is .Err(.Refused { .. })
+}
+
+// ── What the tests are made of ──
+
+priv fn test_proofs(count: u64) -> Vec<[u8; 48]> { [[9u8; 48] for _ in 0..count] }
+
+/// An answer with some text as its body.
+priv fn saying(status: u64, text: str) -> Answer { Answer { status, form: .Json, version: .None, body: std.bytes.of_str(text).view_of().to_vec() } }
+
+/// What comes of an answer to a request for a header.
+priv fn bid_in(s: spec.Spec, answer: Answer) -> str {
+    match try read_bid(s, answer) {
+        .Ok(.Some(_)) => "a bid",
+        .Ok(.None) => "none",
+        .Err(trouble) => "$trouble",
+    }
+}
+
+/// What comes of an answer to a signed block.
+priv fn payload_in(s: spec.Spec, given: PayloadAndBlobs, signed: types.SignedBlindedBeaconBlock) -> str {
+    match try read_revealed(s, answer_with(given, s, .Ssz), signed) {
+        .Ok(_) => "good",
+        .Err(trouble) => "$trouble",
+    }
+}
