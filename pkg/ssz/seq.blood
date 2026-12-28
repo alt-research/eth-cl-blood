@@ -1,0 +1,189 @@
+/// Lists and vectors, whose limits come from the network's settings.
+namespace ssz
+
+/// What a sequence looks like on one network and fork.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// Exactly this many items.
+    Vector(u64)
+    /// At most this many items, in a tree that has room for all of them.
+    List(u64)
+    /// Any number of items up to a limit, if there is one, in the tree of EIP-7916.
+    Progressive(Option<u64>)
+}
+
+/// A name for the length or the limit of one sequence.
+pub trait Shape {
+    fn of(s: spec.Spec) -> Kind
+}
+
+/// Items in a row. `S` says how many there may be.
+pub struct Seq<T, S> { pub items: Vec<T> }
+
+/// Bits in a row, eight to a byte. `S` says how many there may be.
+pub struct Bits<S> {
+    pub bytes: Vec<u8>
+    pub len: u64
+}
+
+/// Refuses a number of items that the kind doesn't allow.
+priv fn check_count(kind: Kind, count: u64) fails { Fault } {
+    let allowed = match kind {
+        .Vector(length) => count == length,
+        .List(limit) => count <= limit,
+        .Progressive(.Some(limit)) => count <= limit,
+        .Progressive(.None) => true,
+    }
+    if !allowed { fail Fault { at: 0 } }
+}
+
+/// The root of a sequence from its chunks. `per_chunk` is how many items share one.
+priv fn close_tree(kind: Kind, move chunks: Vec<[u8; 32]>, count: u64, per_chunk: u64) -> [u8; 32] {
+    match kind {
+        .Vector(length) => merkleize(move chunks, chunk_count(length, per_chunk)),
+        .List(limit) => mix_in_length(merkleize(move chunks, chunk_count(limit, per_chunk)), count),
+        .Progressive(_) => mix_in_length(merkleize_progressive(chunks), count),
+    }
+}
+
+priv fn chunk_count(items: u64, per_chunk: u64) -> u64 {
+    items / per_chunk + (if items % per_chunk == 0 { 0 } else { 1 })
+}
+
+impl<T: Ssz, S: Shape> Ssz for Seq<T, S> {
+    fn zero(s: spec.Spec) -> Seq<T, S> {
+        let items: Vec<T> = []
+        if Shape.of<S>(s) is .Vector(length) {
+            for _ in 0..length { items.push(Ssz.zero<T>(s)) }
+        }
+        Seq { items }
+    }
+
+    fn fixed_size(s: spec.Spec) -> Option<u64> {
+        let .Vector(length) = Shape.of<S>(s) else { return .None }
+        let .Some(size) = Ssz.fixed_size<T>(s) else { return .None }
+        .Some(length * size)
+    }
+
+    fn write(x: Self, s: spec.Spec, mut out: Vec<u8>) {
+        if Ssz.fixed_size<T>(s) is .Some(_) {
+            for item in x.items { Ssz.write(item, s, mut out) }
+            return
+        }
+        let start = out.len()
+        out.resize_u8(start + x.items.len() * OFFSET, 0)
+        for i in 0..x.items.len() {
+            let offset = out.len() - start
+            out.put_u32_le(start + i * OFFSET, offset.to_u32())
+            Ssz.write(x.items[i], s, mut out)
+        }
+    }
+
+    fn read(s: spec.Spec, bytes: [u8]) -> Seq<T, S> fails { Fault } {
+        let kind = Shape.of<S>(s)
+        let items: Vec<T> = []
+        if Ssz.fixed_size<T>(s) is .Some(size) {
+            if size == 0 || bytes.len() % size != 0 { fail Fault { at: bytes.len() } }
+            let count = bytes.len() / size
+            check_count(kind, count)?
+            items.reserve(count)
+            for i in 0..count {
+                items.push(Ssz.read<T>(s, bytes[i * size..(i + 1) * size])?)
+            }
+            return Seq { items }
+        }
+        if bytes.len() == 0 {
+            check_count(kind, 0)?
+            return Seq { items }
+        }
+        if bytes.len() < OFFSET { fail Fault { at: 0 } }
+        let first = std.bytes.load_u32_le(bytes, 0).to_u64()
+        if first == 0 || first % OFFSET != 0 || first > bytes.len() { fail Fault { at: 0 } }
+        let count = first / OFFSET
+        check_count(kind, count)?
+        items.reserve(count)
+        let from = first
+        for i in 0..count {
+            let to = if i + 1 == count {
+                bytes.len()
+            } else {
+                std.bytes.load_u32_le(bytes, (i + 1) * OFFSET).to_u64()
+            }
+            if to < from || to > bytes.len() { fail Fault { at: i * OFFSET } }
+            items.push(Ssz.read<T>(s, bytes[from..to])?)
+            from = to
+        }
+        Seq { items }
+    }
+
+    fn root(x: Self, s: spec.Spec) -> [u8; 32] {
+        let kind = Shape.of<S>(s)
+        let count = x.items.len()
+        let size = Ssz.packed<T>()
+        if size == 0 {
+            let chunks: Vec<[u8; 32]> = Vec.with_capacity(count)
+            for item in x.items { chunks.push(Ssz.root(item, s)) }
+            return close_tree(kind, move chunks, count, 1)
+        }
+        let bytes: Vec<u8> = Vec.with_capacity(count * size)
+        for item in x.items { Ssz.write(item, s, mut bytes) }
+        close_tree(kind, chunks_of(bytes), count, 32 / size)
+    }
+
+    fn packed() -> u64 { 0 }
+}
+
+/// Whether bit `i` is set. Bits past the end aren't.
+pub fn Bits.get<S>(x: Bits<S>, i: u64) -> bool {
+    i < x.len && ((x.bytes[i / 8] >> (i % 8).to_u8()) & 1) == 1
+}
+
+impl<S: Shape> Ssz for Bits<S> {
+    fn zero(s: spec.Spec) -> Bits<S> {
+        let len: u64 = if Shape.of<S>(s) is .Vector(length) { length } else { 0 }
+        Bits { bytes: Vec.zeroed_u8((len + 7) / 8), len }
+    }
+
+    fn fixed_size(s: spec.Spec) -> Option<u64> {
+        if Shape.of<S>(s) is .Vector(length) { .Some((length + 7) / 8) } else { .None }
+    }
+
+    fn write(x: Self, s: spec.Spec, mut out: Vec<u8>) {
+        let start = out.len()
+        push_bytes(mut out, x.bytes)
+        if Shape.of<S>(s) is .Vector(_) { return }
+        // A list ends with one more bit, which says where it ends.
+        if x.len % 8 == 0 { out.push(0) }
+        let last = start + x.len / 8
+        out[last] = out[last] | (1u8 << (x.len % 8).to_u8())
+    }
+
+    fn read(s: spec.Spec, bytes: [u8]) -> Bits<S> fails { Fault } {
+        let kind = Shape.of<S>(s)
+        if kind is .Vector(length) {
+            if bytes.len() != (length + 7) / 8 { fail Fault { at: 0 } }
+            let spare = length % 8
+            if spare != 0 && (bytes[bytes.len() - 1] >> spare.to_u8()) != 0 {
+                fail Fault { at: bytes.len() - 1 }
+            }
+            return Bits { bytes: bytes.to_vec(), len: length }
+        }
+        if bytes.len() == 0 { fail Fault { at: 0 } }
+        let end = bytes.len() - 1
+        let last = bytes[end]
+        if last == 0 { fail Fault { at: end } }
+        let high: u8 = 7 - last.leading_zeros()
+        let len = end * 8 + high.to_u64()
+        check_count(kind, len)?
+        let kept = bytes.to_vec()
+        kept[end] = last ^ (1u8 << high)
+        kept.truncate((len + 7) / 8)
+        Bits { bytes: kept, len }
+    }
+
+    fn root(x: Self, s: spec.Spec) -> [u8; 32] {
+        close_tree(Shape.of<S>(s), chunks_of(x.bytes), x.len, 256)
+    }
+
+    fn packed() -> u64 { 0 }
+}

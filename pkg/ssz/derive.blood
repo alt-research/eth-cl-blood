@@ -1,0 +1,291 @@
+/// `@derive(ssz.Ssz)`: writes the encoding and the hash tree of a container from its fields.
+///
+/// The generated code only calls the functions below, once for each field and pass. So all that
+/// can go wrong with offsets and sizes is in ordinary code.
+namespace ssz
+
+// ── What the generated code calls ──
+
+/// Whether the field has come with a fork already.
+@inline
+pub fn ssz.internal.has(s: spec.Spec, fork: u64) -> bool { fork_number(s.fork) >= fork }
+
+priv fn fork_number(fork: spec.Fork) -> u64 {
+    match fork {
+        .Phase0 => 0,
+        .Altair => 1,
+        .Bellatrix => 2,
+        .Capella => 3,
+        .Deneb => 4,
+        .Electra => 5,
+        .Fulu => 6,
+        .Gloas => 7,
+        .Heze => 8,
+    }
+}
+
+/// How much has been written, which is where the next container starts.
+@inline
+pub fn ssz.internal.length(out: Vec<u8>) -> u64 { out.len() }
+
+/// The first pass of writing: a value of fixed size, or room for an offset.
+pub fn ssz.internal.head<T: Ssz>(x: T, s: spec.Spec, mut out: Vec<u8>) {
+    if Ssz.fixed_size<T>(s) is .Some(_) { Ssz.write(x, s, mut out) } else { out.push_u32_le(0) }
+}
+
+/// The second pass of writing: a value without a fixed size, and its offset. `start` is where the
+/// container starts, and `at` where the field's place in the first part is.
+pub fn ssz.internal.body<T: Ssz>(x: T, s: spec.Spec, start: u64, mut at: u64, mut out: Vec<u8>) {
+    if Ssz.fixed_size<T>(s) is .Some(size) {
+        at += size
+        return
+    }
+    let offset = out.len() - start
+    out.put_u32_le(at, offset.to_u32())
+    at += OFFSET
+    Ssz.write(x, s, mut out)
+}
+
+/// Where each field's bytes are.
+pub struct ssz.internal.Parts {
+    /// The start and the end of each field, in the order of the fields.
+    pub spans: Vec<(u64, u64)>
+    /// The end of the first part, as far as it has been read.
+    pub at: u64
+    /// The last field so far without a fixed size.
+    pub open: Option<u64>
+    /// The offset that came first, which is where the first part has to end.
+    pub first: Option<u64>
+}
+
+pub fn ssz.internal.parts() -> ssz.internal.Parts {
+    ssz.internal.Parts { spans: [], at: 0, open: .None, first: .None }
+}
+
+/// Finds the bytes of the next field.
+pub fn ssz.internal.find<T: Ssz>(s: spec.Spec, bytes: [u8], mut parts: ssz.internal.Parts) fails { Fault } {
+    let size = Ssz.fixed_size<T>(s)
+    let from = parts.at
+    let to = from + (size ?? OFFSET)
+    if to > bytes.len() { fail Fault { at: from } }
+    parts.at = to
+    if size is .Some(_) {
+        parts.spans.push((from, to))
+        return
+    }
+    let offset = std.bytes.load_u32_le(bytes, from).to_u64()
+    if offset > bytes.len() { fail Fault { at: from } }
+    match parts.open {
+        .Some(before) => {
+            let (start, _) = parts.spans[before]
+            if offset < start { fail Fault { at: from } }
+            parts.spans[before] = (start, offset)
+        }
+        .None => { parts.first = .Some(offset) }
+    }
+    parts.open = .Some(parts.spans.len())
+    parts.spans.push((offset, bytes.len()))
+}
+
+/// Keeps the place of a field that this fork doesn't have.
+pub fn ssz.internal.skip(mut parts: ssz.internal.Parts) { parts.spans.push((0, 0)) }
+
+/// Checks that nothing is left between the first part and what follows it.
+pub fn ssz.internal.close(bytes: [u8], parts: ssz.internal.Parts) fails { Fault } {
+    if (parts.first ?? bytes.len()) != parts.at { fail Fault { at: parts.at } }
+}
+
+pub fn ssz.internal.part<T: Ssz>(s: spec.Spec, bytes: [u8], parts: ssz.internal.Parts, i: u64) -> T fails { Fault } {
+    let (from, to) = parts.spans[i]
+    Ssz.read<T>(s, bytes[from..to])?
+}
+
+pub fn ssz.internal.zero<T: Ssz>(s: spec.Spec) -> T { Ssz.zero<T>(s) }
+
+/// The roots of the fields so far.
+pub struct ssz.internal.Roots { pub chunks: Vec<[u8; 32]> }
+
+pub fn ssz.internal.no_roots(count: u64) -> ssz.internal.Roots {
+    ssz.internal.Roots { chunks: Vec.with_capacity(count) }
+}
+
+pub fn ssz.internal.add_root<T: Ssz>(x: T, s: spec.Spec, mut roots: ssz.internal.Roots) {
+    roots.chunks.push(Ssz.root(x, s))
+}
+
+pub fn ssz.internal.join(move roots: ssz.internal.Roots) -> [u8; 32] {
+    let count = roots.chunks.len()
+    merkleize(move roots.chunks, count)
+}
+
+/// The size of the fields so far, if all of them have a fixed one.
+@derive(Copy)
+pub struct ssz.internal.Size { pub sum: Option<u64> }
+
+pub fn ssz.internal.no_size() -> ssz.internal.Size { ssz.internal.Size { sum: .Some(0) } }
+
+pub fn ssz.internal.add_size<T: Ssz>(s: spec.Spec, mut size: ssz.internal.Size) {
+    let next: Option<u64> = if size.sum is .Some(sum) {
+        if Ssz.fixed_size<T>(s) is .Some(more) { .Some(sum + more) } else { .None }
+    } else { .None }
+    size.sum = next
+}
+
+pub fn ssz.internal.whole(size: ssz.internal.Size) -> Option<u64> { size.sum }
+
+// ── The deriver ──
+
+priv const FORKS: [str; 9] = [
+    "Phase0", "Altair", "Bellatrix", "Capella", "Deneb", "Electra", "Fulu", "Gloas", "Heze",
+]
+
+/// The number of the fork that brought the field.
+priv fn since(f: std.meta.Field) -> u64 fails { std.meta.Refused } {
+    let .Some(name) = std.meta.attr_variant(f.attrs, "since")? else { return 0 }
+    for i in 0..FORKS.len() {
+        if FORKS[i] == name { return i }
+    }
+    fail std.meta.Refused { field: f.name.clone(), reason: "ssz.Ssz doesn't know this fork" }
+}
+
+/// Runs `step` only if the field has come already.
+priv fn only_since(
+    mut b: std.meta.Builder,
+    has: std.meta.Def,
+    s: std.meta.Expr,
+    fork: u64,
+    step: std.meta.Expr,
+    otherwise: std.meta.Expr,
+) -> std.meta.Expr {
+    if fork == 0 { return step }
+    let number = std.meta.u64_lit(mut b, fork)
+    quote { if $has($s, $number) { $step } else { $otherwise } }
+}
+
+priv fn build(schema: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    std.meta.check_target_non_generic(schema, "ssz.Ssz")?
+    let info = std.meta.def_info(schema, schema.target)
+    let fields: Vec<std.meta.Field> = match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => fields,
+        _ => fail std.meta.Refused { field: "", reason: "ssz.Ssz can only be derived for a struct that isn't linear" },
+    }
+    if fields.len() == 0 {
+        fail std.meta.Refused { field: "", reason: "ssz.Ssz needs at least one field" }
+    }
+    let has = std.meta.declared_use(schema, "ssz.internal.has")?
+    let written = std.meta.declared_use(schema, "ssz.internal.length")?
+    let head = std.meta.declared_use(schema, "ssz.internal.head")?
+    let body = std.meta.declared_use(schema, "ssz.internal.body")?
+    let parts_ty = std.meta.declared_use(schema, "ssz.internal.Parts")?
+    let new_parts = std.meta.declared_use(schema, "ssz.internal.parts")?
+    let find = std.meta.declared_use(schema, "ssz.internal.find")?
+    let skip = std.meta.declared_use(schema, "ssz.internal.skip")?
+    let close = std.meta.declared_use(schema, "ssz.internal.close")?
+    let part = std.meta.declared_use(schema, "ssz.internal.part")?
+    let zero = std.meta.declared_use(schema, "ssz.internal.zero")?
+    let roots_ty = std.meta.declared_use(schema, "ssz.internal.Roots")?
+    let no_roots = std.meta.declared_use(schema, "ssz.internal.no_roots")?
+    let add_root = std.meta.declared_use(schema, "ssz.internal.add_root")?
+    let join = std.meta.declared_use(schema, "ssz.internal.join")?
+    let size_ty = std.meta.declared_use(schema, "ssz.internal.Size")?
+    let no_size = std.meta.declared_use(schema, "ssz.internal.no_size")?
+    let add_size = std.meta.declared_use(schema, "ssz.internal.add_size")?
+    let whole = std.meta.declared_use(schema, "ssz.internal.whole")?
+
+    let b = std.meta.builder(schema)
+    let nothing = std.meta.unit(mut b)
+    let first = std.meta.param(mut b, 0)
+    let second = std.meta.param(mut b, 1)
+    let third = std.meta.param(mut b, 2)
+    let start = std.meta.local(mut b, "ssz_start")
+    let at = std.meta.local(mut b, "ssz_at")
+    let parts = std.meta.local(mut b, "ssz_parts")
+    let roots = std.meta.local(mut b, "ssz_roots")
+    let size = std.meta.local(mut b, "ssz_size")
+
+    let heads: Vec<std.meta.Expr> = []
+    let bodies: Vec<std.meta.Expr> = []
+    let finds: Vec<std.meta.Expr> = []
+    let adds: Vec<std.meta.Expr> = []
+    let sizes: Vec<std.meta.Expr> = []
+    let zeros: Vec<std.meta.FieldInit> = []
+    let reads: Vec<std.meta.FieldInit> = []
+    for i in 0..fields.len() {
+        let f = fields[i].clone()
+        let fork = since(f)?
+        let index = std.meta.u64_lit(mut b, i)
+        // In `write` and `root` the value is the first parameter and the settings are the second.
+        // In the others the settings come first.
+        let value: std.meta.Expr = quote { $first.$(f.name) }
+        let head_step: std.meta.Expr = quote { $head::<$(f.ty)>($value, $second, mut $third) }
+        heads.push(only_since(mut b, has, second, fork, head_step, nothing))
+        let body_step: std.meta.Expr = quote { $body::<$(f.ty)>($value, $second, $start, mut $at, mut $third) }
+        bodies.push(only_since(mut b, has, second, fork, body_step, nothing))
+        let root_step: std.meta.Expr = quote { $add_root::<$(f.ty)>($value, $second, mut $roots) }
+        adds.push(only_since(mut b, has, second, fork, root_step, nothing))
+        let size_step: std.meta.Expr = quote { $add_size::<$(f.ty)>($first, mut $size) }
+        sizes.push(only_since(mut b, has, first, fork, size_step, nothing))
+        let find_call: std.meta.Expr = quote { $find::<$(f.ty)>($first, $second, mut $parts) }
+        let find_step: std.meta.Expr = quote { $find_call? }
+        let skip_step: std.meta.Expr = quote { $skip(mut $parts) }
+        finds.push(only_since(mut b, has, first, fork, find_step, skip_step))
+        let zero_value: std.meta.Expr = quote { $zero::<$(f.ty)>($first) }
+        zeros.push(std.meta.FieldInit { name: f.name.clone(), value: zero_value })
+        let part_call: std.meta.Expr = quote { $part::<$(f.ty)>($first, $second, $parts, $index) }
+        let part_value: std.meta.Expr = quote { $part_call? }
+        let else_zero: std.meta.Expr = quote { $zero::<$(f.ty)>($first) }
+        let read_value = only_since(mut b, has, first, fork, part_value, else_zero)
+        reads.push(std.meta.FieldInit { name: f.name.clone(), value: read_value })
+    }
+
+    let u64_type = std.meta.u64_ty(mut b)
+    let parts_type = std.meta.named_ty(mut b, parts_ty)
+    let roots_type = std.meta.named_ty(mut b, roots_ty)
+    let size_type = std.meta.named_ty(mut b, size_ty)
+    let count = std.meta.u64_lit(mut b, fields.len())
+
+    let zero_body = std.meta.quote_record(mut b, schema.target, zeros)
+
+    let whole_call: std.meta.Expr = quote { $whole($size) }
+    let size_steps: std.meta.Expr = quote { ..$sizes; $whole_call }
+    let size_start: std.meta.Expr = quote { $no_size() }
+    let size_body = std.meta.let_expr(mut b, "ssz_size", size_type, size_start, size_steps)
+
+    let tail_steps = std.meta.block_stmts(mut b, bodies)
+    let start_value: std.meta.Expr = quote { $start }
+    let with_at = std.meta.let_expr(mut b, "ssz_at", u64_type, start_value, tail_steps)
+    let write_steps: std.meta.Expr = quote { ..$heads; $with_at }
+    let length: std.meta.Expr = quote { $written($third) }
+    let write_body = std.meta.let_expr(mut b, "ssz_start", u64_type, length, write_steps)
+
+    let record = std.meta.quote_record(mut b, schema.target, reads)
+    let close_call: std.meta.Expr = quote { $close($second, $parts) }
+    let read_steps: std.meta.Expr = quote { ..$finds; $close_call?; $record }
+    let parts_start: std.meta.Expr = quote { $new_parts() }
+    let read_body = std.meta.let_expr(mut b, "ssz_parts", parts_type, parts_start, read_steps)
+
+    let root_steps: std.meta.Expr = quote { ..$adds; $join(move $roots) }
+    let roots_start: std.meta.Expr = quote { $no_roots($count) }
+    let root_body = std.meta.let_expr(mut b, "ssz_roots", roots_type, roots_start, root_steps)
+
+    let packed_body = std.meta.u64_lit(mut b, 0)
+
+    let plain = std.meta.OverflowMode.Default
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "zero", overflow: plain, body: zero_body },
+        std.meta.ImplFn { name: "fixed_size", overflow: plain, body: size_body },
+        std.meta.ImplFn { name: "write", overflow: plain, body: write_body },
+        std.meta.ImplFn { name: "read", overflow: plain, body: read_body },
+        std.meta.ImplFn { name: "root", overflow: plain, body: root_body },
+        std.meta.ImplFn { name: "packed", overflow: plain, body: packed_body },
+    ])
+}
+
+@budget(max_steps: 2000000)
+pub fn derive_ssz(schema: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build(schema)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
