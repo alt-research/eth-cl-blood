@@ -469,6 +469,8 @@ Peers join the topics of a fork an epoch before it, and each of them says that o
 - A peer was a few milliseconds earlier, so it named topics that this node didn't take for real yet. They were dropped. Nobody noticed at the time, but after the fork this node's messages went out on topics that seemed to have no followers. Now topics of all forks that are planned count (`Station.heard`).
 - The first status from after the fork came before this node's own clock had got there, and it left the peer as one of another network. Now all digests count whose topics are followed.
 
+A third one only shows once somebody lacks payloads: a node offered the requests of the fork in which it had started. So one that was there before Gloas gave nobody a payload afterwards, and a second node that came back after 44 epochs stayed where it was. Now a node offers from its start what it can answer in any fork that is planned, like Lighthouse (`Station.offers`).
+
 Two more came up when a network started in Heze and went on to Izar:
 
 - The first block isn't empty in a network that starts in Gloas or later: the bid that the first state has is in it. The node left it out, so it had another first block than all others. Now the block has to fit the root in the state, and else the node doesn't start (`first_block_of`).
