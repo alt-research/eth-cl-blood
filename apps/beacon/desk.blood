@@ -152,7 +152,7 @@ pub struct Desk {
     blocks: Vec<Held>
     payloads: Vec<HeldPayload>
     sides: Vec<Sides>
-    votes: Vec<(u64, [u8; 32], Letter)>
+    votes: Vec<(u64, Letter)>
     /// Votes and columns whose block has come.
     free_votes: Vec<Letter>
     free_columns: Vec<Side>
@@ -163,7 +163,7 @@ pub struct Desk {
     uncovered: Vec<([u8; 32], Vec<types.Attestation>)>
     refused: Vec<([u8; 32], u64)>
     verdicts: Vec<([u8; 32], fork_choice.Verdict)>
-    asked_for: Vec<[u8; 32]>
+    asked_for: Vec<Need>
     work: Option<Work>
     head: HeadNow
     /// The slot and the payload that the execution client heard of last.
@@ -339,13 +339,7 @@ pub fn Desk.tick(mut d: Desk, now_ms: u64) needs { bls.Blst } {
 pub fn Desk.count_ballots(mut d: Desk) needs { bls.Blst } {
     d.ballots_ms = d.now_ms
     let slot = d.slot
-    let store = d.store
-    let ready = d.ballots.take(slot) { data =>
-        // A vote for a payload waits until that is there.
-        let place = store.find(data.beacon_block_root)
-        data.index == 1 && data.slot + 32 > slot && place is .Some(at) && store.blocks[at].has_late_payload() && store.blocks[at].payload == .Missing
-    }
-    for group in move ready {
+    for group in move d.ballots.take(slot) {
         let s = d.store.rules_of(d.network.fork_at(group.data.target.epoch))
         let attestation = group.attestation(s)
         if (try d.store.on_checked_attestation(attestation)) is .Ok(_) {
@@ -626,11 +620,7 @@ pub fn Desk.on_added(mut d: Desk, held: Held) {
     d.uncovered.push((root, block.body.attestations.items.clone()))
     d.is_moved = true
     d.say(.Added { facts, took_ns: std.perf.now_ns().saturating_sub(held.came_ns) })
-    let still: Vec<(u64, [u8; 32], Letter)> = []
-    for (since, wanted, letter) in move std.mem.take(mut d.votes) {
-        if wanted == root { d.free_votes.push(letter) } else { still.push((since, wanted, letter)) }
-    }
-    d.votes = still
+    d.release_votes()
 }
 
 pub fn Desk.write(mut d: Desk, move write: Write) {
@@ -763,6 +753,7 @@ pub fn Desk.take_verdict(mut d: Desk, hash: [u8; 32], verdict: fork_choice.Verdi
     let is_news = d.store.blocks.any { block => block.block_hash == hash && block.payload == .Optimistic }
     if !is_news { return }
     d.store.on_payload_info(hash, verdict)
+    d.release_votes()
     d.journal.add(d.store.time_ms, .Verdict { hash, verdict })
     d.is_moved = true
     if verdict is .Invalid(_) { d.out.lines.push("the execution client says that the payload ${short(hash)} is invalid") }
@@ -934,15 +925,28 @@ pub fn Desk.step_votes(mut d: Desk, inbox: Inbox) -> bool needs { bls.Blst } {
     true
 }
 
-/// Which block a vote is about, if it can't be looked at without that.
-priv fn block_voted_for(message: Message) -> Option<[u8; 32]> {
-    match message {
-        .Vote { attestation, .. } => .Some(attestation.data.beacon_block_root),
-        .OldVote { attestation, .. } => .Some(attestation.data.beacon_block_root),
-        .Aggregate(signed) => .Some(signed.message.aggregate.data.beacon_block_root),
-        .PayloadVote(message) => .Some(message.data.beacon_block_root),
-        _ => .None,
+/// What a vote is about, if it can't be looked at yet: a block that isn't known, or a payload of which
+/// nobody knows yet whether it is valid.
+pub fn Desk.wait_of_vote(d: Desk, message: Message) -> Option<Need> {
+    let (root, slot, index) = match message {
+        .Vote { attestation, .. } => (attestation.data.beacon_block_root, attestation.data.slot, attestation.data.index),
+        .Aggregate(signed) => (signed.message.aggregate.data.beacon_block_root, signed.message.aggregate.data.slot, signed.message.aggregate.data.index),
+        .OldVote { attestation, .. } => (attestation.data.beacon_block_root, attestation.data.slot, 0u64),
+        .PayloadVote(vote) => (vote.data.beacon_block_root, vote.data.slot, 0u64),
+        _ => return .None,
     }
+    let .Some(place) = d.store.find(root) else { return .Some(.Block(root)) }
+    let is_about_payload = index == 1 && d.fork_of(slot) >= .Gloas && d.store.blocks[place].has_late_payload()
+    if is_about_payload && d.store.blocks[place].payload is .Missing | .Optimistic { .Some(.Envelope(root)) } else { .None }
+}
+
+/// Lets those votes go on that needn't wait any more.
+pub fn Desk.release_votes(mut d: Desk) {
+    let still: Vec<(u64, Letter)> = []
+    for (since, letter) in move std.mem.take(mut d.votes) {
+        if d.wait_of_vote(letter.news.message) is .None { d.free_votes.push(letter) } else { still.push((since, letter)) }
+    }
+    d.votes = still
 }
 
 /// Checks messages but for the signatures of votes, and has those checked together.
@@ -950,11 +954,9 @@ pub fn Desk.look_at_votes(mut d: Desk, move letters: Vec<Letter>) needs { bls.Bl
     let asked: Vec<Letter> = []
     let unsettled: Vec<gossip_rules.Unsettled> = []
     for letter in move letters {
-        if block_voted_for(letter.news.message) is .Some(root) {
-            if d.store.find(root) is .None {
-                d.hold_vote(letter, root)
-                continue
-            }
+        if d.wait_of_vote(letter.news.message) is .Some(need) {
+            d.hold_vote(letter, need)
+            continue
         }
         match (try d.check_message(letter.news.message)) {
             .Ok(.Some(open)) => {
@@ -974,16 +976,23 @@ pub fn Desk.look_at_votes(mut d: Desk, move letters: Vec<Letter>) needs { bls.Bl
     d.out.checks.push(.Votes { letters: asked, unsettled, seed })
 }
 
-/// Keeps a vote until its block comes.
-pub fn Desk.hold_vote(mut d: Desk, move letter: Letter, root: [u8; 32]) {
+/// Keeps a vote until its block or payload comes, and asks for that, if it isn't here and waits, too.
+pub fn Desk.hold_vote(mut d: Desk, move letter: Letter, need: Need) {
     d.judge(letter.news.ticket, letter.is_judged, .Ignore)
-    if d.is_refused(root) || letter.is_judged { return }
     letter.is_judged = true
+    let is_here = match need {
+        .Block(root) => {
+            if d.is_refused(root) { return }
+            d.held(root) is .Some(_)
+        }
+        .Envelope(root) => d.store.find(root) is .Some(place) && d.store.blocks[place].payload != .Missing || d.payloads.any({ held => held.root == root }),
+        .Columns { .. } => true,
+    }
     if d.votes.len() >= MOST_EARLY_VOTES { let _ = d.votes.try_remove(0) }
-    d.votes.push((d.slot, root, letter))
-    if d.held(root) is .Some(_) || d.asked_for.contains(root) || d.asked_for.len() >= MOST_ASKED_FOR { return }
-    d.asked_for.push(root)
-    d.say(.Need(.Block(root)))
+    d.votes.push((d.slot, letter))
+    if is_here || d.asked_for.contains(need) || d.asked_for.len() >= MOST_ASKED_FOR { return }
+    d.asked_for.push(need)
+    d.say(.Need(need))
 }
 
 /// Asks the gate about a message. `None` if all is right with it, and else what is left to check.
