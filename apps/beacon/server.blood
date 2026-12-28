@@ -4,10 +4,12 @@
 /// depends on how fast the peer takes it, and on what its peer may ask for in a time.
 namespace beacon
 
-/// How much of an answer is given to the network at once, in bytes. The network says when the peer has
-/// taken most of that. If it says nothing for so long, since it was little, the answer goes on.
-priv const BURST_BYTES: u64 = 1 << 20
-priv const BURST_REST_MS: u64 = 200
+/// How much of an answer is given to the network at once, in bytes. More only follows once the network says that the
+/// peer has taken most of that, however long it takes. There is room for about a megabyte then. The network may say so when
+/// it has got only the first chunks of these, so they are much less than that.
+priv const BURST_BYTES: u64 = 256 << 10
+/// An answer that its peer takes nothing of for so long is given up, in milliseconds. The network does that much earlier.
+priv const LONGEST_WAIT_MS: u64 = 180_000
 /// The most that one step gives to the network for all peers together.
 priv const MOST_STEP_BYTES: u64 = 8 << 20
 /// The most answers that are open at the same time, for all peers.
@@ -32,8 +34,14 @@ priv struct Serving {
     protocol: libp2p.reqresp.Protocol
     pieces: Vec<Piece>
     next: u64
-    /// Nothing more is sent before this time.
+    /// The next chunk, if it was read already but was too much for the last time.
+    kept: Option<Vec<u8>>
+    /// Whether the next piece is counted in what the peer may ask for.
+    is_paid: bool
+    /// Nothing more is sent before this time, since the peer has asked for much.
     from: u64
+    /// Since when chunks are on their way that the peer hasn't taken yet, as far as the network has said.
+    waits_since: Option<u64>
 }
 
 /// A peer that has asked for something, and how much it still may ask for.
@@ -59,7 +67,7 @@ pub fn Server.new(station: Station, first_slot: u64) -> Server { Server { statio
 pub fn Server.hear(mut sv: Server, move errand: Errand, reader: storage.Reader, view: View, now: u64) {
     match move errand {
         .Asked { conn, stream, protocol, ssz: bytes } => sv.begin(conn, stream, protocol, bytes, reader, view, now),
-        .Room { conn, stream } => for i in 0..sv.servings.len() { if sv.servings[i].conn == conn && sv.servings[i].stream == stream { sv.servings[i].from = 0 } },
+        .Room { conn, stream } => for i in 0..sv.servings.len() { if sv.servings[i].conn == conn && sv.servings[i].stream == stream { sv.servings[i].waits_since = .None } },
         .Over { conn, stream } => sv.servings.retain() { one => one.conn != conn || one.stream != stream },
         .Gone { conn } => {
             sv.servings.retain() { one => one.conn != conn }
@@ -93,7 +101,7 @@ pub fn Server.begin(mut sv: Server, conn: libp2p.node.Conn, stream: u32, protoco
         sv.commands.push(refusal(conn, stream, .ResourceUnavailable, "that isn't here"))
         return
     }
-    sv.servings.push(Serving { conn, stream, protocol, pieces, next: 0, from: now })
+    sv.servings.push(Serving { conn, stream, protocol, pieces, next: 0, kept: .None, is_paid: false, from: now, waits_since: .None })
 }
 
 /// The chain's blocks in some slots, from old to new.
@@ -201,8 +209,13 @@ pub fn Server.work(mut sv: Server, reader: storage.Reader, now: u64) -> u64 need
         left -= 1
         let i = sv.turn % sv.servings.len()
         sv.turn = i + 1
-        if sv.servings[i].from > now { continue }
-        let sent = sv.go_on(i, reader, now)
+        let sent: Option<u64> = .Some(0)
+        if sv.servings[i].waits_since is .Some(since) {
+            if now >= since + LONGEST_WAIT_MS {
+                sv.commands.push(refusal(sv.servings[i].conn, sv.servings[i].stream, .ServerError, "it takes too long"))
+                sent = .None
+            }
+        } else if now >= sv.servings[i].from { sent = sv.go_on(i, reader, now) }
         if sent is .Some(size) { bytes += size } else {
             let _ = sv.servings.try_remove(i)
             sv.turn = i
@@ -216,34 +229,42 @@ pub fn Server.go_on(mut sv: Server, i: u64, reader: storage.Reader, now: u64) ->
     let conn = sv.servings[i].conn
     let stream = sv.servings[i].stream
     let sent: u64 = 0
-    while sent < BURST_BYTES {
+    loop {
         if sv.servings[i].next >= sv.servings[i].pieces.len() {
             sv.commands.push(.EndResponse { conn, stream })
             return .None
         }
         let piece = sv.servings[i].pieces[sv.servings[i].next]
-        let time = sv.time_for(conn, sv.servings[i].protocol, now)
-        if time > now {
-            sv.servings[i].from = time
-            return .Some(sent)
+        if !sv.servings[i].is_paid {
+            // Each chunk counts once, however often it has to wait.
+            sv.servings[i].is_paid = true
+            sv.servings[i].from = sv.time_for(conn, sv.servings[i].protocol, now)
         }
+        if sv.servings[i].from > now { break }
+        let chunk = std.mem.take(mut sv.servings[i].kept)
+        if chunk is .None {
+            chunk = match move (try reader.get(piece.kind, piece.root, piece.index)) {
+                .Ok(found) => found,
+                .Err(_) => {
+                    sv.commands.push(refusal(conn, stream, .ServerError, "it can't be read"))
+                    return .None
+                }
+            }
+        }
+        if move chunk is .Some(bytes) {
+            if sent > 0 && sent + bytes.len() > BURST_BYTES {
+                sv.servings[i].kept = .Some(bytes)
+                break
+            }
+            let digest = sv.station.era_at_slot(reader.slot_of(piece.root) ?? 0).digest
+            sent += bytes.len()
+            sv.commands.push(.Respond { conn, stream, digest, ssz: bytes })
+        }
+        // Else it was too old in the meantime.
         sv.servings[i].next += 1
-        let read: Result<Option<Vec<u8>>, storage.Trouble> = try reader.get(piece.kind, piece.root, piece.index)
-        match move read {
-            .Ok(.Some(bytes)) => {
-                let digest = sv.station.era_at_slot(reader.slot_of(piece.root) ?? 0).digest
-                sent += bytes.len()
-                sv.commands.push(.Respond { conn, stream, digest, ssz: bytes })
-            }
-            // It was too old in the meantime.
-            .Ok(.None) => {}
-            .Err(_) => {
-                sv.commands.push(refusal(conn, stream, .ServerError, "it can't be read"))
-                return .None
-            }
-        }
+        sv.servings[i].is_paid = false
     }
-    sv.servings[i].from = now + BURST_REST_MS
+    if sent > 0 { sv.servings[i].waits_since = .Some(now) }
     .Some(sent)
 }
 
@@ -256,7 +277,7 @@ pub fn Server.time_for(mut sv: Server, conn: libp2p.node.Conn, protocol: libp2p.
 /// How long there is nothing to do, in milliseconds.
 pub fn Server.rest(sv: Server, now: u64) -> u64 {
     let rest = SERVER_WAIT_MS
-    for one in sv.servings { rest = std.num.min<u64>(rest, one.from.saturating_sub(now)) }
+    for one in sv.servings { if one.waits_since is .None { rest = std.num.min<u64>(rest, one.from.saturating_sub(now)) } }
     rest
 }
 
