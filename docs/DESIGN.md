@@ -200,7 +200,7 @@ The file needs no trust. The first coordinate and the sign of the second are alw
 | Hoodi's keys, on a busy EPYC 7B12 (load average 23 to 44) | 6 threads | 1 thread |
 |---|---|---|
 | From the state alone | 29 s, 40 s, 32 s | |
-| With the file | 1.0 s, 0.7 s, 0.5 s | 1.4 s |
+| With the file | 1.0 s, 0.7 s, 0.5 s | 1.4 s, 1.8 s |
 
 The file has 83 MB. Reading it took less than 0.1 s of that, from the system's cache, and making and writing it 0.6 s.
 
