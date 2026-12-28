@@ -16,6 +16,7 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | BLS signatures, on top of [blst](https://github.com/supranational/blst) | 139 of 139 cases |
 | KZG commitments and proofs for blobs and cells, on top of [c-kzg-4844](https://github.com/ethereum/c-kzg-4844) | 344 of 344 cases |
 | Signatures and key agreement on secp256k1, on top of [libsecp256k1](https://github.com/bitcoin-core/secp256k1) | 959 of 1,215 cases of [Project Wycheproof](https://github.com/C2SP/wycheproof), 256 not run |
+| Node records and discovery v5.1 | 8 of 8 vectors on [its page](https://github.com/ethereum/devp2p/blob/master/discovery/discv5/discv5-wire-test-vectors.md) |
 | Everything else | Not there yet |
 
 ## Try it
@@ -35,6 +36,8 @@ blood build conformance.main -o conformance
 ./conformance kzg PATH/TO/KZG-TESTS
 ./conformance secp256k1 .native/secp256k1/src/wycheproof
 ./conformance ssz PATH/TO/SSZ-SPECS/FIXTURES
+tools/get_discv5_vectors.sh
+./conformance discv5 .native/discv5/discv5-wire-test-vectors.md
 ```
 
 The program names each case that fails, and counts those that it can't run yet.
@@ -49,8 +52,11 @@ The program names each case that fails, and counts those that it can't run yet.
 | `pkg/bls` | Keys, signatures and their checks |
 | `pkg/kzg` | Commitments and proofs for blobs and cells, and the trusted setup |
 | `pkg/secp256k1` | Signatures, recovery and key agreement for the network layer |
+| `pkg/discv5` | Node records and node discovery v5.1, without a socket |
+| `pkg/discv5_udp` | The socket and the clock for it |
 | `apps/conformance` | Runs the official tests |
 | `apps/speed` | Times the parts that take most of the time |
+| `apps/discover` | Finds nodes and prints their records |
 
 [docs/DESIGN.md](docs/DESIGN.md) says why it is built like this, with measurements. [docs/CLIENTS.md](docs/CLIENTS.md) says what was learned from which client.
 
