@@ -1,0 +1,356 @@
+/// The whole end of an epoch against its single steps, on made up states.
+///
+/// The states have validators in every stage of their lives, balances near all limits, votes at
+/// random, and full queues. Many can't come up on a real chain.
+namespace transition
+
+/// Draws numbers. The same ones each time, so that a failure comes back.
+priv struct Dice { last: u64 }
+
+priv fn Dice.draw(mut d: Dice, below: u64) -> u64 {
+    d.last = d.last.wrapping_add(0x9e3779b97f4a7c15)
+    let x = d.last
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb)
+    (x ^ (x >> 31)) % below
+}
+
+/// Whether something happens that does so `percent` times out of a hundred.
+priv fn Dice.is_lucky(mut d: Dice, percent: u64) -> bool { d.draw(100) < percent }
+
+priv const ETHER: u64 = 1_000_000_000
+
+/// The compressed keys of some secrets. They have to be real ones for the sync committees.
+priv fn some_keys(count: u64) -> Vec<[u8; 48]> needs { bls.Blst } {
+    let keys: Vec<[u8; 48]> = []
+    for i in 0..count {
+        let secret: [u8; 32] = [0; 32]
+        secret[30] = ((i + 1) >> 8).to_u8()
+        secret[31] = ((i + 1) & 255).to_u8()
+        if move bls.SecretKey.read(secret) is .Some(key) {
+            keys.push(key.public_key().write())
+            bls.SecretKey.wipe(move key)
+        }
+    }
+    keys
+}
+
+/// The credentials of someone: 0 and 1 are the first ones, and with 2 more balance counts.
+priv fn some_credentials(mut d: Dice, i: u64) -> [u8; 32] {
+    let credentials = ssz.number_chunk(i)
+    credentials[31] = 7
+    credentials[0] = d.draw(3).to_u8()
+    // From Izar on, a deposit says here how much of its balance counts at most.
+    credentials[1] = if d.is_lucky(50) { 0 } else { d.draw(256).to_u8() }
+    credentials[2] = if d.is_lucky(80) { 0 } else { d.draw(16).to_u8() }
+    credentials
+}
+
+/// A validator somewhere in its life, and its balance.
+priv fn some_validator(mut d: Dice, s: spec.Spec, i: u64, key: [u8; 48], epoch: u64) -> (types.Validator, u64) {
+    let v = ssz.Ssz.zero<types.Validator>(s)
+    v.pubkey = key
+    v.withdrawal_credentials = some_credentials(mut d, i)
+    std.bytes.store_u64_le_slice(mut v.pq_pubkey, 0, i + 1)
+    v.max_effective_balance = if d.is_lucky(50) { s.max_effective_balance_izar } else { (32 + d.draw(200)) * ETHER }
+    let most = if s.has(.Izar) {
+        v.max_effective_balance / ETHER
+    } else if s.has(.Electra) && v.withdrawal_credentials[0] == 2 {
+        2048
+    } else {
+        32
+    }
+    v.effective_balance = if d.is_lucky(50) { std.num.min<u64>(most, 32) } else { d.draw(most + 1) } * ETHER
+    v.exit_epoch = spec.FAR_FUTURE
+    v.withdrawable_epoch = spec.FAR_FUTURE
+    let pays_at = epoch + s.epochs_per_slashings_vector / 2
+    match d.draw(20) {
+        // Not in the queue yet.
+        0 | 1 => {
+            v.activation_eligibility_epoch = spec.FAR_FUTURE
+            v.activation_epoch = spec.FAR_FUTURE
+        }
+        // In the queue.
+        2 | 3 => {
+            v.activation_eligibility_epoch = d.draw(epoch + 2)
+            v.activation_epoch = spec.FAR_FUTURE
+        }
+        // Soon active.
+        4 => { v.activation_epoch = epoch + d.draw(6) }
+        // It leaves soon, or has just left.
+        5 | 6 => {
+            v.exit_epoch = (epoch + d.draw(8)).saturating_sub(2)
+            v.withdrawable_epoch = v.exit_epoch + d.draw(4)
+        }
+        7 => {
+            v.exit_epoch = epoch + d.draw(8)
+            v.withdrawable_epoch = v.exit_epoch + s.min_validator_withdrawability_delay
+        }
+        // Its balance is too low to stay.
+        8 => { v.effective_balance = d.draw(17) * ETHER }
+        9 => {
+            v.slashed = true
+            v.exit_epoch = (epoch + d.draw(8)).saturating_sub(2)
+            v.withdrawable_epoch = pays_at
+        }
+        10 => {
+            v.slashed = true
+            v.exit_epoch = (epoch + d.draw(4)).saturating_sub(2)
+            v.withdrawable_epoch = (epoch + d.draw(4)).saturating_sub(2)
+        }
+        11 => {
+            v.slashed = true
+            v.effective_balance = d.draw(33) * ETHER
+            v.withdrawable_epoch = if d.is_lucky(50) { pays_at } else { pays_at + 1 }
+        }
+        _ => {}
+    }
+    let balance = match d.draw(6) {
+        0 => d.draw(3 * ETHER),
+        1 => (v.effective_balance + d.draw(4 * ETHER)).saturating_sub(2 * ETHER),
+        2 => v.effective_balance + d.draw(40) * ETHER,
+        _ => v.effective_balance + d.draw(ETHER),
+    }
+    (v, balance)
+}
+
+/// A state in the last slot of an epoch.
+priv fn some_state(mut d: Dice, s: spec.Spec, keys: Vec<[u8; 48]>, epoch: u64) -> types.BeaconState fails { Invalid } {
+    let state = example_state(s, 0)
+    let done = try { fill(mut state, mut d, s, keys, epoch)?; "" } catch { Invalid { why } => why }
+    if done != "" {
+        ssz.Live.release(move state)
+        fail Invalid { why: done }
+    }
+    move state
+}
+
+priv fn fill(mut state: types.BeaconState, mut d: Dice, s: spec.Spec, keys: Vec<[u8; 48]>, epoch: u64) fails { Invalid } {
+    let count = keys.len() - 20
+    state.slot = (epoch + 1) * s.slots_per_epoch - 1
+    for i in 0..s.slots_per_historical_root { state.state_roots.set(i, ssz.number_chunk(5000 + i)) }
+    for i in 0..count {
+        let (v, balance) = some_validator(mut d, s, i, keys[i], epoch)
+        state.validators.push(v)
+        state.balances.push(balance)
+    }
+    for i in 0..s.epochs_per_slashings_vector { if d.is_lucky(30) { state.slashings.set(i, d.draw(60) * ETHER) } }
+
+    let is_leaking = d.is_lucky(40)
+    let behind: u64 = if is_leaking { 5 + d.draw(4) } else { d.draw(4) }
+    state.finalized_checkpoint = types.Checkpoint { epoch: epoch.saturating_sub(behind + 1), root: ssz.number_chunk(1) }
+    state.previous_justified_checkpoint = types.Checkpoint { epoch: epoch.saturating_sub(1 + d.draw(3)), root: ssz.number_chunk(2) }
+    state.current_justified_checkpoint = types.Checkpoint { epoch: epoch.saturating_sub(1 + d.draw(2)), root: ssz.number_chunk(3) }
+    state.justification_bits.bytes[0] = d.draw(16).to_u8()
+
+    // How many attest: from almost nobody to almost all.
+    let share = [10u64, 50, 75, 97][d.draw(4)]
+    if s.has(.Altair) {
+        for _ in 0..count {
+            for is_previous in [true, false] {
+                let flags: u8 = 0
+                for bit in 0..3u8 { if d.is_lucky(share) { flags = flags | (1u8 << bit) } }
+                if is_previous { state.previous_epoch_participation.push(flags) } else { state.current_epoch_participation.push(flags) }
+            }
+            state.inactivity_scores.push(if d.is_lucky(60) { 0 } else { d.draw(200) })
+        }
+    } else {
+        add_records(mut state, mut d, s, epoch, share)?
+    }
+    if !s.has(.Heze) {
+        for i in 0..d.draw(4) {
+            let vote = ssz.Ssz.zero<types.Eth1Data>(s)
+            vote.deposit_count = i
+            state.eth1_data_votes.push(vote)
+        }
+    }
+    if s.has(.Electra) { fill_queues(mut state, mut d, s, keys, epoch) }
+    if s.has(.Fulu) { for i in 0..state.proposer_lookahead.items.len() { state.proposer_lookahead.items[i] = d.draw(count) } }
+    if s.has(.Izar) {
+        state.core_entry_balance = d.draw(100) * ETHER
+        for e in epoch.saturating_sub(1)..epoch + 2 {
+            let core: Vec<u64> = []
+            let orbit: Vec<u64> = []
+            for i in 0..count {
+                match d.draw(6) {
+                    0 | 1 => { if core.len() < s.core_size { core.push(i) } }
+                    2 => { if orbit.len() < s.orbit_size { orbit.push(i) } }
+                    _ => {}
+                }
+            }
+            let drawn_from = orbit.len() + d.draw(200)
+            state.attesting_sets.set(e % s.attesting_set_epochs, types.AttestingSet {
+                epoch: e, core: ssz.Seq { items: core }, orbit: ssz.Seq { items: orbit }, orbit_candidate_count: drawn_from
+            })
+        }
+    }
+}
+
+/// Recorded attestations for both epochs, as before Altair.
+priv fn add_records(mut state: types.BeaconState, mut d: Dice, s: spec.Spec, epoch: u64, share: u64) fails { Invalid } {
+    let c = example_context()
+    for is_previous in [true, false] {
+        let of = if is_previous { epoch.saturating_sub(1) } else { epoch }
+        let place = c.find_committees(state, s, of)?
+        for slot in of * s.slots_per_epoch..(of + 1) * s.slots_per_epoch {
+            for index in 0..c.committees_per_slot(place) {
+                for _ in 0..d.draw(3) {
+                    let members: Vec<u64> = []
+                    c.add_committee(place, slot, index, s, mut members)
+                    let record = ssz.Ssz.zero<types.PendingAttestation>(s)
+                    record.aggregation_bits.bytes = Vec.filled((members.len() + 7) / 8, 0u8)
+                    record.aggregation_bits.len = members.len()
+                    for i in 0..members.len() {
+                        if d.is_lucky(share) { record.aggregation_bits.bytes[i / 8] = record.aggregation_bits.bytes[i / 8] | (1u8 << (i % 8).to_u8()) }
+                    }
+                    record.data.slot = slot
+                    record.data.index = index
+                    record.data.target.epoch = of
+                    if d.is_lucky(85) { record.data.target.root = get_block_root(state, s, of)? }
+                    if slot < state.slot && d.is_lucky(80) { record.data.beacon_block_root = get_block_root_at_slot(state, s, slot)? }
+                    record.inclusion_delay = 1 + d.draw(8)
+                    record.proposer_index = d.draw(state.validators.len())
+                    if is_previous { state.previous_epoch_attestations.push(record) } else { state.current_epoch_attestations.push(record) }
+                }
+            }
+        }
+    }
+}
+
+/// What waits for the end of an epoch from Electra on.
+priv fn fill_queues(mut state: types.BeaconState, mut d: Dice, s: spec.Spec, keys: Vec<[u8; 48]>, epoch: u64) {
+    let count = state.validators.len()
+    state.deposit_balance_to_consume = d.draw(100) * ETHER
+    state.exit_balance_to_consume = d.draw(100) * ETHER
+    state.earliest_exit_epoch = epoch + d.draw(8)
+    state.deposit_requests_start_index = d.draw(3)
+    state.eth1_deposit_index = d.draw(3)
+    let finalized = state.finalized_checkpoint.epoch * s.slots_per_epoch
+    for i in 0..d.draw(30) {
+        // The last keys belong to nobody yet.
+        let who = if d.is_lucky(60) { d.draw(count) } else { count + d.draw(keys.len() - count) }
+        let key = keys[who]
+        if s.has(.Izar) && d.is_lucky(80) {
+            key = [0; 48]
+            std.bytes.store_u64_le_slice(mut key, 8, who + 1)
+        }
+        let deposit = types.PendingDeposit {
+            pubkey: key
+            withdrawal_credentials: some_credentials(mut d, who)
+            amount: (1 + d.draw(if d.is_lucky(80) { 32 } else { 2048 })) * ETHER / (1 + d.draw(3))
+            signature: [who.to_u8(); 96]
+            slot: if d.is_lucky(30) { 0 } else if d.is_lucky(97) { d.draw(finalized + 1) } else { finalized + 1 }
+        }
+        state.pending_deposits.push(deposit)
+    }
+    for _ in 0..d.draw(6) {
+        let source = if d.is_lucky(40) { d.draw(count) } else { some_leaving(state, mut d, epoch) }
+        state.pending_consolidations.push(types.PendingConsolidation { source_index: source, target_index: d.draw(count) })
+    }
+    if s.has(.Gloas) {
+        for i in 0..state.builder_pending_payments.len() {
+            let payment = ssz.Ssz.zero<types.BuilderPendingPayment>(s)
+            payment.weight = d.draw(count * 60 / s.slots_per_epoch) * ETHER
+            payment.withdrawal.amount = 1 + i
+            payment.withdrawal.builder_index = i
+            state.builder_pending_payments.set(i, payment)
+        }
+        state.builder_pending_payments.edit(3) { mut it => it.weight = 1000 * count * ETHER }
+        for i in 0..state.ptc_window.len() {
+            let ptc = ssz.Ssz.zero<ssz.Seq<u64, types.shape.PtcSize>>(s)
+            for k in 0..ptc.items.len() { ptc.items[k] = d.draw(count) }
+            state.ptc_window.set(i, move ptc)
+        }
+    }
+}
+
+/// Someone whose balance can be withdrawn, if a few tries find one.
+priv fn some_leaving(state: types.BeaconState, mut d: Dice, epoch: u64) -> u64 {
+    for _ in 0..60 {
+        let i = d.draw(state.validators.len())
+        if state.validators.at(i).withdrawable_epoch <= epoch + 1 { return i }
+    }
+    0
+}
+
+/// The steps one by one, in the order of the specifications.
+priv fn process_epoch_by_steps(mut state: types.BeaconState, s: spec.Spec) needs { bls.Blst } fails { Invalid } {
+    process_justification_and_finalization(mut state, s, mut example_context())?
+    if s.has(.Altair) { process_inactivity_updates(mut state, s, mut example_context())? }
+    process_rewards_and_penalties(mut state, s, mut example_context())?
+    process_registry_updates(mut state, s, mut example_context())?
+    process_slashings(mut state, s, mut example_context())?
+    if !s.has(.Heze) { process_eth1_data_reset(mut state, s) }
+    if s.has(.Electra) {
+        process_pending_deposits(mut state, s, mut example_context())?
+        process_pending_consolidations(mut state, s)?
+    }
+    if s.has(.Gloas) { process_builder_pending_payments(mut state, s, mut example_context())? }
+    process_effective_balance_updates(mut state, s)?
+    process_slashings_reset(mut state, s)
+    process_randao_mixes_reset(mut state, s)
+    process_historical_update(mut state, s)
+    if s.has(.Altair) {
+        process_participation_flag_updates(mut state)
+    } else {
+        process_participation_record_updates(mut state)
+    }
+    if s.has(.Altair) && !s.has(.Izar) { process_sync_committee_updates(mut state, s, mut example_context())? }
+    if s.has(.Fulu) { process_proposer_lookahead(mut state, s)? }
+    if s.has(.Izar) { process_attesting_set_update(mut state, s, mut example_context())? }
+    if s.has(.Gloas) { process_ptc_window(mut state, s)? }
+}
+
+/// Why it refused, or nothing.
+priv fn outcome_of(mut state: types.BeaconState, s: spec.Spec, is_whole: bool) -> str needs { bls.Blst } {
+    try {
+        if is_whole { process_epoch(mut state, s, mut example_context())? } else { process_epoch_by_steps(mut state, s)? }
+        ""
+    } catch { Invalid { why } => why }
+}
+
+/// Does epochs both ways, and tells of each that differs or refuses.
+priv fn compare_ways() -> Vec<str> needs { bls.Blst } {
+    let notes: Vec<str> = []
+    let keys = some_keys(170)
+    let d = Dice { last: 1 }
+    for fork in spec.FORKS {
+        let s = spec.Spec.minimal(fork)
+        s.checks_signatures = false
+        s.core_size = 60
+        s.orbit_size = 30
+        for epoch in [0u64, 1, 2, 3, 7, 9, 15, 23, 40, 63, 66] {
+            for _ in 0..4 {
+                let start = d.last
+                let whole = try { some_state(mut d, s, keys, epoch)? } catch {
+                    Invalid { why } => {
+                        notes.push("$fork, epoch $epoch, from $start: no state: $why")
+                        continue
+                    }
+                }
+                let _ = ssz.Live.root(mut whole, s)
+                let steps = ssz.Live.share(whole)
+                let one = outcome_of(mut whole, s, true)
+                let other = outcome_of(mut steps, s, false)
+                let ours: Vec<u8> = []
+                let theirs: Vec<u8> = []
+                ssz.Live.write(whole, s, mut ours)
+                ssz.Live.write(steps, s, mut theirs)
+                let is_same = ours == theirs && ssz.Live.root(mut whole, s) == ssz.Live.root(mut steps, s)
+                ssz.Live.release(move whole)
+                ssz.Live.release(move steps)
+                let note = if one != "" || other != "" { "'$one' and '$other'" } else if is_same { "" } else { "they differ" }
+                if note != "" { notes.push("$fork, epoch $epoch, from $start: $note") }
+            }
+        }
+    }
+    notes
+}
+
+test "the whole end of an epoch does what its steps do" {
+    provide { bls.Blst } {
+        let all = ""
+        for note in compare_ways() { all = "$all\n$note" }
+        assert all == ""
+    }
+}

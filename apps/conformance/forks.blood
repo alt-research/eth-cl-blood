@@ -245,15 +245,125 @@ priv fn has_header(s: spec.Spec, header: types.LightClientHeader, doc: yaml.Doc,
     light.execution_root(s, header) == root_at(doc, wanted, "execution_root")?
 }
 
+/// A block and what comes after it.
+priv struct After {
+    block: [u8; 32]
+    fork: spec.Fork
+    state: Vec<u8>
+}
+
+/// `data_collection`: a node that follows a chain and keeps what light clients ask for.
+priv fn check_collection(s: spec.Spec, place: str) -> Option<str>
+    needs { std.sys.Fs, bls.Blst }
+    fails { std.sys.IoError, snappy.Error, yaml.Error, ssz.Fault, BadInput } {
+    let start = read_packed(place, "initial_state")?
+    let state = ssz.Live.read<types.BeaconState>(s, start)?
+    let genesis_validators_root = state.genesis_validators_root
+    // The case doesn't have the first block, but it is empty.
+    let block = ssz.Ssz.zero<types.BeaconBlock>(s)
+    block.state_root = ssz.Live.root(mut state, s)
+    if s.has(.Gloas) { block.body.signed_execution_payload_bid.message = state.latest_execution_payload_bid.clone() }
+    let is_first = ssz.Ssz.root(block.body, s) == state.latest_block_header.body_root
+    let collector = light.Collector.start(s, block, mut state)
+    ssz.Live.release(move state)
+    if !is_first { return .Some("the first block isn't the one of the state") }
+    let known: Vec<After> = [After { block: ssz.Ssz.root(block, s), fork: s.fork, state: start }]
+    let context = transition.Context.new(std.crypto.SipKey.from_bytes(FIXED_KEY))
+
+    let Yaml { doc, top } = read_yaml(place, "steps.yaml")?
+    for i in 0..doc.child_count(top) {
+        let .Some(step) = doc.at(top, i) else { fail BadInput { what: "step $i" } }
+        if doc.get(step, "new_block") is .Some(new) {
+            let rules = rules_of(s, version_at(doc, new, "fork_digest")?, genesis_validators_root)?
+            let signed = read_value<types.SignedBeaconBlock>(rules, place, name_at(doc, new, "data")?)?
+            let parent = signed.message.parent_root
+            let .Some(before) = known.find_index({ it => it.block == parent }) else { return .Some("step $i: no parent") }
+            let own = s.at(known[before].fork)
+            let state = ssz.Live.read<types.BeaconState>(own, known[before].state)?
+            let refusal: Option<str> = try {
+                transition.state_transition(mut state, mut own, mut context, signed)?
+                context.verify_claims(state, FIXED_SEED)?
+                .None
+            } catch {
+                transition.Invalid { why } => .Some(why),
+            }
+            let bytes: Vec<u8> = []
+            if refusal.is_none() {
+                collector.on_block(own, signed.message, mut state)
+                ssz.Live.write(state, own, mut bytes)
+            }
+            ssz.Live.release(move state)
+            if refusal is .Some(why) { return .Some("step $i: refuses the block: $why") }
+            known.push(After { block: ssz.Ssz.root(signed.message, own), fork: own.fork, state: bytes })
+        } else if doc.get(step, "new_head") is .Some(new) {
+            if !collector.on_head(root_at(doc, new, "head_block_root")?) { return .Some("step $i: the head isn't known") }
+            let checks = node_at(doc, new, "checks")?
+            if compare_collection(s, place, genesis_validators_root, collector, doc, checks)? is .Some(what) {
+                return .Some("step $i: $what")
+            }
+        } else {
+            fail BadInput { what: "known step $i" }
+        }
+    }
+    .None
+}
+
+/// What is wrong with what a node has collected.
+priv fn compare_collection(
+    s: spec.Spec, place: str, root: [u8; 32], collector: light.Collector, doc: yaml.Doc, checks: yaml.NodeId,
+) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, snappy.Error, BadInput } {
+    let finalized = node_at(doc, checks, "latest_finalized_checkpoint")?
+    if collector.finalized.epoch != number_at(doc, finalized, "epoch")? || collector.finalized.root != root_at(doc, finalized, "root")? {
+        return .Some("something else is final")
+    }
+    let bootstraps = node_at(doc, checks, "bootstraps")?
+    if doc.child_count(bootstraps) != collector.bootstraps.len() { return .Some("another number of bootstraps") }
+    for i in 0..doc.child_count(bootstraps) {
+        let .Some(entry) = doc.at(bootstraps, i) else { fail BadInput { what: "bootstrap $i" } }
+        let block = root_at(doc, entry, "block_root")?
+        let ours: Option<light.Forked<types.LightClientBootstrap>> = .None
+        for k in 0..collector.bootstraps.len() {
+            if collector.bootstraps[k].0 == block { ours = .Some(collector.bootstraps[k].1.clone()) }
+        }
+        if !is_same_data(s, place, root, ours, doc, doc.get(entry, "bootstrap"))? { return .Some("another bootstrap $i") }
+    }
+    let updates = node_at(doc, checks, "best_updates")?
+    for i in 0..doc.child_count(updates) {
+        let .Some(entry) = doc.at(updates, i) else { fail BadInput { what: "best update $i" } }
+        let period = number_at(doc, entry, "period")?
+        let is_same = is_same_data(s, place, root, collector.best_update(period), doc, doc.get(entry, "update"))?
+        if !is_same { return .Some("another best update of period $period") }
+    }
+    let wanted = doc.get(checks, "latest_finality_update")
+    if !is_same_data(s, place, root, collector.finality_update(), doc, wanted)? { return .Some("another finality update") }
+    let wanted = doc.get(checks, "latest_optimistic_update")
+    if !is_same_data(s, place, root, collector.optimistic_update(), doc, wanted)? { return .Some("another optimistic update") }
+    .None
+}
+
+/// Whether data is the one that a digest and a file's name say, or both are missing.
+priv fn is_same_data<T: ssz.Ssz>(
+    s: spec.Spec, place: str, root: [u8; 32], ours: Option<light.Forked<T>>, doc: yaml.Doc, wanted: Option<yaml.NodeId>,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError, snappy.Error, BadInput } {
+    let .Some(node) = wanted else { return ours.is_none() }
+    let .Some(own) = ours else { return false }
+    let rules = rules_of(s, version_at(doc, node, "fork_digest")?, root)?
+    own.fork == rules.fork && ssz.encode(own.data, rules) == read_packed(place, name_at(doc, node, "data")?)?
+}
+
 /// The cases of a function of light clients. False if this program doesn't know it.
 pub fn check_light_client(s: spec.Spec, handler: str, folder: str, mut tally: Tally) -> bool
     needs { std.sys.Fs, std.sys.Stdio, bls.Blst } fails { std.sys.IoError } {
-    if handler != "sync" && handler != "update_ranking" { return false }
+    if handler != "sync" && handler != "update_ranking" && handler != "data_collection" { return false }
     for case in std.sys.Fs.list(folder)? {
         let place = "$folder/${case.name}"
         let wrong: Option<str> = try {
             let own = read_network(s, place)?
-            if handler == "sync" { check_sync(own, place)? } else { check_ranking(own, place)? }
+            match handler {
+                "sync" => check_sync(own, place)?,
+                "update_ranking" => check_ranking(own, place)?,
+                _ => check_collection(own, place)?,
+            }
         } catch {
             std.sys.IoError { .. } => .Some("one of its files doesn't read"),
             ssz.Fault { at } => .Some("doesn't read at $at"),
@@ -297,6 +407,156 @@ pub fn check_custody(s: spec.Spec, handler: str, folder: str, mut tally: Tally) 
             std.sys.IoError { .. } => .Some("one of its files doesn't read"),
             BadInput { what } => .Some("the test has no $what"),
             yaml.Error { .. } => .Some("one of its files isn't YAML"),
+        }
+        tally.note(place, wrong)?
+    }
+    true
+}
+
+// ── Into a fork ──
+
+/// What is wrong with a state that should be the one in a file.
+priv fn compare_state(mut state: types.BeaconState, s: spec.Spec, place: str, name: str) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, snappy.Error, ssz.Fault } {
+    let ours: Vec<u8> = []
+    ssz.Live.write(state, s, mut ours)
+    let bytes = read_packed(place, name)?
+    let expected = ssz.Live.read<types.BeaconState>(s, bytes)?
+    let right = ssz.Live.tree(mut expected, s)
+    ssz.Live.release(move expected)
+    let tree = ssz.Live.tree(mut state, s)
+    if ours == bytes && tree.clone().root() == right.clone().root() { return .None }
+    let fields: Vec<str> = []
+    for i in 0..right.chunks.len() {
+        if i >= tree.chunks.len() || tree.chunks[i] != right.chunks[i] { fields.push("$i") }
+    }
+    .Some("another state, in the fields ${std.text.join(fields, ", ")}")
+}
+
+/// `fork`: a state at the last slot of one fork, and the same one by the rules of the next.
+priv fn check_upgrade(s: spec.Spec, place: str) -> Option<str>
+    needs { std.sys.Fs, bls.Blst }
+    fails { std.sys.IoError, snappy.Error, yaml.Error, ssz.Fault, BadInput } {
+    let own = read_network(s, place)?
+    let fork = s.fork
+    let rules = own.at(spec.FORKS[fork.index() - 1])
+    let has_config = std.sys.Fs.exists("$place/config.yaml")?
+    let state = ssz.Live.read<types.BeaconState>(rules, read_packed(place, "pre")?)?
+    if !has_config {
+        // It starts now.
+        own.epochs[fork.index()] = state.slot / s.slots_per_epoch
+        rules.epochs[fork.index()] = own.epochs[fork.index()]
+    }
+    // Now the state remembers its hash trees, and the upgrade has to keep them right.
+    let _ = ssz.Live.root(mut state, rules)
+    let context = transition.Context.new(std.crypto.SipKey.from_bytes(FIXED_KEY))
+    let refusal: Option<str> = try {
+        transition.upgrade_to(mut state, mut rules, mut context, fork)?
+        .None
+    } catch {
+        transition.Invalid { why } => .Some("refused: $why"),
+    }
+    let wrong = if refusal is .Some(_) { refusal } else {
+        try { compare_state(mut state, rules, place, "post")? } catch { _ => .Some("the state after it doesn't read") }
+    }
+    ssz.Live.release(move state)
+    wrong
+}
+
+/// `transition`: blocks before and after a fork.
+priv fn check_transition(s: spec.Spec, place: str) -> Option<str>
+    needs { std.sys.Fs, bls.Blst }
+    fails { std.sys.IoError, snappy.Error, yaml.Error, ssz.Fault, BadInput } {
+    let Yaml { doc, top } = read_yaml(place, "meta.yaml")?
+    let own = read_network(s, place)?
+    own.epochs[s.fork.index()] = number_at(doc, top, "fork_epoch")?
+    let rules = own.at(spec.FORKS[s.fork.index() - 1])
+    let count = number_at(doc, top, "blocks_count")?
+    // How many of the blocks come before the fork. `fork_block` is the last of them.
+    let before = if doc.get(top, "fork_block").is_some() { number_at(doc, top, "fork_block")? + 1 } else { 0 }
+    let blocks: Vec<types.SignedBeaconBlock> = []
+    for i in 0..count { blocks.push(read_value<types.SignedBeaconBlock>(if i < before { rules } else { own }, place, "blocks_$i")?) }
+    let is_valid = std.sys.Fs.exists("$place/post.ssz_snappy")?
+
+    let state = ssz.Live.read<types.BeaconState>(rules, read_packed(place, "pre")?)?
+    let _ = ssz.Live.root(mut state, rules)
+    let context = transition.Context.new(std.crypto.SipKey.from_bytes(FIXED_KEY))
+    let refusal: Option<str> = try {
+        for block in blocks {
+            transition.state_transition(mut state, mut rules, mut context, block)?
+            // The next block may come after the fork that drops the old keys.
+            context.verify_claims(state, FIXED_SEED)?
+        }
+        .None
+    } catch {
+        transition.Invalid { why } => .Some("refused: $why"),
+    }
+    let wrong = if !is_valid {
+        if refusal.is_none() { .Some("accepted, but it's invalid") } else { .None }
+    } else if refusal is .Some(_) {
+        refusal
+    } else {
+        try { compare_state(mut state, rules, place, "post")? } catch { _ => .Some("the state after it doesn't read") }
+    }
+    ssz.Live.release(move state)
+    wrong
+}
+
+/// `genesis`: the first state of a network, or whether the network can start with one.
+priv fn check_genesis(s: spec.Spec, handler: str, place: str) -> Option<str>
+    needs { std.sys.Fs, bls.Blst }
+    fails { std.sys.IoError, snappy.Error, yaml.Error, ssz.Fault, BadInput } {
+    if handler == "validity" {
+        let file = read_yaml(place, "is_valid.yaml")?
+        let wanted = file.doc.as_str(file.top) ?? ""
+        if wanted != "true" && wanted != "false" { fail BadInput { what: "answer in is_valid.yaml" } }
+        let state = ssz.Live.read<types.BeaconState>(s, read_packed(place, "genesis")?)?
+        let is_valid = transition.is_valid_genesis_state(state, s)
+        ssz.Live.release(move state)
+        return if is_valid == (wanted == "true") { .None } else { .Some("says $is_valid") }
+    }
+    let meta = read_yaml(place, "meta.yaml")?
+    let deposits: Vec<types.Deposit> = []
+    for i in 0..number_at(meta.doc, meta.top, "deposits_count")? { deposits.push(read_value<types.Deposit>(s, place, "deposits_$i")?) }
+    let Yaml { doc, top } = read_yaml(place, "eth1.yaml")?
+    let hash = root_at(doc, top, "eth1_block_hash")?
+    let timestamp = number_at(doc, top, "eth1_timestamp")?
+    let context = transition.Context.new(std.crypto.SipKey.from_bytes(FIXED_KEY))
+    try {
+        let state = transition.initialize_beacon_state_from_eth1(s, mut context, hash, timestamp, deposits)?
+        let wrong = try { compare_state(mut state, s, place, "state")? } catch { _ => .Some("the expected state doesn't read") }
+        ssz.Live.release(move state)
+        wrong
+    } catch {
+        transition.Invalid { why } => .Some("refused: $why"),
+    }
+}
+
+/// The cases about the ways into a fork and into the first one: the runners `fork`, `transition`
+/// and `genesis`. False for anything else.
+pub fn check_starts(s: spec.Spec, runner: str, handler: str, folder: str, mut tally: Tally) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, bls.Blst } fails { std.sys.IoError } {
+    let is_known = match runner {
+        "fork" => handler == "fork" && s.fork != .Phase0,
+        "transition" => handler == "core" && s.fork != .Phase0,
+        "genesis" => handler == "initialization" || handler == "validity",
+        _ => false,
+    }
+    if !is_known { return false }
+    for case in std.sys.Fs.list(folder)? {
+        let place = "$folder/${case.name}"
+        let wrong: Option<str> = try {
+            match runner {
+                "fork" => check_upgrade(s, place)?,
+                "transition" => check_transition(s, place)?,
+                _ => check_genesis(read_network(s, place)?, handler, place)?,
+            }
+        } catch {
+            std.sys.IoError { .. } => .Some("one of its files doesn't read"),
+            ssz.Fault { at } => .Some("doesn't read at $at"),
+            BadInput { what } => .Some("the test has no $what"),
+            yaml.Error { .. } => .Some("one of its files isn't YAML"),
+            e => .Some("one of its files doesn't unpack: $e"),
         }
         tally.note(place, wrong)?
     }

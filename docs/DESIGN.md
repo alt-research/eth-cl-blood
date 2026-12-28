@@ -61,22 +61,66 @@ The generic tests of SSZ name their types at run time, so `apps/conformance` has
 
 ## Long lists in the state
 
-A state of a large network has more than a million validators. Fork choice keeps many states that differ in a few places, so a copy has to share what didn't change.
+A state of a large network has more than a million validators. Fork choice keeps many states that differ in a few places. So a copy has to share what didn't change, and a root has to hash only what did.
 
-Blood has no garbage collector and no copy-on-write. It has `std.sync.Shared`, a counted reference that is *linear*: the compiler refuses a program that forgets to release one. A list is a vector of such references to pages of 512 items. For a list of 1,000,000 numbers:
+Blood has no garbage collector and no copy-on-write. It has `std.sync.Shared`, a counted reference that is *linear*: the compiler refuses a program that forgets to release one. Whatever holds a linear value is linear too, so `types.BeaconState` is as well. It is made with `ssz.Live.zero` or `ssz.Live.read`, copied with `ssz.Live.share`, and given back with `ssz.Live.release`.
+
+There is one type for the state, and not a plain and a sharing one. Every rule of the transition would otherwise need two forms or a conversion, and the official encoding tests would check the type that nobody works with. `@derive(ssz.Live)` in `pkg/ssz/live.blood` writes its encoding and root from the same attributes as `ssz.Ssz`. A reader can't stop at the first fault, since the fields before it would have no owner. So it notes the fault, goes on with zeros, and gives the whole back at the end.
+
+`BeaconState` isn't marked `linear struct`, because Blood 0.0.25 refuses to put such a type behind `Shared`. Its lists make it linear all the same.
+
+### Pages
+
+`ssz.Pages<T>` has three levels: groups of pages, pages, and items. A page has about 2 KB: 256 numbers, or 8 validators. A copy of a list costs one count. A change copies the page, its group and the list of groups, each only if somebody else has it too.
+
+A plain list of pages needs one level less, but the first change to a copy then counts every page, and a registry has 125,000. With groups of 128 it is about 1,100 counts.
+
+Nobody can change a page by mistake that another state has: `Shared` lends its content only for reading, so the compiler refuses it.
+
+### Remembered hash trees
+
+`ssz.List<T, S>` has the same encoding, limits and roots as `ssz.Seq<T, S>`. It keeps the inner nodes of its hash tree, also in pages, and each change notes the chunk that it touched. The next root sorts the notes and goes up level by level, eight pairs at a time.
+
+- The nodes are kept apart from the items. From Gloas on, long lists are progressive (EIP-7916): they have subtrees of 1, 4, 16 and so on chunks, which don't line up with pages of items.
+- The lowest levels are left out, and hashed again where something changed. For numbers and roots these are three levels. Two take twice the memory and aren't faster. For containers it is their own root. Keeping that takes 65 MB in place of 32 for a million validators and isn't faster either, since finding a neighbour's root in memory costs about as much as its eight hashes. Only items with long lists inside keep theirs.
+- After a cut, the last chunk that is left counts as changed, because its neighbours are gone.
+- If more than half of the chunks of a list of numbers changed, its tree is made anew.
+- A new fork can change the form of a list, and the roots of its items. The list remembers for which ones its tree stands.
+
+The two sync committees are `ssz.Held`: one shared value with its root, which saves 49 KB per copy and 2,000 hashes per root.
+
+### Times
+
+`speed state WHAT`, one thread, with a million validators, best of three rounds. Other programs used 7 to 10% of the machine's 32 threads at the time.
+
+| | Validators | Balances | Participation |
+|---|---|---|---|
+| Copy and release | 10 ns | 10 ns | 10 ns |
+| Copy, one change, release | 13 µs | 2.1 µs | 0.6 µs |
+| Root after 1 change to a copy | 29 µs | 10 µs | 8 µs |
+| Root after 100 scattered changes | 760 µs | 280 µs | 198 µs |
+| Root after 10,000 scattered changes | 34 ms | 9.4 ms | 2.8 ms |
+| Root made anew | 1,170 ms | 27 ms | 3.0 ms |
+| Memory of the items | 252 MB | 8 MB | 1 MB |
+| Memory of the tree | 32 MB | 2 MB | less than 1 MB |
+
+A whole state in the form of Fulu:
 
 | | Time |
 |---|---|
-| Copy that shares all pages, and its release | 18 µs |
-| Plain copy | 255 µs |
-| Change of one page that another copy still has | 0.12 µs |
-| Sum of all items, in pages | 0.66 ms |
-| Sum of all items, in one vector | 0.32 ms |
+| Copy and release | 0.6 µs |
+| A block's changes to a copy: 530 balances and 31,250 votes, all scattered, and three roots | 1.0 ms |
+| Root after them | 4.0 ms |
+| Release after them | 0.3 ms |
+| Root made anew | 1.2 s |
 
-A type with a linear part is linear too, which would reach into every function that touches a state, and into decoding, where each failure had to release what was read before. So there are two types:
+Votes touch most of the participation's 31,250 chunks, so that tree is made anew. Alone, that takes 3 ms.
 
-- `types.BeaconState` is plain data, for encoding, decoding and small tests.
-- The transition works on a linear state, which holds the small fields as they are and the long lists in pages, together with the roots of these pages.
+### What could be better
+
+- A validator takes 232 bytes in memory, because the type has the keys of both of its forms. Until Izar, 121 bytes of that are in use. A registry that keeps keys and addresses in one list and the numbers in another would copy about 50 bytes for a changed balance or epoch in place of 232. That isn't built or measured.
+- A changed validator is hashed alone. Eight changed ones side by side could use the vectors at every level.
+- Dropping the first items of a queue makes the whole list anew.
 
 ## Signatures
 
