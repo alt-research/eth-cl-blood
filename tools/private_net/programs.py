@@ -54,6 +54,19 @@ def blood_validator(net, node, files):
             "--fee-recipient", FEE_RECIPIENT, "--init-slashing-protection", "--graffiti", f"node {node.number}"]
 
 
+# From Izar on, validators want to know which leaves of their keys are used, before their first start.
+# Both files say that nothing is signed. The second one needs the first.
+
+
+def rattle_import(net, node, files, path):
+    return [files["rattle-validator"], "import", "--data-dir", node.folder("validator"), path]
+
+
+def blood_import(net, node, files, path):
+    return [files["blood-validator"], "import", path, "--nodes", f"http://{HOST}:{node.api}", "--data", node.folder("validator")]
+
+
 EXECUTION = {"eth-rattle": eth_rattle, "eth-blood": eth_blood}
 BEACON = {"rattle": rattle_beacon}
 VALIDATOR = {"rattle": rattle_validator, "blood": blood_validator}
+IMPORT = {"rattle": rattle_import, "blood": blood_import}

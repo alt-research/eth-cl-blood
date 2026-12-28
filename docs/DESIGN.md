@@ -741,9 +741,33 @@ A new key signs only once all this is on disk, in this order: what it has signed
 
 Fee recipients and the like are on disk before they count, and the nodes hear of them at once. A node or a builder may still have the old recipient for a while, so a block with it is taken until the end of the next epoch. A key that is deleted takes its choices along.
 
-**Izar.** `pkg/xmss` makes keys and signs with them, `pkg/vrf` has the secrets that take the place of the RANDAO signature, and `Guard.take_leaves` hands out the leaves, each of which may sign only once. The disk has each as used before. The program itself doesn't use them yet, and does nothing in the epochs from Izar on.
+**Izar.** From Izar on, a validator signs with a post-quantum key (`pkg/xmss`). Such a key has a fixed number of leaves, each leaf signs one message, and whoever sees two messages by the same leaf can forge others. So the record's folder has a file `leaves` with a count for each key, and a leaf is used only once the disk has it as used. 64 are taken at a time, which costs a crash some leaves and never one twice. If the count can't be written, nothing is signed any more with any of these keys. A key without a count doesn't sign at all: it may have been used elsewhere, so its owner has to import the count from there, or make the key with `validator make-key`, which counts it before its keystore gets its name. `validator export-leaves` gives out the counts, and only while no program uses the folder.
 
-**Tests.** The program's effects are services, so a test gives it a made-up network, a disk in memory and a clock that jumps. Six seconds take no time then, and each test runs through many slots: nodes that are slow, hang, lie, contradict each other or are on another branch, a disk that refuses a write, a program that is stopped between writing and sending, and a fork in between. One test runs the whole program over real connections with real signatures. Another puts every question to our own `beacon_api`, for each fork from Electra to Heze, and compares both sides. `conformance validators` compares the signing roots and duties with the messages in the official tests of blocks and gossip.
+Making a key of full size takes hours, and on a small machine days, so `make-key` writes down each finished piece and goes on after a crash. `make-registration` makes the bytes for the contract with which a validator says ahead of Izar which key it will have. `validator run` says long before Izar how many post-quantum keys there are. Both kinds of keys lie in the same folder. Which one signs hangs on the slot's fork alone, so a validator whose new key isn't here does nothing from Izar on. There are no aggregates and no sync committee then, and every validator votes in each slot that its duty names, with a signature of its own.
+
+Who proposes in Izar's first epoch is only known when it begins, since only registered validators go on. The state of the slot before still has the old keys. So the program asks for its validators in that epoch's own state until it finds them, and sends the fee recipients again. What a block reveals in place of the RANDAO signature is a part of a second tree (`pkg/vrf`), which takes a good part of a second to work out. It's done in the slot before, or the node would have no time left for a payload.
+
+Whatever isn't slashable but takes a leaf is signed once and kept. If no node takes a proposer's preferences, the same signature is sent again.
+
+**Builders.** With `--builder-proposals`, a block may take a builder's payload if that pays more. `pkg/builder_link` is for the node, which talks to the builders. The validator client decides what it wants of them, signs that, and looks at what comes back. Until Fulu, it signs a registration for each validator that has duties. The nodes hear of it in each epoch, and again when a fee recipient or gas limit changes. If nothing has changed, it's the old signature. From Gloas on, a proposer signs a request for its slot, one for all builders with the same data, up to an epoch ahead. Only builders with such a signature are named to the node. They also hear how much they may pay outside the chain. If one can't be told, only that one is told again. Post-quantum keys sign no such requests, since nobody has said how, so from Izar on only bids from the network count.
+
+Before a block with a builder's payload is signed, it's checked like any other. A blinded block doesn't show whom it pays, but a bid does, and it has to be our recipient. If something isn't right, nothing is signed yet, so the node is asked once more for a payload of its own. Once such a block is signed, it's that one or none. The payload is the builder's to publish. The node says which builder waits for the block, and we tell that to all nodes, but only if it's an address that the user has given: otherwise a node could have all others connect to any place.
+
+`--builders FILE` has the builders, and what single keys want instead:
+
+```json
+{
+  "min_bid": 0, "builder_boost_factor": 100,
+  "builders": [{"url": "https://builder.example", "max_execution_payment": 0}],
+  "validator_configs": {"0x…": {"builder_boost_factor": 90, "builders": []}}
+}
+```
+
+A builder can also have `auth_data`, `builder_pubkeys`, `min_bid`, `builder_boost_factor` and `enabled`. If there is no `auth_data`, it's the name of the host in small letters. All amounts are in gwei. A member that isn't known, or that is there twice, ends the program at its start.
+
+**Numbers from outside.** An addition that doesn't fit stops a program in Blood, also a finished one. So a node could stop all validators with one large number. Settings have a least and a most each, chosen so that products of them fit. A validator's number has to fit into a state's list. Everything else is compared with the clock or with the duty before it's used, or added with a limit.
+
+**Tests.** The program's effects are services, so a test gives it a made-up network, a disk in memory and a clock that jumps. Six seconds take no time then, and each test runs through many slots: nodes that are slow, hang, lie, contradict each other or are on another branch, a disk that refuses a write, a program that is stopped between writing and sending, and a fork in between. In others, a node changes one number after another in all that it says, a disk loses what wasn't synced, and each leaf that signs is compared with all before it. One test runs the whole program over real connections with real signatures. Another puts every question to our own `beacon_api`, for each fork from Electra to Heze, and compares both sides. `conformance validators` compares the signing roots and duties with the messages in the official tests of blocks and gossip.
 
 ## Getting the chain from peers
 

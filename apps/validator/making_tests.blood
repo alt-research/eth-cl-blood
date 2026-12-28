@@ -1,0 +1,215 @@
+/// Post-quantum keys: made, opened, and moved. All are small ones that nobody uses, and are made anew
+/// in each test.
+namespace validator
+
+/// A machine whose disk is memory.
+layer Small = { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks }
+
+fn izar_chain() -> validator_core.Chain { chain_of(small_spec([(.Izar, 0)])) }
+
+/// Its tree of secrets is a small one too, except for a key of height 12.
+fn wish_for(name: str, height: u32) -> Wish {
+    Wish { name: name.clone(), keys: "/keys", passwords: "/passwords", height: .Some(height), depth: if height == 12 { 32 } else { 8 }, work: .Pbkdf2 { rounds: 2 }, pieces: 3 }
+}
+
+fn made_options() -> Options { Options { is_new: true, ..world_options() } }
+
+/// Makes a key, or says why that can't be done.
+fn made_key(wish: Wish) -> Result<[u8; 40], str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, Diary, std.tasks.Tasks } {
+    try { .Ok(make_key(made_options(), izar_chain(), wish)?) } catch { Ending { why } => .Err(why.clone()) }
+}
+
+/// Opens the post-quantum keys of the folder, and signs with one of them as many times. Gives the leaves
+/// that made good signatures, or why the keys can't be used.
+fn leaves_used(key: [u8; 40], times: u64) -> Result<Vec<u32>, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let guard = std.sync.Mutex.new(move open_record(made_options(), izar_chain())?)
+        defer validator_core.Guard.close(std.sync.Mutex.into_inner(move guard))
+        let keys = open_pq_keys(sort_kinds(find_keystores("/keys")?).1, guard, "/passwords")?
+        defer validator_core.PqKeys.close(move keys)
+        let used: Vec<u32> = []
+        for _ in 0..times { if try_key(keys, guard, keystore.pq_name(key)) is .Some(index) { used.push(index) } }
+        .Ok(used)
+    } catch { BadKeys { why } => .Err(why.clone()), Ending { why } => .Err(why.clone()) }
+}
+
+/// Why the keys of the folder can't be used, or nothing.
+fn trouble_with_keys() -> str needs { std.sys.Fs, std.tasks.Tasks } { match leaves_used([0; 40], 0) { .Ok(_) => "", .Err(why) => why.clone() } }
+
+/// The first leaf at which a key signs, or a very high one if it doesn't.
+fn leaf_used(key: [u8; 40]) -> u32 needs { std.sys.Fs, std.tasks.Tasks } { match leaves_used(key, 1) { .Ok(used) if !used.is_empty() => used[0], _ => 999_999 } }
+
+/// Signs something with a key, at its next leaf. Gives the leaf if the signature is good.
+fn try_key(keys: validator_core.PqKeys, guard: std.sync.Mutex<validator_core.Guard>, name: [u8; 48]) -> Option<u32> needs { std.sys.Fs, std.tasks.Tasks } {
+    let permit = izar_chain().payload_vote(types.PayloadAttestationData { beacon_block_root: [2; 32], slot: 9, payload_present: true, blob_data_available: true }).by(name)
+    let taken = move try { guard.with { mut guard => guard.take_leaves([validator_core.pq_key_of(name)])? } } catch { _ => return .None }
+    let leaves = Vec.new_linear<validator_core.Leaf>()
+    let index: Option<u32> = .None
+    taken.drain_with { move one => if move one is .Ok(leaf) { index = .Some(leaf.index()); leaves.push_linear(move leaf) } }
+    let .Some(signature) = keys.sign_all([permit.clone()], move leaves)[0].clone() else { return .None }
+    if validator_core.is_signed_at_leaf(permit, signature) { index } else { .None }
+}
+
+fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+test "a key is made, counted from its first leaf on, and signs" {
+    let world = made(new_world(small_spec([(.Izar, 0)]), 1, []))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Small, Diary.Kept(world) } {
+        let .Ok(key) = made_key(wish_for("one", 12)) else { std.test.fail_msg("no key"); return }
+        for ending in [UNFINISHED, MADE] { assert !is_there("/keys/one.$ending") }
+        // A password of 256 bits that nobody else may read.
+        assert std.sys.Fs.read("/passwords/one")?.len() == 64 && std.sys.Fs.stat("/passwords/one")?.mode & 0o077u16 == 0
+        assert std.sys.Fs.stat("/keys/one.json")?.mode & 0o077u16 == 0
+        assert leaves_used(key, 2) == .Ok([0, 1])
+        // After a restart, it goes on after what one write has kept ready.
+        let used = leaf_used(key)
+        assert used >= 2 && used < 70
+        // It isn't made a second time, since nobody could tell which one is registered.
+        assert made_key(wish_for("one", 12)) == .Err("/keys/one.json is there already")
+        // Whoever has the disk finds no seed in it but under the password.
+        for bad in ["", ".hidden", "../two", "a/b"] { assert made_key(wish_for(bad, 3)).is_err() }
+    }
+}
+
+test "a key whose caches are lost gets them again, and no new count" {
+    let world = made(new_world(small_spec([(.Izar, 0)]), 1, []))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Small, Diary.Kept(world) } {
+        let .Ok(key) = made_key(wish_for("one", 8)) else { std.test.fail_msg("no key"); return }
+        assert leaf_used(key) == 0
+        let store = std.sys.Fs.read("/keys/one.json")?
+        for cache in [KEY_CACHE, SECRETS_CACHE] {
+            let bytes = std.sys.Fs.read("/keys/one.$cache")?
+            // One that isn't of this key is noticed.
+            let wrong = bytes.clone()
+            wrong[9] ^= 1
+            std.sys.Fs.write("/keys/one.$cache", wrong)?
+            assert trouble_with_keys() == "/keys/one.$cache isn't of the key in one"
+            std.sys.Fs.remove("/keys/one.$cache")?
+            assert trouble_with_keys().starts_with("/keys/one.$cache can't be read")
+            assert made_key(wish_for("one", 8)) == .Ok(key)
+            assert std.sys.Fs.read("/keys/one.$cache")? == bytes
+        }
+        assert std.sys.Fs.read("/keys/one.json")? == store
+        let used = leaf_used(key)
+        assert used >= 1 && used < 100
+        // With another height it would be another key.
+        std.sys.Fs.remove("/keys/one.$KEY_CACHE")?
+        assert made_key(wish_for("one", 9)) == .Err("/keys/one.json has a key with another --height")
+    }
+}
+
+test "a post-quantum key doesn't sign before its leaves are counted" {
+    let world = made(new_world(small_spec([(.Izar, 0)]), 1, []))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Small, Diary.Kept(world) } {
+        let .Ok(key) = made_key(wish_for("one", 8)) else { std.test.fail_msg("no key"); return }
+        assert leaf_used(key) == 0
+        // The keystore alone, with a new record, as someone does who copies only the keys.
+        let text = {
+            let guard = open_record(made_options(), izar_chain())?
+            defer validator_core.Guard.close(move guard)
+            guard.export_leaves()
+        }
+        std.sys.Fs.remove_tree("/data")?
+        let refusal = trouble_with_keys()
+        assert refusal.starts_with("nobody knows which leaves of the post-quantum key in one are used")
+        // With the count, it goes on after what was used before.
+        std.sys.Fs.write("/leaves.json", std.bytes.of_str(text))?
+        try { take_in(made_options(), izar_chain(), "/leaves.json")? } catch { Ending { why } => std.test.fail_msg(why) }
+        let used = leaf_used(key)
+        assert used >= 1 && used < 100
+        // Two keystores with the same key would count for one, but nobody means that.
+        std.sys.Fs.write("/keys/two.json", std.sys.Fs.read("/keys/one.json")?)?
+        std.sys.Fs.write("/passwords/two", std.sys.Fs.read("/passwords/one")?)?
+        for cache in [KEY_CACHE, SECRETS_CACHE] { std.sys.Fs.write("/keys/two.$cache", std.sys.Fs.read("/keys/one.$cache")?)? }
+        let refusal = trouble_with_keys()
+        assert refusal.ends_with("is in another keystore as well")
+    }
+}
+
+test "wherever a crash comes, a key is made whole, and never without its count" {
+    let world = made(new_world(small_spec([(.Izar, 0)]), 1, []))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks, Diary.Kept(world) } {
+        let (step, there): (u64, u64) = (1, 0)
+        loop {
+            let has_hit = false
+            for (before, seed) in [(true, 1u64), (false, 2)] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let _ = std.sim.Disk.run(.Cut { at: step, before })?
+                let _ = made_key(wish_for("one", 4))
+                if std.sim.Disk.run(.CutState)? is .Cut { hit: true, .. } { has_hit = true }
+                let _ = std.sim.Disk.run(.CutCrash { seed })?
+                // If the keystore is there, it's whole and counted. Otherwise the command goes on.
+                if is_there("/keys/one.json") { there += 1 } else if made_key(wish_for("one", 4)) is .Err(why) { std.test.fail_msg("step $step, before: $before: $why") }
+                let .Some(name) = named_key(KeyFile { name: "one", path: "/keys/one.json" }) else { std.test.fail_msg("step $step, before: $before: no key"); return }
+                if leaves_used(validator_core.pq_key_of(name), 1) != .Ok([0]) { std.test.fail_msg("step $step, before: $before: it doesn't sign at its first leaf") }
+            }
+            if !has_hit { break }
+            step += 1
+        }
+        assert step > 40 && there > 3
+    }
+}
+
+test "pieces that are done aren't made again, and those of another key aren't taken" {
+    let world = made(new_world(small_spec([(.Izar, 0)]), 1, []))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Small, Diary.Kept(world) } {
+        // The first run stops right before the count, as if `validator run` had the record.
+        let refusal = ""
+        {
+            let guard = open_record(made_options(), izar_chain())?
+            defer validator_core.Guard.close(move guard)
+            refusal = match made_key(wish_for("one", 13)) { .Err(why) => why.clone(), .Ok(_) => "" }
+        }
+        assert refusal.starts_with("another validator client uses /data. The key is made, but it can't be used")
+        let parts = std.sys.Fs.read("/keys/one.$MADE")?
+        // 8 pieces of the key and one of the tree, three with each write.
+        assert parts.len() == 8 * 20 + 40 + 3 * 8
+        // Without the last write, and with one that is damaged.
+        std.sys.Fs.write("/keys/one.$MADE", parts[..parts.len() - 5].to_vec())?
+        {
+            let guard = open_record(made_options(), izar_chain())?
+            defer validator_core.Guard.close(move guard)
+            assert made_key(wish_for("one", 13)).is_err() && std.sys.Fs.read("/keys/one.$MADE")? == parts
+            let wrong = parts.clone()
+            wrong[70] ^= 1
+            std.sys.Fs.write("/keys/one.$MADE", wrong)?
+            assert made_key(wish_for("one", 13)).is_err() && std.sys.Fs.read("/keys/one.$MADE")? == parts
+        }
+        assert made_key(wish_for("one", 12)) == .Err("/keys/one.unfinished was begun with --height 13")
+        // Another key doesn't take these.
+        std.sys.Fs.write("/keys/two.$MADE", parts)?
+        let .Ok(other) = made_key(wish_for("two", 13)) else { std.test.fail_msg("no second key"); return }
+        let .Ok(key) = made_key(wish_for("one", 13)) else { std.test.fail_msg("no key"); return }
+        assert key != other
+        assert leaf_used(key) == 0 && leaf_used(other) == 0
+        assert std.sync.Shared.with_mutex(world) { w => has_line(w, "9 of 9 pieces are there") }
+    }
+}
+
+test "a registration takes a leaf, and shows who has the key" {
+    let world = made(new_world(small_spec([(.Izar, 0)]), 1, []))
+    defer std.sync.Shared.release_mutex(move world)
+    provide { Small, Diary.Kept(world) } {
+        let .Ok(key) = made_key(wish_for("one", 8)) else { std.test.fail_msg("no key"); return }
+        let options = made_options()
+        options.chain_id = 560_048
+        options.sweep_threshold = 0x1234
+        let whole = {
+            let guard = std.sync.Mutex.new(move open_record(options, izar_chain())?)
+            defer validator_core.Guard.close(std.sync.Mutex.into_inner(move guard))
+            make_registration(options, guard, "one", [7; 48])?
+        }
+        assert whole.len() == 2_394 && whole[..48] == [7u8; 48][..] && whole[48..88] == key[..] && whole[128] == 0x34 && whole[129] == 0x12
+        assert validator_core.is_signed_at_leaf(validator_core.registration_of_key(560_048, [7; 48], key), whole[130..])
+        assert !validator_core.is_signed_at_leaf(validator_core.registration_of_key(560_049, [7; 48], key), whole[130..])
+        // Its leaf is gone.
+        let used = leaf_used(key)
+        assert used >= 1 && used < 100
+    }
+}

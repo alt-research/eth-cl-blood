@@ -1,0 +1,295 @@
+/// What proposers want of builders: how a builder's payload counts against the node's own, and which
+/// builders they ask themselves, from Gloas on.
+///
+/// The user says it in a JSON file. Its members have the names of the `builder_definitions.yml` of
+/// Lighthouse and eth-cl-rattle, and JSON is YAML, too, so those clients can read the same file:
+///
+///     {"min_bid": 0, "builder_boost_factor": 100,
+///      "builders": [{"enabled": true, "url": "https://builder.example", "max_execution_payment": 1000000000}],
+///      "validator_configs": {"0x...": {"min_bid": 50000000, "builders": []}}}
+namespace validator_core
+
+/// `MAX_BUILDER_ENTRIES`, `MAX_BUILDER_PUBKEYS`, `MAX_BUILDER_URL_SIZE` and `MAX_BUILDER_AUTH_DATA_SIZE`
+/// of the Beacon API.
+priv const MOST_BUILDERS: u64 = 64
+priv const MOST_BUILDER_KEYS: u64 = 64
+priv const MOST_URL: u64 = 2048
+priv const MOST_AUTH_DATA: u64 = 4096
+
+/// How a bid is counted.
+@derive(Copy, Eq)
+priv struct Terms {
+    /// In gwei: a bid that pays less isn't taken.
+    min_bid: Option<u64> = .None
+    /// In percent of what it pays, against the node's own payload with 100.
+    boost_factor: Option<u64> = .None
+}
+
+/// A builder in the file.
+priv struct Listed {
+    url: str
+    auth_data: Vec<u8>
+    pubkeys: Vec<[u8; 48]>
+    max_payment: u64
+    terms: Terms
+}
+
+/// What the file says for all keys, or for one.
+priv struct Policy {
+    terms: Terms = Terms {}
+    /// Nothing if it says nothing about them. An empty list means that none is asked.
+    builders: Option<Vec<Listed>> = .None
+}
+
+/// A builder that a proposer asks itself, with all filled in.
+@derive(Eq)
+pub struct Builder {
+    pub url: str
+    /// What is signed for it, together with the slot.
+    pub auth_data: Vec<u8>
+    /// Whose bids count. If there are none, all do.
+    pub pubkeys: Vec<[u8; 48]>
+    /// In gwei: how much of what it pays outside the chain counts.
+    pub max_payment: u64
+    pub min_bid: u64
+    pub boost_factor: u64
+}
+
+/// What a proposer wants of builders.
+@derive(Eq)
+pub struct Bargain {
+    /// For bids that the node hears of by itself.
+    pub min_bid: u64
+    pub boost_factor: u64
+    pub builders: Vec<Builder>
+}
+
+/// What all keys want of builders.
+pub struct Bargains {
+    /// What counts if the file doesn't say anything.
+    priv program: Bargain
+    priv all: Policy
+    priv keys: Vec<([u8; 48], Policy)>
+}
+
+pub fn Bargains.new(min_bid: u64, boost_factor: u64) -> Bargains {
+    Bargains { program: Bargain { min_bid, boost_factor, builders: [] }, all: Policy {}, keys: [] }
+}
+
+/// What someone wants who deals with no builder.
+pub fn no_bargain() -> Bargain { Bargain { min_bid: 0, boost_factor: 0, builders: [] } }
+
+priv fn unfit_wish(what: str, why: str) -> BadAnswer { BadAnswer { why: "$what $why" } }
+
+/// Refuses an object with a member that it can't have, or a misspelt one would be missed. A name that is
+/// there twice is refused, too.
+priv fn only(at: std.json.Cursor, names: [str], what: str) fails { BadAnswer } {
+    let found: Vec<str> = []
+    let walk = at
+    while (try { walk.next_field()? } catch { std.json.Bad { .. } => fail unfit_wish(what, "isn't an object") }) is .Some(field) {
+        let name = try { field.key_str()? } catch { std.json.Bad { .. } => fail unfit_wish(what, "has a member without a proper name") }
+        if !names.any({ known => known == name }) { fail unfit_wish(what, "has an unknown member ${plain_text(std.bytes.of_str(name))}") }
+        if found.contains(name) { fail unfit_wish(what, "has $name twice") }
+        found.push(name)
+    }
+}
+
+/// A number, with quotes or without, if it's there.
+priv fn count_in(at: std.json.Cursor, name: str, what: str) -> Option<u64> fails { BadAnswer } {
+    let .Some(value) = at.opt_field(name) ?? .None else { return .None }
+    let number = value.as_u64() ?? number_of(value.as_str() ?? "") ?? fail unfit_wish(what, "has a $name that isn't a whole number")
+    .Some(number)
+}
+
+priv fn terms_in(at: std.json.Cursor, what: str) -> Terms fails { BadAnswer } {
+    Terms { min_bid: count_in(at, "min_bid", what)?, boost_factor: count_in(at, "builder_boost_factor", what)? }
+}
+
+/// Bytes in hexadecimal digits after `0x`.
+priv fn hex_of(at: std.json.Cursor) -> Option<Vec<u8>> {
+    let digits = try { at.as_str()? } catch { std.json.Bad { .. } => return .None }
+    let rest = digits.strip_prefix("0x") ?? return .None
+    .Some(std.enc.hex_decode_vec(rest) catch { _ => return .None })
+}
+
+priv fn key_of_text(bytes: [u8]) -> Option<[u8; 48]> {
+    if bytes.len() != 48 { return .None }
+    let key: [u8; 48] = [0; 48]
+    let _ = std.slice.copy_bytes(mut key, bytes)
+    .Some(key)
+}
+
+/// Whether a byte can be part of a host's name. Others than those of ASCII come in Punycode.
+priv fn is_name_byte(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-' || b == '.' || b == '_' }
+
+/// The host in a builder's address, or nothing if it is an address of IPv6. The node connects to it, so
+/// most of what may be wrong is seen there. But what is refused here is known before the first block.
+priv fn host_in(url: str, what: str) -> Option<str> fails { BadAnswer } {
+    if url.len() > MOST_URL { fail unfit_wish(what, "has a url that is too long") }
+    for i in 0..url.len() {
+        if url.byte(i) <= 32 || url.byte(i) >= 127 { fail unfit_wish(what, "has a url with signs that it can't have") }
+    }
+    let small = std.text.ascii_lower_str(url)
+    let rest = small.strip_prefix("https://") ?? small.strip_prefix("http://") ?? fail unfit_wish(what, "has a url that doesn't begin with http:// or https://")
+    if rest.contains("?") || rest.contains("#") { fail unfit_wish(what, "has a url with a question or a fragment") }
+    let place: str = rest[..rest.find("/") ?? rest.len()].clone()
+    if place.contains("@") { fail unfit_wish(what, "has a url that names a user") }
+    if place.starts_with("[") { return .None }
+    let colon = place.find(":") ?? place.len()
+    if colon < place.len() {
+        let port = number_of(place[colon + 1..]) ?? 0
+        if port == 0 || port > 65_535 { fail unfit_wish(what, "has a url with a wrong port") }
+    }
+    let host: str = place[..colon].clone()
+    let is_name = !host.is_empty()
+    for i in 0..host.len() { if !is_name_byte(host.byte(i)) { is_name = false } }
+    if !is_name { fail unfit_wish(what, "has a url without a proper host") }
+    .Some(host)
+}
+
+/// Whose bids of a builder count.
+priv fn keys_in(at: std.json.Cursor, what: str) -> Vec<[u8; 48]> fails { BadAnswer } {
+    let keys: Vec<[u8; 48]> = []
+    let .Some(list) = at.opt_field("builder_pubkeys") ?? .None else { return keys }
+    while (try { list.next_elem()? } catch { std.json.Bad { .. } => fail unfit_wish(what, "has builder_pubkeys that aren't a list") }) is .Some(item) {
+        keys.push(key_of_text(hex_of(item) ?? []) ?? fail unfit_wish(what, "has a builder_pubkeys member that isn't a key"))
+    }
+    if keys.len() > MOST_BUILDER_KEYS { fail unfit_wish(what, "has more than $MOST_BUILDER_KEYS builder_pubkeys") }
+    keys
+}
+
+/// One builder of a list, or nothing if it isn't enabled. For the list of a single key, `all` has the
+/// builders of the file: the same one there says how much it may pay outside the chain, if it isn't said
+/// here.
+priv fn read_builder(at: std.json.Cursor, what: str, all: Option<Vec<Listed>>) -> Option<Listed> fails { BadAnswer } {
+    only(at, ["enabled", "url", "auth_data", "builder_pubkeys", "max_execution_payment", "min_bid", "builder_boost_factor"], what)?
+    if (at.opt_field("enabled") ?? .None) is .Some(value) {
+        if !(value.as_bool() ?? fail unfit_wish(what, "has an enabled that is neither true nor false")) { return .None }
+    }
+    let .Some(url) = at.opt_field("url") ?? .None else { fail unfit_wish(what, "has no url") }
+    let url = url.as_str() ?? fail unfit_wish(what, "has a url that isn't a text")
+    let host = host_in(url, what)?
+    let auth_data = match at.opt_field("auth_data") ?? .None {
+        .Some(value) => hex_of(value) ?? fail unfit_wish(what, "has an auth_data that isn't 0x and hexadecimal digits"),
+        .None => std.bytes.of_str(host ?? fail unfit_wish(what, "has an address of IPv6, so it needs an auth_data")).view_of().to_vec(),
+    }
+    if auth_data.is_empty() || auth_data.len() > MOST_AUTH_DATA { fail unfit_wish(what, "has an auth_data that isn't 1 to $MOST_AUTH_DATA bytes long") }
+    let one = Listed { url, auth_data, pubkeys: keys_in(at, what)?, max_payment: 0, terms: terms_in(at, what)? }
+    if count_in(at, "max_execution_payment", what)? is .Some(most) {
+        one.max_payment = most
+    } else {
+        let .Some(builders) = all else { fail unfit_wish(what, "has no max_execution_payment") }
+        for other in builders { if is_same(one, other) { one.max_payment = other.max_payment } }
+    }
+    .Some(one)
+}
+
+/// Whether two entries mean the same builder. One address can have several, each with other data.
+priv fn is_same(a: Listed, b: Listed) -> bool { a.url == b.url && a.auth_data == b.auth_data }
+
+/// What the file says for one key, or for all of them if `all` is nothing.
+priv fn read_policy(at: std.json.Cursor, what: str, all: Option<Vec<Listed>>) -> Policy fails { BadAnswer } {
+    let names = ["min_bid", "builder_boost_factor", "builders"].to_vec()
+    if all is .None { names.push("validator_configs") }
+    only(at, names, what)?
+    let policy = Policy { terms: terms_in(at, what)?, builders: .None }
+    let .Some(list) = at.opt_field("builders") ?? .None else { return policy }
+    let builders: Vec<Listed> = []
+    let place: u64 = 0
+    while (try { list.next_elem()? } catch { std.json.Bad { .. } => fail unfit_wish(what, "has builders that aren't a list") }) is .Some(item) {
+        place += 1
+        let .Some(one) = read_builder(item, "builder $place of $what", all)? else { continue }
+        if builders.any({ other => is_same(one, other) }) { fail unfit_wish(what, "has the builder ${one.url} twice") }
+        builders.push(one)
+    }
+    if builders.len() > MOST_BUILDERS { fail unfit_wish(what, "has more than $MOST_BUILDERS builders") }
+    policy.builders = .Some(builders)
+    policy
+}
+
+/// Takes in what the file says. If anything in it isn't right, all of it is refused: a wish that went
+/// missing could cost the proposer its fees.
+pub fn Bargains.read(mut bargains: Bargains, file: [u8]) fails { BadAnswer } {
+    let top = std.json.Cursor.new(file)
+    let whole = top
+    try { whole.skip_value()? } catch { std.json.Bad { .. } => fail BadAnswer { why: "it isn't JSON" } }
+    if !whole.at_end() { fail BadAnswer { why: "it isn't JSON" } }
+    let all = read_policy(top, "the file", .None)?
+    let keys: Vec<([u8; 48], Policy)> = []
+    if (top.opt_field("validator_configs") ?? .None) is .Some(found) {
+        let singles = found
+        while (try { singles.next_field()? } catch { std.json.Bad { .. } => fail unfit_wish("validator_configs", "isn't an object") }) is .Some(field) {
+            let name = field.key_str() ?? ""
+            let bytes = std.enc.hex_decode_vec(name.strip_prefix("0x") ?? "") catch { _ => [] }
+            let pubkey = key_of_text(bytes) ?? fail unfit_wish("validator_configs", "has a member that isn't a key")
+            // The same key can be written in two ways.
+            if keys.any({ old => old.0 == pubkey }) { fail unfit_wish("validator_configs", "has $name twice") }
+            keys.push((pubkey, read_policy(field.value, "the key ${name[..10]}", .Some(all.builders.clone() ?? []))?))
+        }
+    }
+    bargains.all = all
+    bargains.keys = keys
+}
+
+/// What a key wants: its own, or else the file's, or else the program's. What it wants itself also comes
+/// before what the file has for one of the builders.
+pub fn Bargains.of(bargains: Bargains, pubkey: [u8; 48]) -> Bargain {
+    let own: Policy = Policy {}
+    for (key, policy) in bargains.keys { if key == pubkey { own = policy.clone() } }
+    let min_bid = own.terms.min_bid ?? bargains.all.terms.min_bid ?? bargains.program.min_bid
+    let boost_factor = own.terms.boost_factor ?? bargains.all.terms.boost_factor ?? bargains.program.boost_factor
+    let first = if own.builders is .None { own.terms } else { Terms {} }
+    let listed = (if own.builders is .Some(_) { own.builders.clone() } else { bargains.all.builders.clone() }) ?? []
+    Bargain {
+        min_bid, boost_factor
+        builders: [Builder {
+            url: one.url.clone(), auth_data: one.auth_data.clone(), pubkeys: one.pubkeys.clone(), max_payment: one.max_payment
+            min_bid: first.min_bid ?? one.terms.min_bid ?? min_bid
+            boost_factor: first.boost_factor ?? one.terms.boost_factor ?? boost_factor
+        } for one in listed]
+    }
+}
+
+/// What a proposer has signed for builders with the same data.
+pub struct SignedAuth {
+    pub slot: u64
+    pub pubkey: [u8; 48]
+    pub auth_data: Vec<u8>
+    pub signature: [u8; 96]
+}
+
+/// That a proposer asks a builder for a bid in a slot.
+pub fn auth_for(auth_data: [u8], slot: u64) -> types.BuilderRequestAuth {
+    types.BuilderRequestAuth { data: ssz.Seq { items: auth_data.to_vec() }, slot }
+}
+
+/// The signature for a builder, if there is one.
+priv fn find_auth(signed: [SignedAuth], pubkey: [u8; 48], slot: u64, builder: Builder) -> Option<types.SignedBuilderRequestAuth> {
+    for one in signed {
+        if one.slot == slot && one.pubkey == pubkey && one.auth_data == builder.auth_data {
+            return .Some(types.SignedBuilderRequestAuth { message: auth_for(one.auth_data, slot), signature: one.signature })
+        }
+    }
+    .None
+}
+
+/// What a request for a block says of builders. One for which nothing is signed isn't asked.
+pub fn builder_config(bargain: Bargain, pubkey: [u8; 48], slot: u64, signed: [SignedAuth]) -> types.BuilderConfig {
+    let builders: Vec<types.BuilderEntry> = []
+    for one in bargain.builders {
+        let .Some(auth) = find_auth(signed, pubkey, slot, one) else { continue }
+        builders.push(types.BuilderEntry {
+            url: types.Url { text: one.url.clone() }, auth, builder_pubkeys: ssz.Seq { items: one.pubkeys.clone() }
+            max_execution_payment: one.max_payment, min_bid: one.min_bid, builder_boost_factor: one.boost_factor
+        })
+    }
+    types.BuilderConfig { min_bid: bargain.min_bid, builder_boost_factor: bargain.boost_factor, builders: ssz.Seq { items: builders } }
+}
+
+/// What a builder hears of a proposer ahead of the slot: only how much it may pay outside the chain.
+pub fn builder_entry(builder: Builder, pubkey: [u8; 48], slot: u64, signed: [SignedAuth]) -> Option<types.BuilderPreferencesEntry> {
+    let .Some(auth) = find_auth(signed, pubkey, slot, builder) else { return .None }
+    .Some(types.BuilderPreferencesEntry {
+        proposer_pubkey: pubkey, url: types.Url { text: builder.url.clone() }, auth, max_execution_payment: builder.max_payment
+    })
+}

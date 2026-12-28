@@ -4,6 +4,7 @@ It takes no node's word for its own work: votes and sync messages are counted fr
 blocks and the lists of who had to vote.
 """
 
+import random
 import time
 
 from network import Trouble
@@ -27,12 +28,14 @@ class Watch:
         self.per_epoch = int(spec["SLOTS_PER_EPOCH"])
         self.slot_time = int(spec["SLOT_DURATION_MS"]) / 1000
         self.gloas = int(spec.get("GLOAS_FORK_EPOCH", 2**64 - 1))
+        self.izar = int(spec.get("IZAR_FORK_EPOCH", 2**64 - 1))
         self.start = int(first.beacon("/eth/v1/beacon/genesis")["data"]["genesis_time"])
         self.count = [len(net_keys(node)) for node in net.nodes]
         self.heads = {}
         self.final = {}
         self.committees, self.duties, self.sync, self.ptc = {}, {}, {}, {}
         self.away = {}
+        self.crashes = set()
 
     # ── Time ──
 
@@ -75,10 +78,14 @@ class Watch:
                     self.committees[epoch] = {(int(c["slot"]), int(c["index"])): [int(v) for v in c["validators"]] for c in lists}
                     lists = node.beacon(f"/eth/v1/validator/duties/proposer/{epoch}")["data"]
                     self.duties[epoch] = {int(duty["slot"]): int(duty["validator_index"]) for duty in lists}
+                    # There are no sync committees any more, and payload votes don't get into blocks.
+                    if epoch >= self.izar:
+                        self.sync[epoch] = []
+                        continue
                     seats = node.beacon(f"/eth/v1/beacon/states/head/sync_committees?epoch={epoch}")["data"]["validators"]
                     self.sync[epoch] = [int(v) for v in seats]
                 # The state of a block from before Gloas has no such committees.
-                if self.heads[slot][i][0] >= self.gloas * self.per_epoch and slot not in self.ptc:
+                if self.heads[slot][i][0] >= self.gloas * self.per_epoch and epoch < self.izar and slot not in self.ptc:
                     seats = node.beacon(f"/eth/v1/beacon/states/head/ptc?slot={slot}")["data"]["validators"]
                     self.ptc[slot] = [int(v) for v in seats]
             except (Trouble, TypeError) as error:
@@ -86,6 +93,12 @@ class Watch:
 
     def looks(self, first, last):
         for slot in range(max(first, self.slot()), last + 1):
+            if slot in self.crashes:
+                # At any moment, so also between a signature and what is written about it.
+                self.wait_until(slot, random.uniform(0, 0.4))
+                node = self.net.nodes[1]
+                node.kill("validator")
+                node.start_validator()
             self.look(slot)
 
     # ── Counting ──
@@ -97,7 +110,7 @@ class Watch:
             answer = node.beacon(f"/eth/v2/beacon/blocks/{slot}")
             if answer:
                 root = node.beacon(f"/eth/v1/beacon/blocks/{slot}/root")["data"]["root"]
-                blocks[slot] = (root, answer["version"], answer["data"]["message"])
+                blocks[slot] = (root, answer["version"], answer["data"]["message"], answer["data"]["signature"])
         return blocks
 
     def report(self, first, last, now, apart=()):
@@ -124,8 +137,12 @@ class Watch:
         delays, forks = {}, []
         calm = [epoch for epoch in range(first, last + 1) if epoch not in apart]
         voted = {}
+        # Which message each key has signed with each of its leaves (from Izar on).
+        leaves = {}
         for slot in sorted(blocks):
-            root, version, message = blocks[slot]
+            root, version, message, signature = blocks[slot]
+            if version == "izar" and slot > 0:
+                leaves.setdefault((int(message["proposer_index"]), signature[2:10]), set()).add(root)
             if not forks or forks[-1][0] != version:
                 forks.append((version, slot))
             for vote in message["body"].get("attestations", []):
@@ -136,7 +153,11 @@ class Watch:
                 members = []
                 for index in bits(vote["committee_bits"]):
                     members += self.committees[made // per].get((made, index), [])
-                for place in bits(vote["aggregation_bits"], is_list=True):
+                places = bits(vote["aggregation_bits"], is_list=True)
+                if isinstance(vote["signature"], list):
+                    for validator, one in zip(sorted(members[place] for place in places), vote["signature"], strict=True):
+                        leaves.setdefault((validator, one[2:10]), set()).add(str(data))
+                for place in places:
                     who = (made // per, members[place])
                     if who not in voted:
                         voted[who] = (data["target"]["root"] == root_at(made // per * per), data["beacon_block_root"] == root_at(made), slot - made)
@@ -155,7 +176,7 @@ class Watch:
                 message = blocks[slot][2]
                 if int(message["proposer_index"]) != self.duties[epoch][slot]:
                     bad.append(f"slot {slot} has a block of validator {message['proposer_index']} instead of {self.duties[epoch][slot]}")
-                given = set(bits(message["body"]["sync_aggregate"]["sync_committee_bits"]))
+                given = set(bits(message["body"]["sync_aggregate"]["sync_committee_bits"])) if self.sync[epoch] else set()
                 for place, validator in enumerate(self.sync[epoch]):
                     tally["sync"][self.owner(validator)][0] += place in given
                     tally["sync"][self.owner(validator)][1] += 1
@@ -190,6 +211,11 @@ class Watch:
         if missing:
             print(f"slots without a block: {', '.join(missing)}")
         print("votes by slots until they were in a block: " + ", ".join(f"{delay}: {delays[delay]}" for delay in sorted(delays)))
+        if leaves:
+            twice = [f"validator {validator} at leaf {int(leaf, 16)}" for (validator, leaf), messages in leaves.items() if len(messages) > 1]
+            print(f"signatures with new keys in blocks: {len(leaves)}, and {len(twice)} leaves were used twice")
+            if twice:
+                bad.append(f"these signed twice with the same leaf: {', '.join(twice)}")
         self.report_heads(calm, bad)
         self.report_payloads(blocks, begin, end, bad)
         return bad
@@ -223,4 +249,5 @@ class Watch:
 
 def net_keys(node):
     import os
-    return os.listdir(node.file("keys"))
+    # Those from Izar on are beside the others.
+    return [name for name in os.listdir(node.file("keys")) if name.startswith("0x")]
