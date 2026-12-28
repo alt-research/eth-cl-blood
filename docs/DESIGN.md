@@ -144,23 +144,40 @@ Most of that check goes into adding up public keys, since a block of a large net
 
 - **Whole committees.** The sum of a whole committee is kept, and the keys of those who didn't vote are taken off it. `Context.learn_committees` makes the sums of a slot while a client waits for the block.
 - **All sums of a block together.** Adding two points takes a division, and many divisions can share one. `bls.KeyTable.sums` adds up all committees of a block at once, so that all of them share it.
-- **One table of points, by the place of the validator.** On another branch, someone else can have that place. Comparing each key with the state's takes as long as adding it. But a validator never changes its place or its key, so the comparison is made once for a block, and holds for all states that come after it and all validators who had joined by then. Lighthouse only keeps keys of validators who are final. Here the table also has the newest ones, and compares them each time.
+- **One table of points, by the place of the validator.** On another branch, someone else can have that place. Comparing each key with the state's takes about as long as adding it. But a validator never changes its place or its key, so the comparison is made once for a block, and holds for all states that come after it and all validators who had joined by then. Lighthouse only keeps keys of validators who are final. Here the table also has the newest ones, and compares them each time.
 - **Keys that are read before they are needed.** Reading a key takes as long as adding more than a hundred. `Context.learn_keys_parallel` reads those of all validators once, when a client starts. The table takes 96 bytes for each, so 167 MB on Hoodi.
 
 A function whose name ends in `_parallel` needs `std.tasks.Tasks`, and splits its work over as many threads as that has. Its twin without the ending does the same on one thread, with the same code. So the caller decides, and the result can't depend on the number of threads. `verify_batch_parallel` has one product for all threads, whose last step is only done once.
 
 Made up states are small, so `conformance replay` also applies the blocks of a real network and compares each state root. It found two mistakes in what the context keeps from one epoch to the next, before the official tests ran again on that version. They notice the first one, with old effective balances, in 20 cases. The second one, in `learn_committees`, only shows when a client works ahead.
 
-| Blocks of real networks, one after the other, on one thread | Hoodi, 1.74 million validators | Sepolia, 2,089 validators |
-|---|---|---|
-| Blocks with the right state root and signatures | 403 of 403 | 423 of 423 |
-| A block, if nothing is done ahead | 71.0 ms (50.7 to 206.8) | 5.9 ms (4.9 to 9.9) |
-| A block, with its committees added up before | 24.5 ms (18.4 to 129.2) | 5.9 ms (4.8 to 9.8) |
-| Adding up the committees of a slot | 37.9 ms (31.3 to 49.8) | less than 0.1 ms |
-| The first block of an epoch, with the end of the last one | 361.5 ms (317.5 to 616.8) | 39.6 ms (33.6 to 43.8) |
-| Our Rattle client v0.1.0, all blocks | 56.0 ms (47.9 to 862.3) | 7.3 ms (6.0 to 110.5) |
+All 403 blocks of Hoodi (1.74 million validators) and 423 of Sepolia (2,089) give the right state roots, with one thread and with six. Medians in milliseconds without the first 32 blocks, one number for each run:
 
-These are the middle and the range, without the first 32 blocks, which read public keys for the first time. Other programs ran on the machine, fewer of them while the Rattle client had its turn. Its times also have the reading of the block, which ours leave out. So on Hoodi ours is slower, unless the sums are made ahead.
+| `conformance replay` | Threads | Hoodi, a block | Hoodi, first of an epoch | Sepolia, a block |
+|---|---|---|---|---|
+| Before keys were in a table and added up together | 1 | 64, 65 | 319, 340 | 6.0, 6.0, 5.9 |
+| Now | 1 | 31, 34 | 306, 354 | 5.7, 6.1, 5.7 |
+| Now | 6 | 21, 20 | 306, 289 | 3.0, 3.5, 3.0 |
+| Before, with the committees added up ahead | 1 | 24, 23 | 294, 301 | 5.9, 5.9, 5.8 |
+| Now, with the committees added up ahead | 1 | 20, 20 | 293, 284 | 5.7, 5.7, 5.6 |
+| Now, with the committees added up ahead | 6 | 15, 16 | 275, 285 | 3.0, 3.4, 3.0 |
+
+The old and the new program took turns on an EPYC 7B12 with 32 threads on 16 cores, at the lowest priority. Other programs kept the load average between 1.5 and 10, counting ours. The parts of a usual block of Hoodi, in the first of the two runs:
+
+| | Before, 1 thread | Now, 1 thread | Now, 6 threads |
+|---|---|---|---|
+| The block itself | 3.4 | 3.6 | 4.3 |
+| Root of the state | 7.4 | 7.6 | 7.7 |
+| Public keys | 47.6 | 14.0 | 5.6 |
+| The same, if the committees were added up ahead | 5.8 | 2.5 | 1.8 |
+| Signatures | 5.7 | 5.7 | 3.1 |
+| Adding up a slot's committees ahead | 43.8 | 11.9 | 3.2 |
+
+What is still slow:
+
+- **The start.** Reading the public keys of 1.74 million validators takes 102 s on one thread and 17 to 19 s on six. Before, the first 32 blocks took 80 s instead. Lighthouse stores the points on disk, and here nothing does yet.
+- **The first block of an epoch.** The slots before it take 200 to 270 ms and its root 60, both on one thread.
+- **The root of a usual block**, which also has one thread. Our Rattle client's newest version applies a block of Hoodi in about 7 ms with 16 threads, says its own [page of tests](https://github.com/alt-research/eth-cl-rattle/blob/main/docs/TESTS.md), so it is still faster than this one. On one thread, its v0.5.1 took 60 and 66 ms, as measured below.
 
 ## The program
 
@@ -238,7 +255,9 @@ A `PublicKey` is always a point of the right group and never infinity, and a `Si
 |---|---|
 | Read a public key | 69 µs |
 | Read a signature | 93 µs |
-| Sum of 512 keys | 313 µs |
+| Sum of 512 keys | 175 µs |
+| 64 sums of 530 keys each, anywhere in a table of 200,000 | 13.0 ms |
+| The same on 6 threads | 3.1 ms |
 | Check a signature | 1.19 ms |
 | Check 64 signatures of 64 messages at once | 36.0 ms |
 | Check 64 signatures of one message at once | 9.9 ms |
