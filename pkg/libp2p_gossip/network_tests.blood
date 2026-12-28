@@ -1,0 +1,268 @@
+/// Routers that talk to each other, slow peers, and noise.
+namespace libp2p.gossip
+
+priv const CLOCK: u64 = 700
+
+priv fn unique_text(beat: u64, seed: u8, size: u64) -> Vec<u8> {
+    let text = text_of(seed, 8)
+    std.bytes.store_u64_le_slice(mut text, 0, beat)
+    // Bytes that don't get smaller.
+    let count: u64 = 0
+    while text.len() < size {
+        text.push_bytes(std.crypto.sha256("$seed $beat $count"))
+        count += 1
+    }
+    text.truncate(size)
+    text
+}
+
+/// When each peer has a message, or nothing if it never says so.
+@derive(Copy, Eq)
+priv enum Kinds { Even, Three }
+
+priv fn Kinds.late(kinds: Kinds, i: u64) -> Option<u64> {
+    if kinds == .Even || i < 8 { .Some(i) } else if i < 16 { .Some(200 + i) } else { .None }
+}
+
+/// Heartbeats in which every tenth has a message that all of the mesh have at their own time.
+priv fn beats(mut g: Gossip, peers: [Peer], from: u64, count: u64, verdict: Verdict, kinds: Kinds) {
+    for beat in from..from + count {
+        let now = beat * CLOCK
+        if beat % 10 == 0 {
+            let text = unique_text(beat, 3, 1500)
+            let id = id_for(text)
+            let mesh = g.mesh(DIGEST, .Block)
+            let place: u64 = 0
+            for late in 0..250 {
+                for i in 0..peers.len() {
+                    if kinds.late(i) != .Some(late) || !mesh.contains(peers[i]) { continue }
+                    // Some send it, and the others only say that they have it.
+                    let rpc = if (place + i) % 2 == 1 && place > 0 { with_ids(IDONTWANT, [id]) } else { message(text) }
+                    for event in tell(mut g, peers[i], rpc, now + late) {
+                        if event is .Message { .. } { g.report(id, verdict, now + late) }
+                    }
+                    place += 1
+                }
+            }
+        }
+        tick(mut g, now + 699)
+        for peer in g.take_waiting() { let _ = rpcs(mut g, peer, now + 699) }
+    }
+}
+
+priv fn in_mesh(g: Gossip, peers: [Peer], from: u64, to: u64) -> u64 {
+    let mesh = g.mesh(DIGEST, .Block)
+    let count: u64 = 0
+    for i in from..to {
+        if mesh.contains(peers[i]) { count += 1 }
+    }
+    count
+}
+
+/// Quick peers take the places of slow ones in the end.
+test "slow peers are swapped" {
+    let s = stage(24)
+    beats(mut s.node, s.peers, 0, 80, .Accept, .Three)
+    let before = in_mesh(s.node, s.peers, 0, 8)
+    assert before < 6 && s.node.mesh(DIGEST, .Block).len() == 8
+    beats(mut s.node, s.peers, 80, 86 * 40, .Accept, .Three)
+    // At any time one of them may be there on trial.
+    assert in_mesh(s.node, s.peers, 0, 8) >= 7 && s.node.mesh(DIGEST, .Block).len() >= 8
+}
+
+/// Nobody is swapped if all are quick, if nothing is timed, or for messages that aren't good.
+test "peers that keep their place" {
+    for case in 0..5 {
+        let config = Config.new(Pace {})
+        let topic = block_config()
+        if case == 1 { config.swap_ticks = 0 }
+        if case == 2 { topic.is_timed = false }
+        // A bad message costs nothing here, so that the score doesn't change the mesh.
+        if case == 3 { topic.invalid_weight = 0.0 }
+        let verdict = [Verdict.Accept, .Accept, .Accept, .Reject, .Ignore][case]
+        let kinds = if case == 0 { Kinds.Even } else { Kinds.Three }
+        let node = Gossip.new(config, [1; 32], 0)
+        node.digests = [DIGEST]
+        assert node.subscribe(DIGEST, .Block, topic, 0)
+        let peers = add_peers(mut node, 24, 0)
+        beats(mut node, peers, 0, 1, verdict, kinds)
+        let before = node.mesh(DIGEST, .Block)
+        assert before.len() == 8
+        beats(mut node, peers, 1, 86 * 10, verdict, kinds)
+        assert node.mesh(DIGEST, .Block) == before
+    }
+}
+
+/// Peers that all came by themselves could belong to one person, so two that were dialed stay.
+test "slow peers that were dialed" {
+    let node = router(5)
+    assert node.subscribe(DIGEST, .Block, block_config(), 0)
+    let peers: Vec<Peer> = []
+    for i in 0..24 {
+        let peer = node.connect(id_of(i), .V12, i / 2 == 5, [], 0)
+        let _ = tell(mut node, peer, subscription(true), 0)
+        peers.push(peer)
+    }
+    for part in 0..86 * 4 {
+        beats(mut node, peers, part * 10, 10, .Accept, .Three)
+        assert in_mesh(node, peers, 10, 12) == 2
+    }
+    assert in_mesh(node, peers, 0, 8) >= 5
+}
+
+/// A peer that has joined after the messages isn't late with them.
+test "peers that have just joined" {
+    let s = stage(24)
+    beats(mut s.node, s.peers, 0, 21, .Accept, .Even)
+    let new: u64 = 0
+    while in_mesh(s.node, s.peers, new, new + 1) == 1 { new += 1 }
+    let _ = tell(mut s.node, s.peers[new], graft(), 14_699)
+    assert s.node.mesh(DIGEST, .Block).len() == 9
+    // The first time that a peer can be swapped is after 86 heartbeats.
+    beats(mut s.node, s.peers, 21, 86, .Accept, .Even)
+    assert in_mesh(s.node, s.peers, new, new + 1) == 1 && s.node.mesh(DIGEST, .Block).len() == 9
+}
+
+test "how late a message is" {
+    let peers: Vec<Peer> = []
+    for i in 0..12 { peers.push(Peer { place: i.to_u32(), turn: 0 }) }
+    let had: Vec<Had> = [Had { peer: peers[7], late: 0 }, Had { peer: peers[8], late: 0 }]
+    let id = id_for(b"one")
+    let timed: Vec<Timed> = [Timed { id, topic: 4, since: 1000, had }]
+    note_time(mut timed, id, peers[9], 1030)
+    note_time(mut timed, id, peers[9], 1300)
+    note_time(mut timed, id, peers[7], 1300)
+    note_time(mut timed, id, peers[10], 1000 + LATEST + 1)
+    note_time(mut timed, id_for(b"other"), peers[11], 1000)
+    let expected = [(7u64, 0u64), (8, 0), (9, 30), (10, LATEST), (11, LATEST)]
+    for (number, late) in expected { assert timed[0].lateness(peers[number]) == late }
+    let late = Lateness {}
+    for i in 0..5 {
+        assert late.value() == .None
+        late.add(10 * i)
+    }
+    assert is_near(late.value() ?? 0.0, 20.0, 0.000_001)
+    for _ in 0..100 { late.add(300) }
+    assert is_near(late.value() ?? 0.0, 300.0, 0.01)
+    // Not more than so many are timed at once.
+    let s = stage(1)
+    for i in 0..300 { s.node.start_timing(0, id_for("$i"), s.peers[0], 0) }
+    assert s.node.timed.len() == 256
+    tick(mut s.node, 999)
+    assert s.node.timed.len() == 256
+    tick(mut s.node, 1000)
+    assert s.node.timed.len() == 0
+}
+
+const NODES: u64 = 40
+
+/// Everybody gets every message, also when a third of them is lost on the way.
+test "a network" {
+    for seed in 1..5 {
+        let loses = seed > 2
+        let numbers = std.rand.seeded(seed)
+        let nodes: Vec<Gossip> = []
+        for i in 0..NODES {
+            nodes.push(router((40 * seed + i).to_u8()))
+            assert nodes[i].subscribe(DIGEST, .Block, block_config(), 0)
+        }
+        // By which name a node knows another one, and who has some name at a node.
+        let names: Vec<Vec<Option<Peer>>> = Vec.filled(NODES, Vec.filled(NODES, .None))
+        let owners: Vec<Vec<u64>> = Vec.filled(NODES, [])
+        for i in 0..NODES {
+            for _ in 0..8 {
+                let other = numbers.below(NODES)
+                if other == i || names[i][other].is_some() { continue }
+                names[i][other] = .Some(nodes[i].connect(id_of(other), .V12, true, [], 0))
+                names[other][i] = .Some(nodes[other].connect(id_of(i), .V12, false, [], 0))
+                owners[i].push(other)
+                owners[other].push(i)
+            }
+        }
+        let got: Vec<u64> = Vec.filled(NODES, 0)
+        let copies: u64 = 0
+        let published: u64 = 0
+        for beat in 0..200 {
+            let now = beat * CLOCK
+            if beat >= 20 && beat < 120 {
+                let from = numbers.below(NODES)
+                assert nodes[from].publish(DIGEST, .Block, unique_text(beat, seed.to_u8(), 1500), now).is_some()
+                got[from] += 1
+                published += 1
+            }
+            // Until nobody has more to say.
+            let is_quiet = false
+            while !is_quiet {
+                is_quiet = true
+                for i in 0..NODES {
+                    for peer in nodes[i].take_waiting() {
+                        let to = owners[i][peer.place.to_u64()]
+                        let .Some(from) = names[to][i] else { assert false }
+                        for rpc in rpcs(mut nodes[i], peer, now) {
+                            is_quiet = false
+                            let has_message = rpc.len() > 1000
+                            if has_message { copies += 1 }
+                            if loses && has_message && numbers.below(3) == 0 { continue }
+                            for event in tell(mut nodes[to], from, rpc, now) {
+                                if event is .Message { id, .. } {
+                                    got[to] += 1
+                                    nodes[to].report(id, .Accept, now)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for i in 0..NODES { tick(mut nodes[i], now) }
+        }
+        for i in 0..NODES {
+            let mesh = nodes[i].mesh(DIGEST, .Block)
+            assert mesh.len() >= 4 && mesh.len() <= 12 && got[i] == published
+            // A mesh is mutual.
+            for peer in mesh {
+                let other = owners[i][peer.place.to_u64()]
+                let .Some(this) = names[other][i] else { assert false }
+                assert nodes[other].mesh(DIGEST, .Block).contains(this)
+            }
+        }
+        // Nobody sends a message to more than a full mesh.
+        assert copies < published * NODES * 12
+    }
+}
+
+/// Peers that say anything at all.
+test "noise as input" {
+    let numbers = std.rand.seeded(7)
+    let s = stage(12)
+    let good: u64 = 0
+    for round in 0..60_000 {
+        let peer = s.peers[numbers.below(12)]
+        let some: Vec<u8> = text_of(numbers.below(256).to_u8(), 40)
+        let rpc = match numbers.below(8) {
+            0 => subscription(numbers.below(2) == 0),
+            1 => graft(),
+            2 => prune(numbers.below(3)),
+            3 => ihave([id_for(some)]),
+            4 => with_ids(IWANT, [id_for(some)]),
+            5 => with_ids(IDONTWANT, [id_for(some)]),
+            _ => message(some),
+        }
+        for _ in 0..numbers.below(3) { rpc[numbers.below(rpc.len())] = numbers.below(256).to_u8() }
+        let events: Vec<Event> = []
+        if s.node.receive(peer, rpc, round, mut events) { good += 1 }
+        for event in events {
+            if event is .Message { id, .. } {
+                s.node.report(id, [Verdict.Accept, .Ignore, .Reject][numbers.below(3)], round)
+            }
+        }
+        if round % 50 == 0 {
+            events.clear()
+            s.node.heartbeat(round, mut events)
+            for peer in s.node.take_waiting() { let _ = rpcs(mut s.node, peer, round) }
+            for peer in s.peers { assert score_of(s.node, peer, round).is_finite() }
+            // They come back with a clean record now and then.
+            if numbers.below(10) == 0 { s = stage(12) }
+        }
+    }
+    assert good > 30_000 && good < 60_000
+}
