@@ -14,6 +14,10 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | Merkle proofs into states and block bodies | 24 of 24 cases of `merkle_proof`, and 54 of 54 of `light_client/single_merkle_proof` |
 | Generic SSZ, generalized indices, proofs and multiproofs | 575 of 575 cases of [ssz-specs](https://github.com/ethereum/ssz-specs) |
 | The state, with long lists that its copies share and with remembered hash trees | Its cases are among those of `ssz_static` |
+| Light clients, and what a node keeps for them | 84 of 84 cases of `light_client/sync`, `update_ranking` and `data_collection` |
+| Upgrades of the state between all forks | 434 of 434 cases of `fork`, and 506 of 506 of `transition` |
+| The first state from deposits | 10 of 10 cases of `genesis` |
+| Which columns of the blobs a node keeps | 128 of 128 cases of `networking/get_custody_groups` and `compute_columns_for_custody_group` |
 | BLS signatures, on top of [blst](https://github.com/supranational/blst) | 139 of 139 cases |
 | Everything else | Not there yet |
 
@@ -42,6 +46,8 @@ The program names each case that fails, and counts those that it can't run yet.
 | `pkg/ssz` | Simple Serialize: encoding, hash trees, proofs, the derives for containers, and the long lists of the state |
 | `pkg/types` | All containers |
 | `pkg/bls` | Keys, signatures and their checks |
+| `pkg/light` | Light clients, and what a node keeps to serve them |
+| `pkg/sidecars` | Which columns of the blobs a node keeps |
 | `apps/conformance` | Runs the official tests |
 | `apps/speed` | Times the parts that take most of the time |
 

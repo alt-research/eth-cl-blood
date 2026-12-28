@@ -122,6 +122,22 @@ Votes touch most of the participation's 31,250 chunks, so that tree is made anew
 - A changed validator is hashed alone. Eight changed ones side by side could use the vectors at every level.
 - Dropping the first items of a queue makes the whole list anew.
 
+## Light clients
+
+`light.Client` follows the chain with updates, and never needs a state. `light.Collector` is the other side: it takes in blocks with their states and keeps what clients ask for.
+
+Data from before a fork keeps its proofs when its form changes. So every index comes from the slot of the block that a proof is about, and only the length of a branch comes from the form.
+
+A state hashes its fields once (`ssz.Live.tree`), and the three branches that clients need are hashes that are there already. So they cost about as much as the root.
+
+The official tests only have updates that are right. The refusals are tested on a made up chain in `pkg/light`, which has the few parts of states and blocks that clients look at.
+
+## Upgrades
+
+The state has one type, so an upgrade changes it in place and says only what is new. Fields with a fixed number of entries are empty before their fork, so the upgrade has to make them. It has to give them their length too, which the encoding doesn't show: `fork` tests passed without it, and one of `transition` failed.
+
+`transition.upgrade_to` only goes to the next fork. If several start at once, `process_slots` goes through them one by one.
+
 ## Signatures
 
 BLS is [blst](https://github.com/supranational/blst), called through a narrow binding of our own. Blood's own package `bls` refuses every point at infinity and has no batches with random factors, and Ethereum needs both.
