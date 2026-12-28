@@ -29,6 +29,10 @@ priv fn words_of_offer(offer: Offered) -> str { "${offer.status}, blinded ${offe
 
 /// Asks for the block of a slot as its proposer does. From Gloas on, the question names builders.
 priv fn ask_offer(w: World, chain: Chain, api: u64, slot: u64, proposer: u64, boost: u64, min_bid: u64, entries: Vec<types.BuilderEntry>) -> Offered
+    needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } { ask_offer_at(w, chain, api, slot, 100, proposer, boost, min_bid, entries) }
+
+/// The same, so many milliseconds after the start of the slot.
+priv fn ask_offer_at(w: World, chain: Chain, api: u64, slot: u64, time: u64, proposer: u64, boost: u64, min_bid: u64, entries: Vec<types.BuilderEntry>) -> Offered
     needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
     let s = w.rules_at(slot)
     let reveal = "0x"
@@ -45,7 +49,7 @@ priv fn ask_offer(w: World, chain: Chain, api: u64, slot: u64, proposer: u64, bo
         let texts: Vec<str> = [json_text(entry, s) for entry in entries]
         body = "{\"min_bid\":\"$min_bid\",\"builder_boost_factor\":\"$boost\",\"builders\":${list_text(texts)}}"
     }
-    set_clock(w, chain, slot, 100)
+    set_clock(w, chain, slot, time)
     let opened: Result<web.Client, web.Failure> = move try web.Client.open("http://127.0.0.1:$api", web.Limits {})
     let .Ok(client) = move opened else { return Offered { status: 0, is_blinded: false, url: "", bytes: [] } }
     let answer: Result<web.Reply, web.Failure> = try client.call(method, target, fields, std.bytes.of_str(body), ANSWER_MS)
@@ -182,7 +186,7 @@ priv fn trade_blindly(mut w: World, chain: Chain, last: u64, api: u64, baker: Sh
     needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { Trouble, transition.Invalid } {
     let first = w.made[last].slot + 1
     let s = w.rules_at(first)
-    let turns = [first, first + 1, first + 2]
+    let turns = [first, first + 1, first + 2, first + 3]
     let proposers = proposers_of(mut w, last, turns.to_vec())?
     // The clock says that the node is in the first slot, so it soon asks the relay how it is. But nobody has registered yet.
     let early = ask_offer(w, chain, api, first, proposers[0], 100, 0, [])
@@ -216,6 +220,11 @@ priv fn trade_blindly(mut w: World, chain: Chain, last: u64, api: u64, baker: Sh
         let offer = ask_offer(w, chain, api, first, proposers[0], 100, 0, [])
         need(offer.status == 200 && !offer.is_blinded, "blobs that nobody could publish: ${words_of_offer(offer)}")?
     }
+    // A sixth of the slot is all the time that there is.
+    set_stall(book, .Good, GOOD_VALUE)
+    let far = questions_of(book)
+    let late = ask_offer_at(w, chain, api, first, LONG_SLOT_MS / 6 + 50, proposers[0], 100, 0, [])
+    need(late.status == 200 && !late.is_blinded && questions_of(book) == far, "the relay is asked late in the slot: ${words_of_offer(late)}")?
     // Nobody is asked for a block that can't be signed.
     let before = questions_of(book)
     set_stall(book, .Good, GOOD_VALUE)
@@ -248,23 +257,34 @@ priv fn trade_blindly(mut w: World, chain: Chain, last: u64, api: u64, baker: Sh
     let other = hand_in_whole(w, chain, api, first, proposers[0], spare ?? fail Trouble { text: "there is no other block" })
     need(other.0 == 400 && words_in(other).contains("blinded"), "another block of the slot: ${words_in(other)}")?
 
-    // ── A relay that keeps the payload ──
+    // ── A block that nobody signs ──
     go_to(w, chain, turns[1])?
-    let kept = sell_blindly(w, chain, api, turns[1], proposers[1], 100)?
+    let _ = sell_blindly(w, chain, api, turns[1], proposers[1], 100)?
+    let plain = ask_offer(w, chain, api, turns[1], proposers[1], 0, 0, [])
+    let own = read_as<types.BlockContents>(s, plain.bytes)?
+    let taken = hand_in_whole(w, chain, api, turns[1], proposers[1], own)
+    need(taken.0 == 200 || taken.0 == 202, "the own block, though a blinded one was made too: ${words_in(taken)}")?
+    need(wait_for_head(chain, ssz.Ssz.root(own.block, s)), "the own block isn't the head")?
+
+    // ── A relay that keeps the payload ──
+    go_to(w, chain, turns[2])?
+    // The node has looked at the slot before by now, and the relay owes nothing for it.
+    nap(4 * LOOK_AGAIN_MS)
+    let kept = sell_blindly(w, chain, api, turns[2], proposers[2], 100)?
     // The node only hears that it was taken, or that it wasn't.
     let is_silent = s.has(.Fulu)
     Shared.with_mutex(book) { mut all => all.deeds = [if is_silent { .Keeps } else { .Refuses }] }
-    let lost = hand_in_blinded(w, chain, api, turns[1], proposers[1], kept)
+    let lost = hand_in_blinded(w, chain, api, turns[2], proposers[2], kept)
     need(lost.0 == if is_silent { 202 } else { 500 }, "a block whose payload is kept: ${words_in(lost)}")?
     need(has_seen(book, ssz.Ssz.root(kept, s)), "the relay hasn't got the block")?
-    let instead = ask_offer(w, chain, api, turns[1], proposers[1], 0, 0, [])
+    let instead = ask_offer(w, chain, api, turns[2], proposers[2], 0, 0, [])
     need(instead.status == 400, "another block for the slot whose payload is kept: ${words_of_offer(instead)}")?
-    go_to(w, chain, turns[2])?
+    go_to(w, chain, turns[3])?
     // The node notes at the end of the slot that nothing came.
     let last_one: Option<types.BlockContents> = .None
     for _ in 0..100 {
         let before = questions_of(book)
-        let offer = ask_offer(w, chain, api, turns[2], proposers[2], 100, 0, [])
+        let offer = ask_offer(w, chain, api, turns[3], proposers[3], 100, 0, [])
         if offer.status == 200 && !offer.is_blinded && questions_of(book) == before {
             last_one = .Some(read_as<types.BlockContents>(s, offer.bytes)?)
             break
@@ -272,7 +292,7 @@ priv fn trade_blindly(mut w: World, chain: Chain, last: u64, api: u64, baker: Sh
         nap(20)
     }
     let .Some(final) = last_one else { fail Trouble { text: "a relay that has kept a payload is asked again" } }
-    let ended = hand_in_whole(w, chain, api, turns[2], proposers[2], final)
+    let ended = hand_in_whole(w, chain, api, turns[3], proposers[3], final)
     need(ended.0 == 200 || ended.0 == 202, "the last block: ${words_in(ended)}")?
     need(wait_for_head(chain, ssz.Ssz.root(final.block, s)), "the last block isn't the head")?
     need(told_of(book).len() == 2, "the relay hears of the same registrations ${told_of(book).len()} times")?
@@ -410,6 +430,10 @@ priv fn trade_openly(mut w: World, chain: Chain, last: u64, api: u64, baker: Sha
         if mood == .Late { need(took < usual + 2_000, "the node waits $took ms for a slow builder, and ${usual} ms for a quick one")? }
     }
     Shared.with_mutex(baker) { mut all => all.is_advised = false }
+    set_stall(book, .Good, GOOD_VALUE)
+    let far = questions_of(book)
+    let late = ask_offer_at(w, chain, api, first, LONG_SLOT_MS / 6 + 50, proposers[0], 100, 0, [entry_of(s, url, first, 100, 0)])
+    need(late.status == 200 && late.url == "" && questions_of(book) == far, "a builder is asked late in the slot: ${words_of_offer(late)}")?
     // Whoever was asked for another slot has nothing to say here.
     let before = questions_of(book)
     set_stall(book, .Good, GOOD_VALUE)
