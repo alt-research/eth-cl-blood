@@ -179,3 +179,104 @@ test "all forks can start at once, but in order" {
         assert s.fork == .Heze && version == s.version_of(.Heze) && previous == s.version_of(.Gloas) && epoch == 6
     }
 }
+
+/// Upgrades a state that has to survive that.
+priv fn must_upgrade(mut state: types.BeaconState, s: spec.Spec, to: spec.Fork) -> str needs { bls.Blst } {
+    let rules = s.clone()
+    try { upgrade_to(mut state, mut rules, mut example_context(), to)?; "" } catch { Invalid { why } => why }
+}
+
+test "Electra lets only what is too much wait" {
+    provide { bls.Blst } {
+        let s = spec.Spec.minimal(.Deneb)
+        let state = example_state(s, 8)
+        // The first three have 32, 40 and 40 ether. Only the first two want more of it to count.
+        for i in 0..3 {
+            state.balances.set(i, if i == 0 { 32 * ETHER } else { 40 * ETHER })
+            state.validators.edit(i) { mut v => v.withdrawal_credentials[0] = if i < 2 { 2 } else { 1 } }
+        }
+        let refusal = must_upgrade(mut state, s, .Electra)
+        let waiting = state.pending_deposits.to_vec()
+        let balances = state.balances.to_vec()
+        ssz.Live.release(move state)
+        assert refusal == "" && waiting.len() == 1
+        assert waiting[0].pubkey == [1; 48] && waiting[0].amount == 8 * ETHER && waiting[0].slot == 0
+        assert balances[0] == 32 * ETHER && balances[1] == 32 * ETHER && balances[2] == 40 * ETHER
+    }
+}
+
+/// A state of Heze in which all validators have registered keys.
+priv fn registered_state(s: spec.Spec, count: u64) -> types.BeaconState {
+    let state = example_state(s, count)
+    for i in 0..count {
+        state.validator_pq_registrations.push(types.ValidatorPqRegistration {
+            validator_index: i, pq_data: [(i + 1).to_u8(); 80], target_index: i, sweep_threshold: 0, slot: 0
+        })
+    }
+    state
+}
+
+test "Izar settles the payments of builders without a key, and no others" {
+    provide { bls.Blst } {
+        let s = spec.Spec.minimal(.Heze)
+        let state = registered_state(s, 64)
+        let epoch = get_current_epoch(state, s)
+        for i in 0..4 {
+            let builder = ssz.Ssz.zero<types.Builder>(s)
+            builder.pubkey = [(200 + i).to_u8(); 48]
+            builder.withdrawable_epoch = if i == 2 { epoch - 2 } else { spec.FAR_FUTURE }
+            state.builders.push(builder)
+            let payment = ssz.Ssz.zero<types.BuilderPendingPayment>(s)
+            payment.withdrawal.builder_index = i
+            payment.withdrawal.amount = 10 + i
+            // Enough votes for all but the last one.
+            payment.weight = if i == 3 { 0 } else { 1_000_000 * ETHER }
+            state.builder_pending_payments.set(i, payment)
+        }
+        // The first one has a key, and changed its mind once.
+        for key in [7u8, 8] {
+            state.builder_pq_registrations.push(types.BuilderPqRegistration { builder_pubkey: [200; 48], pq_data: [key; 40], slot: 1 })
+        }
+        let refusal = must_upgrade(mut state, s, .Izar)
+        let builders = state.builders.to_vec()
+        let payments = state.builder_pending_payments.to_vec()
+        let withdrawals = state.builder_pending_withdrawals.to_vec()
+        ssz.Live.release(move state)
+        assert refusal == ""
+        assert builders[0].pq_pubkey == [8; 40] && builders[0].withdrawable_epoch == spec.FAR_FUTURE
+        assert builders[1].withdrawable_epoch == epoch && builders[2].withdrawable_epoch == epoch - 2
+        assert payments[0].withdrawal.amount == 10
+        for i in 1..4 { assert payments[i].withdrawal.amount == 0 && payments[i].weight == 0 }
+        assert withdrawals.len() == 2 && withdrawals[0].amount == 11 && withdrawals[1].amount == 12
+    }
+}
+
+test "Izar takes keys and limits only if they make sense" {
+    provide { bls.Blst } {
+        let s = spec.Spec.minimal(.Heze)
+        let state = registered_state(s, 64)
+        let epoch = get_current_epoch(state, s)
+        for i in 1..5 {
+            state.validators.edit(i) { mut v =>
+                v.withdrawal_credentials[0] = 2
+                v.effective_balance = 64 * ETHER
+            }
+            state.balances.set(i, 64 * ETHER)
+        }
+        let old_key = stand_in([0; 48], [], STANDS_FOR_KEY)
+        state.validator_pq_registrations.edit(0) { mut it => for k in 0..40 { it.pq_data[k] = old_key[k] } }
+        // Less than its balance, less than anybody can have, all that is possible, and too much.
+        for (i, threshold) in [(1u64, 40u16), (2, 31), (3, 8192), (4, 8193)] {
+            state.validator_pq_registrations.edit(i) { mut it => it.sweep_threshold = threshold }
+        }
+        let refusal = must_upgrade(mut state, s, .Izar)
+        let validators = state.validators.to_vec()
+        ssz.Live.release(move state)
+        assert refusal == ""
+        assert validators[0].exit_epoch == epoch
+        for i in 1..64 { assert validators[i].exit_epoch == spec.FAR_FUTURE && validators[i].pq_pubkey == [(i + 1).to_u8(); 40] }
+        let limits: Vec<u64> = []
+        for i in 1..5 { limits.push(validators[i].max_effective_balance / ETHER) }
+        assert limits == [64, 2048, 8192, 2048]
+    }
+}
