@@ -375,6 +375,26 @@ On Hoodi, with TCP and QUIC, a target of 40 peers and no execution client, on an
 
 Payloads are unchecked in these runs, since there was no execution client. Nobody has measured yet how it does beside other clients on the same machine at the same time.
 
+On orb-devnet-1, a public test network with all forks up to Izar from the start, whose blocks and votes have post-quantum signatures, it ran for 67 minutes on December 28, 2026. It had TCP and QUIC, a target of 40 peers, neither an execution client nor validators, and ten threads at the lowest priority on the same kind of machine, beside other programs that made a load of 13 to 53, 26 in the middle:
+
+| | |
+|---|---|
+| First start: the state of 10 MiB comes / the node runs | 3.5 s / 5.3 s |
+| From 73 slots behind to the head | two slots |
+| Blocks that the network has and this node refused | none of 323 |
+| Heads that were those of a node of eth-cl-rattle on the same machine, at the end of the slot | 328 of 329 |
+| Heads that were those of the network's public node, at the end of every second slot | 164 of 165 |
+| From the arrival of a block to the event that names it as the new head | half within 30 ms, 90% within 73, 99% within 170, the first one 1.9 s |
+| Single votes | 79,034 right, none wrong. 1,258 of them waited for their block |
+| Votes on payloads by their committee | 9,648 right, none wrong. 61 of them waited for their block |
+| Peers at the end of ten epochs, on average | 10 of Prysm, 10 of Lighthouse, 9 of Silver, 9 of Lodestar, 8 of Teku, 2 of Erigon, 1 each of Nimbus, Grandine, ethlambda and eth-cl-rattle, and 1 that didn't say |
+| Processor time | 13% of one core |
+| Most memory | 331 MiB. It was 245 after six minutes and still rose at the end |
+
+An equal head means an equal state, since a block names the root of its state and the node checks it. In one of the two slots with another head, the public node stayed on the block before one that later lost. In the other, the slot was over between the two looks, and both nodes went back to the block before when the slot's votes counted, this one 27 ms into the next slot and the other one 29.
+
+The line about a slot is written when the next one begins, before the votes of the slot count. So the node also says when the head goes to another branch, and when that was. In a second run, a block came after 2.94 seconds here and after 3.29 there. Three seconds are the limit for the bonus of a block that comes on time, so for the rest of that slot this node had it as the head and the other one didn't.
+
 ### Saved blocks through the queues
 
 `beacon replay` gives saved blocks of a network to the same chain, with its tasks and its disk. `live` moves the clock, so that each block comes in its own slot and the chain has had the time before that. `fast` gives them in parts of 16, like a search. Files of blocks don't have the payloads that come apart from them, so it takes those for there (`Settings.believes_payloads`, which nothing else sets), and asks no execution client.
