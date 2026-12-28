@@ -75,7 +75,7 @@
 #define LEAST_PIECE 4096
 
 /* What a stream may have waiting here. The rest of it waits in Blood. */
-#define MOST_AHEAD 131072
+#define MOST_AHEAD 65536
 
 /* The most packets that are taken from a socket or given to it in one call. */
 #define MOST_AT_ONCE 64
@@ -971,6 +971,15 @@ int64_t lq_push(connection *c, int64_t id, const uint8_t *bytes, size_t size, ui
     if (is_last && taken == size) s->is_ending = 1;
     list(c, s);
     return (int64_t)taken;
+}
+
+/* How many bytes of a stream are in no packet yet, and how many more the other side takes on it. */
+uint64_t lq_waiting(connection *c, int64_t id, uint64_t *room) {
+    stream *s = ngtcp2_conn_get_stream_user_data2(c->quic, id);
+    *room = 0;
+    if (s == NULL || s->is_over) return 0;
+    *room = ngtcp2_conn_get_max_stream_data_left2(c->quic, id);
+    return s->pushed - s->sent;
 }
 
 /* Gives up a stream in both directions. */

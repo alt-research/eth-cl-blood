@@ -28,6 +28,11 @@ priv struct Stream {
     /// The other side sends nothing more.
     is_ended: bool
     waiting: libp2p.Queue
+    /// How many bytes the endpoint has taken that it couldn't send yet.
+    ahead: u64
+    /// The other side takes nothing more now, and since when something waits nevertheless.
+    is_full: bool
+    stuck: Option<u64>
     /// This side sends nothing more than what waits, and has said so.
     is_ending: bool
     has_ended: bool
@@ -114,6 +119,7 @@ priv fn Connection.add(mut c: Connection, id: u32, window: u64) {
     c.ids.push(id)
     c.streams.push(Stream {
         id, window, allowed: window, held: 0, more: window - FIRST_WINDOW, is_ended: false, waiting: libp2p.Queue.new(),
+        ahead: 0, is_full: false, stuck: .None,
         is_ending: false, has_ended: false, is_deaf: false,
     })
 }
@@ -166,9 +172,23 @@ priv fn Connection.push_bytes(mut c: Connection, stream: u32, bytes: [u8]) -> bo
 /// How many bytes of a stream wait to be sent.
 pub fn Connection.waiting(c: Connection, stream: u32) -> u64 {
     match c.find(stream) {
-        .Some(place) => c.streams[place].waiting.len(),
+        .Some(place) => c.streams[place].waiting.len() + c.streams[place].ahead,
         .None => 0,
     }
+}
+
+/// The same for all streams together.
+pub fn Connection.waiting_in_all(c: Connection) -> u64 {
+    let all: u64 = 0
+    for stream in c.streams { all += stream.waiting.len() + stream.ahead }
+    all
+}
+
+/// How many bytes came on all streams and weren't used yet.
+pub fn Connection.held(c: Connection) -> u64 {
+    let all: u64 = 0
+    for stream in c.streams { all += stream.held }
+    all
 }
 
 /// Says that some bytes of a stream were used, so that the other side may send others.
@@ -222,16 +242,31 @@ pub fn Connection.go_away(mut c: Connection, code: u32) {
 }
 
 /// Tells the time in milliseconds, at least every few seconds. Gives up streams whose protocol
-/// isn't agreed on in time. How long the handshake may take is up to the endpoint.
+/// isn't agreed on in time or on which the other side takes nothing. How long the handshake may
+/// take is up to the endpoint.
 pub fn Connection.tick(mut c: Connection, now: u64, mut events: Vec<libp2p.Event>) fails { libp2p.ConnectionError } {
     c.now = now
     if c.phase == .Closed { fail .Closed }
     let place: u64 = 0
     while place < c.talks.len() {
-        let since = c.talks[place].since
-        if now > since && now - since >= LONGEST_WAIT { c.give_up(place, mut events) } else { place += 1 }
+        if is_long_ago(now, c.talks[place].since) { c.give_up(place, mut events) } else { place += 1 }
     }
+    // What waits for them would only take up memory.
+    let stuck: Vec<u32> = []
+    for stream in mut c.streams {
+        if !stream.is_full || stream.waiting.len() + stream.ahead == 0 {
+            stream.stuck = .None
+        } else if stream.stuck is .Some(since) {
+            if is_long_ago(now, since) { stuck.push(stream.id) }
+        } else {
+            stream.stuck = .Some(now)
+        }
+    }
+    for stream in stuck { c.lose(stream, mut events) }
 }
+
+/// The clock may have been set back.
+priv fn is_long_ago(now: u64, then: u64) -> bool { now > then && now - then >= LONGEST_WAIT }
 
 /// Ends a stream whose protocol was not agreed on.
 priv fn Connection.give_up(mut c: Connection, place: u64, mut events: Vec<libp2p.Event>) {
@@ -311,6 +346,7 @@ priv fn take_event(mut c: Connection, kind: u64, stream: u32, move bytes: Vec<u8
         STOPPED => if c.find(stream) is .Some(place) {
             c.streams[place].is_deaf = true
             c.streams[place].waiting = libp2p.Queue.new()
+            c.streams[place].ahead = 0
         },
         _ => {
             if (stream % 2 == 0) != c.is_dialer { c.gone += 1 }
@@ -369,15 +405,21 @@ priv fn push(mut c: Connection, handle: Handle) -> bool needs { Native } {
         }
         let size = stream.waiting.len()
         let is_last = stream.is_ending && !stream.has_ended && !stream.is_deaf
-        if size == 0 && !is_last { continue }
-        let taken = Native.push(handle, id, stream.waiting.view_of(), if stream.is_ending { 1 } else { 0 })
-        if taken < 0 {
-            // The other side has just said that it doesn't want it.
-            stream.waiting = libp2p.Queue.new()
-        } else {
-            stream.waiting.drop(taken.to_u64())
-            stream.has_ended = is_last && taken.to_u64() == size
+        if size > 0 || is_last {
+            let taken = Native.push(handle, id, stream.waiting.view_of(), if stream.is_ending { 1 } else { 0 })
+            if taken < 0 {
+                // The other side has just said that it doesn't want it.
+                stream.waiting = libp2p.Queue.new()
+            } else {
+                stream.waiting.drop(taken.to_u64())
+                stream.has_ended = is_last && taken.to_u64() == size
+            }
+        } else if stream.ahead == 0 {
+            continue
         }
+        let room: u64 = 0
+        stream.ahead = Native.waiting(handle, id, mut room)
+        stream.is_full = room == 0
     }
     if c.used > 0 || c.gone > 0 {
         Native.allow(handle, 0, 0, c.used, c.gone)
