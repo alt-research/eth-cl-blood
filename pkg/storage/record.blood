@@ -1,0 +1,188 @@
+/// The bytes of a file: its header, and then records.
+///
+/// A header has 64 bytes:
+///
+///     magic 8 | version 4 | kind 1 | form 1 | 0 0 | first slot 8 | generation 8 | zeros 24 | check 8
+///
+/// and it says again what the name of the file says. The check is seeded with the folder's own
+/// random number, so a file of another folder doesn't fit in.
+///
+/// A record is a head of 120 bytes and a body, filled up with zeros to a multiple of 8:
+///
+///     mark 4 | kind 1 | packing 1 | 0 0 | index 8 | slot 8 | settled 8 | stored 4 | full 4
+///     | root 32 | parent 32 | check of the body 8 | check of the head 8
+///
+/// `stored` is the length of the body here and `full` its length without compression. `settled`
+/// says how much of the file was safely on disk when the record was written, see `log.blood`. The
+/// check of a head is seeded with the file's check and the record's place, so bytes that a disk
+/// or a program put at a wrong place are never taken for a record.
+namespace storage
+
+/// What is stored by the root of its block. Each kind has a folder of its own.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// A signed block.
+    Block
+    /// A signed envelope with the payload of a block, from Gloas on.
+    Envelope
+    /// A blob with its proofs, before Fulu.
+    Blob
+    /// A data column, from Fulu on.
+    Column
+}
+
+/// All kinds, in the order in which a batch writes them: a block comes last, so that what belongs
+/// to it is mostly there when it is.
+priv const KINDS: [Kind; 4] = [.Column, .Blob, .Envelope, .Block]
+
+priv const VALUES_CODE: u8 = 5
+priv const STATE_CODE: u8 = 6
+priv const PIECE_CODE: u8 = 7
+
+/// The kind's place in lists, and one less than its number in files.
+priv fn place_of(kind: Kind) -> u64 {
+    match kind { .Block => 0, .Envelope => 1, .Blob => 2, .Column => 3 }
+}
+
+priv fn code_of(kind: Kind) -> u8 { place_of(kind).to_u8() + 1 }
+
+priv fn folder_of(kind: Kind) -> str {
+    match kind { .Block => "blocks", .Envelope => "envelopes", .Blob => "blobs", .Column => "columns" }
+}
+
+priv const MAGIC: [u8; 8] = b"beacon\x00\x01"
+priv const VERSION: u64 = 1
+priv const HEADER_SIZE: u64 = 64
+priv const HEAD_SIZE: u64 = 120
+priv const MARK: u32 = 0x6463_6572
+/// The most that one record may hold. Longer values come in pieces.
+priv const LONGEST: u64 = 1 << 30
+/// Indices of blobs and columns are less than this.
+priv const INDICES: u64 = 128
+
+/// Whether a file still grows, is finished, or holds one state.
+@derive(Copy, Eq)
+priv enum Form {
+    Log
+    Pack
+    State
+}
+
+priv fn form_code(form: Form) -> u8 { match form { .Log => 1, .Pack => 2, .State => 3 } }
+
+priv fn ending_of(form: Form) -> str { match form { .Log => "log", .Pack => "pack", .State => "state" } }
+
+/// What a file is.
+@derive(Copy, Eq)
+priv struct Header {
+    kind: u8
+    form: Form
+    start: u64
+    generation: u64
+}
+
+/// The header's bytes. `tag` is the folder's random number.
+priv fn header_bytes(header: Header, tag: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(HEADER_SIZE)
+    out.push_bytes(MAGIC)
+    out.push_u32_le(VERSION.to_u32())
+    out.push(header.kind)
+    out.push(form_code(header.form))
+    out.push_u16_le(0)
+    out.push_u64_le(header.start)
+    out.push_u64_le(header.generation)
+    for _ in 0..3 { out.push_u64_le(0) }
+    let check = std.hash.xxh64(out, tag)
+    out.push_u64_le(check)
+    out
+}
+
+/// What the checks of the file's records start from.
+priv fn seed_of(header: Header, tag: u64) -> u64 { std.bytes.load_u64_le(header_bytes(header, tag), HEADER_SIZE - 8) }
+
+/// What a record says about its body.
+@derive(Copy)
+priv struct Head {
+    kind: u8
+    /// 0: as it is, 1: compressed with snappy.
+    packing: u8
+    index: u64
+    slot: u64
+    settled: u64
+    stored: u64
+    full: u64
+    root: [u8; 32]
+    parent: [u8; 32]
+    check: u64
+}
+
+/// A number up to which a record with a body of this length reaches.
+priv fn record_size(stored: u64) -> u64 { HEAD_SIZE + (stored + 7) / 8 * 8 }
+
+priv fn root_at(bytes: [u8], at: u64) -> [u8; 32] {
+    let root: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut root, bytes[at..at + 32])
+    root
+}
+
+/// Adds a record's head, which stands at `at` in a file with this seed.
+priv fn push_head(mut out: Vec<u8>, head: Head, seed: u64, at: u64) {
+    let from = out.len()
+    out.push_u32_le(MARK)
+    out.push(head.kind)
+    out.push(head.packing)
+    out.push_u16_le(0)
+    out.push_u64_le(head.index)
+    out.push_u64_le(head.slot)
+    out.push_u64_le(head.settled)
+    out.push_u32_le(head.stored.to_u32())
+    out.push_u32_le(head.full.to_u32())
+    out.push_bytes(head.root)
+    out.push_bytes(head.parent)
+    out.push_u64_le(head.check)
+    let check = std.hash.xxh64(out[from..], seed.wrapping_add(at))
+    out.push_u64_le(check)
+}
+
+/// Adds a whole record. `head.stored` and `head.check` are taken from the body.
+priv fn push_record(mut out: Vec<u8>, head: Head, body: [u8], seed: u64, at: u64) {
+    push_head(mut out, Head { stored: body.len, check: std.hash.xxh64(body, 0), ..head }, seed, at)
+    out.push_bytes(body)
+    while out.len() % 8 != 0 { out.push(0) }
+}
+
+/// The head that stands at `at` in the file, if these bytes are one.
+priv fn read_head(bytes: [u8], seed: u64, at: u64) -> Option<Head> {
+    if bytes.len < HEAD_SIZE || std.bytes.load_u32_le(bytes, 0) != MARK { return .None }
+    let check = std.hash.xxh64(bytes[..HEAD_SIZE - 8], seed.wrapping_add(at))
+    if std.bytes.load_u64_le(bytes, HEAD_SIZE - 8) != check { return .None }
+    .Some(Head {
+        kind: bytes[4]
+        packing: bytes[5]
+        index: std.bytes.load_u64_le(bytes, 8)
+        slot: std.bytes.load_u64_le(bytes, 16)
+        settled: std.bytes.load_u64_le(bytes, 24)
+        stored: std.bytes.load_u32_le(bytes, 32).to_u64()
+        full: std.bytes.load_u32_le(bytes, 36).to_u64()
+        root: root_at(bytes, 40)
+        parent: root_at(bytes, 72)
+        check: std.bytes.load_u64_le(bytes, 104)
+    })
+}
+
+/// A value as a record keeps it: compressed, unless that doesn't help.
+priv fn pack(bytes: [u8]) -> (u8, Vec<u8>) {
+    let packed: Vec<u8> = snappy.compress(bytes) ?? []
+    if packed.len() > 0 && packed.len() < bytes.len { (1, packed) } else { (0, bytes.to_vec()) }
+}
+
+/// The value again, or nothing if the bytes aren't those that were stored.
+priv fn unpack(head: Head, body: [u8]) -> Option<Vec<u8>> {
+    if body.len != head.stored || std.hash.xxh64(body, 0) != head.check { return .None }
+    let bytes: Option<Vec<u8>> = match head.packing {
+        0 => .Some(body.to_vec())
+        1 => (try snappy.decompress(body, head.full)).ok()
+        _ => .None
+    }
+    if bytes is .Some(full) && full.len() == head.full { .Some(full) } else { .None }
+}

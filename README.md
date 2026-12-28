@@ -18,7 +18,7 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | Upgrades of the state between all forks | 434 of 434 cases of `fork`, and 506 of 506 of `transition` |
 | The first state from deposits | 10 of 10 cases of `genesis` |
 | Which columns of the blobs a node keeps | 128 of 128 cases of `networking/get_custody_groups` and `compute_columns_for_custody_group` |
-| Slots, blocks and all operations of all forks | 6,249 of 6,249 cases of `operations`, 1,620 of 1,620 of `sanity`, 100 of 100 of `finality`, 320 of 320 of `random` |
+| Slots, blocks and all operations of all forks | 6,249 of 6,249 cases of `operations`, 1,620 of 1,620 of `sanity`, 100 of 100 of `finality`, 320 of 320 of `random`, 600 of 600 of `shuffling`. Real blocks: 403 of 403 of Hoodi and 423 of 423 of Sepolia |
 | The end of an epoch of all forks, and its rewards | 2,368 of 2,368 cases of `epoch_processing`, and 926 of 926 of `rewards` |
 | BLS signatures, on top of [blst](https://github.com/supranational/blst) | 139 of 139 cases |
 | KZG commitments and proofs for blobs and cells, on top of [c-kzg-4844](https://github.com/ethereum/c-kzg-4844) | 344 of 344 cases |
@@ -28,7 +28,9 @@ It learns from the existing consensus clients and from [eth-cl-rattle](https://g
 | Fork choice of all forks, with late payloads and optimistic sync | 980 of 980 cases of `fork_choice`, 10 of 10 of `sync`, and 10,304 of 10,304 of the specs' compliance tests (minimal, Altair to Gloas) |
 | Fast confirmation of all forks: which block can no longer be replaced if the network is well | 1,686 of 1,686 cases of `fast_confirmation` (minimal, Altair to Izar) |
 | What a validator must not sign (EIP-3076), with a record on disk | 38 of 38 cases |
+| Blocks, payloads, blobs, columns and states on disk, which survive a stop at any write | The blocks, states and sidecars of 1,888 of these tests come back as they were |
 | Keystores and keys from seeds (EIP-2333, 2334, 2335 and BIP-39) | the examples in these EIPs |
+| The Beacon API for validators, explorers and light clients, on an HTTP server of its own. No node stands behind it yet | 751 of 751 chains of `sanity`, `finality` and `random` (minimal) are answered as the files say, and the JSON of all containers agrees with the values of 63,482 of 63,482 cases of `ssz_static` (minimal) |
 | Everything else | Not there yet |
 
 ## Try it
@@ -49,9 +51,16 @@ blood build conformance.main -o conformance
 ./conformance payloads PATH/TO/TESTS
 ./conformance secp256k1 .native/secp256k1/src/wycheproof
 ./conformance ssz PATH/TO/SSZ-SPECS/FIXTURES
+./conformance replay PATH/TO/NETWORK STATE.ssz PATH/TO/BLOCKS
 tools/get_discv5_vectors.sh
 ./conformance discv5 .native/discv5/discv5-wire-test-vectors.md
 ./conformance slashing PATH/TO/SLASHING-PROTECTION-TESTS
+./conformance storage PATH/TO/TESTS NEW-FOLDER
+./conformance api PATH/TO/TESTS minimal
+./conformance api-speed PATH/TO/NETWORK STATE.ssz
+blood build beacon.main -o beacon
+./beacon apply CONFIG.yaml STATE.ssz PATH/TO/BLOCKS
+./beacon root CONFIG.yaml STATE.ssz
 ```
 
 The program names each case that fails, and counts those that it can't run yet.
@@ -77,7 +86,11 @@ The program names each case that fails, and counts those that it can't run yet.
 | `pkg/fast_confirmation` | The last block that is sure to stay if votes arrive in time, long before it is final |
 | `pkg/sidecars` | Which columns a node keeps, and whether blobs and columns are those of their block |
 | `pkg/slashing_protection` | What a validator has signed, on disk before it signs again |
+| `pkg/storage` | What a node keeps on disk |
 | `pkg/keystore` | Files with secret keys, and keys from seeds and mnemonics |
+| `pkg/web` | A server and a small client for HTTP/1.1 |
+| `pkg/beacon_api` | What the Beacon API answers, whatever keeps the blocks and states |
+| `apps/beacon` | The program. So far it applies saved blocks of a network, and gives the root of a state |
 | `apps/conformance` | Runs the official tests |
 | `apps/speed` | Times the parts that take most of the time |
 | `apps/discover` | Finds nodes and prints their records |
