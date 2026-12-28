@@ -24,7 +24,8 @@ priv struct Socket {
     is_full: bool = false
 }
 
-pub struct Node {
+/// It has to be closed at its end.
+pub linear struct Node {
     pub host: Host
     priv poller: std.sys.Poller
     priv ready: Vec<std.sys.PollEvent>
@@ -37,6 +38,11 @@ pub struct Node {
     priv ticked: u64
     /// Some have more to send than what was their turn.
     priv is_busy: bool
+    /// What it has for QUIC, once it's open. An option can't be changed in its place, but a list can.
+    priv quic: Vec<Quic>
+    /// Peers that are being dialed over QUIC and may be dialed over TCP, and those that didn't answer.
+    priv attempts: Vec<Attempt>
+    priv quiet: Vec<Quiet>
 }
 
 /// The clock that hosts of nodes use, in milliseconds.
@@ -70,6 +76,7 @@ pub fn Node.open(move host: Host, listen: Option<std.sys.SocketAddr>) -> Node
     }
     Node {
         host, poller, ready: [], sockets: [], listener, is_listening: listener >= 0, ticked: clock(), is_busy: false,
+        quic: [], attempts: [], quiet: [],
     }
 }
 
@@ -86,11 +93,14 @@ pub fn Node.port(n: Node) -> Option<u16> needs { std.sys.Net } {
 pub fn Node.waker(mut n: Node) -> std.sys.Waker fails { std.sys.IoError } { n.poller.waker(std.sys.WAKE_TOKEN)? }
 
 /// Closes all sockets at once.
-pub fn Node.close(move n: Node) needs { std.sys.Net, std.sys.Poll } {
-    for socket in n.sockets { close_socket(socket.fd) }
-    close_socket(n.listener)
-    n.host.wipe()
-    let _ = try std.sys.Poll.close(mut n.poller)
+pub fn Node.close(move n: Node) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, libp2p.quic.Engine } {
+    n.leave_quic()
+    let Node { host, poller, sockets, listener, quic, .. } = move n
+    for socket in sockets { close_socket(socket.fd) }
+    close_socket(listener)
+    for one in move quic { one.close() }
+    host.wipe()
+    let _ = try std.sys.Poll.close(mut poller)
 }
 
 priv fn close_socket(fd: i32) needs { std.sys.Net } { if fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(fd)) } }
@@ -131,43 +141,70 @@ priv fn Node.drop(mut n: Node, conn: Conn, why: Why) needs { std.sys.Net, std.sy
     n.host.remove(conn, why, n.ticked)
 }
 
-/// Starts to dial a node, whose id has to be `id` if that is known. The host has events when it is
+/// Starts to dial a node at the addresses that it has, whose id has to be `id` if that is known. With both
+/// it's QUIC first, and TCP if that fails or takes longer than two seconds. The host has events when it is
 /// there, or if it can't be reached.
-pub fn Node.dial(mut n: Node, address: std.sys.SocketAddr, id: Option<libp2p.PeerId>) -> Conn
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
-    let conn = n.host.dial(libp2p.Multiaddr.from_tcp(address), id, entropy()?, clock())
+pub fn Node.dial(mut n: Node, tcp: Option<std.sys.SocketAddr>, quic: Option<std.sys.SocketAddr>, id: Option<libp2p.PeerId>) -> Conn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, libp2p.quic.Engine } fails { std.sys.IoError } {
+    let now = clock()
+    if quic is .Some(at) {
+        if tcp.is_none() || !n.is_quiet(id, now) {
+            if n.dial_quic(at, id, now) is .Some(conn) {
+                if tcp is .Some(tcp) { n.attempts.push(Attempt { conn, tcp, id, until: now + QUIC_PATIENCE }) }
+                return conn
+            }
+        }
+    }
+    let .Some(address) = tcp else {
+        let nowhere = libp2p.Multiaddr { parts: [] }
+        let conn = n.host.dial(if quic is .Some(at) { libp2p.quic.quic_address(at) } else { nowhere }, id, entropy()?, now)
+        n.host.remove(conn, .Unreachable, now)
+        return conn
+    }
+    let conn = n.host.dial(libp2p.Multiaddr.from_tcp(address), id, entropy()?, now)
+    n.connect(conn, address)
+    conn
+}
+
+/// Opens the socket of a connection over TCP that this side dials.
+fn Node.connect(mut n: Node, conn: Conn, address: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll } {
     match move try std.sys.Net.connect_start(address) {
         .Ok(.Connected { fd }) => n.add(std.os.into_raw(move fd), conn, true),
         .Ok(.InProgress { fd }) => n.add(std.os.into_raw(move fd), conn, false),
         .Err(_) => n.host.remove(conn, .Unreachable, n.ticked),
     }
-    conn
 }
 
 /// Sends what waits, waits for `wait` milliseconds at most until something comes or somebody uses
 /// the waker, and does all that has to be done then. After it the host may have events.
 pub fn Node.turn(mut n: Node, wait: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Ends, secp256k1.Native }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Ends, libp2p.quic.Engine, secp256k1.Native }
     fails { std.sys.IoError } {
     n.flush_all()
     let now = clock()
     let due = n.ticked + TICK
-    let rest = if n.is_busy || due <= now { 0 } else { std.num.min<u64>(due - now, wait) }
-    let _ = std.sys.Poll.wait(mut n.poller, mut n.ready, .Some(rest * 1_000_000))?
+    let rest = if n.is_busy || due <= now { 0 } else { std.num.min<u64>(due - now, wait) * 1_000_000 }
+    if n.quic.len() > 0 { rest = std.num.min<u64>(rest, n.quic[0].rest(std.sys.Clock.now())) }
+    let _ = std.sys.Poll.wait(mut n.poller, mut n.ready, .Some(rest))?
     let ready = std.mem.take(mut n.ready)
     let now = clock()
+    let has_packets = false
     for event in ready {
         if event.token.raw == LISTENER {
             n.accept_some(now)?
+        } else if event.token.raw == PACKETS {
+            has_packets = event.readable || event.hangup || event.error
         } else if event.token != std.sys.WAKE_TOKEN {
             n.serve_socket(event, now)
         }
     }
     n.ready = ready
+    n.serve_packets(has_packets, now)
     if passed(now, n.ticked) >= TICK {
         n.ticked = now
         n.host.tick(now)
         n.listen_again()
+        n.tick_quic(now)
     }
     n.flush_all()
 }
@@ -235,7 +272,7 @@ priv fn Node.read(mut n: Node, conn: Conn, now: u64) needs { std.sys.Net, std.sy
     let place = conn.place.to_u64()
     if n.host.is_over(conn) { return }
     let fd = std.os.from_raw(n.sockets[place].fd)
-    let result = try std.sys.Net.recv_upto(fd, mut n.host.links[place].connection.input.bytes, READ_SIZE)
+    let result = try std.sys.Net.recv_upto(fd, mut n.host.links[place].connection.tcp[0].input.bytes, READ_SIZE)
     let _ = std.os.into_raw(move fd)
     match result {
         .Ok(0) => n.drop(conn, .Left),
@@ -245,10 +282,13 @@ priv fn Node.read(mut n: Node, conn: Conn, now: u64) needs { std.sys.Net, std.sy
 }
 
 /// Sends for all connections that have something to send.
-priv fn Node.flush_all(mut n: Node) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Node.flush_all(mut n: Node) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, libp2p.quic.Engine } {
     n.is_busy = false
     let now = clock()
-    for conn in n.host.take_busy() { n.flush(conn, now) }
+    for conn in n.host.take_busy() {
+        if n.number_of(conn).is_some() { n.fill_quic(conn, now) } else { n.flush(conn, now) }
+    }
+    n.send_packets()
 }
 
 /// Sends what a connection has to say, as long as the socket takes it and it's its turn.
