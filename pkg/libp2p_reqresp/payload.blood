@@ -1,0 +1,122 @@
+/// What requests and responses have in common: a length, and that much data in Snappy's frames.
+namespace libp2p.reqresp
+
+/// The shortest and the longest SSZ that there can be.
+@derive(Copy, Eq, Show)
+pub struct Limits { pub least: u64, pub most: u64 }
+
+pub fn Limits.exactly(length: u64) -> Limits { Limits { least: length, most: length } }
+
+pub fn Limits.allow(limits: Limits, length: u64) -> bool { limits.least <= length && length <= limits.most }
+
+/// Why something can't be read. Whoever sent it broke the rules.
+@derive(Copy, Eq, Show)
+pub enum Malformed {
+    /// The length isn't a number of 64 bits.
+    BadLength
+    /// Nothing of that length is allowed here.
+    WrongLength(u64)
+    BadFrame(snappy.Error)
+    /// The frames take more bytes than they need to for their data.
+    TooLong
+    /// It ends in the middle.
+    Truncated
+    /// Something follows after the end.
+    TooMuchData
+    /// More than was asked for.
+    TooManyChunks
+    /// No fork that has what was asked for has this digest.
+    UnknownDigest([u8; 4])
+}
+
+/// Adds a length: seven bits in each byte, the lowest first.
+priv fn push_length(mut out: Vec<u8>, length: u64) {
+    let rest = length
+    while rest >= 0x80 {
+        out.push((rest & 0x7f).to_u8() | 0x80)
+        rest = rest >> 7
+    }
+    out.push(rest.to_u8())
+}
+
+/// Adds data with its length.
+priv fn push_payload(mut out: Vec<u8>, data: [u8]) {
+    push_length(mut out, data.len())
+    if data.len() > 0 { let _ = snappy.compress_frame_into(data, mut out) }
+}
+
+/// Reads one length and its data, in whatever pieces they come. Snappy's own decoder reads the
+/// frames, and this only looks for where they end, since other bytes may follow.
+pub struct PayloadReader {
+    limits: Limits
+    length: u64
+    /// How many bits of the length there are, for as long as it isn't all there.
+    bits: u32
+    has_length: bool
+    header: [u8; 4]
+    /// How much of a frame's header is there, and how many bytes its body still has.
+    header_size: u64
+    body: u64
+    /// How many bytes the frames may still take.
+    room: u64
+    decoder: snappy.FrameDecoder
+    data: Vec<u8>
+}
+
+pub fn PayloadReader.new(limits: Limits) -> PayloadReader {
+    PayloadReader {
+        limits, length: 0, bits: 0, has_length: false, header: [0; 4], header_size: 0, body: 0, room: 0,
+        decoder: snappy.FrameDecoder.new(0), data: [],
+    }
+}
+
+/// Whether all of the data is there.
+pub fn PayloadReader.is_done(r: PayloadReader) -> bool {
+    r.has_length && r.data.len() == r.length && r.header_size == 0 && r.body == 0
+}
+
+/// Uses what it needs of some bytes, and says how many. After a failure there is no way to go on.
+pub fn PayloadReader.receive(mut r: PayloadReader, input: [u8]) -> u64 fails { Malformed } {
+    let at: u64 = 0
+    while at < input.len() && !r.is_done() {
+        if !r.has_length {
+            r.add_to_length(input[at])?
+            at += 1
+            continue
+        }
+        let size = std.num.min<u64>(input.len() - at, if r.body > 0 { r.body } else { 4 - r.header_size })
+        let bytes = input[at..at + size]
+        if size > r.room { fail .TooLong }
+        r.room -= size
+        if r.body > 0 {
+            r.body -= size
+        } else {
+            for byte in bytes {
+                r.header[r.header_size] = byte
+                r.header_size += 1
+            }
+            if r.header_size == 4 {
+                r.header_size = 0
+                r.body = r.header[1].to_u64() | r.header[2].to_u64() << 8 | r.header[3].to_u64() << 16
+                // Waiting for the rest would be in vain.
+                if r.body > r.room { fail .TooLong }
+            }
+        }
+        try { let _ = r.decoder.feed_into(bytes, mut r.data)? } catch { e => fail .BadFrame(e) }
+        at += size
+    }
+    at
+}
+
+pub fn PayloadReader.add_to_length(mut r: PayloadReader, byte: u8) fails { Malformed } {
+    // The tenth byte has room for one bit.
+    if r.bits == 63 && byte > 1 { fail .BadLength }
+    r.length |= (byte & 0x7f).to_u64() << r.bits.to_u64()
+    r.bits += 7
+    if byte >= 0x80 { return }
+    if !r.limits.allow(r.length) { fail .WrongLength(r.length) }
+    r.has_length = true
+    // As much as Snappy itself needs in the worst case. The frames need less than that around it.
+    r.room = 32 + r.length + r.length / 6
+    r.decoder = snappy.FrameDecoder.new(r.length)
+}

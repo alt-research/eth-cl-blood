@@ -1,0 +1,442 @@
+/// Requests and responses as bytes, also with the bytes of other clients.
+namespace libp2p.reqresp
+
+const FULU: [u8; 4] = [6, 6, 6, 6]
+const GLOAS: [u8; 4] = [7, 7, 7, 7]
+const IDENTIFIER: str = "ff060000734e61507059"
+
+priv fn hex(text: str) -> Vec<u8> {
+    let digits: str = text.replace(" ", "")
+    std.enc.hex_decode_vec(digits) ?? assert false
+}
+
+priv fn network(fork: spec.Fork) -> spec.Spec { spec.Spec.mainnet(fork) }
+
+/// Reads a request in pieces of a size.
+priv fn read_request(protocol: Protocol, limits: Limits, bytes: [u8], step: u64) -> Vec<u8> fails { Malformed } {
+    let reader = RequestReader.new(protocol, limits)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min<u64>(at + step, bytes.len())
+        reader.receive(bytes[at..end])?
+        at = end
+    }
+    reader.finish()?
+}
+
+/// The chunks of a response that comes in pieces of a size, and what is wrong with it.
+priv fn read_response(
+    protocol: Protocol, most: u64, rules: Vec<Rule>, bytes: [u8], step: u64,
+) -> (Vec<Chunk>, Option<Malformed>) {
+    let reader = ResponseReader.new(protocol, most, rules.clone())
+    let chunks: Vec<Chunk> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min<u64>(at + step, bytes.len())
+        if (try reader.receive(bytes[at..end], mut chunks)) is .Err(e) { return (chunks, .Some(e)) }
+        at = end
+    }
+    match try reader.finish() {
+        .Ok(last) => {
+            if last is .Some(chunk) { chunks.push(chunk.clone()) }
+            (chunks, .None)
+        }
+        .Err(e) => (chunks, .Some(e)),
+    }
+}
+
+/// Bytes that don't get much smaller.
+priv fn some_bytes(seed: u64, size: u64) -> Vec<u8> {
+    let numbers = std.rand.seeded(seed)
+    let out: Vec<u8> = []
+    for i in 0..size { out.push(if i % 3 == 0 { 7 } else { numbers.below(256).to_u8() }) }
+    out
+}
+
+priv const STEPS: [u64; 5] = [1, 3, 10, 1000, 1_000_000]
+
+priv const ANY: Limits = Limits { least: 0, most: 10_485_760 }
+
+priv fn any_rules() -> Vec<Rule> { [Rule { digest: FULU, limits: ANY }, Rule { digest: GLOAS, limits: ANY }] }
+
+priv fn up_to(most: u64) -> Limits { Limits { least: 0, most } }
+
+priv fn digests_of(protocol: Protocol) -> Vec<[u8; 4]> {
+    let digests = [([1u8; 4], spec.Fork.Electra), (FULU, .Fulu), (GLOAS, .Gloas)]
+    let out: Vec<[u8; 4]> = []
+    for rule in response_rules(network(.Gloas), protocol, digests) { out.push(rule.digest) }
+    out
+}
+
+priv fn blocks_from(start_slot: u64, count: u64, step: u64) -> Vec<u8> {
+    ssz.encode(BlocksByRange { start_slot, count, step }, network(.Fulu))
+}
+
+/// Why a request isn't taken, if so.
+priv fn refused(bytes: Vec<u8>, limits: Limits) -> Option<Malformed> {
+    (try read_request(.StatusV1, limits, bytes, 1)).err()
+}
+
+test "names of protocols" {
+    for protocol in PROTOCOLS { assert Protocol.from_name(protocol.name()) == .Some(protocol) }
+    assert Protocol.Ping.name() == "/eth2/beacon_chain/req/ping/1/ssz_snappy"
+    assert Protocol.from_name("/eth2/beacon_chain/req/ping/2/ssz_snappy") == .None && Protocol.from_name("") == .None
+    // Which each fork has, by the specification of each. Heze only changes what the blocks and
+    // payloads hold. Izar has no light clients.
+    let counts: Vec<u64> = []
+    for fork in spec.FORKS { counts.push(PROTOCOLS[..].to_vec().count({ protocol => protocol.is_served(fork) })) }
+    assert counts == [8, 13, 13, 13, 15, 15, 18, 16, 16, 12]
+}
+
+/// The limits that can be known without this package: sizes from the specification, and
+/// Lighthouse's number for the longest block of Phase0.
+test "known limits" {
+    let phase0 = network(.Phase0)
+    let deneb = network(.Deneb)
+    let fulu = network(.Fulu)
+    assert request_limits(phase0, .StatusV1) == Limits.exactly(84)
+    assert request_limits(fulu, .StatusV2) == Limits.exactly(92)
+    assert request_limits(fulu, .MetaDataV3) == Limits.exactly(0)
+    assert request_limits(fulu, .BlocksByRange) == Limits.exactly(24)
+    assert request_limits(fulu, .BlocksByHead) == Limits.exactly(40)
+    assert request_limits(phase0, .BlocksByRoot) == up_to(1024 * 32)
+    assert request_limits(deneb, .BlocksByRoot) == up_to(128 * 32)
+    assert request_limits(deneb, .BlobsByRoot) == up_to(768 * 40)
+    assert request_limits(network(.Electra), .BlobsByRoot) == up_to(1152 * 40)
+    assert request_limits(fulu, .ColumnsByRange) == Limits { least: 20, most: 20 + 128 * 8 }
+    // An offset, a root, another offset and the columns.
+    assert request_limits(fulu, .ColumnsByRoot) == up_to(128 * (4 + 32 + 4 + 128 * 8))
+
+    assert chunk_limits(phase0, .MetaDataV2) == .Some(Limits.exactly(17))
+    assert chunk_limits(phase0, .MetaDataV3) == .Some(Limits.exactly(25))
+    assert chunk_limits(phase0, .MetaDataV4) == .Some(Limits.exactly(24))
+    assert chunk_limits(phase0, .BlocksByRange) == .Some(Limits { least: 404, most: 157_756 })
+    let .Some(bellatrix) = chunk_limits(network(.Bellatrix), .BlocksByRange) else { assert false }
+    assert bellatrix.most == 10_485_760
+    // The index, the blob, two points, the header and a branch of 17.
+    assert chunk_limits(deneb, .BlobsByRoot) == .Some(Limits.exactly(8 + 131_072 + 48 + 48 + 208 + 17 * 32))
+    assert chunk_limits(fulu, .BlobsByRoot) == .None && chunk_limits(network(.Electra), .ColumnsByRoot) == .None
+    assert chunk_limits(fulu, .PayloadsByRoot) == .None && chunk_limits(network(.Izar), .LightFinality) == .None
+    assert digests_of(.ColumnsByRange) == [FULU, GLOAS] && digests_of(.Ping) == [GLOAS] && digests_of(.PayloadsByRange) == [GLOAS]
+    assert digests_of(.BlobsByRange) == [[1u8; 4]] && digests_of(.BlocksByRoot).len() == 3
+}
+
+/// Blocks and columns with full lists are just as long as the limits say.
+test "full lists" {
+    for fork in [spec.Fork.Phase0, .Altair] {
+        let s = network(fork)
+        let block: types.SignedBeaconBlock = ssz.Ssz.zero(s)
+        let slashing: types.AttesterSlashing = ssz.Ssz.zero(s)
+        slashing.attestation_1.attesting_indices.items = Vec.filled(2048, 0)
+        slashing.attestation_2.attesting_indices.items = Vec.filled(2048, 0)
+        let attestation: types.Attestation = ssz.Ssz.zero(s)
+        attestation.aggregation_bits.bytes = Vec.filled(256, 0)
+        attestation.aggregation_bits.len = 2048
+        for _ in 0..16 {
+            block.message.body.proposer_slashings.items.push(ssz.Ssz.zero(s))
+            block.message.body.deposits.items.push(ssz.Ssz.zero(s))
+            block.message.body.voluntary_exits.items.push(ssz.Ssz.zero(s))
+        }
+        for _ in 0..2 { block.message.body.attester_slashings.items.push(slashing.clone()) }
+        for _ in 0..128 { block.message.body.attestations.items.push(attestation.clone()) }
+        let .Some(limits) = chunk_limits(s, .BlocksByRoot) else { assert false }
+        assert limits.most == ssz.encode(block, s).len()
+    }
+    for fork in [spec.Fork.Fulu, .Gloas] {
+        let s = network(fork)
+        let column: types.DataColumnSidecar = ssz.Ssz.zero(s)
+        let .Some(limits) = chunk_limits(s, .ColumnsByRoot) else { assert false }
+        assert limits.least == ssz.encode(column, s).len()
+        // The most in mainnet's schedule.
+        for _ in 0..21 {
+            column.column.items.push(ssz.Ssz.zero(s))
+            column.kzg_commitments.items.push([0; 48])
+            column.kzg_proofs.items.push([0; 48])
+        }
+        assert limits.most == ssz.encode(column, s).len()
+    }
+}
+
+test "how many chunks" {
+    let phase0 = network(.Phase0)
+    let fulu = network(.Fulu)
+    let far = std.u64.MAX
+    assert most_chunks(phase0, .BlocksByRange, blocks_from(5, 5, 1))? == 5
+    assert most_chunks(phase0, .BlocksByRange, blocks_from(5, far, 1))? == 1024
+    assert most_chunks(fulu, .BlocksByRange, blocks_from(5, far, 1))? == 128
+    assert most_chunks(fulu, .BlocksByRange, blocks_from(5, 5, 2))? == 1
+    assert most_chunks(fulu, .BlocksByRange, blocks_from(5, 0, 1))? == 0
+    let columns: Vec<u64> = []
+    for i in 0..128 { columns.push(i) }
+    let all = ssz.encode(ColumnsByRange { start_slot: 0, count: far, columns: ssz.Seq { items: columns.clone() } }, fulu)
+    assert most_chunks(fulu, .ColumnsByRange, all)? == 16_384
+    let ids: ssz.Seq<types.DataColumnsByRootIdentifier, RequestedColumns> = ssz.Seq { items: [] }
+    for _ in 0..3 {
+        ids.items.push(types.DataColumnsByRootIdentifier { block_root: [1; 32], columns: ssz.Seq { items: [1, 2, 3, 4] } })
+    }
+    assert most_chunks(fulu, .ColumnsByRoot, ssz.encode(ids, fulu))? == 12
+    let slots = ssz.encode(SlotRange { start_slot: 0, count: far }, fulu)
+    assert most_chunks(fulu, .PayloadsByRange, slots)? == 128
+    assert most_chunks(network(.Deneb), .BlobsByRange, slots)? == 768
+    assert most_chunks(network(.Electra), .BlobsByRange, slots)? == 1152
+    assert most_chunks(fulu, .LightUpdates, slots)? == 128
+    assert most_chunks(fulu, .BlocksByRoot, some_bytes(1, 96))? == 3
+    assert most_chunks(fulu, .PayloadsByRoot, some_bytes(1, 96))? == 3
+    assert most_chunks(network(.Deneb), .BlobsByRoot, some_bytes(1, 80))? == 2
+    assert most_chunks(fulu, .BlocksByHead, ssz.encode(BlocksByHead { beacon_root: [1; 32], count: 500 }, fulu))? == 128
+    assert most_chunks(fulu, .Ping, [])? == 1
+    assert !(try most_chunks(fulu, .BlocksByRange, [1u8, 2])).is_ok()
+}
+
+test "requests there and back" {
+    for size in [0u64, 1, 8, 84, 5000, 65_536, 65_537, 200_000] {
+        let data = some_bytes(size, size)
+        let limits = Limits.exactly(size)
+        let bytes = write_request(.BlocksByRoot, data)
+        for step in STEPS { assert read_request(.BlocksByRoot, limits, bytes, step)? == data }
+        // One byte more, and one or more less.
+        let long = bytes.clone()
+        long.push(0)
+        for step in STEPS { assert (try read_request(.BlocksByRoot, limits, long, step)) == .Err(.TooMuchData) }
+        for end in 0..bytes.len() {
+            if end > 200 && end + 20 < bytes.len() && end % 997 != 0 { continue }
+            assert (try read_request(.BlocksByRoot, limits, bytes[..end], 1_000_000)) == .Err(.Truncated)
+        }
+    }
+}
+
+test "a response of several chunks" {
+    let bytes: Vec<u8> = []
+    let sent: Vec<Chunk> = []
+    for i in 0..3 {
+        let ssz = some_bytes(i, 100_000 * i)
+        let digest = if i == 2 { GLOAS } else { FULU }
+        push_chunk(mut bytes, .BlocksByRange, digest, ssz)
+        sent.push(.Data { digest, ssz })
+    }
+    let good = bytes.len()
+    push_error(mut bytes, .ResourceUnavailable, b"no more")
+    let all = sent.clone()
+    all.push(.Error { code: .ResourceUnavailable, message: b"no more" })
+    for step in STEPS {
+        assert read_response(.BlocksByRange, 3, any_rules(), bytes[..good], step) == (sent.clone(), .None)
+        assert read_response(.BlocksByRange, 4, any_rules(), bytes, step) == (all.clone(), .None)
+        assert read_response(.BlocksByRange, 3, any_rules(), bytes, step) == (all.clone(), .None)
+        assert read_response(.BlocksByRange, 2, any_rules(), bytes, step) == (sent[..2].to_vec(), .Some(.TooManyChunks))
+    }
+    // Nothing at all is a fine response, too.
+    assert read_response(.BlocksByRange, 3, any_rules(), [], 1) == ([], .None)
+    // What follows an error isn't looked at.
+    bytes.push_bytes(b"\0\0\0")
+    assert read_response(.BlocksByRange, 4, any_rules(), bytes, 1) == (all.clone(), .None)
+    // Cut in the middle of the second chunk.
+    for end in [good / 3 + 1, good / 3 + 6, good - 1] {
+        let (chunks, fault) = read_response(.BlocksByRange, 3, any_rules(), bytes[..end], 1000)
+        assert chunks.len() < 3 && fault == .Some(.Truncated)
+    }
+    // Once all is there, the stream needs no more.
+    let reader = ResponseReader.new(.BlocksByRange, 3, any_rules())
+    let chunks: Vec<Chunk> = []
+    reader.receive(bytes[..good - 1], mut chunks)?
+    assert chunks.len() == 2 && !reader.is_over()
+    reader.receive(bytes[good - 1..good], mut chunks)?
+    assert chunks.len() == 3 && reader.is_over()
+    // A chunk that is in frames already.
+    let framed: Vec<u8> = []
+    push_framed_chunk(mut framed, .BlocksByRange, GLOAS, 200_000, snappy.compress_frame(some_bytes(2, 200_000)))
+    assert read_response(.BlocksByRange, 1, any_rules(), framed, 1000) == ([sent[2].clone()], .None)
+}
+
+test "errors in responses" {
+    let long: Vec<u8> = Vec.filled(1000, 120)
+    for byte in 1..256 {
+        let .Some(code) = Code.from_byte(byte.to_u8()) else { assert false }
+        assert code.byte() == byte.to_u8()
+        for message in [long[..0].to_vec(), b"text", long.clone()] {
+            let bytes: Vec<u8> = []
+            push_error(mut bytes, code, message)
+            let cut = message[..std.num.min<u64>(message.len(), 256)].to_vec()
+            assert read_response(.Ping, 1, any_rules(), bytes, 1) == ([.Error { code, message: cut }], .None)
+        }
+    }
+    assert Code.from_byte(0) == .None && Code.Other(0).byte() != 0
+    // The code counts, whatever becomes of the message.
+    for rest in ["", "0a", "0aff06", "ffff03", "0a00112233445566", "80808080808080808080808010"] {
+        let bytes = hex("02$rest")
+        for step in STEPS {
+            assert read_response(.Ping, 1, any_rules(), bytes, step) == ([.Error { code: .ServerError, message: [] }], .None)
+        }
+    }
+}
+
+test "digests that nobody knows" {
+    let framed: Vec<u8> = []
+    push_chunk(mut framed, .BlobsByRange, [1, 2, 3, 4], some_bytes(1, 500))
+    let expected: (Vec<Chunk>, Option<Malformed>) = ([], .Some(.UnknownDigest([1, 2, 3, 4])))
+    for step in STEPS { assert read_response(.BlobsByRange, 1, any_rules(), framed, step) == expected }
+    assert read_response(.BlobsByRange, 1, [], framed, 7) == expected
+    // Without a context there is none to know.
+    let bytes: Vec<u8> = []
+    push_chunk(mut bytes, .Ping, GLOAS, some_bytes(1, 8))
+    let rules = [Rule { digest: FULU, limits: Limits.exactly(8) }]
+    assert read_response(.Ping, 1, rules.to_vec(), bytes, 1) == ([.Data { digest: FULU, ssz: some_bytes(1, 8) }], .None)
+}
+
+/// Lodestar's and Lighthouse's messages, which other encoders have made.
+test "messages of other clients" {
+    let s = network(.Altair)
+    let status = hex("54 ff060000734e61507059 001b0000097802c15400da8a010004090009017e2b001c0900000000000000")
+    let bytes = read_request(.StatusV1, request_limits(s, .StatusV1), status, 1)?
+    let read: StatusV1 = ssz.Ssz.read(s, bytes)?
+    assert read.fork_digest == [0xda; 4] && read.finalized_root == [0xda; 32] && read.finalized_epoch == 9
+    assert read.head_root == [0xda; 32] && read.head_slot == 9
+
+    let ping = hex("08 ff060000734e61507059 010c00000175de410100000000000000")
+    assert read_request(.Ping, Limits.exactly(8), ping, 1)? == ssz.encode<u64>(1, s)
+    assert write_request(.Ping, ssz.encode<u64>(1, s)) == ping
+
+    let metadata = hex("00 11 ff060000734e61507059 01150000ff4669fc0800000000000000000000000000000000")
+    let rules = response_rules(s, .MetaDataV2, [(FULU, .Altair)])
+    let (chunks, fault) = read_response(.MetaDataV2, 1, rules, metadata, 1)
+    let .Data { ssz: bytes, .. } = chunks[0] else { assert false }
+    let read: MetaDataV2 = ssz.Ssz.read(s, bytes)?
+    assert fault == .None && read.seq_number == 8 && read.attnets.len == 64
+
+    let phase0 = "9403 ff060000734e61507059 00340000fff3b3f594031064000000dafe01007a010004090009011108fe6f000054feb4008ab4007e0100fecc0011cc0cdc0000003e0400"
+    let altair = "b404 ff060000734e61507059 00420000bab7f8feb4041064000000dafe01007a01000c995f0100010100090105ee70000d700054ee44000d44fe0100fecc0011cc0c7c0100003e0400fe0100fe01007e0100"
+    for (fork, slot, body) in [(spec.Fork.Phase0, 9u64, phase0), (.Altair, 90_009, altair)] {
+        let bytes: Vec<u8> = [0, 6, 6, 6, 6]
+        bytes.push_bytes(hex(body))
+        let rules = response_rules(s, .BlocksByRange, [(FULU, fork)])
+        let (chunks, fault) = read_response(.BlocksByRange, 1, rules, bytes, 1)
+        let .Data { ssz: bytes, .. } = chunks[0] else { assert false }
+        let block: types.SignedBeaconBlock = ssz.Ssz.read(s.at(fork), bytes)?
+        assert fault == .None && block.message.slot == slot && block.message.proposer_index == 9
+        assert block.message.body.randao_reveal == [0xda; 96] && block.message.body.eth1_data.deposit_count == 9
+    }
+
+    let error = hex("02 0a ff060000734e61507059010e000049b97aaf544553545f4552524f52")
+    let expected: Vec<Chunk> = [.Error { code: .ServerError, message: b"TEST_ERROR" }]
+    assert read_response(.Ping, 1, any_rules(), error, 1) == (expected, .None)
+    let bytes: Vec<u8> = []
+    push_error(mut bytes, .ServerError, b"TEST_ERROR")
+    assert bytes == error
+
+    let status = hex("0054ff060000734e615070590032000006e71e7b54989925efd6c9cbcb8ceb9b5f71216f5137282bf6a1e3b50f64e42d6c7fb347abe07eb0db8200000005029e2800")
+    let (chunks, fault) = read_response(.StatusV1, 1, response_rules(s, .StatusV1, [(FULU, .Altair)]), status, 1)
+    let .Data { ssz: bytes, .. } = chunks[0] else { assert false }
+    let read: StatusV1 = ssz.Ssz.read(s, bytes)?
+    assert fault == .None && std.enc.hex_str(read.fork_digest) == "9925efd6" && read.finalized_epoch == 0
+}
+
+/// What Lighthouse and Lodestar test that they refuse, and more of the kind.
+test "what is refused" {
+    let status = Limits.exactly(84)
+    // A length of more than ten bytes, one of more than 64 bits, and one with bytes too many,
+    // which is allowed.
+    assert refused(hex("80808080808080808080808010"), status) == .Some(.BadLength)
+    assert refused(hex("80808080808080808002"), status) == .Some(.BadLength)
+    let padded = hex("8800")
+    padded.push_bytes(snappy.compress_frame(some_bytes(1, 8)))
+    assert refused(padded, Limits.exactly(8)) == .None
+    // Lengths that no such request has.
+    assert refused(Vec.filled(12, 0), status) == .Some(.WrongLength(0))
+    assert refused(hex("8120"), Limits { least: 0, most: 4096 }) == .Some(.WrongLength(4097))
+    assert refused(hex("818080808080808080 01"), Limits { least: 0, most: 4096 }) == .Some(.WrongLength((1 << 63) + 1))
+    // Padding without end.
+    for (start, count) in [("08", 32u64), ("54", 31)] {
+        let bytes = hex("$start$IDENTIFIER")
+        for _ in 0..count { bytes.push_bytes([0xfeu8, 0, 0, 0]) }
+        assert refused(bytes, Limits { least: 8, most: 84 }) == .Some(.TooLong)
+    }
+    // A frame that says that it is longer than anything needed is refused with its header.
+    assert refused(hex("08${IDENTIFIER}fe000001"), Limits.exactly(8)) == .Some(.TooLong)
+    // Frames that Snappy doesn't have, data without a start, more data than was said, and a
+    // checksum of something else.
+    assert refused(hex("08${IDENTIFIER}05000000"), Limits.exactly(8)) == .Some(.BadFrame(.UnsupportedChunk))
+    assert refused(hex("08bbbbbbbbbbbbbbbbbbbb"), Limits.exactly(8)) == .Some(.TooLong)
+    assert refused(hex("08010c00000175de410100000000000000"), Limits.exactly(8)) == .Some(.BadFrame(.BadMagic))
+    assert refused(hex("07${IDENTIFIER}010c00000175de410100000000000000"), Limits.exactly(7)) == .Some(.BadFrame(.OutputTooLarge))
+    assert refused(hex("08${IDENTIFIER}010c00000175de410200000000000000"), Limits.exactly(8)) == .Some(.BadFrame(.ChecksumMismatch))
+    // Junk in the place of frames, after a claim of ten megabytes.
+    let junk = hex("00 06060606 80808005 bbbbbb00000000000000")
+    let (chunks, fault) = read_response(.BlocksByRoot, 1, any_rules(), junk, 1)
+    assert chunks.len() == 0 && fault == .Some(.BadFrame(.BadMagic))
+    let over = hex("00 06060606 81808005")
+    let (_, fault) = read_response(.BlocksByRoot, 1, any_rules(), over, 1)
+    assert fault == .Some(.WrongLength(10_485_761))
+}
+
+/// An empty list may come with the start of a stream of frames or without. Asking for metadata
+/// sends nothing, and a complete request can be answered before the stream has ended.
+test "empty requests" {
+    assert write_request(.BlocksByRoot, []) == [0]
+    for step in STEPS {
+        assert read_request(.BlocksByRoot, up_to(4096), [0], step)?.len() == 0
+        assert read_request(.BlocksByRoot, up_to(4096), hex("00$IDENTIFIER"), step)?.len() == 0
+        assert (try read_request(.BlocksByRoot, up_to(4096), hex("00${IDENTIFIER}ff"), step)) == .Err(.TooMuchData)
+        assert (try read_request(.BlocksByRoot, up_to(4096), hex("00ff07"), step)) == .Err(.TooMuchData)
+    }
+    for protocol in [Protocol.MetaDataV3, .MetaDataV4, .LightFinality] {
+        assert write_request(protocol, []).len() == 0
+        let reader = RequestReader.new(protocol, Limits.exactly(0))
+        assert reader.is_complete() && reader.finish()?.len() == 0
+        assert (try read_request(protocol, Limits.exactly(0), [0], 1)) == .Err(.TooMuchData)
+        assert (try read_request(protocol, Limits.exactly(0), hex(IDENTIFIER), 1)) == .Err(.TooMuchData)
+    }
+    let ping = write_request(.Ping, some_bytes(1, 8))
+    let reader = RequestReader.new(.Ping, Limits.exactly(8))
+    reader.receive(ping[..ping.len() - 1])?
+    assert !reader.is_complete()
+    reader.receive(ping[ping.len() - 1..])?
+    assert reader.is_complete() && reader.finish()? == some_bytes(1, 8)
+}
+
+/// Damages some bytes in one of several ways, or not at all.
+priv fn damage(mut bytes: Vec<u8>, mut numbers: std.rand.Rng) {
+    for _ in 0..numbers.below(4) {
+        if bytes.len() == 0 { return }
+        let at = numbers.below(bytes.len())
+        match numbers.below(5) {
+            0 => { bytes[at] ^= 1u8 << numbers.below(8).to_u8() }
+            1 => { bytes[at] = numbers.below(256).to_u8() }
+            // The first bytes matter the most.
+            2 => { bytes[numbers.below(std.num.min<u64>(bytes.len(), 24))] = [0u8, 1, 0x7f, 0x80, 0xfe, 0xff][numbers.below(6)] }
+            3 => {
+                let rest = bytes[at..].to_vec()
+                bytes.push_bytes(rest)
+            }
+            _ => { bytes.truncate(at) }
+        }
+    }
+}
+
+/// Broken requests and responses, whole and in pieces, with the same result.
+test "broken messages" {
+    let numbers = std.rand.seeded(11)
+    let good: u64 = 0
+    let refused: u64 = 0
+    for _ in 0..6000 {
+        let step = 1 + numbers.below([1u64, 10, 1000][numbers.below(3)])
+        if numbers.below(2) == 0 {
+            let bytes = write_request(.BlocksByRoot, some_bytes(numbers.next(), numbers.below(300)))
+            damage(mut bytes, mut numbers)
+            let limits = Limits { least: 0, most: 4096 }
+            let whole = try read_request(.BlocksByRoot, limits, bytes, 1_000_000)
+            assert whole == (try read_request(.BlocksByRoot, limits, bytes, step))
+            if whole.is_ok() { good += 1 } else { refused += 1 }
+            continue
+        }
+        let bytes: Vec<u8> = []
+        for _ in 0..numbers.below(4) {
+            push_chunk(mut bytes, .BlocksByRange, FULU, some_bytes(numbers.next(), numbers.below(300)))
+        }
+        if numbers.below(4) == 0 { push_error(mut bytes, .Other(numbers.below(256).to_u8()), b"some text") }
+        damage(mut bytes, mut numbers)
+        let whole = read_response(.BlocksByRange, 3, any_rules(), bytes, 1_000_000)
+        assert whole == read_response(.BlocksByRange, 3, any_rules(), bytes, step)
+        assert whole.0.len() <= 4
+        if whole.1.is_none() { good += 1 } else { refused += 1 }
+    }
+    assert good > 1000 && refused > 1000
+}
