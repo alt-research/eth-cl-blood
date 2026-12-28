@@ -1,0 +1,150 @@
+/// The builder API up to Fulu, as MEV-Boost and relays speak it.
+///
+/// A builder offers the header of a payload. The proposer signs a block with this header, and only
+/// then the builder gives the payload, or from Fulu on publishes the whole block itself.
+namespace builder_link
+
+/// How long a builder may take for a bid, in milliseconds.
+pub const HEADER_MS: u64 = 950
+
+/// How long a builder may take for what isn't urgent.
+priv const SLOW_MS: u64 = 3000
+
+/// How long a builder may take to give the payload of a signed block. Without it the slot is lost,
+/// so it is worth waiting for.
+pub const REVEAL_MS: u64 = 4000
+
+/// The longest bid. Nearly all of it would be requests of the execution layer.
+priv const MOST_BID: u64 = 8_388_608
+
+/// The longest payload with its blobs and all their proofs.
+priv const MOST_REVEAL: u64 = 67_108_864
+
+/// Enough for the words of an error.
+priv const MOST_WORD: u64 = 65_536
+
+/// How many registrations go in one request.
+priv const MOST_REGISTRATIONS_AT_ONCE: u64 = 1000
+
+/// Asks whether a builder can bid.
+pub fn ask_status(relay: Address) -> Call { get(relay, "/eth/v1/builder/status", SLOW_MS, MOST_WORD) }
+
+/// Tells a builder who gets the fees of some validators' blocks, in one request or several.
+pub fn register(relay: Address, s: spec.Spec, signed: [types.SignedValidatorRegistration]) -> Vec<Call> {
+    let calls: Vec<Call> = []
+    let from: u64 = 0
+    while from < signed.len() {
+        let end = std.num.min<u64>(signed.len(), from + MOST_REGISTRATIONS_AT_ONCE)
+        let body = std.bytes.Bytes.new()
+        body.push_byte('[')
+        for i in from..end {
+            if i > from { body.push_byte(',') }
+            ssz.Ssz.json(signed[i], s, mut body)
+        }
+        body.push_byte(']')
+        calls.push(post(relay, "/eth/v1/builder/validators", .None, .Json, body.view_of().to_vec(), SLOW_MS, MOST_WORD))
+        from = end
+    }
+    calls
+}
+
+/// Asks for a bid. `now_ms` is the time in milliseconds since 1970.
+pub fn ask_header(relay: Address, slot: u64, parent_hash: [u8; 32], proposer: [u8; 48], now_ms: u64, timeout_ms: u64) -> Call {
+    let call = get(relay, "/eth/v1/builder/header/$slot/${hex_of(parent_hash)}/${hex_of(proposer)}", timeout_ms, MOST_BID)
+    call.fields.push(("Accept", "application/octet-stream;q=1.0,application/json;q=0.9"))
+    tell_time(mut call, now_ms)
+    call
+}
+
+/// Hands a signed block to the builder whose header is in it. Before Fulu, the answer has the
+/// payload. From Fulu on it only says that the builder publishes the block.
+///
+/// `form` is the one in which the bid came: a builder that writes SSZ can also read it.
+pub fn submit(relay: Address, s: spec.Spec, signed: types.SignedBlindedBeaconBlock, form: Form) -> Call {
+    let path = if s.has(.Fulu) { "/eth/v2/builder/blinded_blocks" } else { "/eth/v1/builder/blinded_blocks" }
+    let call = post(relay, path, .Some(s.fork), form, body_of(signed, s, form), REVEAL_MS, if s.has(.Fulu) { MOST_WORD } else { MOST_REVEAL })
+    if !s.has(.Fulu) { call.fields.push(("Accept", if form == .Ssz { "application/octet-stream;q=1.0,application/json;q=0.9" } else { "application/json" })) }
+    call
+}
+
+// ── Answers ──
+
+/// Whether a builder took something, or said that it can bid.
+pub fn read_done(answer: Answer) fails { Trouble } {
+    if answer.status < 200 || answer.status > 299 { fail refusal(answer) }
+}
+
+/// A builder's bid. `None` if it has none.
+pub fn read_bid(s: spec.Spec, answer: Answer) -> Option<types.SignedBuilderBid> fails { Trouble } {
+    match answer.status {
+        200 => .Some(read_data<types.SignedBuilderBid>(s, answer)?),
+        204 => .None,
+        _ => fail refusal(answer),
+    }
+}
+
+/// The blobs of a payload.
+@derive(ssz.Ssz)
+priv struct BlobsBundle {
+    commitments: ssz.Seq<[u8; 48], types.shape.BlobCommitments>
+    proofs: ssz.Seq<[u8; 48], types.shape.ContentsProofs>
+    blobs: ssz.Seq<ssz.Seq<u8, types.shape.Blob>, types.shape.ContentsBlobs>
+}
+
+@derive(ssz.Ssz)
+priv struct PayloadAndBlobs {
+    execution_payload: types.ExecutionPayload
+    blobs_bundle: BlobsBundle
+}
+
+/// A block whose payload came. The blobs are empty before Deneb.
+pub struct Revealed {
+    pub block: types.SignedBeaconBlock
+    pub proofs: Vec<[u8; 48]>
+    pub blobs: Vec<ssz.Seq<u8, types.shape.Blob>>
+}
+
+/// Reads what a builder gave for a signed block, before Fulu, and puts the block together. It has
+/// to be the very payload whose header was signed, with as many blobs as the block names. Whether
+/// the blobs are those of the block isn't checked here.
+pub fn read_revealed(s: spec.Spec, answer: Answer, signed: types.SignedBlindedBeaconBlock) -> Revealed fails { Trouble } {
+    if answer.status != 200 { fail refusal(answer) }
+    if !s.has(.Deneb) {
+        let payload = read_data<types.ExecutionPayload>(s, answer)?
+        return Revealed { block: unblind(s, signed, payload)?, proofs: [], blobs: [] }
+    }
+    let PayloadAndBlobs { execution_payload, blobs_bundle } = read_data<PayloadAndBlobs>(s, answer)?
+    let named = signed.message.body.blob_kzg_commitments.items
+    if blobs_bundle.commitments.items != named { fail strange("the blobs aren't those of the block") }
+    if blobs_bundle.blobs.items.len() != named.len() { fail strange("a blob is missing") }
+    let proofs_per_blob: u64 = if s.has(.Fulu) { s.cells_per_ext_blob } else { 1 }
+    if blobs_bundle.proofs.items.len() != named.len() * proofs_per_blob { fail strange("a proof of a blob is missing") }
+    Revealed { block: unblind(s, signed, execution_payload)?, proofs: blobs_bundle.proofs.items, blobs: blobs_bundle.blobs.items }
+}
+
+/// The whole block of a blinded one.
+priv fn unblind(s: spec.Spec, signed: types.SignedBlindedBeaconBlock, move payload: types.ExecutionPayload) -> types.SignedBeaconBlock fails { Trouble } {
+    let blinded = signed.message
+    if ssz.encode(transition.header_of(payload, s), s) != ssz.encode(blinded.body.execution_payload_header, s) { fail strange("it is another payload than the one that was signed") }
+    let whole = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+    whole.message.slot = blinded.slot
+    whole.message.proposer_index = blinded.proposer_index
+    whole.message.parent_root = blinded.parent_root
+    whole.message.state_root = blinded.state_root
+    let from = blinded.body.clone()
+    whole.message.body.randao_reveal = from.randao_reveal
+    whole.message.body.eth1_data = from.eth1_data
+    whole.message.body.graffiti = from.graffiti
+    whole.message.body.proposer_slashings = from.proposer_slashings
+    whole.message.body.attester_slashings = from.attester_slashings
+    whole.message.body.attestations = from.attestations
+    whole.message.body.deposits = from.deposits
+    whole.message.body.voluntary_exits = from.voluntary_exits
+    whole.message.body.sync_aggregate = from.sync_aggregate
+    whole.message.body.execution_payload = payload
+    whole.message.body.bls_to_execution_changes = from.bls_to_execution_changes
+    whole.message.body.blob_kzg_commitments = from.blob_kzg_commitments
+    whole.message.body.execution_requests = from.execution_requests
+    whole.signature = signed.signature
+    whole
+}

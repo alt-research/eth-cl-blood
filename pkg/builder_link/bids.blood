@@ -1,0 +1,167 @@
+/// Whether a block can take a builder's bid, up to Fulu, and whether it is worth it. If anything is
+/// in doubt, the node's own payload is taken.
+namespace builder_link
+
+/// What registrations and bids are signed for. It is the same in all forks of a network.
+pub const DOMAIN_APPLICATION_BUILDER: [u8; 4] = [0, 0, 0, 1]
+
+/// What a registration or a bid signs.
+pub fn builder_root<T: ssz.Ssz>(message: T, s: spec.Spec) -> [u8; 32] {
+    transition.compute_signing_root(message, transition.compute_domain(DOMAIN_APPLICATION_BUILDER, s.version_of(.Phase0), ssz.ZERO_ROOT, s), s)
+}
+
+/// Whether a validator itself signed its registration.
+pub fn is_registration_signed(signed: types.SignedValidatorRegistration, s: spec.Spec) -> bool needs { bls.Blst } {
+    transition.is_signed(signed.message.pubkey, builder_root(signed.message, s), signed.signature)
+}
+
+/// The gas limit of a payload that goes as far as it can from its parent's towards another. Each
+/// may change by less than a 1024th.
+pub fn gas_limit_towards(parent: u64, target: u64) -> u64 {
+    let step = (parent / 1024).saturating_sub(1)
+    std.num.min(std.num.max(target, parent.saturating_sub(step)), parent.saturating_add(step))
+}
+
+/// What a bid has to be.
+pub struct Wanted {
+    pub parent_hash: [u8; 32]
+    pub prev_randao: [u8; 32]
+    pub timestamp: u64
+    pub block_number: u64
+    pub parent_gas_limit: u64
+    pub most_blobs: u64
+    /// Those that the state wants, from Capella on.
+    pub withdrawals: ssz.Seq<types.Withdrawal, types.shape.Withdrawals>
+    /// What the proposer told builders.
+    pub registration: types.ValidatorRegistration
+    /// The key that has to sign, if the address names one.
+    pub key: Option<[u8; 48]>
+    /// The least that a bid has to pay. A builder can keep the payload of a signed block, and less
+    /// than this isn't worth that risk.
+    pub least: Wei
+}
+
+/// What a bid has to be for the block of a state's slot, which has no block yet. `None` if builders
+/// can't bid for it: before payloads have begun, and from Gloas on.
+pub fn Wanted.of(state: types.BeaconState, s: spec.Spec, registration: types.ValidatorRegistration, key: Option<[u8; 48]>, least: Wei) -> Option<Wanted> fails { transition.Invalid } {
+    let parent = state.latest_execution_payload_header
+    if !s.has(.Bellatrix) || s.has(.Gloas) || parent.block_hash == ssz.ZERO_ROOT { return .None }
+    let epoch = transition.get_current_epoch(state, s)
+    .Some(Wanted {
+        parent_hash: parent.block_hash
+        prev_randao: transition.get_randao_mix(state, s, epoch)
+        timestamp: transition.compute_time_at_slot(state.genesis_time, state.slot, s)?
+        block_number: parent.block_number.saturating_add(1)
+        parent_gas_limit: parent.gas_limit
+        most_blobs: s.max_blobs(epoch)
+        withdrawals: ssz.Seq { items: if s.has(.Capella) { transition.get_expected_withdrawals(state, s)?.withdrawals } else { [] } }
+        registration, key, least
+    })
+}
+
+/// Why a block can't take a bid.
+@derive(Eq, Show)
+pub struct Unfit { pub why: str }
+
+priv fn expect(holds: bool, why: str) fails { Unfit } { if !holds { fail Unfit { why: why.clone() } } }
+
+/// Checks all of a bid that can be checked without its payload.
+pub fn check_bid(s: spec.Spec, signed: types.SignedBuilderBid, wanted: Wanted) needs { bls.Blst } fails { Unfit } {
+    let bid = signed.message
+    let header = bid.header
+    expect(s.has(.Bellatrix) && !s.has(.Gloas), "the fork has no such bids")?
+    if wanted.key is .Some(key) { expect(bid.pubkey == key, "it has another key than the address")? }
+    expect(header.parent_hash == wanted.parent_hash, "it builds on another payload")?
+    expect(header.block_hash != ssz.ZERO_ROOT && header.block_hash != header.parent_hash, "its payload has no hash of its own")?
+    expect(header.prev_randao == wanted.prev_randao, "it has the wrong randomness")?
+    expect(header.timestamp == wanted.timestamp, "it has the wrong time")?
+    expect(header.block_number == wanted.block_number, "it has the wrong number")?
+    if s.has(.Capella) { expect(header.withdrawals_root == ssz.Ssz.root(wanted.withdrawals, s), "it has the wrong withdrawals")? }
+    expect(header.gas_limit == gas_limit_towards(wanted.parent_gas_limit, wanted.registration.gas_limit), "it has another gas limit than the proposer wants")?
+    expect(header.gas_used <= header.gas_limit, "it uses more gas than it may")?
+    expect(bid.blob_kzg_commitments.items.len() <= wanted.most_blobs, "it has too many blobs")?
+    // Such a payload would only take the slot away.
+    let nothing = ssz.Ssz.zero<types.ExecutionPayload>(s)
+    expect(header.transactions_root != ssz.Ssz.root(nothing.transactions, s), "its payload is empty")?
+    let value = Wei.of_bytes(bid.value)
+    expect(!value.is_zero() && !value.is_less(wanted.least), "it pays too little")?
+    expect(transition.is_signed(bid.pubkey, builder_root(bid, s), signed.signature), "its signature is wrong")?
+}
+
+/// Whether a bid is worth more than the node's own payload, by the rule of the Beacon API: the own
+/// one is taken if `own >= boost * (bid / 100)`. So with 0 it always is, with 100 if it pays as
+/// much, and with the highest number never.
+pub fn is_worth_more(own: Wei, bid: Wei, boost: u64) -> bool {
+    if boost == 0 { return false }
+    if boost == std.u64.MAX { return true }
+    let .Some(counted) = times(hundredth(bid), boost) else { return true }
+    own.is_less(counted)
+}
+
+/// What the node's own execution client built.
+@derive(Copy, Eq, Show)
+pub struct Own {
+    pub value: Wei
+    /// Whether the client advises against builders, for example since they leave out some users'
+    /// transactions.
+    pub is_advised: bool
+}
+
+/// Whether a good bid is taken. Without a payload of its own, a node has no other choice.
+pub fn takes_bid(own: Option<Own>, bid: Wei, boost: u64) -> bool {
+    if boost == 0 { return false }
+    let .Some(mine) = own else { return true }
+    !mine.is_advised && is_worth_more(mine.value, bid, boost)
+}
+
+/// Makes the block with a builder's payload, for the proposer to sign. `state` is at the block's
+/// slot, and `block` is complete but for its payload, what belongs to that, and the state's root.
+///
+/// The transition runs with a payload that has all that it looks at. Then the header takes its
+/// place, which is all that a state keeps of a payload.
+pub fn blind(
+    state: types.BeaconState,
+    s: spec.Spec,
+    mut c: transition.Context,
+    move block: types.BeaconBlock,
+    bid: types.BuilderBid,
+    wanted: Wanted,
+) -> types.BlindedBeaconBlock needs { bls.Blst } fails { transition.Invalid } {
+    let types.BeaconBlock { slot, proposer_index, parent_root, body, .. } = move block
+    body.blob_kzg_commitments = bid.blob_kzg_commitments.clone()
+    body.execution_requests = bid.execution_requests.clone()
+    body.execution_payload = ssz.Ssz.zero<types.ExecutionPayload>(s)
+    body.execution_payload.parent_hash = wanted.parent_hash
+    body.execution_payload.block_hash = bid.header.block_hash
+    body.execution_payload.prev_randao = wanted.prev_randao
+    body.execution_payload.timestamp = wanted.timestamp
+    body.execution_payload.withdrawals = wanted.withdrawals.clone()
+    let after = ssz.Live.share(state)
+    defer ssz.Live.release(move after)
+    let whole = types.BeaconBlock { slot, proposer_index, parent_root, state_root: ssz.ZERO_ROOT, body }
+    transition.process_block(mut after, s, mut c, whole)?
+    c.drop_claims()
+    let from = whole.body
+    let blinded = types.BlindedBeaconBlock {
+        slot, proposer_index, parent_root, state_root: ssz.ZERO_ROOT
+        body: types.BlindedBeaconBlockBody {
+            randao_reveal: from.randao_reveal
+            eth1_data: from.eth1_data
+            graffiti: from.graffiti
+            proposer_slashings: from.proposer_slashings
+            attester_slashings: from.attester_slashings
+            attestations: from.attestations
+            deposits: from.deposits
+            voluntary_exits: from.voluntary_exits
+            sync_aggregate: from.sync_aggregate
+            execution_payload_header: bid.header.clone()
+            bls_to_execution_changes: from.bls_to_execution_changes
+            blob_kzg_commitments: from.blob_kzg_commitments
+            execution_requests: from.execution_requests
+        }
+    }
+    after.latest_execution_payload_header = bid.header.clone()
+    after.latest_block_header.body_root = ssz.Ssz.root(blinded.body, s)
+    blinded.state_root = ssz.Live.root(mut after, s)
+    blinded
+}

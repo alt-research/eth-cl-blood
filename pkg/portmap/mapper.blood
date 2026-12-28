@@ -1,0 +1,431 @@
+/// Keeps the ports of a node mapped: it finds the router, asks for the mappings, renews them, and
+/// takes them away at the end.
+namespace portmap
+
+/// The ports on which this node listens.
+@derive(Copy, Eq)
+pub struct Ports {
+    pub tcp: u16
+    /// For node discovery.
+    pub udp: u16
+    pub quic: Option<u16>
+}
+
+pub struct Config {
+    pub ports: Ports
+    /// The router. If it isn't given, it is that of Linux's default route.
+    pub gateway: Option<std.sys.Ipv4Addr>
+    /// This machine's address in the router's network. If it isn't given, it is found.
+    pub own: Option<std.sys.Ipv4Addr>
+    /// Where the search for a router goes.
+    pub search_at: std.sys.SocketAddr
+    /// Where the gateway listens for NAT-PMP.
+    pub pmp_port: u16
+    /// For how many seconds a mapping is asked for.
+    pub lease: u32
+}
+
+/// What a home network needs: all is found, and mappings last an hour if they aren't renewed.
+pub fn Config.of(ports: Ports) -> Config {
+    Config { ports, gateway: .None, own: .None, search_at: search_group(), pmp_port: PMP_PORT, lease: 3600 }
+}
+
+/// How it stands.
+@derive(Copy, Eq, Show)
+pub enum Status {
+    /// Nothing has been tried yet.
+    New
+    /// This machine has an address that others can reach, so nothing has to be mapped.
+    NotNeeded
+    /// The way out of this machine isn't known.
+    NoGateway
+    /// No router maps ports now. What one has mapped before may still be open, as `outside` says.
+    NoRouter
+    /// The router speaks UPnP.
+    Upnp
+    /// The router speaks NAT-PMP.
+    Pmp
+}
+
+/// How others reach this node through the router.
+@derive(Copy, Eq, Show)
+pub struct Outside {
+    /// What the router says. It may be wrong, and the router may be behind another one.
+    pub ip: Option<std.sys.Ipv4Addr>
+    /// The ports that are mapped.
+    pub tcp: Option<u16>
+    pub udp: Option<u16>
+    pub quic: Option<u16>
+}
+
+/// How a router is asked.
+priv enum Router {
+    Upnp(Service)
+    Pmp
+}
+
+/// A port to map.
+priv struct Mapping {
+    protocol: Protocol
+    inside: u16
+    /// The port outside that is asked for: the same as inside, or the last one that was granted.
+    wish: u16
+    /// The port outside that is mapped until `ends_at`, or 0.
+    outside: u16
+    ends_at: u64
+    /// When it is asked for again.
+    due_at: u64
+    failures: u64
+    /// Why it wasn't mapped the last time.
+    last: Option<Problem>
+}
+
+/// Asks a router to map ports. All times are milliseconds of a clock that never goes back.
+pub struct Mapper {
+    priv config: Config
+    priv status: Status
+    priv gateway: std.sys.Ipv4Addr
+    priv own: std.sys.Ipv4Addr
+    priv router: Option<Router>
+    priv mappings: Vec<Mapping>
+    /// When a router is searched for, if there is none.
+    priv look_at: u64
+    /// How many searches in a row found none that mapped all ports.
+    priv failures: u64
+    /// How many exchanges in a row had no answer.
+    priv silent: u64
+    /// The address outside, and when it is asked for again.
+    priv address: Option<std.sys.Ipv4Addr>
+    priv address_at: u64
+    /// How old the gateway of NAT-PMP was, and when, to notice that it was restarted.
+    priv age: Option<(u64, u64)>
+    /// When it was believed the last time that it was restarted.
+    priv restarted_at: Option<u64>
+}
+
+priv const MINUTE: u64 = 60_000
+
+/// How long nothing is tried if nothing has to be mapped, and when a mapping for good is asked for
+/// again, since the router may have lost it.
+priv const CALM_MS: u64 = 30 * MINUTE
+
+/// How often the address outside is asked for.
+priv const ADDRESS_MS: u64 = 5 * MINUTE
+
+/// After so many exchanges without an answer, the router is searched for again: after a restart, it
+/// may listen at another port.
+priv const MOST_SILENT: u64 = 3
+
+/// How many other ports are tried if one is taken and the router can't look for one.
+priv const OTHER_PORTS: u64 = 3
+
+pub fn Mapper.new(move config: Config) -> Mapper {
+    let mappings: Vec<Mapping> = [new_mapping(.Tcp, config.ports.tcp), new_mapping(.Udp, config.ports.udp)]
+    if config.ports.quic is .Some(port) { if port != config.ports.udp { mappings.push(new_mapping(.Udp, port)) } }
+    Mapper {
+        config, mappings, status: .New, gateway: std.sys.Ipv4Addr.UNSPECIFIED, own: std.sys.Ipv4Addr.UNSPECIFIED, router: .None, look_at: 0, failures: 0, silent: 0, address: .None, address_at: 0
+        age: .None, restarted_at: .None
+    }
+}
+
+priv fn new_mapping(protocol: Protocol, port: u16) -> Mapping {
+    Mapping { protocol, inside: port, wish: port, outside: 0, ends_at: 0, due_at: 0, failures: 0, last: .None }
+}
+
+pub fn Mapper.status(m: Mapper) -> Status { m.status }
+
+/// Why ports aren't mapped, for the log: the protocol and the port, and the last problem.
+pub fn Mapper.problems(m: Mapper) -> Vec<(Protocol, u16, Problem)> {
+    let all: Vec<(Protocol, u16, Problem)> = []
+    for mapping in m.mappings { if mapping.last is .Some(why) { all.push((mapping.protocol, mapping.inside, why)) } }
+    all
+}
+
+/// What is mapped at a time.
+pub fn Mapper.outside(m: Mapper, now: u64) -> Outside {
+    let quic = m.config.ports.quic ?? 0
+    let found = Outside { ip: m.address, tcp: .None, udp: .None, quic: .None }
+    for mapping in m.mappings {
+        if mapping.outside == 0 || now >= mapping.ends_at { continue }
+        if mapping.protocol == .Tcp { found.tcp = .Some(mapping.outside); continue }
+        if mapping.inside == m.config.ports.udp { found.udp = .Some(mapping.outside) }
+        if mapping.inside == quic { found.quic = .Some(mapping.outside) }
+    }
+    found
+}
+
+/// When to ask again after so many failures in a row: after half a minute, then twice as long each
+/// time, but no longer than half an hour.
+priv fn pause_after(failures: u64) -> u64 { std.num.min(CALM_MS, (MINUTE / 2) << std.num.min<u64>(failures.saturating_sub(1), 10)) }
+
+/// When a mapping is renewed, from now: at half its lease, but not sooner than in a minute.
+priv fn renewal_after(lease: u64) -> u64 { if lease == 0 { CALM_MS } else { std.num.max<u64>(lease * 500, MINUTE) } }
+
+/// Does what is due, and gives the time at which something is due again. It takes `most_ms`
+/// milliseconds at most, which should be 10 seconds or more. What there was no time for is due at
+/// once, so then the time that it gives is `now` or earlier.
+pub fn Mapper.step(mut m: Mapper, now: u64, most_ms: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random } {
+    let end = std.sys.Clock.now().saturating_add(most_ms.saturating_mul(1_000_000))
+    let is_new = m.router is .None
+    if is_new {
+        if now < m.look_at { return m.look_at }
+        m.status = find_ways(mut m)
+        if m.status == .New { find_router(mut m, now, end) }
+        if m.router is .None {
+            // Nobody would say it if it changed.
+            m.address = .None
+            let is_calm = m.status == .NotNeeded
+            m.failures = if is_calm { 0 } else { m.failures + 1 }
+            m.look_at = now + (if is_calm { CALM_MS } else { pause_after(m.failures) })
+            return m.look_at
+        }
+    } else {
+        keep_mapped(mut m, now, end)
+    }
+    let is_whole = !m.mappings.any({ mapping => mapping.outside == 0 })
+    if m.router is .None {
+        // It was given up. Another search begins at once, but not if it left ports unmapped: a router that
+        // drops connections would keep this node busy.
+        m.status = .NoRouter
+        m.look_at = if m.failures == 0 { now } else { now + pause_after(m.failures) }
+        return m.look_at
+    }
+    if is_whole { m.failures = 0 } else if is_new { m.failures += 1 }
+    let next = m.address_at
+    for mapping in m.mappings { next = std.num.min(next, mapping.due_at) }
+    next
+}
+
+/// Finds the gateway and this machine's address there. `New` if the search for a router can begin.
+priv fn find_ways(mut m: Mapper) -> Status needs { std.sys.Net, std.sys.Fs } {
+    let routes = if m.config.gateway is .None || m.config.own is .None { read_routes(std.sys.Fs.read_text(ROUTES_FILE) ?? "") } else { [] }
+    let (gateway, by): (std.sys.Ipv4Addr, Option<str>) = if m.config.gateway is .Some(given) { (given, .None) } else {
+        let (found, name) = default_gateway(routes) ?? { return .NoGateway }
+        (found, .Some(name))
+    }
+    let own = m.config.own ?? own_address(routes, gateway, by, std.sys.Net.local_addrs() ?? []) ?? { return .NoGateway }
+    m.gateway = gateway
+    m.own = own
+    if is_public(own) { .NotNeeded } else { .New }
+}
+
+/// Searches for UPnP and then for NAT-PMP, and keeps the first that maps any port.
+priv fn find_router(mut m: Mapper, now: u64, end: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } {
+    m.status = .NoRouter
+    // UPnP may not take the time of NAT-PMP.
+    let half = std.sys.Clock.now() + end.saturating_sub(std.sys.Clock.now()) / 2
+    let found = try { search_service(m.own, m.gateway, m.config.search_at, half)? } catch { std.sys.IoError { .. } => .None }
+    if found is .Some(service) {
+        if try_router(mut m, .Upnp(service), now, end) { m.status = .Upnp; return }
+    }
+    if try_router(mut m, .Pmp, now, end) { m.status = .Pmp }
+}
+
+/// Whether a router maps any port. If not, it is forgotten.
+priv fn try_router(mut m: Mapper, move router: Router, now: u64, end: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } {
+    // Without NAT-PMP, nobody answers, and once is enough to know.
+    m.silent = if router is .Pmp { MOST_SILENT - 1 } else { 0 }
+    m.router = .Some(router)
+    m.age = .None
+    m.address = .None
+    m.address_at = now
+    for i in 0..m.mappings.len() {
+        m.mappings[i].due_at = now
+        m.mappings[i].outside = 0
+    }
+    keep_mapped(mut m, now, end)
+    for mapping in m.mappings { if mapping.outside != 0 { return true } }
+    m.router = .None
+    false
+}
+
+/// Asks for the address outside and for the mappings that are due. If the router doesn't answer any
+/// more, it is searched for again.
+priv fn keep_mapped(mut m: Mapper, now: u64, end: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } {
+    if now >= m.address_at {
+        match try ask_outside(mut m, now, end) {
+            .Ok(ip) => {
+                m.silent = 0
+                // Another one stands between the router and everybody else.
+                m.address = if is_public(ip) { .Some(ip) } else { .None }
+                m.address_at = now + ADDRESS_MS
+            }
+            .Err(why) => note_problem(mut m, why),
+        }
+        // Not every router says it, so the mappings don't wait for that.
+        if now >= m.address_at { m.address_at = now + MINUTE }
+    }
+    for i in 0..m.mappings.len() {
+        if m.router is .None { return }
+        if now < m.mappings[i].due_at { continue }
+        match try map_port(m, m.mappings[i].protocol, m.mappings[i].inside, m.mappings[i].wish, end) {
+            .Ok((outside, lease, age)) => {
+                m.silent = 0
+                if age is .Some(new) { note_age(mut m, new, now) }
+                m.mappings[i].outside = outside
+                m.mappings[i].wish = outside
+                m.mappings[i].ends_at = if lease == 0 { std.u64.MAX } else { now + lease * 1000 }
+                m.mappings[i].due_at = now + renewal_after(lease)
+                m.mappings[i].failures = 0
+                m.mappings[i].last = .None
+            }
+            .Err(why) => {
+                // What the last router said tells more than that nobody answers now.
+                if why is .Refused { .. } || m.mappings[i].last is .None { m.mappings[i].last = .Some(why) }
+                note_problem(mut m, why)
+                if why is .Refused { .. } {
+                    m.mappings[i].failures += 1
+                    m.mappings[i].due_at = now + pause_after(m.mappings[i].failures)
+                }
+                // The rest would only wait too. It is still due.
+                if why is .NoTime { return }
+            }
+        }
+    }
+}
+
+/// Notes that the router didn't answer, and forgets it after some times.
+priv fn note_problem(mut m: Mapper, why: Problem) {
+    match why {
+        .Refused { .. } => { m.silent = 0 }
+        .Silent => { m.silent += 1 }
+        .NoTime => {}
+    }
+    if m.silent >= MOST_SILENT {
+        m.router = .None
+        m.silent = 0
+    }
+}
+
+/// Notes the age of a gateway. If it was restarted, it has lost all mappings, so all are due.
+priv fn note_age(mut m: Mapper, age: u64, now: u64) {
+    if m.age is .Some((known, at)) {
+        if has_restarted(known, at, age, now) {
+            // Not more than once in a minute, or a gateway that names a lower age each time would keep this
+            // node busy.
+            let due = if m.restarted_at is .Some(last) { std.num.max(now, last + MINUTE) } else { now }
+            if due == now { m.restarted_at = .Some(now) }
+            for i in 0..m.mappings.len() { m.mappings[i].due_at = std.num.min(m.mappings[i].due_at, due) }
+        }
+    }
+    m.age = .Some((age, now))
+}
+
+priv fn ask_outside(mut m: Mapper, now: u64, end: u64) -> std.sys.Ipv4Addr needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { Problem } {
+    let router = m.router ?? { fail Problem.Silent }
+    match router {
+        .Upnp(service) => {
+            let (status, body) = ask_service(ask_address(service), end)?
+            try { read_address(status, body)? } catch { why => fail Problem.Refused { why } }
+        }
+        .Pmp => {
+            let answer = ask_gateway(m.own, m.gateway, m.config.pmp_port, ask_pmp_address(), end)?
+            let (ip, age) = try { read_pmp_address(answer)? } catch { why => fail Problem.Refused { why } }
+            note_age(mut m, age, now)
+            ip
+        }
+    }
+}
+
+/// Maps a port. Gives the port outside, the lease in seconds, with 0 for good, and the gateway's age
+/// if it said that.
+priv fn map_port(m: Mapper, protocol: Protocol, inside: u16, wish: u16, end: u64) -> (u16, u64, Option<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Problem } {
+    let router = m.router ?? { fail Problem.Silent }
+    let lease = m.config.lease.to_u64()
+    match router {
+        .Upnp(service) => {
+            let (outside, granted) = map_with_upnp(service, Wish { protocol, outside: wish, inside, to: m.own, lease }, end)?
+            (outside, granted, .None)
+        }
+        .Pmp => {
+            let answer = ask_gateway(m.own, m.gateway, m.config.pmp_port, ask_pmp_mapping(protocol, inside, wish, m.config.lease), end)?
+            let grant = try { read_grant(answer)? } catch { why => fail Problem.Refused { why } }
+            if grant.outside == 0 || grant.lifetime == 0 { fail .Refused { why: .Strange } }
+            // Nobody gets more than what was asked for.
+            (grant.outside, std.num.min(grant.lifetime, lease), .Some(grant.age))
+        }
+    }
+}
+
+/// Asks a service for one mapping, whose code is `None` if it is done.
+priv fn try_mapping(service: Service, wish: Wish, end: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { Problem } {
+    let (status, body) = ask_service(ask_mapping(service, wish, false), end)?
+    try {
+        read_success(status, body)?
+        .None
+    } catch {
+        Refusal.Code { code } => .Some(code),
+        Refusal.Strange => fail Problem.Refused { why: .Strange },
+    }
+}
+
+/// The code with which some routers refuse a lease, though they should give 725.
+priv const WRONG_VALUES: u64 = 402
+
+/// Maps a port with UPnP. Gives the port outside, and the lease in seconds.
+priv fn map_with_upnp(service: Service, wish: Wish, end: u64) -> (u16, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Problem } {
+    let wish = wish
+    let code = try_mapping(service, wish, end)? ?? { return (wish.outside, wish.lease) }
+    if code == ONLY_FOR_GOOD || code == WRONG_VALUES {
+        wish.lease = 0
+        code = try_mapping(service, wish, end)? ?? { return (wish.outside, 0) }
+    }
+    if code != TAKEN { fail .Refused { why: .Code { code } } }
+    if service.can_pick {
+        let (status, body) = ask_service(ask_mapping(service, wish, true), end)?
+        let outside = try { read_picked_port(status, body)? } catch { why => fail Problem.Refused { why } }
+        return (outside, wish.lease)
+    }
+    for _ in 0..OTHER_PORTS {
+        let random = std.sys.Random.bytes(2) ?? { break }
+        // One of those that nobody has for good.
+        wish.outside = (49_152 + (random[0].to_u64() * 256 + random[1].to_u64()) % 16_384).to_u16()
+        code = try_mapping(service, wish, end)? ?? { return (wish.outside, wish.lease) }
+        if code != TAKEN { break }
+    }
+    fail .Refused { why: .Code { code } }
+}
+
+/// Takes all mappings away, in `most_ms` milliseconds at most, and gives how many may still be there.
+/// Those with a lease end by themselves. After this, `step` begins anew.
+pub fn Mapper.stop(mut m: Mapper, now: u64, most_ms: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let end = std.sys.Clock.now().saturating_add(most_ms.saturating_mul(1_000_000))
+    let left: u64 = 0
+    for i in 0..m.mappings.len() {
+        let mapping = m.mappings[i].clone()
+        m.mappings[i] = new_mapping(mapping.protocol, mapping.inside)
+        if mapping.outside == 0 || now >= mapping.ends_at { continue }
+        let is_done = try { remove_port(m, mapping, end)?; true } catch { why => {
+            // The others would only wait too.
+            if why is .Silent { end = 0 }
+            false
+        } }
+        if !is_done { left += 1 }
+    }
+    m.router = .None
+    m.address = .None
+    m.status = .New
+    m.look_at = 0
+    left
+}
+
+priv fn remove_port(m: Mapper, mapping: Mapping, end: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { Problem } {
+    let router = m.router ?? { fail Problem.Silent }
+    let result: Result<(), Refusal> = match router {
+        .Upnp(service) => {
+            let (status, body) = ask_service(ask_removal(service, mapping.protocol, mapping.outside), end)?
+            try read_success(status, body)
+        }
+        .Pmp => {
+            let answer = ask_gateway(m.own, m.gateway, m.config.pmp_port, ask_pmp_mapping(mapping.protocol, mapping.inside, 0, 0), end)?
+            match try read_grant(answer) { .Ok(_) => .Ok(()), .Err(why) => .Err(why) }
+        }
+    }
+    if result is .Err(why) { fail .Refused { why } }
+}

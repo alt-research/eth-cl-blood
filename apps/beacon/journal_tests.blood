@@ -1,0 +1,145 @@
+/// The journal: its bytes, its limits, and what a start does with it.
+namespace beacon
+
+priv fn a_group(i: u64, length: u64) -> Group {
+    let root = made_up(9, i)
+    let data = types.AttestationData { slot: i, index: 1, beacon_block_root: root, source: types.Checkpoint { epoch: 3, root: [3; 32] }, target: types.Checkpoint { epoch: 4, root: [4; 32] } }
+    Group { name: made_up(8, i), data, committee: i % 64, length, bits: Vec.filled((length + 7) / 8, (i & 0xff).to_u8()) }
+}
+
+priv fn a_payload_vote(i: u64) -> types.PayloadAttestationData {
+    types.PayloadAttestationData { beacon_block_root: made_up(7, i), slot: i, payload_present: i % 2 == 0, blob_data_available: i % 3 == 0 }
+}
+
+test "a journal reads as it was written, and damaged bytes don't" {
+    let j = Journal.new()
+    j.base = 77
+    j.add(1000, .Block { root: [1; 32], slot: 5 })
+    j.add(1001, .Payload { root: [2; 32], slot: 6 })
+    j.add(1002, .Verdict { hash: [3; 32], verdict: .Valid })
+    j.add(1003, .Verdict { hash: [4; 32], verdict: .Invalid(.None) })
+    j.add(1004, .Verdict { hash: [5; 32], verdict: .Invalid(.Some([6; 32])) })
+    j.add(1005, .Votes(a_group(3, 77)))
+    j.add_payload_vote(1006, a_payload_vote(9), 12)
+    j.add_payload_vote(1007, a_payload_vote(9), 13)
+    j.add_payload_vote(1007, a_payload_vote(9), 13)
+    j.add(1008, .Slashing { epoch: 1, bytes: [1, 2, 3] })
+    assert j.list.len() == 8
+    let head = Head { root: [9; 32], status: 2 }
+    let bytes = j.encode(head)
+    let (read, was) = read_journal(bytes)?
+    assert was == head && read.base == 77 && read.is_saved && read.list.len() == 8
+    assert read.encode(head) == bytes
+    assert read.vote_bytes == j.vote_bytes && read.block_bytes == j.block_bytes && read.slashing_bytes == j.slashing_bytes
+    assert read.list[6].entry is .PayloadVotes { validators, .. } && validators == [12, 13]
+    // No entry is longer than its sum says.
+    assert bytes.len() <= 1 + 48 + j.vote_bytes + j.block_bytes + j.slashing_bytes
+    // Cut in the middle of an entry, it is no journal, and nothing worse happens.
+    let whole: u64 = 0
+    for length in 0..bytes.len() { if (try read_journal(bytes[..length])) is .Ok(_) { whole += 1 } }
+    assert whole == 8
+    for i in 0..bytes.len() {
+        let other = bytes.clone()
+        other[i] = other[i] ^ 0x55
+        let _ = try read_journal(other)
+    }
+}
+
+test "a journal stays within its limits" {
+    let j = Journal.new()
+    for i in 0..9000 {
+        j.add(i, .Block { root: made_up(1, i), slot: i })
+        j.add(i, .Votes(a_group(i, 512)))
+        if i == 100 { j.add(i, .Verdict { hash: [1; 32], verdict: .Invalid(.None) }) }
+        if i == 101 { j.add(i, .Slashing { epoch: 1, bytes: [1, 2, 3] }) }
+        assert j.vote_bytes <= MOST_VOTE_BYTES && j.block_bytes <= MOST_BLOCK_BYTES
+    }
+    let bytes = j.encode(Head { root: [0; 32], status: 0 })
+    // The storage takes a megabyte for all values.
+    assert bytes.len() < 1 << 20
+    // The oldest blocks went, and the journal says so.
+    let first: u64 = 0
+    for noted in j.list { if noted.entry is .Block { slot, .. } { first = slot; break } }
+    assert first > 0 && j.base == first - 1
+    let blocks = j.list.count { noted => noted.entry is .Block { .. } }
+    assert blocks == 9000 - first
+    // What the disk doesn't know is still there, and the newest votes.
+    assert j.list.any { noted => noted.entry is .Verdict { verdict: .Invalid(_), .. } }
+    assert j.list.any { noted => noted.entry is .Slashing { .. } }
+    assert j.list[j.list.len() - 1].entry is .Votes(group) && group.data.slot == 8999
+    // Slashings that are too large aren't noted.
+    let before = j.list.len()
+    j.add(1, .Slashing { epoch: 1, bytes: Vec.zeroed_u8(MOST_SLASHING_BYTES) })
+    assert j.list.len() == before && j.slashing_bytes < 100
+    // Votes about payloads only matter for a moment.
+    for i in 0..100 { for k in 0..300 { j.add_payload_vote(1, a_payload_vote(i), k) } }
+    let kept = j.list.count { noted => noted.entry is .PayloadVotes { .. } }
+    assert kept == 2
+}
+
+/// Lets a node live for a while, does something with its journal, and starts it again.
+priv fn start_after(is_strange: bool, change: |mut Desk| -> ()) -> str
+    needs { bls.Blst, std.sim.Disk, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { transition.Invalid, std.sys.IoError } {
+    let _ = std.sim.Disk.run(.Reset)?
+    let (w, last) = long_world(.Electra, 44)?
+    let stage = Stage.new(move w, 5, 45)?
+    defer Stage.release(move stage)
+    for i in 1..last + 1 { stage.all_of(i) }
+    let trouble = stage.play()
+    if trouble != "" { return trouble }
+    if stage.d.head.root != stage.w.made[last].root { return "the head is ${stage.head()}" }
+    change(mut stage.d)
+    stage.has_strange_journal = is_strange
+    stage.restart()
+}
+
+test "a start with a short journal, or with none" {
+    provide { bls.Blst, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        // Only invalid payloads are still named then, so the execution client has to be asked again.
+        let short = start_after(false, { mut d =>
+            for _ in 0..3 { d.journal.shorten() }
+            d.journal.is_saved = false
+        })?
+        std.r#test.assert_eq_str("a short journal", short, "the head is optimistic now")
+        let none = start_after(true, { mut d => })?
+        std.r#test.assert_eq_str("no journal", none, "the journal can't be read: votes from before now are forgotten")
+    }
+}
+
+/// The state after a block with the block of another place.
+pub fn World.anchor_of(w: World, state: u64, block: u64) -> Anchor { Anchor { state: share_state(w.made[state].state), block: w.made[block].signed.clone() } }
+
+/// What `Chain.open` says about a folder.
+priv fn why_not_open(folder: str, settings: Settings, move anchor: Option<Anchor>) -> str needs { bls.Blst, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    match move (try Chain.open(folder, settings, move anchor, [1; 32])) {
+        .Ok(pair) => {
+            let (chain, _) = move pair
+            Chain.close(move chain)
+            "it opens"
+        }
+        .Err(error) => trouble_of(error, folder),
+    }
+}
+
+test "a folder that can't be used is refused with a clear sentence" {
+    provide { bls.Blst, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        let (w, _) = long_world(.Electra, 12)?
+        defer World.release(move w)
+        let place = std.r#test.TempDir.with_prefix("open")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let folder = place.join("node")?
+        let settings = test_settings(w)
+        std.r#test.assert_eq_str("empty", why_not_open(folder, settings, .None), "there is nothing in $folder to start from")
+        let odd = why_not_open(folder, settings, .Some(w.anchor_of(2, 1)))
+        std.r#test.assert_eq_str("another state", odd, "can't start: the state isn't the one that its block leads to")
+        // After a start that failed, the folder is still good for a right one.
+        std.r#test.assert_eq_str("a right one", why_not_open(folder, settings, .Some(w.anchor_of(0, 0))), "it opens")
+        std.r#test.assert_eq_str("again", why_not_open(folder, settings, .None), "it opens")
+        let (chain, _) = (try Chain.open(folder, settings, .None, [1; 32])).ok() ?? return
+        std.r#test.assert_eq_str("twice", why_not_open(folder, settings, .None), "can't use the folder $folder: another program is using it")
+        Chain.close(move chain)
+        let other = test_settings(w)
+        other.network.min_genesis_time += 1
+        std.r#test.assert_eq_str("another network", why_not_open(folder, other, .None), "can't use the folder $folder: it belongs to another network")
+    }
+}

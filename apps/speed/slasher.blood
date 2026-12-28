@@ -1,0 +1,141 @@
+/// Times, memory and disk of the slasher with many validators.
+namespace speed
+
+/// Which votes a slasher gets.
+@derive(Copy, Eq, Show)
+priv enum VoteKind {
+    /// Those in blocks: one vote for all committees of a slot, and seven that add a few.
+    Blocks
+    /// Beside those in blocks, 16 aggregates of each of the 64 committees, and all votes of two committees.
+    Gossip
+    /// Beside those in blocks, every vote on its own, as with all subnets.
+    Subnets
+}
+
+/// The same numbers in each run.
+priv fn vote_mix(number: u64) -> u64 {
+    let x = number.wrapping_add(0x9e37_79b9_7f4a_7c15)
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+    x ^ (x >> 31)
+}
+
+priv fn vote_of(epoch: u64, slot: u64, move indices: Vec<u64>) -> types.IndexedAttestation {
+    types.IndexedAttestation {
+        attesting_indices: ssz.Seq { items: move indices }
+        data: types.AttestationData {
+            slot: epoch * 32 + slot, index: 0, beacon_block_root: ssz.number_chunk(epoch * 32 + slot)
+            source: types.Checkpoint { epoch: epoch - 1, root: ssz.number_chunk(epoch - 1) }
+            target: types.Checkpoint { epoch, root: ssz.number_chunk(epoch) }
+        }
+        signature: [7; 96], pq_signatures: ssz.Seq { items: [] }
+    }
+}
+
+/// Of each committee of a slot, who votes. Each validator votes in one slot of an epoch, by chance. Of
+/// ten validators, one votes only in the first epoch.
+priv fn voters(epoch: u64, slot: u64, validators: u64) -> (Vec<u64>, Vec<Vec<u64>>) {
+    let committees: Vec<Vec<u64>> = [[] for _ in 0..64u64]
+    let all: Vec<u64> = []
+    for index in 0..validators {
+        let place = vote_mix(epoch << 32 | index)
+        if place % 32 != slot || index % 10 == 0 && epoch > 2 { continue }
+        all.push(index)
+        committees[place / 32 % 64].push(index)
+    }
+    (all, committees)
+}
+
+/// Most of some validators: of 50, one is missing.
+priv fn most_of(all: Vec<u64>, copy: u64) -> Vec<u64> { [index for index in all if vote_mix(index << 8 | copy) % 50 > 0] }
+
+/// What comes in one slot: gossip about this slot, and a block with votes for the one before.
+priv fn votes_for(kind: VoteKind, epoch: u64, slot: u64, validators: u64) -> Vec<types.IndexedAttestation> {
+    let votes: Vec<types.IndexedAttestation> = []
+    let before = epoch * 32 + slot - 1
+    let (all, _) = voters(before / 32, before % 32, validators)
+    for copy in 0..8u64 { votes.push(vote_of(before / 32, before % 32, most_of(all, copy))) }
+    if kind == .Blocks { return votes }
+    let (_, committees) = voters(epoch, slot, validators)
+    for number in 0..64u64 {
+        let committee = committees[number].clone()
+        if kind == .Subnets || number < 2 { for index in committee { votes.push(vote_of(epoch, slot, [index])) } }
+        if kind == .Gossip && committee.len() > 1 { for copy in 0..16u64 { votes.push(vote_of(epoch, slot, most_of(committee, copy))) } }
+    }
+    votes
+}
+
+/// Zero if it isn't a number.
+priv fn number_in(text: str) -> u64 { try { std.num.parse_u64(text)? } catch { _ => 0 } }
+
+priv fn milliseconds(ns: u64) -> str { "${ns / 1_000_000}.${ns / 100_000 % 10} ms" }
+
+/// Runs some epochs with votes of a kind, then a search in all of them, and then a new start.
+priv fn time_votes(folder: str, kind: VoteKind, validators: u64, epochs: u64) needs { std.sys.Stdio, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, slasher.Trouble } {
+    let config = slasher.Config {}
+    let open = slasher.Slasher.open(folder, [1; 32], 32, config)?
+    defer slasher.Slasher.close(move open)
+    let taking: u64 = 0
+    let steps: u64 = 0
+    let longest: u64 = 0
+    let writing: u64 = 0
+    let last = 1 + epochs
+    for epoch in 2..last + 1 {
+        for slot in 0..32u64 {
+            let votes = votes_for(kind, epoch, slot, validators)
+            let start = std.perf.now_ns()
+            for vote in votes { let _ = open.take_vote(vote) }
+            let middle = std.perf.now_ns()
+            open.step(epoch)?
+            let time = std.perf.now_ns() - middle
+            taking += middle - start
+            if slot == 0 { writing += time } else { steps += time; longest = std.num.max<u64>(longest, time) }
+        }
+    }
+    open.step(last + 1)?
+    let counts = open.counts()
+    let sizes = open.sizes()
+    std.sys.Stdio.write_out("${"$kind".split(".")[1]}, $validators validators, $epochs epochs\n")?
+    std.sys.Stdio.write_out("  for one epoch: taking ${milliseconds(taking / epochs)}, 31 steps ${milliseconds(steps / epochs)}, the first step, which writes, ${milliseconds(writing / epochs)}; longest other step ${milliseconds(longest)}\n")?
+    std.sys.Stdio.write_out("  for one epoch: ${counts.votes / epochs} votes, ${counts.kept / epochs} kept, ${counts.written / epochs / 1000} kB written, ${sizes.disk / sizes.epochs / 1000} kB on disk\n")?
+    std.sys.Stdio.write_out("  dropped ${counts.dropped}, crowded ${counts.crowded}; memory ${sizes.memory >> 20} MiB, of the program ${(std.perf.rss_bytes() ?? 0) >> 20} MiB\n")?
+    // Those who stayed away vote for the second epoch now. All epochs since then have to be looked at.
+    let late = [index for index in 0..validators if index % 10 == 0]
+    let _ = open.take_vote(vote_of(3, 0, move late))
+    let rounds: u64 = 0
+    let start = std.perf.now_ns()
+    let longest: u64 = 0
+    loop {
+        let before = std.perf.now_ns()
+        open.step(last + 1)?
+        longest = std.num.max<u64>(longest, std.perf.now_ns() - before)
+        rounds += 1
+        if open.sizes().searches == 0 { break }
+    }
+    std.sys.Stdio.write_out("  late votes of ${validators / 10} validators, $epochs epochs back: $rounds steps, ${milliseconds(std.perf.now_ns() - start)}, the longest ${milliseconds(longest)}\n")?
+    if open.counts().surrounding_votes + open.counts().surrounded_votes + open.counts().double_votes > 0 { std.sys.Stdio.write_out("  WRONG: found something\n")? }
+}
+
+/// `speed slasher FOLDER [VALIDATORS [EPOCHS [KIND]]]`, where KIND is `Blocks`, `Gossip` or `Subnets`. The
+/// folder has to be new, and stays there.
+priv fn time_slasher(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let validators: u64 = if args.len() > 2 { number_in(args[2]) } else { 1_000_000 }
+    let epochs: u64 = if args.len() > 3 { number_in(args[3]) } else { 10 }
+    if args.len() < 2 || validators < 1000 || epochs < 3 { std.sys.Stdio.write_out("speed slasher FOLDER [VALIDATORS [EPOCHS [KIND]]]\n")?; return }
+    try {
+        for kind in [VoteKind.Blocks, .Gossip, .Subnets] {
+            if args.len() > 4 && "$kind" != "VoteKind.${args[4]}" { continue }
+            let folder = "${args[1]}/${"$kind".split(".")[1]}"
+            time_votes(folder, kind, validators, epochs)?
+            let start = std.perf.now_ns()
+            let again = slasher.Slasher.open(folder, [1; 32], 32, slasher.Config {})?
+            let time = std.perf.now_ns() - start
+            slasher.Slasher.close(move again)
+            std.sys.Stdio.write_out("  opening again ${milliseconds(time)}\n")?
+        }
+    } catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        trouble => { std.sys.Stdio.write_out("the slasher says $trouble\n")? }
+    }
+}
