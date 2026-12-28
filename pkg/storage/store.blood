@@ -1,0 +1,500 @@
+/// The store: one writer, and readers that any number of tasks may have.
+///
+/// **What is where.** Slots are divided into windows. The records of the newest windows are in
+/// logs, which only grow. When a window is final, its records are written once more into a pack:
+/// in the order of their slots, without the blocks that lost, and with an index. Then the log
+/// goes. What is too old goes with its whole file.
+///
+/// **The order of writes.** Each step is on disk before the next one begins, so a stop between
+/// two of them leaves something that is right:
+///
+/// 1. A new file gets its content under a name with `.part` at the end, then `fsync`, then
+///    `rename`, then `fsync` of its folder. Only then is it used, or an older one removed.
+/// 2. A batch is written at the end of its log, then `fsync`, then it is reported as stored.
+/// 3. The finalized checkpoint is on disk before anything is removed because of it.
+/// 4. A pack is on disk before the log and the older pack that it is made from are removed. If
+///    these are still there after a crash, the newer generation says that they aren't needed.
+///
+/// **Readers** ask the index in memory where something is, and then read that file without a
+/// lock. If the file has gone in the meantime, its records are in a new one, and they ask again.
+namespace storage
+
+/// Something to store: a signed block, an envelope, a blob or a column, with the root of its block.
+pub struct Item {
+    pub kind: Kind
+    pub slot: u64
+    pub root: [u8; 32]
+    /// Which blob or column it is. 0 for the others.
+    pub index: u64
+    /// The parent of a block. Zeros for the others.
+    pub parent: [u8; 32]
+    pub bytes: Vec<u8>
+}
+
+/// A signed block in SSZ. Its slot and its parent are taken from its bytes.
+pub fn Item.block(root: [u8; 32], move bytes: Vec<u8>) -> Item fails { Trouble } {
+    let from = if bytes.len() >= 4 { std.bytes.load_u32_le(bytes, 0).to_u64() } else { 0 }
+    if from < 4 || from + 48 > bytes.len() { fail .Refused { why: "not a block" } }
+    Item {
+        kind: .Block, slot: std.bytes.load_u64_le(bytes, from), root, index: 0
+        parent: root_at(bytes, from + 16), bytes
+    }
+}
+
+/// An envelope, a blob or a column in SSZ. Envelopes have the index 0.
+pub fn Item.of(kind: Kind, root: [u8; 32], slot: u64, index: u64, move bytes: Vec<u8>) -> Item {
+    Item { kind, slot, root, index, parent: [0; 32], bytes }
+}
+
+/// What a store has.
+@derive(Copy)
+pub struct Report {
+    /// The slot and the root of the finalized block.
+    pub finalized: Option<(u64, [u8; 32])>
+    /// The slot of the first block of the chain that ends there, without a gap.
+    pub first_slot: u64
+    /// How many places were found where the disk didn't have what was stored.
+    pub damaged: u64
+}
+
+/// Reads from a store that is open. It is shared with `share`, and each one is released once. Tasks
+/// may borrow one. It isn't declared `linear` since that would forbid it, but what it holds is.
+pub struct Reader {
+    priv folder: str
+    priv tag: u64
+    priv shared: Shared<Mutex<Index>>
+}
+
+/// An open store. One at a time can be open in a folder, also among all programs.
+pub linear struct Store {
+    pub reader: Reader
+    priv lock: std.os.Fd
+    priv values: Log
+    priv has_stopped: bool
+}
+
+// ── Opening ──
+
+/// Opens a folder, or makes a new one. `network` is the root of the network's first validators.
+/// `windows` only counts for a new folder.
+pub fn Store.open(folder: str, network: [u8; 32], windows: Windows) -> Store
+    needs { std.sys.Fs, std.sys.Random } fails { Trouble } {
+    try { open_store(folder, network, windows)? } catch {
+        std.sys.IoError { path, kind } => fail .Disk { error: std.sys.IoError { path, kind } }
+        trouble => fail trouble
+    }
+}
+
+priv fn open_store(folder: str, network: [u8; 32], windows: Windows) -> Store
+    needs { std.sys.Fs, std.sys.Random } fails { Trouble, std.sys.IoError } {
+    if std.sys.Fs.exists(folder)? { refuse_foreign(folder)? }
+    std.sys.Fs.make_dir_all(folder)?
+    sync_folder(std.path.parent(folder) ?? ".")?
+    let lock = take_lock(folder)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    let format = open_format(folder, network, windows)?
+    let ix = new_index(format.windows)
+    let values = open_values(folder, format.tag, mut ix)?
+    for kind in KINDS { open_kind(folder, format.tag, kind, mut ix)? }
+    open_states(folder, format.tag, mut ix)?
+    if ix.values.get_view_str(FINALIZED) is .Some(bytes) {
+        if bytes.len() == 40 { ix.finalized = .Some((std.bytes.load_u64_le(bytes.view_of(), 0), root_at(bytes.view_of(), 8))) }
+    }
+    follow_chain(mut ix)
+    let reader = Reader { folder: folder.clone(), tag: format.tag, shared: Shared.new_mutex(move ix) }
+    Store { reader: move reader, lock: move lock, values, has_stopped: false }
+}
+
+/// Reads what the folder of a kind has in it, and removes what a crash left over.
+priv fn open_kind(folder: str, tag: u64, kind: Kind, mut ix: Index)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let place = "$folder/${folder_of(kind)}"
+    let files: Vec<(u64, u64, Form)> = []
+    let packs: Map<u64, u64> = Map.new()
+    for entry in std.sys.Fs.list(place)? {
+        if entry.name.ends_with(".part") { std.sys.Fs.remove("$place/${entry.name}")?; continue }
+        let .Some((start, generation, form)) = read_name(entry.name) else { continue }
+        if start % width_of(ix.windows, kind) != 0 { continue }
+        files.push((start, generation, form))
+        if form == .Pack { packs.insert(start, std.num.max<u64>(packs.lookup(start) ?? 0, generation)) }
+    }
+    // Of each window, the newest pack counts, and a log that is newer than that.
+    for (start, generation, form) in files {
+        let path = "$place/${file_name(start, generation, form)}"
+        let newest = packs.lookup(start) ?? 0
+        if generation < newest { std.sys.Fs.remove(path)?; continue }
+        let header = Header { kind: code_of(kind), form, start, generation }
+        if form == .Pack {
+            let file = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move file)
+            if read_index(file, header, tag)? is .Some(pack) { put_pack(mut ix, kind, start, pack); continue }
+            // The records are there without the index too. They are packed again later.
+            let (all, _) = find_records(file, seed_of(header, tag))?
+            ix.damaged += 1
+            add_all(mut ix, kind, header, all)
+            put_other(mut ix, kind, start, generation, .Pack)
+        } else if recover(path, header, tag)? is .Some(scan) {
+            ix.damaged += scan.damaged
+            add_all(mut ix, kind, header, scan.found)
+            put_log(mut ix, kind, start, Log { generation, length: scan.end, is_quiet: false })
+        } else {
+            ix.damaged += 1
+            put_other(mut ix, kind, start, generation, .Log)
+        }
+    }
+}
+
+/// Notes the records that were found in a file.
+priv fn add_all(mut ix: Index, kind: Kind, header: Header, all: Vec<Found>) {
+    for found in all {
+        let head = found.head
+        let is_ours = head.kind == code_of(kind) && head.index < INDICES && start_of(ix.windows, kind, head.slot) == header.start
+        if !is_ours { ix.damaged += 1; continue }
+        add_part(mut ix, head.slot, head.root, head.parent, Part {
+            kind, index: head.index, form: header.form, generation: header.generation, at: found.at, stored: head.stored
+        })
+    }
+}
+
+/// Lets go of the folder. Everything is on disk already. Readers that are left can still read.
+pub fn Store.close(move store: Store) needs { std.sys.Fs } {
+    let Store { reader, lock, .. } = move store
+    Reader.release(move reader)
+    std.sys.Fs.close_quiet(move lock)
+}
+
+// ── Reading ──
+
+/// Another reader of the same store, for another task.
+pub fn Reader.share(reader: Reader) -> Reader {
+    Reader { folder: reader.folder.clone(), tag: reader.tag, shared: Shared.share(reader.shared) }
+}
+
+pub fn Reader.release(move reader: Reader) {
+    let Reader { shared, .. } = move reader
+    Shared.release_mutex(move shared)
+}
+
+/// What was stored, in SSZ. Nothing if there is no such thing, and a failure if it is damaged.
+pub fn Reader.get(reader: Reader, kind: Kind, root: [u8; 32], index: u64) -> Option<Vec<u8>>
+    needs { std.sys.Fs } fails { Trouble } {
+    // A file can go while this looks for it, but then what was in it is in a newer one.
+    for _ in 0..8 {
+        let spot: Option<Spot> = Shared.with_mutex(reader.shared) { mut ix => find_spot(ix, kind, root, index) }
+        let .Some(spot) = spot else { return .None }
+        try {
+            if read_spot(reader.folder, reader.tag, kind, spot, root, index)? is .Some(bytes) { return .Some(bytes) }
+        } catch {
+            std.sys.IoError { path, kind: reason } => fail .Disk { error: std.sys.IoError { path, kind: reason } }
+            trouble => {
+                // It may be stored again now.
+                Shared.with_mutex(reader.shared) { mut ix => note_hole(mut ix, kind, root, index) }
+                fail trouble
+            }
+        }
+    }
+    fail .Disk { error: std.sys.io(.NotFound, reader.folder) }
+}
+
+/// Reads and checks a record. Nothing if its file has gone.
+priv fn read_spot(folder: str, tag: u64, kind: Kind, spot: Spot, root: [u8; 32], index: u64) -> Option<Vec<u8>>
+    needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    let header = match spot { .Record { header, .. } => header, .Row { header, .. } => header }
+    let path = "$folder/${folder_of(kind)}/${file_name(header.start, header.generation, header.form)}"
+    let file = try { std.sys.Fs.open(path, .Read)? } catch {
+        error => {
+            if error.kind is .NotFound { return .None }
+            fail error
+        }
+    }
+    defer std.sys.Fs.close_quiet(move file)
+    let (at, stored): (u64, u64) = match spot {
+        .Record { at, stored, .. } => (at, stored)
+        .Row { group, .. } => {
+            let .Some(rows) = read_rows(file, group)? else { fail .Damaged { path, at: group.rows_at } }
+            let found: Option<(u64, u64)> = .None
+            for (at, number, stored) in rows { if number == index { found = .Some((at, stored)) } }
+            let .Some(found) = found else { fail .Damaged { path, at: group.rows_at } }
+            found
+        }
+    }
+    let record = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(file, at, HEAD_SIZE + stored, mut record)?
+    let bytes = record.view_of()
+    if read_head(bytes, seed_of(header, tag), at) is .Some(head) {
+        if head.kind == code_of(kind) && head.root == root && head.index == index {
+            if unpack(head, bytes[HEAD_SIZE..]) is .Some(value) { return .Some(value) }
+        }
+    }
+    fail .Damaged { path, at }
+}
+
+/// What was stored, as one of our types. The fork follows from the slot.
+pub fn Reader.read<T: ssz.Ssz>(reader: Reader, s: spec.Spec, kind: Kind, root: [u8; 32], index: u64) -> Option<T>
+    needs { std.sys.Fs } fails { Trouble } {
+    let .Some(bytes) = reader.get(kind, root, index)? else { return .None }
+    let slot = reader.slot_of(root) ?? 0
+    try { .Some(ssz.Ssz.read<T>(s.at(s.fork_at(slot / s.slots_per_epoch)), bytes)?) } catch {
+        ssz.Fault { at } => fail .Refused { why: "not of this type, at byte $at" }
+    }
+}
+
+/// The slot of a block of which something is stored.
+pub fn Reader.slot_of(reader: Reader, root: [u8; 32]) -> Option<u64> {
+    Shared.with_mutex(reader.shared) { mut ix => slot_of(ix, root) }
+}
+
+/// The blocks of a slot that are stored. Up to the finalized one, only the final block is left.
+pub fn Reader.roots_at(reader: Reader, slot: u64) -> Vec<[u8; 32]> {
+    Shared.with_mutex(reader.shared) { mut ix => roots_at(ix, slot) }
+}
+
+/// Which blobs or columns of a block are stored. For blocks and envelopes, 0 if it is there.
+pub fn Reader.indices(reader: Reader, kind: Kind, root: [u8; 32]) -> Vec<u64> {
+    Shared.with_mutex(reader.shared) { mut ix => indices_of(ix, kind, root) }
+}
+
+/// A named value.
+pub fn Reader.value(reader: Reader, name: str) -> Option<Vec<u8>> {
+    Shared.with_mutex(reader.shared) { mut ix => ix.values.lookup_str(name) }
+}
+
+/// What was found damaged and can be stored again, with the root of its block and its index.
+pub fn Reader.damaged(reader: Reader) -> Vec<(Kind, [u8; 32], u64)> {
+    Shared.with_mutex(reader.shared) { mut ix => [(hole.kind, hole.root, hole.index) for hole in ix.holes] }
+}
+
+/// How far the store reaches, and whether it is well.
+pub fn Reader.report(reader: Reader) -> Report {
+    Shared.with_mutex(reader.shared) { mut ix =>
+        Report { finalized: ix.finalized, first_slot: ix.low, damaged: ix.damaged }
+    }
+}
+
+// ── Writing ──
+
+/// Stores items and returns when they are on disk. Many at once cost hardly more time than one.
+/// What is there already, too old, or belongs to a block that lost is left out. The answer is how
+/// many were written.
+pub fn Store.put(mut store: Store, items: [Item]) -> u64 needs { std.sys.Fs } fails { Trouble } {
+    if store.has_stopped { fail .Stopped }
+    for item in items {
+        if item.index >= INDICES || (item.index > 0 && item.kind is .Block | .Envelope) { fail .Refused { why: "no such index" } }
+        if item.slot >= 1 << 48 { fail .Refused { why: "no such slot" } }
+        if item.bytes.len() > LONGEST { fail .Refused { why: "too long" } }
+    }
+    let wanted: Vec<u64> = []
+    let windows = Windows {}
+    Shared.with_mutex(store.reader.shared) { mut ix =>
+        windows = ix.windows
+        for i in 0..items.len {
+            if wants(ix, items[i].kind, items[i].slot, items[i].root, items[i].index) { wanted.push(i) }
+        }
+    }
+    for kind in KINDS {
+        let starts: Vec<u64> = []
+        for i in wanted {
+            let start = start_of(windows, kind, items[i].slot)
+            if items[i].kind == kind && !starts.contains(start) { starts.push(start) }
+        }
+        for start in starts {
+            let chosen = [i for i in wanted if items[i].kind == kind && start_of(windows, kind, items[i].slot) == start]
+            store.put_in_log(kind, start, items, chosen)?
+        }
+    }
+    wanted.len()
+}
+
+/// Writes items of one kind and window into their log.
+priv fn Store.put_in_log(mut store: Store, kind: Kind, start: u64, items: [Item], chosen: Vec<u64>)
+    needs { std.sys.Fs } fails { Trouble } {
+    let log = store.log_of(kind, start)?
+    let header = Header { kind: code_of(kind), form: .Log, start, generation: log.generation }
+    let seed = seed_of(header, store.reader.tag)
+    let out: Vec<u8> = []
+    let parts: Vec<Part> = []
+    for i in chosen {
+        let (packing, body) = pack(items[i].bytes)
+        let at = log.length + out.len()
+        let head = Head {
+            kind: code_of(kind), packing, index: items[i].index, slot: items[i].slot, settled: log.length
+            stored: body.len(), full: items[i].bytes.len(), root: items[i].root, parent: items[i].parent, check: 0
+        }
+        push_record(mut out, head, body, seed, at)
+        parts.push(Part { kind, index: items[i].index, form: .Log, generation: log.generation, at, stored: body.len() })
+    }
+    let path = "${store.reader.folder}/${folder_of(kind)}/${file_name(start, log.generation, .Log)}"
+    store.append_to(path, log.length, out)?
+    Shared.with_mutex(store.reader.shared) { mut ix =>
+        for k in 0..chosen.len() {
+            let i = chosen[k]
+            add_part(mut ix, items[i].slot, items[i].root, items[i].parent, parts[k])
+        }
+        put_log(mut ix, kind, start, Log { length: log.length + out.len(), is_quiet: false, ..log })
+    }
+}
+
+/// Writes at the end of a log. After a failed `fsync` the store writes nothing more.
+priv fn Store.append_to(mut store: Store, path: str, length: u64, bytes: [u8]) needs { std.sys.Fs } fails { Trouble } {
+    let refused = try { append(path, length, bytes)? } catch {
+        error => {
+            store.has_stopped = true
+            fail .Disk { error }
+        }
+    }
+    if refused is .Some(error) { fail .Disk { error } }
+}
+
+/// The log of a window. A new one is on disk with its name before it is used.
+priv fn Store.log_of(mut store: Store, kind: Kind, start: u64) -> Log needs { std.sys.Fs } fails { Trouble } {
+    let old: Option<Log> = .None
+    let generation: u64 = 1
+    Shared.with_mutex(store.reader.shared) { mut ix =>
+        if ix.shelves[place_of(kind)].get_view(start) is .Some(shelf) {
+            old = shelf.log
+            generation = shelf.newest + 1
+        }
+    }
+    if old is .Some(log) { return log }
+    let header = Header { kind: code_of(kind), form: .Log, start, generation }
+    let folder = "${store.reader.folder}/${folder_of(kind)}"
+    let name = file_name(start, generation, .Log)
+    try { write_part("$folder/$name", header_bytes(header, store.reader.tag))? } catch { error => fail .Disk { error } }
+    store.publish_file(folder, name)?
+    let log = Log { generation, length: HEADER_SIZE, is_quiet: false }
+    Shared.with_mutex(store.reader.shared) { mut ix => put_log(mut ix, kind, start, log) }
+    log
+}
+
+/// Gives a new file its name. If that fails, nobody knows which name the disk has.
+priv fn Store.publish_file(mut store: Store, folder: str, name: str) needs { std.sys.Fs } fails { Trouble } {
+    try { publish(folder, name)? } catch {
+        error => {
+            store.has_stopped = true
+            fail .Disk { error }
+        }
+    }
+}
+
+/// Sets named values, all of them or none, and returns when they are on disk. A name can't begin
+/// with a dot, and all values together can't have more than 1 MiB.
+pub fn Store.set(mut store: Store, values: [(str, Vec<u8>)]) needs { std.sys.Fs } fails { Trouble } {
+    for (name, _) in values {
+        if name.is_empty() || name.starts_with(".") { fail .Refused { why: "no such name" } }
+    }
+    store.set_any(values)?
+}
+
+priv fn Store.set_any(mut store: Store, values: [(str, Vec<u8>)]) needs { std.sys.Fs } fails { Trouble } {
+    if store.has_stopped { fail .Stopped }
+    let all: Map<str, Vec<u8>> = Map.new()
+    Shared.with_mutex(store.reader.shared) { mut ix => all = ix.values.clone() }
+    for (name, value) in values { all.insert(name.clone(), value.clone()) }
+    let log = store.values
+    let record = values_record(all, seed_of(values_header(log.generation), store.reader.tag), log.length)
+    if record.len() > MOST_VALUES { fail .Refused { why: "too many values" } }
+    let folder = "${store.reader.folder}/values"
+    if log.length > LONG_VALUES {
+        let (next, bytes) = new_values(store.reader.tag, log.generation + 1, all)
+        let name = file_name(0, next.generation, .Log)
+        try { write_part("$folder/$name", bytes)? } catch { error => fail .Disk { error } }
+        store.publish_file(folder, name)?
+        store.values = next
+        remove_file("$folder/${file_name(0, log.generation, .Log)}")?
+    } else {
+        store.append_to("$folder/${file_name(0, log.generation, .Log)}", log.length, record)?
+        store.values.length += record.len()
+    }
+    Shared.with_mutex(store.reader.shared) { mut ix => ix.values = all }
+}
+
+/// Removes a file that isn't needed. If a crash brings it back, it still isn't.
+priv fn remove_file(path: str) needs { std.sys.Fs } fails { Trouble } {
+    try { std.sys.Fs.remove(path)? } catch { error => fail .Disk { error } }
+}
+
+/// Says which block is final, together with named values that belong to it. The chain below it is
+/// final too, and blocks beside that chain have lost: they can't be read any more, and their
+/// place on disk is free after `tidy`.
+pub fn Store.finalize(mut store: Store, slot: u64, root: [u8; 32], values: [(str, Vec<u8>)])
+    needs { std.sys.Fs } fails { Trouble } {
+    let before = store.reader.report().finalized
+    if before is .Some((old, _)) && slot < old { fail .Refused { why: "a newer block is final" } }
+    for (name, _) in values {
+        if name.is_empty() || name.starts_with(".") { fail .Refused { why: "no such name" } }
+    }
+    let all = values.to_vec()
+    let checkpoint: Vec<u8> = []
+    checkpoint.push_u64_le(slot)
+    checkpoint.push_bytes(root)
+    all.push((FINALIZED.clone(), checkpoint))
+    store.set_any(all)?
+    Shared.with_mutex(store.reader.shared) { mut ix =>
+        ix.finalized = .Some((slot, root))
+        follow_chain(mut ix)
+    }
+}
+
+// ── Tidying ──
+
+/// Removes what is older than `keep` and what has lost, and packs what is final. Call it after
+/// `finalize`, from a task that has time: reading and writing go on meanwhile only for readers.
+/// It may stop at any place, and goes on the next time.
+pub fn Store.tidy(mut store: Store, keep: Keep) needs { std.sys.Fs } fails { Trouble } {
+    if store.has_stopped { fail .Stopped }
+    let old: Vec<str> = []
+    let ready: Vec<(Kind, u64)> = []
+    let folder = store.reader.folder.clone()
+    Shared.with_mutex(store.reader.shared) { mut ix =>
+        set_oldest(mut ix, keep)
+        for kind in KINDS {
+            for start in outdated(ix, kind) {
+                for name in names_of(ix, kind, start) { old.push("$folder/${folder_of(kind)}/$name") }
+                drop_shelf(mut ix, kind, start)
+            }
+            for start in finished(mut ix, kind) { ready.push((kind, start)) }
+        }
+        follow_chain(mut ix)
+    }
+    for path in old { remove_file(path)? }
+    tidy_states(mut store, keep.states)?
+    for (kind, start) in ready { store.finish(kind, start)? }
+}
+
+/// Writes the final records of a window into a pack, and removes the files where they were. If
+/// one of them is damaged, all stay where they are until it has been stored again.
+priv fn Store.finish(mut store: Store, kind: Kind, start: u64) needs { std.sys.Fs } fails { Trouble } {
+    let folder = "${store.reader.folder}/${folder_of(kind)}"
+    let old: Vec<str> = []
+    let plan = Plan { sources: [], groups: [], from: .None, generation: 1 }
+    Shared.with_mutex(store.reader.shared) { mut ix =>
+        old = names_of(ix, kind, start)
+        plan = plan_pack(ix, kind, start)
+    }
+    let header = Header { kind: code_of(kind), form: .Pack, start, generation: plan.generation }
+    let name = file_name(start, header.generation, .Pack)
+    let pack: Option<Pack> = .None
+    let bad: Vec<Source> = []
+    try {
+        bad = add_rows(mut plan, folder)?
+        if bad.is_empty() && plan.sources.len() > 0 {
+            let (made, more) = write_pack(folder, "$folder/$name", header, store.reader.tag, plan.sources)?
+            bad = more
+            pack = .Some(made)
+        }
+    } catch { error => fail .Disk { error } }
+    if bad.len() > 0 {
+        Shared.with_mutex(store.reader.shared) { mut ix =>
+            for source in bad { note_hole(mut ix, kind, source.root, source.index) }
+        }
+        return
+    }
+    if pack is .Some(_) { store.publish_file(folder, name)? }
+    Shared.with_mutex(store.reader.shared) { mut ix =>
+        let made: Option<Pack> = .None
+        std.mem.swap(mut made, mut pack)
+        shelve(mut ix, kind, start, move made)
+        follow_chain(mut ix)
+    }
+    for path in old { remove_file("$folder/$path")? }
+}

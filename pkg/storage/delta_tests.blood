@@ -1,0 +1,192 @@
+/// Tests of deltas: every fork, lists that grow and shrink, their size, and damage.
+namespace storage
+
+/// Numbers that look random and are the same each time.
+priv struct Dice { state: u64 }
+
+priv fn roll(mut dice: Dice, below: u64) -> u64 {
+    dice.state = dice.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (dice.state >> 33) % below
+}
+
+priv fn random_bytes(mut dice: Dice, count: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(count)
+    for _ in 0..count { bytes.push(roll(mut dice, 256).to_u8()) }
+    bytes
+}
+
+priv fn delta_state(s: spec.Spec, validators: u64) -> types.BeaconState {
+    let state = ssz.Live.zero<types.BeaconState>(s)
+    state.slot = 100
+    for i in 0..validators {
+        let one = ssz.Ssz.zero<types.Validator>(s)
+        one.effective_balance = 32_000_000_000
+        one.activation_epoch = i
+        for k in 0..48 { one.pubkey[k] = (i * 7 + k * k * i & 255).to_u8() }
+        state.validators.push(one)
+        state.balances.push(32_000_000_000 + 7919 * i)
+        if s.has(.Altair) {
+            state.inactivity_scores.push(0)
+            state.previous_epoch_participation.push(7)
+            state.current_epoch_participation.push(0)
+        }
+    }
+    if s.has(.Electra) {
+        for i in 0..50 {
+            let deposit = ssz.Ssz.zero<types.PendingDeposit>(s)
+            deposit.amount = 1_000_000 + i
+            deposit.slot = i
+            deposit.pubkey[1] = i.to_u8()
+            state.pending_deposits.push(deposit)
+        }
+    }
+    move state
+}
+
+/// What an epoch does to a state, more or less.
+priv fn age(mut state: types.BeaconState, s: spec.Spec, mut dice: Dice) {
+    let count = state.validators.len()
+    state.slot += s.slots_per_epoch
+    for i in 0..s.slots_per_epoch { state.block_roots.set((state.slot + i) % state.block_roots.len(), [(i + state.slot & 255).to_u8(); 32]) }
+    state.balances.update { i, balance => .Some(balance + 9000 - (i * 31 % 12000)) }
+    state.validators.edit(roll(mut dice, count)) { mut one => one.exit_epoch = 77 }
+    if s.has(.Altair) {
+        state.current_epoch_participation.update { i, _ => .Some(if i % 40 == 3 { 3 } else { 7 }) }
+        state.inactivity_scores.set(roll(mut dice, count), 4)
+    }
+    if s.has(.Electra) {
+        state.pending_deposits.drop_first(16)
+        let deposit = ssz.Ssz.zero<types.PendingDeposit>(s)
+        deposit.amount = state.slot
+        state.pending_deposits.push(deposit)
+    }
+    // Somebody new.
+    let one = ssz.Ssz.zero<types.Validator>(s)
+    one.effective_balance = roll(mut dice, 1 << 40)
+    state.validators.push(one)
+    state.balances.push(5)
+    if s.has(.Altair) {
+        state.inactivity_scores.push(1)
+        state.previous_epoch_participation.push(1)
+        state.current_epoch_participation.push(1)
+    }
+}
+
+priv fn state_bytes(state: types.BeaconState, s: spec.Spec) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    ssz.Live.write(state, s, mut bytes)
+    bytes
+}
+
+test "a delta gives back each fork's state, and is short" {
+    for fork in spec.FORKS {
+        let s = spec.Spec.minimal(fork)
+        let dice = Dice { state: 5 }
+        let state = delta_state(s, 1000)
+        defer ssz.Live.release(move state)
+        let old = state_bytes(state, s)
+        for epoch in 1..4 {
+            age(mut state, s, mut dice)
+            let new = state_bytes(state, s)
+            let delta = make_delta(s, old, new)
+            assert apply_delta(old, delta) == .Some(new.clone())
+            // Some 200,000 bytes, in which each balance has changed by less than 2^15.
+            let packed = snappy.compress(delta)?
+            std.test.assert_eq("$fork $epoch: ${packed.len()} of ${new.len()}", packed.len() < 8000 + 1000 * epoch, true)
+        }
+    }
+}
+
+test "the lists of a state are found" {
+    for fork in spec.FORKS {
+        for s in [spec.Spec.minimal(fork), spec.Spec.mainnet(fork)] {
+            let state = delta_state(s, 3)
+            let bytes = state_bytes(state, s)
+            ssz.Live.release(move state)
+            let places = offset_places(s)
+            let sections = sections_of(s, places, bytes, bytes)
+            std.test.assert_eq("$fork", sections.len(), places.len() + 1)
+            // The first list starts where the fixed part ends, and what counts has its length.
+            let ways = [section.way for section in sections]
+            assert places.len() > 5 && offset_at(bytes, places[0]) == sections[0].new_to
+            let numbers = [section for section in sections if section.way == .Numbers]
+            let flags = [section for section in sections if section.way == .Flags]
+            std.test.assert_eq("$fork", numbers.len(), if fork >= .Altair { 2 } else { 1 })
+            std.test.assert_eq("$fork", flags.len(), if fork >= .Altair { 2 } else { 0 })
+            for section in numbers { assert section.new_to - section.new_from == 3 * 8 }
+            for section in flags { assert section.new_to - section.new_from == 3 }
+            assert std.bytes.load_u64_le(bytes, numbers[0].new_from) == 32_000_000_000
+        }
+    }
+}
+
+test "changes of any bytes, in each way" {
+    let dice = Dice { state: 1 }
+    for round in 0..600 {
+        let old = random_bytes(mut dice, roll(mut dice, 40) * 8)
+        // Nearly the same, something else, a front that has gone, or more at the end.
+        let new = match round % 4 {
+            0 => old.clone()
+            1 => random_bytes(mut dice, roll(mut dice, 40) * 8)
+            2 => old.view_of()[std.num.min<u64>(roll(mut dice, 9) * 8, old.len())..].to_vec()
+            _ => old.clone()
+        }
+        if round % 4 == 3 { new.push_bytes(random_bytes(mut dice, 8 * roll(mut dice, 5))) }
+        for _ in 0..roll(mut dice, 6) {
+            if new.len() > 0 { let i = roll(mut dice, new.len()); new[i] ^= 1u8 << roll(mut dice, 8).to_u8() }
+        }
+        for way in [Way.Bytes, Way.Numbers, Way.Flags] {
+            let out: Vec<u8> = []
+            match way {
+                .Bytes => push_bytes_changes(mut out, old, new)
+                .Numbers => push_number_changes(mut out, old, new)
+                .Flags => push_flag_changes(mut out, old, new)
+            }
+            let back: Vec<u8> = []
+            let at: u64 = 0
+            let is_good = match way {
+                .Bytes => take_bytes_changes(mut back, old, new.len(), out, mut at)
+                .Numbers => take_number_changes(mut back, old, new.len(), out, mut at)
+                .Flags => take_flag_changes(mut back, old, new.len(), out, mut at)
+            }
+            std.test.assert_eq("round $round, way ${way_code(way)}", is_good && back == new && at == out.len(), true)
+        }
+    }
+}
+
+test "numbers of all sizes" {
+    for number in [0u64, 1, 127, 128, 16383, 16384, 1 << 62, 1 << 63, std.u64.MAX] {
+        let out: Vec<u8> = []
+        push_number(mut out, number)
+        let at: u64 = 0
+        assert take_number(out, mut at) == .Some(number) && at == out.len()
+        // A part of a number isn't one.
+        let at: u64 = 0
+        assert take_number(out.view_of()[..out.len() - 1], mut at).is_none()
+    }
+    let at: u64 = 0
+    assert take_number([255, 255, 255, 255, 255, 255, 255, 255, 255, 2], mut at).is_none()
+}
+
+test "a damaged delta gives something else or nothing, and never stops the program" {
+    let s = spec.Spec.minimal(.Fulu)
+    let dice = Dice { state: 9 }
+    let state = delta_state(s, 20)
+    let old = state_bytes(state, s)
+    age(mut state, s, mut dice)
+    let new = state_bytes(state, s)
+    ssz.Live.release(move state)
+    let delta = make_delta(s, old, new)
+    let same: u64 = 0
+    for at in 0..delta.len() {
+        for change in [1u8, 128, 255] {
+            let bad = delta.clone()
+            bad[at] ^= change
+            if apply_delta(old, bad) is .Some(back) { if back == new { same += 1 } }
+        }
+        assert apply_delta(old, delta.view_of()[..at]).is_none()
+        let _ = apply_delta(old.view_of()[..at % old.len()], delta)
+    }
+    // The place of an empty list, for example, doesn't matter.
+    std.test.assert_eq("$same of ${3 * delta.len()} are the same", same < delta.len() / 10, true)
+}
