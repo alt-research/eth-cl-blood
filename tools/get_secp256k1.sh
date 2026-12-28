@@ -1,7 +1,7 @@
 #!/bin/sh
 # Fetches libsecp256k1 v0.8.0 into .native/secp256k1, or into the folder that is given, and builds
-# it with key agreement and recovery. Then build this repository with
-#   export LIBRARY_PATH="$PWD/.native/blst:$PWD/.native/secp256k1"
+# it with key agreement and recovery. Then build this repository
+# as README.md says.
 #
 # The settings are the defaults of the library's own CMakeLists.txt. The compiler is called
 # directly, since the library is three files and needs nothing else.

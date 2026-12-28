@@ -29,6 +29,36 @@ So trees hash eight pairs at a time. The library's hash wipes its working space 
 
 A registry of 100,000 validators takes 107 ms. Most of that are the eight small hashes inside each validator, which are still made one by one.
 
+## Merkle proofs
+
+A light client and a blob need proofs that something is in a state or in a block's body. Nodes of a hash tree are named by the specs' generalized indices, and these come from the types, never from constants:
+
+```blood
+let index = ssz.Ssz.index<BeaconState>(s, [.Field("finalized_checkpoint"), .Field("root")])?
+let proof = ssz.prove(state, s, index)?
+ssz.is_valid_branch(proof.node, proof.branch, index, root)
+```
+
+An index depends on the fork, since containers grow. The constants of the specs, such as 105, 169 and 735 for this one, are in the tests only.
+
+An index has 64 bits. A deeper node than 63 levels has no index and is refused, also in lists without a limit.
+
+**One level at a time.** `Ssz.tree` gives the top of a value's hash tree: one chunk for each part, how the chunks are arranged, and the word that is hashed in at the end. The root, the branch of a part and any other node of this level follow from it, in one place for all types (`ssz.Tree`). What lies below a chunk is asked of that part, so the derive only has to say which field sits at which place. A gap in a progressive container has a place, but nothing below it.
+
+**One pass for all nodes.** `Ssz.nodes` takes all nodes of a proof at once. A proof of one node is the node with its siblings, and a proof of several nodes is these with their helpers. So a second node never means a second hash of the same part. The parts on the way to a node are hashed once more for each level that the proof goes down.
+
+**From roots that are there already.** A state that keeps the roots of its fields doesn't need that. `ssz.internal.tree(s, roots)` makes the same `ssz.Tree` from the roots alone, and its `branch(place)` takes only the hashes above the fields.
+
+| Mainnet state of Fulu with 100,000 validators | Time |
+|---|---|
+| Its root | 119 ms |
+| The proof of its finalized root | 119 ms |
+| The branch of a field, from the roots of all fields | 3.8 µs |
+
+**Who gives the index.** The checks take the index from the caller and compare the length of the branch with it. A proof that brings its own index, or a longer branch, would prove another node.
+
+The generic tests of SSZ name their types at run time, so `apps/conformance` has a small reader for such types. It takes the trees from `ssz`, and only the encoding is written a second time. Where the client can have the same type, its own code has to answer the same test: 360 of the 494 tests of encodings, indices and proofs. Among the others are all those with unions and with numbers of 32 or 128 bits, which the consensus layer doesn't have.
+
 ## Long lists in the state
 
 A state of a large network has more than a million validators. Fork choice keeps many states that differ in a few places, so a copy has to share what didn't change.
@@ -66,6 +96,35 @@ A `PublicKey` is always a point of the right group and never infinity, and a `Si
 
 A batch multiplies each signature with a random factor of 64 bits. Without the factors, two wrong signatures whose sum is right would pass.
 
+## Blobs and cells
+
+KZG commitments come from [c-kzg-4844](https://github.com/ethereum/c-kzg-4844), again through a narrow binding of our own. It is the reference code, its blobs were audited in 2023 and its cells in 2025, Prysm, Teku and Nimbus use it, and it is built on the same blst. We build it with our blst v0.3.17, which is one release newer than the one it names. Code of our own would have to do as much and would have had no audit. Blood's `kzg` has no cells.
+
+The library trusts its caller with every length, so `pkg/kzg` checks all lengths and counts before it calls. It fails with `BadInput` if the input breaks the rules, and with `Broken` if the library had no memory. A wrong proof is neither: the answer is `false`.
+
+A `Setup` owns the library's struct, whose pointers lead to the library's own memory. It is linear: the compiler refuses a program that doesn't free it or that frees it twice. After loading, the library only reads it, so all threads share one. Its points are in the program itself, as the text of the library's `trusted_setup.txt`. Loading checks the SHA-256 of that text, and its points are the same as those in the consensus specs.
+
+| `apps/speed`, on one thread | Time |
+|---|---|
+| Load the setup | 2.2 s |
+| Load it with tables for proofs of cells (96 MiB) | 3.0 s |
+| Commitment of a blob | 61 ms |
+| Proof of a blob | 62 ms |
+| Check a blob | 2.5 ms |
+| Check 6 blobs at once | 10.6 ms |
+| Cells of a blob, without proofs | 4.0 ms |
+| Cells and proofs of a blob | 350 ms |
+| The same with tables | 222 ms |
+| Check the 128 cells of a blob at once | 22.7 ms |
+| Check a column of 6 blobs | 5.2 ms |
+| All cells and proofs from 64 cells | 377 ms |
+| The same with tables | 250 ms |
+
+So a cell costs 0.18 ms to check among 128 and 0.87 ms among 6: columns that arrive together should be checked together. A node that only checks doesn't need the tables.
+
+Recovery doesn't notice wrong cells. It gives back another blob, so cells have to be checked first.
+
+The official tests don't notice if only the first cell of a batch is checked, or if a batch has no random factors. The tests in `pkg/kzg` do.
 ## Keys of the network
 
 Node records, discovery and libp2p use the curve secp256k1. `pkg/secp256k1` binds [libsecp256k1](https://github.com/bitcoin-core/secp256k1) for that, since secret keys are used on data that others choose, and that library is built and tested to take the same time for all of them. Its own test for this (`ctime_tests.c`, under MemorySanitizer) reports nothing for the build that `tools/get_secp256k1.sh` makes, except that this test has no assembly.
