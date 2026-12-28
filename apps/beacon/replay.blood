@@ -1,0 +1,291 @@
+/// Saved blocks of a network through the whole chain: its queues, its tasks and its disk, as if they
+/// came from the network now.
+///
+/// Payloads that come apart from their blocks aren't among the saved files. So the chain takes them
+/// for there, and doesn't ask an execution client.
+namespace beacon
+
+/// How many epochs lie between two states on disk.
+priv const REPLAY_STATE_EPOCHS: u64 = 4
+/// When a block comes, after the start of its slot, in milliseconds.
+priv const ARRIVAL_MS: u64 = 500
+/// When the chain does what it can ahead, in a slot before that.
+priv const QUIET_TIME_MS: u64 = 10_000
+/// The longest wait for the chain, in milliseconds.
+priv const LONGEST_REPLAY_WAIT_MS: u64 = 30_000
+/// How many blocks a part has if they come from a search.
+priv const REPLAY_PART: u64 = 16
+
+/// No execution client at all.
+pub layer Nobody: Execution {
+    fn judge(s: spec.Spec, request: types.NewPayloadRequest) -> engine.PayloadStatus fails { engine.Error } { unasked() }
+    fn choose(s: spec.Spec, choice: engine.Forkchoice) -> engine.PayloadStatus fails { engine.Error } { unasked() }
+}
+
+/// What to replay, and where.
+pub struct Replay {
+    pub config: str
+    pub state: str
+    pub blocks: str
+    /// The node's folder. If there is something in it, the chain goes on from there.
+    pub folder: str
+    /// Whether the blocks come as fast as they can, like those from a search. Else each has its slot.
+    pub is_fast: bool
+}
+
+/// Waits until the chain has done all that there is to do.
+pub fn Chain.settle(chain: Chain, longest_ms: u64) -> bool needs { std.sys.Clock } {
+    let begun = std.sys.Clock.now()
+    // The first of these turns may have begun before now.
+    let wanted = chain.rests.load(.Acquire) + 2
+    while chain.rests.load(.Acquire) < wanted {
+        if std.sys.Clock.now() - begun > longest_ms * 1_000_000 { return false }
+        chain.inbox.ring()
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    true
+}
+
+/// Sets the chain's clock.
+priv fn Chain.go_to(chain: Chain, time_ms: u64) needs { std.sys.Clock } {
+    chain.ahead_ms.store(time_ms.to_i64() - std.sys.Clock.wall().ns / 1_000_000, .Relaxed)
+}
+
+/// The state to start from. A chain has to start with the first slot of an epoch, so the blocks before that are
+/// applied here.
+priv fn first_anchor(network: spec.Spec, plan: Replay, files: Vec<(u64, str)>) -> Anchor
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, bls.Blst, std.tasks.Tasks } fails { Trouble } {
+    let key = try { std.crypto.SipKey.random()? } catch { _ => fail Trouble { text: "there is no randomness" } }
+    let (state, s) = read_state(network, plan.state)?
+    let _ = ssz.Live.root(mut state, s)
+    let c = transition.Context.new(key)
+    let first = (state.slot / s.slots_per_epoch + 1) * s.slots_per_epoch
+    let last: Option<str> = .None
+    let trouble = ""
+    for (slot, file) in files {
+        if slot > first { break }
+        if slot <= state.slot { continue }
+        match (try read_file(file)) {
+            .Ok(bytes) => {
+                if (try apply_block(mut state, mut s, mut c, network, bytes)) is .Err(transition.Invalid { why }) { trouble = "block $slot isn't valid: $why" }
+            }
+            .Err(Trouble { text }) => { trouble = text.clone() }
+        }
+        if trouble != "" { break }
+        last = .Some(file.clone())
+    }
+    if trouble == "" && last is .None { trouble = "there is no block between slot ${state.slot} of the state and slot $first" }
+    if trouble != "" {
+        ssz.Live.release(move state)
+        fail Trouble { text: trouble }
+    }
+    let read: Result<types.SignedBeaconBlock, Trouble> = try read_block(network, last ?? "")
+    match read {
+        .Ok(signed) => Anchor { state: move state, block: signed.clone() },
+        .Err(Trouble { text }) => {
+            ssz.Live.release(move state)
+            fail Trouble { text: text.clone() }
+        }
+    }
+}
+
+priv fn read_block(network: spec.Spec, path: str) -> types.SignedBeaconBlock needs { std.sys.Fs } fails { Trouble } {
+    let bytes = read_file(path)?
+    let .Some(s) = rules_of_block(network, bytes) else { fail Trouble { text: "$path is too short for a block" } }
+    try { ssz.Ssz.read<types.SignedBeaconBlock>(s, bytes)? } catch {
+        ssz.Fault { at } => fail Trouble { text: "$path isn't a block: it doesn't read at $at" },
+    }
+}
+
+priv fn trouble_of(error: BadStart, folder: str) -> str {
+    match error {
+        .Disk(why) => "can't use the folder $folder: $why",
+        .Nothing => "there is nothing in $folder to start from",
+        .Start(why) => "can't start: $why",
+    }
+}
+
+/// `beacon replay`.
+pub fn replay(plan: Replay)
+    needs { Execution, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Signals, bls.Blst, kzg.Ckzg, std.tasks.Tasks } fails { Trouble } {
+    let network = read_network(plan.config)?
+    let files = block_files(plan.blocks)?
+    let settings = Settings { network: network.clone(), columns: std.BitSet128.empty(), has_execution: false, state_epochs: REPLAY_STATE_EPOCHS, believes_payloads: true }
+    let secret = try { new_seed()? } catch { _ => fail Trouble { text: "there is no randomness" } }
+    let start = std.sys.Clock.now()
+    // The first look says whether there is something to go on from.
+    let opened: Result<(Chain, Vec<str>), BadStart> = match move (try Chain.open(plan.folder, settings, .None, secret)) {
+        .Err(.Nothing) => {
+            let anchor = first_anchor(network, plan, files)?
+            try Chain.open(plan.folder, settings, .Some(move anchor), secret)
+        }
+        .Err(other) => .Err(other),
+        .Ok(pair) => .Ok(move pair),
+    }
+    let pair = match move opened {
+        .Ok(value) => move value,
+        .Err(error) => fail Trouble { text: trouble_of(error, plan.folder) },
+    }
+    let (chain, lines) = move pair
+    defer Chain.close(move chain)
+    for line in lines { say(line) }
+    let view = chain.board.view()
+    say("starts at slot ${view.head_slot} with ${view.places.len()} blocks, after ${ms(std.sys.Clock.now() - start)} ms")
+    // Before there are other threads, so that all of them leave these signals to this one.
+    let watcher = try { std.sys.Signals.open([.Int, .Term])? } catch { _ => fail Trouble { text: "can't watch for signals" } }
+    let trouble: Option<str> = .None
+    scope {
+        let run = fork { chain.run() }
+        trouble = if plan.is_fast { try_fast(chain, network, files, watcher) } else { try_live(chain, network, files, watcher) }
+        chain.stop()
+        let why = std.tasks.Task.join_ok(move run)
+        if why is .Some(_) { trouble = why }
+    }
+    let _ = try std.sys.Signals.close(move watcher)
+    let end = chain.board.view()
+    let digits = ""
+    std.enc.push_hex(mut digits, end.head, 32)
+    say("the head is slot ${end.head_slot}, 0x$digits; epoch ${end.finalized.epoch} is final")
+    say(memory_line())
+    if trouble is .Some(why) { fail Trouble { text: why.clone() } }
+}
+
+priv fn was_asked_to_stop(watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    (try std.sys.Signals.try_recv(watcher)) is .Ok(.Some(_))
+}
+
+/// How much memory the program has and had at most, if the system says so in the way of Linux.
+priv fn memory_line() -> str needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read("/proc/self/status") else { return "the system doesn't say how much memory this took" }
+    let text = std.text.from_utf8_lossy(bytes)
+    let found: Vec<str> = []
+    for line in text.split("\n") {
+        if line.starts_with("VmHWM:") { found.push("at most ${line[6..].trim()}") }
+        if line.starts_with("VmRSS:") { found.push("now ${line[6..].trim()}") }
+    }
+    "memory: ${std.text.join(found, ", ")}"
+}
+
+/// Each block comes in its slot, and the chain has had time before that, as it is in a network. Says
+/// how long each takes from its arrival to the new head.
+priv fn try_live(chain: Chain, network: spec.Spec, files: Vec<(u64, str)>, watcher: std.sys.SignalWatcher) -> Option<str>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals } {
+    let from = chain.board.view().head_slot
+    let genesis_ms = chain.board.view().genesis_time_ms
+    let slot_ms = network.slot_duration_ms
+    let first: Vec<u64> = []
+    let others: Vec<u64> = []
+    let added: Vec<u64> = []
+    let ahead: Vec<u64> = []
+    let before = from
+    let count: u64 = 0
+    for (slot, file) in files {
+        if slot <= from { continue }
+        if was_asked_to_stop(watcher) { return .Some("someone asked it to stop at slot $slot") }
+        let signed = match (try read_block(network, file)) {
+            .Ok(value) => value.clone(),
+            .Err(Trouble { text }) => return .Some(text.clone()),
+        }
+        let root = ssz.Ssz.root(signed.message, network.at(network.fork_at(slot / network.slots_per_epoch)))
+        let quiet = std.sys.Clock.now()
+        chain.go_to(genesis_ms + (slot - 1) * slot_ms + QUIET_TIME_MS)
+        if !chain.settle(LONGEST_REPLAY_WAIT_MS) { return .Some("the chain isn't ready before slot $slot") }
+        quiet = std.sys.Clock.now() - quiet
+        chain.go_to(genesis_ms + slot * slot_ms + ARRIVAL_MS)
+        if !chain.settle(LONGEST_REPLAY_WAIT_MS) { return .Some("the chain isn't ready in slot $slot") }
+        // In the epoch that the chain starts with, the gate can't tell who decided on the proposers, and
+        // so takes no blocks from strangers.
+        let origin: Origin = if slot / network.slots_per_epoch == chain.board.view().places[0].slot / network.slots_per_epoch { .Asked } else { .Gossip }
+        let _ = chain.outbox.take()
+        let came = std.sys.Clock.now()
+        if chain.tell(News { ticket: slot, origin, message: .Block(signed.clone()), size: 1 << 17 }) != .Taken { return .Some("the chain doesn't take block $slot") }
+        let is_head = false
+        let in_chain: u64 = 0
+        while !is_head {
+            if std.sys.Clock.now() - came > LONGEST_REPLAY_WAIT_MS * 1_000_000 { return .Some("block $slot isn't the head after $LONGEST_REPLAY_WAIT_MS ms") }
+            let .Some(events) = chain.outbox.next(50) else { return .Some("the chain has ended") }
+            let now = std.sys.Clock.now()
+            for event in events {
+                match event {
+                    .Added { facts, .. } => { if facts.root == root { in_chain = now - came } }
+                    .Head { root: head, .. } => { if head == root { is_head = true } }
+                    .Refused { why, .. } => return .Some("block $slot is refused: $why"),
+                    .Lost { .. } => return .Some("block $slot is lost"),
+                    .Need(_) => return .Some("block $slot waits for something that isn't there"),
+                    .Judged { judgement, .. } => { if judgement != .Accept { return .Some("block $slot isn't one to pass on") } }
+                    .Failed { why } => return .Some(why.clone()),
+                    _ => {}
+                }
+            }
+            if is_head {
+                let time = now - came
+                count += 1
+                say("$slot: the head after ${ms(time)} ms, in the chain after ${ms(in_chain)}; ahead of it ${ms(quiet)} ms")
+                if count > 32 {
+                    if before / network.slots_per_epoch != slot / network.slots_per_epoch { first.push(time) } else { others.push(time) }
+                    added.push(in_chain)
+                    ahead.push(quiet)
+                }
+            }
+        }
+        before = slot
+    }
+    say("$count blocks. After the first 32, from the arrival to the new head:")
+    say("    the ${first.len()} that begin an epoch: ${spread(first)}")
+    say("    the ${others.len()} others: ${spread(others)}")
+    say("    until it was in the chain, all: ${spread(added)}")
+    say("    work ahead of each: ${spread(ahead)}")
+    .None
+}
+
+/// All blocks at once, in parts like those of a search.
+priv fn try_fast(chain: Chain, network: spec.Spec, files: Vec<(u64, str)>, watcher: std.sys.SignalWatcher) -> Option<str>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals } {
+    let from = chain.board.view().head_slot
+    let left: Vec<(u64, str)> = []
+    for (slot, file) in files { if slot > from { left.push((slot, file.clone())) } }
+    if left.is_empty() { return .None }
+    let last = left[left.len() - 1].0
+    chain.go_to(chain.board.view().genesis_time_ms + (last + 1) * network.slot_duration_ms)
+    let start = std.sys.Clock.now()
+    let next: u64 = 0
+    let sent: u64 = 0
+    let done: u64 = 0
+    let blocks: u64 = 0
+    while next < left.len() || done < sent {
+        if was_asked_to_stop(watcher) { return .Some("someone asked it to stop after $blocks blocks") }
+        if next < left.len() && sent - done < MOST_PARTS {
+            let units: Vec<Unit> = []
+            while next < left.len() && units.len() < REPLAY_PART {
+                let signed = match (try read_block(network, left[next].1)) {
+                    .Ok(value) => value.clone(),
+                    .Err(Trouble { text }) => return .Some(text.clone()),
+                }
+                let root = ssz.Ssz.root(signed.message, network.at(network.fork_at(left[next].0 / network.slots_per_epoch)))
+                units.push(Unit { root, block: .Some(signed), envelope: .None, columns: [] })
+                next += 1
+            }
+            sent += 1
+            if chain.inbox.take_in(Part { id: sent, units, size: 1 << 20 }) != .Taken { return .Some("the chain doesn't take a part") }
+            continue
+        }
+        let .Some(events) = chain.outbox.next(50) else { return .Some("the chain has ended") }
+        for event in events {
+            match event {
+                .PartDone { id, done: applied, flaw, .. } => {
+                    done += 1
+                    blocks += applied
+                    if flaw is .Some(_) { return .Some("part $id has a flaw after $applied blocks") }
+                    say("$blocks blocks after ${ms(std.sys.Clock.now() - start)} ms")
+                }
+                .Refused { root, why } => return .Some("block ${short(root)} is refused: $why"),
+                .Failed { why } => return .Some(why.clone()),
+                _ => {}
+            }
+        }
+    }
+    let _ = chain.settle(LONGEST_REPLAY_WAIT_MS)
+    let time = std.sys.Clock.now() - start
+    say("$blocks blocks in ${ms(time)} ms, ${ms(time / std.num.max<u64>(blocks, 1))} ms for each")
+    .None
+}
