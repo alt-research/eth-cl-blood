@@ -1,0 +1,158 @@
+/// Whole nodes on this machine: with their sockets, their files, and all their tasks. One has the chain,
+/// and others get it from there.
+namespace beacon
+
+/// The longest that a node may take to get there, and to end, in milliseconds.
+priv const LONGEST_SYNC_MS: u64 = 20_000
+priv const LONGEST_FAREWELL_MS: u64 = 15_000
+
+/// The key of a node of a test. Everyone knows it.
+priv fn test_key(number: u8) -> [u8; 32] { [number; 32] }
+
+priv fn local_setup(w: World, number: u8, has_quic: bool) -> Setup needs { secp256k1.Native } {
+    let key = test_key(number)
+    let localhost = std.sys.SocketAddr.localhost(0).ip()
+    Setup { network: w.network.clone(), key, name: name_of_key(key) ?? [0; 32], listen: localhost, has_quic, advertised: .Some(localhost), target: 8 }
+}
+
+/// Opens the chain of a node in a folder, with the network's first block, at the time of a test.
+priv fn open_local(folder: str, w: World, setup: Setup, now_ms: u64) -> Option<Chain> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, bls.Blst, std.tasks.Tasks } {
+    let anchor = Anchor { state: share_state(w.made[0].state), block: w.made[0].signed.clone() }
+    let settings = Settings { columns: needed_columns(w.network, setup.name, setup.groups), ..test_settings(w) }
+    let .Ok(pair) = move (try Chain.open(folder, settings, .Some(move anchor), [3; 32])) else { return .None }
+    let (chain, _) = move pair
+    chain.ahead_ms.store(now_ms.to_i64() - std.sys.Clock.wall().ns / 1_000_000, .Relaxed)
+    .Some(move chain)
+}
+
+/// All blocks with all columns that some nodes need.
+priv fn World.parcels_for(w: World, setups: [Setup]) -> Vec<Parcel> {
+    let needed = std.BitSet128.empty()
+    for setup in setups { needed_columns(w.network, setup.name, setup.groups).for_each_set() { index => let _ = needed.set(index) } }
+    let indices: Vec<u64> = []
+    needed.for_each_set() { index => indices.push(index) }
+    let all = w.parcels()
+    for i in 0..all.len() {
+        let slot = all[i].signed.message.slot
+        if all[i].columns.is_empty() { continue }
+        all[i].columns = columns_of(w.rules_at(slot), all[i].signed, all[i].root, all[i].columns[0].kzg_proofs.items.len(), indices)
+    }
+    all
+}
+
+/// Gives a node all that belongs to a chain, in its order.
+priv fn give_all(chain: Chain, all: [Parcel]) needs { std.sys.Clock, std.tasks.Tasks } {
+    for made in all {
+        let _ = chain.tell(News { ticket: 0, origin: .Asked, message: .Block(made.signed.clone()), size: 1000 })
+        if made.envelope is .Some(envelope) { let _ = chain.tell(News { ticket: 0, origin: .Asked, message: .Envelope(envelope.clone()), size: 1000 }) }
+        for column in made.columns { let _ = chain.tell(News { ticket: 0, origin: .Asked, message: .Column { column: column.clone(), subnet: 0 }, size: 1000 }) }
+        nap(1)
+    }
+}
+
+/// Waits until a node has this head. False if it takes too long.
+priv fn wait_for_head(chain: Chain, root: [u8; 32]) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let begun = clock_ms()
+    while chain.board.view().head != root {
+        if clock_ms() - begun > LONGEST_SYNC_MS { return false }
+        nap(5)
+    }
+    true
+}
+
+/// The record of a node that runs.
+priv fn wait_for_record(signs: Signs) -> str needs { std.sys.Clock, std.tasks.Tasks } {
+    let begun = clock_ms()
+    loop {
+        let text = Shared.with_mutex(signs.record) { mut text => text.clone() }
+        if text != "" || clock_ms() - begun > LONGEST_SYNC_MS { return text }
+        nap(1)
+    }
+}
+
+/// One node has a chain, and another one that only knows the first block gets all of it from there.
+/// What went wrong.
+priv fn sync_a_pair(w: World, last: u64, place: str, has_quic: bool) -> str
+    needs {
+        bls.Blst, kzg.Ckzg, secp256k1.Native, libp2p.quic.Engine, libp2p.node.Ends, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio
+        std.tasks.Tasks, Execution
+    } {
+    let first = local_setup(w, 1, has_quic)
+    let second = local_setup(w, 2, has_quic)
+    let now_ms = w.time_of(w.made[last].slot + 1, 100)
+    let .Some(old) = move open_local("$place/old", w, first, now_ms) else { return "the first chain can't be opened" }
+    defer Chain.close(move old)
+    let .Some(new) = move open_local("$place/new", w, second, now_ms) else { return "the second chain can't be opened" }
+    defer Chain.close(move new)
+    let parcels = w.parcels_for([first.clone(), second.clone()])
+    let (one, two) = (Signs.new(), Signs.new())
+    defer Signs.release(move one)
+    defer Signs.release(move two)
+    let root = w.made[last].root
+    let trouble = ""
+    scope {
+        let run_old = fork { try run_node(old, first, one) }
+        give_all(old, parcels)
+        if !wait_for_head(old, root) { trouble = "the first node has another head" }
+        let record = wait_for_record(one)
+        let run_new = fork {
+            let known: Vec<discv5.Record> = []
+            if (try discv5.Record.from_text(record)) is .Ok(found) { known.push(found.clone()) }
+            let setup = Setup { trusted: known, ..second.clone() }
+            try run_node(new, setup, two)
+        }
+        if trouble == "" && !wait_for_head(new, root) {
+            let view = new.board.view()
+            trouble = "the second node has slot ${view.head_slot} for the head, with ${two.peers.load(.Relaxed)} peers"
+        }
+        let before = clock_ms()
+        two.stop.store(true, .Release)
+        let end_new = std.tasks.Task.join_ok(move run_new)
+        one.stop.store(true, .Release)
+        let end_old = std.tasks.Task.join_ok(move run_old)
+        for (name, end) in [("first", end_old), ("second", end_new)] {
+            if trouble != "" { break }
+            match end {
+                .Ok(.Some(why)) => { trouble = "the $name node ended: $why" }
+                .Err(Trouble { text }) => { trouble = "the $name node: $text" }
+                _ => {}
+            }
+        }
+        if trouble == "" && clock_ms() - before > LONGEST_FAREWELL_MS { trouble = "the end took ${clock_ms() - before} ms" }
+    }
+    trouble
+}
+
+/// The same for some fork.
+priv fn sync_in(fork: spec.Fork, has_quic: bool)
+    needs {
+        bls.Blst, kzg.Ckzg, secp256k1.Native, libp2p.quic.Engine, libp2p.node.Ends, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random
+        std.sys.Stdio, std.tasks.Tasks, std.r#test.Asserts, Execution
+    } fails { transition.Invalid, std.sys.IoError } {
+    let (w, last) = long_world(fork, 44)?
+    defer World.release(move w)
+    let folder = std.r#test.TempDir.with_prefix("node")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    std.r#test.assert_eq_str("$fork, QUIC: $has_quic", sync_a_pair(w, last, folder.join("nodes")?, has_quic), "")
+}
+
+@timeout(ms: 180_000)
+test "a node gets the whole chain from another one over TCP: Electra" {
+    provide {
+        std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, bls.Blst, kzg.Ckzg, Nobody, libp2p.node.Ends, libp2p.ngtcp2.Live, secp256k1.Native
+    } { sync_in(.Electra, false)? }
+}
+
+@timeout(ms: 180_000)
+test "a node gets the whole chain from another one over QUIC, with its columns: Fulu" {
+    provide {
+        std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, bls.Blst, kzg.Ckzg, Nobody, libp2p.node.Ends, libp2p.ngtcp2.Live, secp256k1.Native
+    } { sync_in(.Fulu, true)? }
+}
+
+@timeout(ms: 180_000)
+test "a node gets the whole chain from another one over QUIC, with its payloads: Gloas" {
+    provide {
+        std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, bls.Blst, kzg.Ckzg, Nobody, libp2p.node.Ends, libp2p.ngtcp2.Live, secp256k1.Native
+    } { sync_in(.Gloas, true)? }
+}
