@@ -1,0 +1,212 @@
+/// Answers: their heads, and how they get to the client.
+namespace web
+
+/// How much of a long answer is made before it is sent.
+pub const FLOW: u64 = 262_144
+
+/// Answers requests. A server calls this from several tasks at once.
+pub shareable service Handler {
+    /// Called with each head before the body is read: how long the body may be. The server does
+    /// nothing else meanwhile, so this has to be quick.
+    fn allow(head: Head) -> u64 fails { Refusal }
+
+    /// Writes the answer into `answer.body`.
+    fn answer(move request: Request, mut answer: Answer)
+}
+
+/// Sends the parts of long answers while they are still being made.
+pub shareable service Out {
+    /// Call this again and again while a long answer is made. It sends what is there once that is
+    /// `FLOW` bytes, and may wait for the client. Gives false when nobody wants the rest any more.
+    fn flow(mut answer: Answer) -> bool
+}
+
+/// How an answer goes out.
+@derive(Copy)
+priv enum Way {
+    /// It is sent when it is complete.
+    Whole
+    /// The head and some chunks are out.
+    Flowing
+    /// The client is gone, or too much waits to be sent.
+    Broken
+}
+
+/// An answer that is being made. It starts as an empty one with status 200.
+pub linear struct Answer {
+    pub status: u64
+    /// Whoever makes the answer writes here.
+    pub body: std.bytes.Bytes
+    /// More lines for the head.
+    priv lines: str
+    /// Whether only the head was asked for.
+    priv is_head: bool
+    priv takes_chunks: bool
+    /// Whether the connection is closed after this answer.
+    priv goes: bool
+    /// What the client wants to hear of from now on.
+    priv topics: u64
+    priv way: Way
+    /// Whether this is one of the answers that may keep a worker for long.
+    priv has_turn: bool
+    /// Where the answer goes, if not to a test.
+    priv wire: Option<Wire>
+}
+
+priv fn new_answer(head: Head, move wire: Option<Wire>) -> Answer {
+    Answer {
+        status: 200,
+        body: std.bytes.Bytes.new(),
+        lines: "",
+        is_head: head.method is .Head,
+        takes_chunks: head.takes_chunks,
+        goes: !head.stays,
+        topics: 0,
+        way: .Whole,
+        has_turn: false,
+        wire: move wire,
+    }
+}
+
+/// Adds a line to the head. Neither part may come from a stranger.
+pub fn Answer.field(mut a: Answer, name: str, value: str) {
+    a.lines.push(name)
+    a.lines.push(": ")
+    a.lines.push(value)
+    a.lines.push("\r\n")
+}
+
+/// Says what kind of thing the body is.
+pub fn Answer.kind(mut a: Answer, kind: str) { a.field("Content-Type", kind) }
+
+/// Answers with an error and nothing else, in the form that the Beacon API has for them.
+pub fn Answer.refuse(mut a: Answer, status: u64, why: str) {
+    a.status = status
+    a.topics = 0
+    a.lines = ""
+    a.kind("application/json")
+    a.body.clear()
+    push_refusal(mut a.body, status, why)
+}
+
+priv fn push_refusal(mut body: std.bytes.Bytes, status: u64, why: str) {
+    body.push_str("{\"code\":")
+    body.push_u64(status)
+    body.push_str(",\"message\":")
+    std.json.push_str(mut body, why)
+    body.push_byte('}')
+}
+
+/// Keeps the client, and sends it the news of these topics, a bit for each. The body is sent first.
+pub fn Answer.listen(mut a: Answer, topics: u64) {
+    a.kind("text/event-stream")
+    a.field("Cache-Control", "no-cache")
+    a.topics = topics
+}
+
+/// What a client gets, for tests that have no server.
+pub struct Reply {
+    pub status: u64
+    pub fields: Vec<Field>
+    pub body: std.bytes.Bytes
+    /// What the client would hear of.
+    pub topics: u64
+}
+
+/// The first field with this name, which has to be in small letters.
+pub fn Reply.field(r: Reply, name: str) -> Option<view str> from { r } { find_field(r.fields, name) }
+
+/// Asks the handler as a client would, but without a server.
+pub fn ask(method: str, target: str, fields: str, body: [u8]) -> Reply needs { Handler } fails { Refusal } {
+    let text = "$method $target HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body.len()}\r\n$fields\r\n"
+    let head = read_head(text)?
+    if body.len() > Handler.allow(head)? { fail Refusal { status: 413, why: "the body is too long" } }
+    let content = std.bytes.Bytes.with_capacity(body.len())
+    content.push_bytes(body)
+    let answer = new_answer(head, .None)
+    Handler.answer(Request { head: move head, body: move content }, mut answer)
+    let Answer { status, body: said, lines, topics, wire, .. } = move answer
+    // There is no wire, but the compiler can't know that.
+    if move wire is .Some(some) { let _ = std.os.into_raw(release_wire(move some)) }
+    Reply { status, fields: read_fields(lines)?, body: move said, topics }
+}
+
+/// The words that go with a status.
+pub fn reason(status: u64) -> str {
+    match status {
+        200 => "OK",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        408 => "Request Timeout",
+        410 => "Gone",
+        413 => "Content Too Large",
+        415 => "Unsupported Media Type",
+        417 => "Expectation Failed",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        505 => "HTTP Version Not Supported",
+        _ => "Unknown",
+    }
+}
+
+/// How long the body is that comes after a head.
+@derive(Copy)
+priv enum Measure { Sized(u64), Chunks, UntilEnd }
+
+/// Writes a head with its empty line.
+priv fn push_head(mut out: std.bytes.Bytes, status: u64, now: std.time.Timestamp, lines: str, measure: Measure, goes: bool) {
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status)
+    out.push_byte(' ')
+    out.push_str(reason(status))
+    out.push_str("\r\nDate: ")
+    push_date(mut out, now)
+    out.push_str("\r\n")
+    out.push_str(lines)
+    match measure {
+        .Sized(size) => {
+            // An answer without content has no length either.
+            if status != 204 && status >= 200 {
+                out.push_str("Content-Length: ")
+                out.push_u64(size)
+                out.push_str("\r\n")
+            }
+        }
+        .Chunks => out.push_str("Transfer-Encoding: chunked\r\n"),
+        .UntilEnd => {}
+    }
+    out.push_str(if goes { "Connection: close\r\n\r\n" } else { "\r\n" })
+}
+
+/// The date as heads have it, such as "Sun, 06 Nov 1994 08:49:37 GMT".
+priv fn push_date(mut out: std.bytes.Bytes, now: std.time.Timestamp) {
+    let at = std.time.utc(now)
+    out.push_str(std.time.weekday_short(std.time.weekday(at.date)))
+    out.push_str(", ")
+    push_two(mut out, at.date.day.to_u64())
+    out.push_byte(' ')
+    out.push_str(std.time.month_short(at.date.month))
+    out.push_byte(' ')
+    out.push_u64(at.date.year.to_u64())
+    out.push_byte(' ')
+    push_two(mut out, at.time.hour.to_u64())
+    out.push_byte(':')
+    push_two(mut out, at.time.minute.to_u64())
+    out.push_byte(':')
+    push_two(mut out, at.time.second.to_u64())
+    out.push_str(" GMT")
+}
+
+priv fn push_two(mut out: std.bytes.Bytes, number: u64) {
+    if number < 10 { out.push_byte('0') }
+    out.push_u64(number)
+}
