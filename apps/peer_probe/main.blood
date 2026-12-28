@@ -5,11 +5,15 @@
 /// `/udp/9001/quic-v1/p2p/16Uiu2...`, or a record (`enr:...`). With a record it is QUIC first, and TCP
 /// if that takes too long, unless `tcp:` or `quic:` before it says which.
 /// `peer_probe knock PEER...` only shows how far a connection over TCP gets with each, and who it is.
+/// With `keep=FOLDER` before the peers, all that each sends is written to a file there.
+/// `peer_probe judge NETWORK STATE BLOCK FILE...` checks such files afterwards, in the order in which they
+/// were written, with the folder of the network, a state, and the last block until that state. A file that
+/// ends with `.ssz` is a single block that is missing in the others, or a payload if its name starts with that word.
 /// `peer_probe listen CHAIN SECONDS` waits for peers at two ports of 127.0.0.1 that the system picks,
 /// and shows the addresses and the record that they need to dial it.
 ///
 /// CHAIN is what this program says that it knows, and it has to be true: the folder of a network
-/// with its `config.yaml` and `genesis.ssz`, or `hoodi,FOLDER,EPOCH` with a folder of blocks
+/// with its `config.yaml` and `genesis.ssz`, or `NETWORK,FOLDER,EPOCH` with that or `hoodi`, a folder of blocks
 /// `SLOT.ssz` in a row and the last epoch that is final by them.
 namespace peer_probe
 
@@ -19,7 +23,7 @@ priv const PATIENCE: u64 = 20_000
 fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$text\n")? }
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: peer_probe dial CHAIN SECONDS PEER... | knock PEER... | listen CHAIN SECONDS\nCHAIN: FOLDER | hoodi,BLOCKS,EPOCH")
+    std.sys.Stdio.eprintln("usage: peer_probe dial CHAIN SECONDS [keep=FOLDER] PEER... | knock PEER... | listen CHAIN SECONDS | judge NETWORK STATE BLOCK FILE...\nCHAIN: NETWORK | NETWORK,BLOCKS,EPOCH\nNETWORK: hoodi | FOLDER")
     2
 }
 
@@ -29,11 +33,11 @@ priv fn time() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000
 priv fn read_chain(text: str) -> Chain needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
     let parts = text.split(",")
     if parts.len() == 1 {
-        let n = try { network_config.read_folder(text)? } catch { network_config.BadConfig { why } => fail Trouble { text: why } }
+        let n = read_network(text)?
         return from_genesis(mut n, text, time())?
     }
     if parts.len() != 3 { fail Trouble { text: "not a chain: $text" } }
-    let .Some(n) = network_config.built_in(parts[0]) else { fail Trouble { text: "no network is called ${parts[0]}" } }
+    let n = read_network(parts[0])?
     let epoch = try { std.num.parse_u64(parts[2])? } catch { _ => fail Trouble { text: "not an epoch: ${parts[2]}" } }
     from_blocks(n, parts[1], epoch, time())?
 }
@@ -92,8 +96,8 @@ fn fork_entry(c: Chain) -> Vec<u8> {
 priv fn own_record(key: secp256k1.SecretKey, c: Chain, tcp: std.sys.SocketAddr, quic: Option<std.sys.SocketAddr>) -> Option<str> needs { secp256k1.Native } {
     let entries = discv5.Entries.new()
     entries.set("eth2", fork_entry(c))
-    entries.set("attnets", [0; 8])
-    entries.set("syncnets", [0])
+    entries.set("attnets", vote_bits(c.s))
+    if !c.s.has(.Izar) { entries.set("syncnets", [0]) }
     entries.set_number("cgc", c.s.custody_requirement)
     for name in ["udp", "tcp"] { entries.set_address(name, tcp) }
     if quic is .Some(quic) { entries.set_address("quic", quic) }
@@ -141,7 +145,7 @@ priv fn read_places(args: [str]) -> Option<Vec<Place>> needs { std.sys.Stdio, se
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host, std.tasks.PoolTasks, libp2p.node.Ends, libp2p.ngtcp2.Live, secp256k1.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bls.Blst, kzg.Ckzg, libp2p.node.Ends, libp2p.ngtcp2.Live, secp256k1.Native } {
         let args = std.os.args()
         let .Some(key) = move secp256k1.SecretKey.read(libp2p.node.entropy()?) else { return 1 }
         defer key.wipe()
@@ -157,8 +161,23 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             }
             return if count == places.len() { 0 } else { 1 }
         }
+        if args.len() > 4 && args[0] == "judge" {
+            let faults = try { judge(args[1], args[2], args[3], args[4..])? } catch {
+                Trouble { text } => {
+                    std.sys.Stdio.eprintln(text)
+                    return 2
+                }
+                e => fail e,
+            }
+            return if faults == 0 { 0 } else { 1 }
+        }
         if args.len() < 3 || args[0] != "dial" && args[0] != "listen" { return usage() }
         let is_dialing = args[0] == "dial"
+        let tapes: Option<str> = .None
+        if is_dialing && args.len() > 3 && args[3].starts_with("keep=") {
+            tapes = .Some(args[3][5..].clone())
+            let _ = try args.remove(3)
+        }
         if is_dialing != (args.len() > 3) { return usage() }
         let .Some(seconds) = (try std.num.parse_u64(args[2])).ok() else { return usage() }
         let .Some(places) = read_places(args[3..]) else { return 2 }
@@ -177,7 +196,8 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let host = libp2p.node.Host.new(key, libp2p.node.entropy()?, settings, c.s, libp2p.gossip.Config.new(pace), now)
         let id = host.id
         host.gossip.digests = [c.digest()]
-        for topic in [libp2p.gossip.Topic.Block, .Aggregate] { let _ = host.gossip.subscribe(c.digest(), topic, topic.config(pace, 1.0), now) }
+        let columns = columns_of(c.s, discv5.NodeId.of(key.public_key()).bytes)
+        for topic in topics_of(c.s, columns) { let _ = host.gossip.subscribe(c.digest(), topic, topic.config(pace, 1.0), now) }
         let n = move libp2p.node.Node.open(move host, if is_dialing { .None } else { .Some(std.sys.SocketAddr.localhost(0)) })?
         defer n.close()
         let at = if is_dialing { own_socket(places) } else { std.sys.SocketAddr.localhost(0) }
@@ -189,9 +209,12 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             for i in 0..places.len() {
                 let start = libp2p.node.clock()
                 let one: Vec<Talk> = [Talk.new(n.dial(places[i].tcp, places[i].quic, places[i].id)?, "peer ${i + 1}", start)]
+                if tapes.is_some() { one[0].tape = .Some([]) }
+                let begun = time()
                 talk(mut n, c, mut one, start + seconds * 1000, true)?
                 for line in one[0].report() { say(line)? }
                 faults += one[0].faults.len()
+                if tapes is .Some(folder) { if one[0].tape is .Some(tape) { std.sys.Fs.write("$folder/$begun.tape", tape)? } }
             }
             return if faults == 0 { 0 } else { 1 }
         }
