@@ -187,11 +187,18 @@ All 403 blocks of Hoodi (1.74 million validators) and 423 of Sepolia (2,089) giv
 
 "Before" had the block and its signatures one after the other. An EPYC 7B12 with 32 threads on 16 cores ran these at the lowest priority, and both programs took turns three times within ten minutes, each only when the load average was below 3. With one thread there was one run each.
 
-With the committees and the next epoch made ahead, six threads took 12.9 ms for a usual block before and take @AU@ now, and 13.3 and @AF@ for the first of an epoch.
+With the committees and the next epoch made ahead, six threads took 12.9 and 12.7 ms for a usual block before, and take 6.6 and 6.8 now. The first of an epoch took 13.3 and 13.9, and takes 6.8 and 7.1.
 
-The parts of one run each on Hoodi, medians in milliseconds. The second program can also do its steps one after the other (`apart`), which shows what each takes:
+The parts of a block of Hoodi with the program from before, which did one after the other, medians in milliseconds:
 
-@PARTS@
+| | A block, 1 thread | A block, 6 threads | First of an epoch, 1 thread | First of an epoch, 6 threads |
+|---|---|---|---|---|
+| Slots before it | 0 | 0.1 | 97 | 54 |
+| The block itself | 4.0 | 4.2 | 4.2 | 4.4 |
+| Root of the state | 7.5 | 3.7 | 62 | 18 |
+| Public keys | 14 | 3.9 | 14 | 3.9 |
+| The same, if the committees were added up ahead | | 2.0 | | 2.2 |
+| Signatures | 5.7 | 2.3 | 5.7 | 2.3 |
 
 What can be done before a block comes: `Context.learn_committees_parallel` adds up a slot's committees, 3.5 ms with six threads. `Store.prepare_epoch_parallel` takes the head's state over the end of its epoch, and hashes it there. That took 78 ms with six threads, so a node can do it late in the epoch's last slot. A block only gets that state if it builds on the block that was the head then, and the state root in the block is still compared. If another block comes after all, its epoch's end is done as always.
 
@@ -212,7 +219,7 @@ What is still slow:
 
 - **The first root** of a state that was just read. It takes 2.1 s for Hoodi on one thread and 0.44 s on six.
 - **The first block of an epoch**, if nobody prepared it. The longest single steps are the shuffle, which has one thread, and writing the balances back.
-- **One thread.** Adding up keys takes about half of the time of a usual block of Hoodi, and more vectors in blst's arithmetic would be needed to change that.
+- **One thread.** Adding up keys takes 14 ms of a usual block of Hoodi, nearly all of it in blst's multiplications.
 - **Small networks.** A block of Sepolia has few keys and few changes. Nearly all of its time are the pairings of two batches, the proposer's and all others, so more threads change little.
 - **Hashes of SHA-256** are made one pair at a time or eight at once in vectors, which take 113 and 84 ns for a pair. Two at once with the processor's own instructions for it, as some libraries do, could be faster than both. That isn't built.
 
@@ -224,10 +231,10 @@ Our Rattle client's newest version applies a block of Hoodi in 6.9 to 7.0 ms wit
 
 | | Threads | A block | First of an epoch |
 |---|---|---|---|
-| Before | 1 | @O1U | @O1F |
-| Now | 1 | @N1U | @N1F |
-| Before | 6 | @O6U | @O6F |
-| Now | 6 | @N6U | @N6F |
+| Before | 1 | 21, 21, 22 | 44, 46, 48 |
+| Now | 1 | 15, 14, 13 | 33, 29, 28 |
+| Before | 6 | 10.9, 11.0, 10.6 | 33, 33, 32 |
+| Now | 6 | 5.8, 5.6, 6.1 | 19, 19, 20 |
 
 What made the difference: eight signatures are checked [side by side](#signatures), the attesting set of an epoch draws the hashes of its many lots together (1.7 ms in place of 7.7), and signatures are checked beside the block. With one thread, most of what is left is the root of the block's body, 2.2 ms for all its signatures, and Keccak. Our Rattle client took 35 ms for each of these blocks on one thread in an earlier run.
 
