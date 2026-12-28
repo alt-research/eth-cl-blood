@@ -1,0 +1,193 @@
+/// Asks the beacon nodes. One that is slow or wrong never keeps the others from being heard.
+namespace validator
+
+/// How long one answer may be: a block with all its blobs, or the duties of very many validators.
+priv const MOST_BODY: u64 = 67_108_864
+/// How long to wait before all nodes are asked once more, in milliseconds.
+priv const PAUSE: u64 = 250
+/// How often someone who waits looks again.
+priv const LOOK: u64 = 10
+
+/// What a node said.
+@derive(Eq)
+pub struct Answer {
+    pub status: u64
+    pub body: Vec<u8> = []
+    /// The fork of what it gives, if it says so.
+    pub fork: Option<spec.Fork> = .None
+    /// Whether a block came with its payload's hash only.
+    pub is_blinded: bool = false
+}
+
+/// A node can't be reached, or doesn't answer in time.
+@derive(Eq, Show)
+pub struct Silence { pub why: str }
+
+/// The way to the nodes, which are known by their place in the list. Tests put others here.
+pub shareable service Nodes {
+    /// Asks once, and waits at most `time` milliseconds.
+    fn ask(node: u64, request: validator_core.Request, time: u64) -> Answer fails { Silence }
+    /// Hears a node's news, one after another, until it goes away or says nothing for `patience`
+    /// milliseconds.
+    fn listen(node: u64, path: str, patience: u64, hear: |view str, view str| -> ()) fails { Silence }
+}
+
+priv fn silence(move failure: web.Failure) -> Silence {
+    Silence {
+        why: match failure {
+            .Unusable { why } => why.clone(),
+            .Away { why } => "it can't be reached: $why",
+            .Broken => "it hung up",
+            .TooLate => "it took too long",
+            .Strange { why } => "its answer can't be understood: $why",
+            .Refused { status } => "it answered $status",
+            .TooLong => "its answer is too long",
+        }
+    }
+}
+
+priv fn is_true(reply: web.Reply, name: str) -> bool {
+    let .Some(said) = reply.field(name) else { return false }
+    std.text.eq_ignore_ascii_case(said, "true")
+}
+
+/// The nodes at these addresses. Each question has a connection of its own, so none waits for
+/// another's answer.
+pub layer Nodes.Web(move addresses: Vec<str>): Nodes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    fn ask(node: u64, request: validator_core.Request, time: u64) -> Answer fails { Silence } {
+        let fields: Vec<web.Field> = [
+            web.Field { name: "Accept", value: if request.wants_ssz { "application/octet-stream" } else { "application/json" } },
+            web.Field { name: "Content-Type", value: if request.is_ssz { "application/octet-stream" } else { "application/json" } },
+        ]
+        if request.fork is .Some(fork) { fields.push(web.Field { name: "Eth-Consensus-Version", value: fork.name() }) }
+        if request.has_blobs { fields.push(web.Field { name: "Eth-Blob-Data-Included", value: "true" }) }
+        try {
+            let client = move web.Client.open(addresses[node], web.Limits { most_body: MOST_BODY })?
+            defer web.Client.close(move client)
+            let reply = client.call(request.method, request.path, fields, request.body, time)?
+            let name: str = match reply.field("Eth-Consensus-Version") { .Some(name) => name.to_owned(), .None => "" }
+            let fork = spec.Fork.from_name(std.text.ascii_lower_str(name))
+            Answer { status: reply.status, fork, is_blinded: is_true(reply, "Eth-Execution-Payload-Blinded"), body: std.bytes.Bytes.into_vec(move reply.body) }
+        } catch { failure => fail silence(move failure) }
+    }
+
+    fn listen(node: u64, path: str, patience: u64, hear: |view str, view str| -> ()) fails { Silence } {
+        try {
+            let client = move web.Client.open(addresses[node], web.Limits { most_body: 1_048_576 })?
+            defer web.Client.close(move client)
+            let listening = move client.listen(path, 4_000)?
+            defer web.Listening.close(move listening)
+            while listening.next(patience)? is .Some(word) { hear(word.name, word.data) }
+        } catch { failure => fail silence(move failure) }
+        fail Silence { why: "it said nothing for a long time" }
+    }
+}
+
+/// Milliseconds since 1970.
+pub fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// Waits some milliseconds. False if the program ends meanwhile.
+pub fn pause(time: u64) -> bool needs { std.tasks.Tasks } {
+    try { std.tasks.sleep(std.time.Duration { ns: time.to_i64() * 1_000_000 })?; true } catch { std.tasks.Cancelled { .. } => false }
+}
+
+/// Waits for a time. False if the program ends before.
+pub fn wait_until(desk: Desk, time: u64) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    while !desk.is_over() {
+        let now = now_ms()
+        if now >= time { return true }
+        // The clock can be set anew meanwhile, and the program can end.
+        if !pause(std.num.min(time - now, 200)) { return false }
+    }
+    false
+}
+
+/// What went wrong with a node's answer.
+priv fn refusal_of(answer: Answer) -> str { "it answered ${answer.status}: ${validator_core.read_error(answer.body)}" }
+
+/// Asks some nodes at the same time, each `patience` milliseconds after the one before it, or once
+/// all before it have failed. Gives the first good answer, and whose it is.
+priv fn ask_first(desk: Desk, nodes: [u64], request: validator_core.Request, patience: u64, until: u64) -> Result<(u64, Answer), str>
+    needs { Nodes, std.sys.Clock, std.tasks.Tasks } {
+    let start = now_ms()
+    let failed = std.sync.Atomic.new(0u64)
+    std.tasks.race_n_ok(nodes.len(), nodes.len()) { i =>
+        while failed.load(.Acquire) < i && now_ms() < start + i * patience {
+            if !pause(LOOK) { return .Err("the program ends") }
+        }
+        let now = now_ms()
+        if now >= until { return .Err("it's too late") }
+        let why = try {
+            let answer = Nodes.ask(nodes[i], request, until - now)?
+            if answer.status >= 200 && answer.status <= 299 { return .Ok((nodes[i], move answer)) }
+            refusal_of(answer)
+        } catch { Silence { why } => why }
+        let _ = failed.fetch_add(1, .AcqRel)
+        .Err("node ${nodes[i] + 1}: $why")
+    }
+}
+
+/// Asks the nodes until one gives something that `read` takes, and gives that. The best node is
+/// first. The next one is asked when all before it have failed, or `patience` milliseconds after it.
+/// When none has something good, all are asked again, until `until`.
+pub fn ask_any<T>(desk: Desk, request: validator_core.Request, patience: u64, until: u64, read: |Answer| -> Result<T, str>) -> Result<T, str>
+    needs { Nodes, std.sys.Clock, std.tasks.Tasks } {
+    let last = "no node can be used now"
+    while !desk.is_over() && now_ms() < until {
+        let left = desk.book.with { book => book.usable(now_ms()) }
+        while !left.is_empty() {
+            match ask_first(desk, left, request, patience, until) {
+                .Ok((node, answer)) => {
+                    match read(answer) {
+                        .Ok(value) => return .Ok(move value),
+                        .Err(why) => { last = "node ${node + 1}: $why" }
+                    }
+                    // Another one may know better.
+                    left.retain { other => other != node }
+                }
+                .Err(why) => { last = why; break }
+            }
+        }
+        if now_ms() + PAUSE >= until || !pause(PAUSE) { break }
+    }
+    .Err(last)
+}
+
+/// What became of something that was sent to all nodes.
+@derive(Eq, Show)
+pub struct Told {
+    /// How many took it.
+    pub count: u64
+    /// When the first one did.
+    pub at: u64
+    /// Why another one didn't.
+    pub why: str
+}
+
+/// Sends something to all nodes at the same time, and once more to those that can't be reached,
+/// until `until`. A node that has read it and says no isn't asked again.
+pub fn tell_all(desk: Desk, request: validator_core.Request, until: u64) -> Told
+    needs { Nodes, std.sys.Clock, std.tasks.Tasks } {
+    let nodes = desk.book.with { book => book.known() }
+    if nodes.is_empty() { return Told { count: 0, at: 0, why: "no node is there" } }
+    let taken = std.sync.Atomic.new(0u64)
+    let first = std.sync.Atomic.new(0u64)
+    let refusal = std.sync.Mutex.new("")
+    std.tasks.for_n_unordered(nodes.len(), nodes.len()) { i =>
+        while true {
+            let now = now_ms()
+            if now >= until { break }
+            let (why, is_final) = try {
+                let answer = Nodes.ask(nodes[i], request, until - now)?
+                if answer.status >= 200 && answer.status <= 299 {
+                    if taken.fetch_add(1, .AcqRel) == 0 { first.store(now_ms(), .Release) }
+                    return
+                }
+                (refusal_of(answer), answer.status >= 400 && answer.status < 500)
+            } catch { Silence { why } => (why, false) }
+            refusal.with { mut said => { said = "node ${nodes[i] + 1}: $why" } }
+            if is_final || now_ms() + PAUSE >= until || !pause(PAUSE) { break }
+        }
+    }
+    Told { count: taken.load(.Acquire), at: first.load(.Acquire), why: std.sync.Mutex.into_inner(move refusal) }
+}

@@ -1,0 +1,132 @@
+/// The validator client: does what validators have to do, with the help of beacon nodes.
+///
+/// It holds the keys and signs, and never signs anything that could get a validator slashed: see
+/// `pkg/validator_core`. The nodes know the chain.
+namespace validator
+
+/// Why the program can't begin, or ended.
+@derive(Eq, Show)
+pub struct Ending { pub why: str }
+
+/// The network, from the first node that says it. Waits for one if none is up.
+priv fn find_network(node_count: u64) -> Network needs { Nodes, Diary, std.tasks.Tasks } fails { Ending } {
+    let last = ""
+    while true {
+        for node in 0..node_count {
+            match network_of(node) {
+                .Ok(network) => return network.clone(),
+                .Err(why) => {
+                    let line = "node ${node + 1} doesn't say which network it is of: $why"
+                    if node == 0 && line != last { Diary.write(line); last = line }
+                }
+            }
+        }
+        if !pause(2_000) { break }
+    }
+    fail Ending { why: "stopped" }
+}
+
+priv fn why_no_record(trouble: slashing_protection.Trouble, folder: str) -> str {
+    match trouble {
+        .Locked => "another validator client uses $folder",
+        .Missing => "$folder has no record of what these keys have signed. If they have signed elsewhere, import that first. Only for keys that never signed anything, use --init-slashing-protection",
+        other => "the record of what was signed can't be used: $other",
+    }
+}
+
+/// Opens the record of what was signed, which only one program at a time can have.
+priv fn open_record(options: Options, chain: validator_core.Chain) -> validator_core.Guard
+    needs { std.sys.Fs } fails { Ending } {
+    // What is taken in from elsewhere may well be the first thing here.
+    let may_begin = options.is_new || options.command is .Import { .. }
+    try { move validator_core.Guard.open(options.data, chain, if may_begin { .OldOrNew } else { .Old })? } catch {
+        trouble => fail Ending { why: why_no_record(trouble, options.data) }
+    }
+}
+
+priv fn take_in(mut guard: validator_core.Guard, file: str) needs { std.sys.Fs, Diary } fails { Ending } {
+    let text = try { std.sys.Fs.read_text(file)? } catch { _ => fail Ending { why: "$file can't be read" } }
+    try { guard.import(text)? } catch { bad => fail Ending { why: "$file can't be taken in: $bad" } }
+    Diary.write("everything in $file is in the record now")
+}
+
+priv fn give_out(guard: validator_core.Guard, file: str) needs { std.sys.Fs, Diary } fails { Ending } {
+    try { std.sys.Fs.write_durable(file, std.bytes.of_str(guard.export()), .Stable)? } catch {
+        error => fail Ending { why: "$file can't be written: $error" }
+    }
+    Diary.write("the record is in $file. Use the keys in one place only")
+}
+
+/// Keeps other programs from using the same keys with another record.
+priv fn lock_keys(folder: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { Ending } {
+    let lock = try { move std.sys.Fs.try_lock_path("$folder/validator.lock")? } catch {
+        error => fail Ending { why: "the folder of the keys can't be locked: $error" }
+    }
+    let .Some(lock) = move lock else { fail Ending { why: "another validator client uses the keys in $folder" } }
+    lock
+}
+
+/// Does what the options say.
+pub fn start(options: Options)
+    needs { Nodes, validator_core.Signer, Diary, bls.Blst, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Ending } {
+    let network = find_network(options.nodes.len())?
+    let chain = validator_core.Chain { spec: network.spec.clone(), genesis_validators_root: network.genesis.validators_root }
+    let clock = validator_core.Clock.new(chain.spec, network.genesis.time)
+    let guard = move open_record(options, chain)?
+    if options.command != .Run {
+        defer validator_core.Guard.close(move guard)
+        match options.command {
+            .Import { file } => take_in(mut guard, file)?,
+            .Export { file } => give_out(guard, file)?,
+            .Run => {}
+        }
+        return
+    }
+
+    let guard = std.sync.Mutex.new(move guard)
+    defer validator_core.Guard.close(std.sync.Mutex.into_inner(move guard))
+    let lock = move lock_keys(options.keys)?
+    defer lock.release()
+    let keys = std.sync.Mutex.new(validator_core.Keys.new())
+    defer validator_core.Keys.close(std.sync.Mutex.into_inner(move keys))
+    let count = try { load_keys(keys, options.keys, options.passwords)? } catch { BadKeys { why } => fail Ending { why } }
+
+    let now = clock.slot_at(now_ms())
+    let epoch = clock.epoch_of(now ?? 0)
+    if chain.spec.fork_at(epoch) < spec.Fork.Electra { fail Ending { why: "the network is at a fork before Electra, which this program can't take part in" } }
+    let was_cut = guard.with { guard => guard.was_cut() }
+    let pubkeys: Vec<[u8; 48]> = keys.with { keys => keys.pubkeys() }
+    let plan = make_plan(options, chain, clock, pubkeys, now, was_cut)
+    Diary.write("$count keys, slot ${now ?? 0} of epoch $epoch, fork ${chain.spec.fork_at(epoch).name()}")
+    if was_cut { Diary.write("the last run was cut off while it wrote, so blocks and votes begin with epoch ${epoch + 1}") }
+    if chain.spec.epochs[spec.Fork.Izar.index()] != spec.FAR_FUTURE {
+        Diary.write("from epoch ${chain.spec.epochs[spec.Fork.Izar.index()]} on, Izar asks for post-quantum keys, with which this program can't sign yet")
+    }
+    let lookout = validator_core.Lookout.new(options.looks_out)
+    lookout.add(pubkeys, if now is .Some(_) { .Some(epoch) } else { .None })
+    if options.looks_out { Diary.write("nothing is signed before the network was silent about these keys for an epoch") }
+    let book = std.sync.Mutex.new(Book.new(options.nodes.len(), move lookout))
+    defer { let _ = std.sync.Mutex.into_inner(move book) }
+    fail Ending { why: run(Desk { plan, book, guard, keys }) }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, bls.Blst, validator_core.Signer.Local } {
+        let args = std.os.args()
+        if args.is_empty() || args[0] == "help" || args[0] == "--help" {
+            std.sys.Stdio.eprintln(USAGE)
+            return if args.is_empty() { 2 } else { 0 }
+        }
+        let options = try { read_options(args)? } catch { BadOptions { why } => {
+            std.sys.Stdio.eprintln("validator: $why")
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        } }
+        provide { Nodes.Web(options.nodes.clone()), Diary.Printed } {
+            try { start(options)?; 0 } catch { Ending { why } => {
+                Diary.write("validator: $why")
+                1
+            } }
+        }
+    }
+}

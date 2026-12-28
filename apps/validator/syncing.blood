@@ -1,0 +1,139 @@
+/// The sync committee: some validators sign every head for about a day, for light clients.
+namespace validator
+
+priv fn sync_duties(desk: Desk, slot: u64) -> Vec<validator_core.SyncDuty> {
+    let period = desk.plan.chain.sync_period(slot)
+    desk.book.with { book =>
+        let duties = book.duties.sync_of(period)
+        duties.retain { duty => book.lookout.may_sign(duty.pubkey) }
+        duties
+    }
+}
+
+priv fn has_sync_committee(desk: Desk, slot: u64) -> bool {
+    let fork = desk.plan.chain.fork_of(slot)
+    fork >= spec.Fork.Altair && fork < spec.Fork.Izar
+}
+
+/// The head that is signed: the slot's block if it came, or else what a node has now.
+priv fn head_to_sign(desk: Desk, slot: u64, until: u64) -> Result<[u8; 32], str>
+    needs { Nodes, std.sys.Clock, std.tasks.Tasks } {
+    if desk.head_of(slot) is .Some(root) { return .Ok(root) }
+    let heads = desk.book.with { book => book.heads.clone() }
+    ask_any<[u8; 32]>(desk, validator_core.ask_tip(), PATIENCE, until) { answer =>
+        let tip = try { validator_core.read_tip(answer.body)? } catch { validator_core.BadAnswer { why } => return .Err(why) }
+        if tip.is_optimistic { return .Err("its head isn't checked yet") }
+        if heads.slot_of(tip.root) is .Some(of) && of > slot { return .Err("its head is of a later slot") }
+        .Ok(tip.root)
+    }
+}
+
+/// Signs the head in a slot.
+pub fn sync_in(desk: Desk, slot: u64) needs { Nodes, validator_core.Signer, Diary, std.sys.Clock, std.tasks.Tasks } {
+    let chain: view validator_core.Chain = desk.plan.chain
+    let clock = desk.plan.clock
+    if !has_sync_committee(desk, slot) { return }
+    if !wait_for_head(desk, slot, clock.due(chain.spec, slot, .SyncMessage)) { return }
+    let duties = sync_duties(desk, slot)
+    if duties.is_empty() { return }
+    let end = clock.end_of(slot)
+    let head = match head_to_sign(desk, slot, end) {
+        .Ok(root) => root,
+        .Err(why) => { Diary.write("slot $slot: the sync committee signs nothing: $why"); return }
+    }
+    desk.book.with { mut book =>
+        duties.retain { duty => book.done.first(.SyncMessage, slot, duty.validator_index) }
+        book.sync_roots.retain { old => old.0 + SLOTS > slot }
+        book.sync_roots.push((slot, head))
+    }
+    let asked: Vec<([u8; 48], validator_core.Harmless)> = []
+    for duty in duties { asked.push((duty.pubkey, chain.sync_message(slot, head))) }
+    let signatures = sign_harmless(desk, asked)
+    let messages: Vec<types.SyncCommitteeMessage> = []
+    for i in 0..duties.len() {
+        if signatures[i] is .Some(signature) {
+            messages.push(types.SyncCommitteeMessage { slot, beacon_block_root: head, validator_index: duties[i].validator_index, signature })
+        }
+    }
+    if messages.is_empty() { return }
+    let told = tell_all(desk, validator_core.send_sync_messages(messages), end)
+    say_told(desk, slot, "${messages.len()} signatures of the sync committee", told)
+}
+
+/// Someone who adds up a quarter of the committee's signatures.
+@derive(Copy)
+priv struct Adder { index: u64, pubkey: [u8; 48], subcommittee: u64, proof: [u8; 96] }
+
+/// The adders of a slot. Whether one is, its signature tells.
+priv fn find_adders(desk: Desk, s: spec.Spec, slot: u64) -> Vec<Adder> needs { validator_core.Signer } {
+    let asked: Vec<([u8; 48], validator_core.Harmless)> = []
+    let adders: Vec<Adder> = []
+    for duty in sync_duties(desk, slot) {
+        for subcommittee in duty.subcommittees(s) {
+            asked.push((duty.pubkey, desk.plan.chain.sync_selection(slot, subcommittee)))
+            adders.push(Adder { index: duty.validator_index, pubkey: duty.pubkey, subcommittee, proof: [0; 96] })
+        }
+    }
+    let proofs = sign_harmless(desk, asked)
+    let found: Vec<Adder> = []
+    for i in 0..adders.len() {
+        let .Some(proof) = proofs[i] else { continue }
+        if !validator_core.is_sync_aggregator(s, proof) { continue }
+        let one = adders[i]
+        one.proof = proof
+        found.push(one)
+    }
+    found
+}
+
+/// Gives the sums of the committee's signatures in a slot.
+pub fn contribute_in(desk: Desk, slot: u64) needs { Nodes, validator_core.Signer, Diary, std.sys.Clock, std.tasks.Tasks } {
+    let chain: view validator_core.Chain = desk.plan.chain
+    let clock = desk.plan.clock
+    if !has_sync_committee(desk, slot) { return }
+    if !wait_until(desk, clock.due(chain.spec, slot, .Contribution)) { return }
+    let .Some(head) = desk.book.with { book => book.sync_root_of(slot) } else { return }
+    let s = chain.spec_at(slot)
+    let end = clock.end_of(slot)
+    let adders = find_adders(desk, s, slot)
+    // Someone can be in several quarters, so each quarter counts as its own duty.
+    desk.book.with { mut book =>
+        adders.retain { one => book.done.first(.Contribution, slot, one.index * validator_core.SUBCOMMITTEES + one.subcommittee) }
+    }
+    if adders.is_empty() { return }
+    let found = std.tasks.for_n_bounded(validator_core.SUBCOMMITTEES, validator_core.SUBCOMMITTEES) { subcommittee =>
+        let is_ours = false
+        for one in adders { if one.subcommittee == subcommittee { is_ours = true } }
+        if !is_ours { return Result<types.SyncCommitteeContribution, str>.Err("nobody of ours adds it up") }
+        ask_any<types.SyncCommitteeContribution>(desk, validator_core.ask_contribution(slot, subcommittee, head), PATIENCE, end) { answer =>
+            try {
+                let sum = validator_core.read_contribution(s, answer.body)?
+                validator_core.check_contribution(sum, slot, subcommittee, head)?
+                .Ok(sum)
+            } catch {
+                validator_core.BadAnswer { why } => .Err(why),
+                validator_core.Unfit { why } => .Err(why),
+            }
+        }
+    }
+    let messages: Vec<types.ContributionAndProof> = []
+    let asked: Vec<([u8; 48], validator_core.Harmless)> = []
+    for one in adders {
+        match found[one.subcommittee] {
+            .Ok(sum) => {
+                let message = types.ContributionAndProof { aggregator_index: one.index, contribution: sum.clone(), selection_proof: one.proof }
+                asked.push((one.pubkey, chain.contribution(message)))
+                messages.push(message)
+            }
+            .Err(why) => Diary.write("slot $slot: no sum of quarter ${one.subcommittee} of the sync committee: $why")
+        }
+    }
+    let signatures = sign_harmless(desk, asked)
+    let signed: Vec<types.SignedContributionAndProof> = []
+    for i in 0..messages.len() {
+        if signatures[i] is .Some(signature) { signed.push(types.SignedContributionAndProof { message: messages[i].clone(), signature }) }
+    }
+    if signed.is_empty() { return }
+    let told = tell_all(desk, validator_core.send_contributions(s, signed), end)
+    say_told(desk, slot, "${signed.len()} sums of the sync committee", told)
+}

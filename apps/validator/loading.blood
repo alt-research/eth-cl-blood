@@ -1,0 +1,80 @@
+/// Loads the validators' keys. Each is in a file of its own under a password (EIP-2335).
+///
+/// No key and no password is ever in a line or an error: these name the file only.
+namespace validator
+
+/// How many keystores are opened at the same time. Each takes 256 MiB of memory.
+priv const OPENED_AT_ONCE: u64 = 2
+priv const LONGEST_KEYSTORE: u64 = 1_048_576
+priv const LONGEST_PASSWORD: u64 = 65_536
+
+@derive(Eq, Show)
+pub struct BadKeys { pub why: str }
+
+/// A keystore's file, and the name under which its password is.
+@derive(Eq, Show)
+pub struct KeyFile { pub name: str, pub path: str }
+
+priv fn has_file(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// The keystores in a folder, by their names.
+pub fn find_keystores(folder: str) -> Vec<KeyFile> needs { std.sys.Fs } fails { BadKeys } {
+    let entries = try { std.sys.Fs.list(folder)? } catch { error => fail BadKeys { why: "the folder of the keys can't be read: $error" } }
+    let found: Vec<KeyFile> = []
+    for entry in entries {
+        let name = entry.name.clone()
+        let inner = "$folder/$name/voting-keystore.json"
+        if entry.kind is .Dir {
+            if has_file(inner) { found.push(KeyFile { name, path: inner }) }
+        } else if name.ends_with(".json") {
+            found.push(KeyFile { name: name[..name.len() - 5].clone(), path: "$folder/$name" })
+        }
+    }
+    found.sort_by { a, b => a.name.cmp(b.name) }
+    for i in 1..found.len() {
+        if found[i].name == found[i - 1].name { fail BadKeys { why: "two keystores have the name ${found[i].name}" } }
+    }
+    found
+}
+
+/// The password for a keystore. A line's end after it isn't a part of it.
+priv fn read_password(folder: str, name: str) -> std.crypto.Secret<Vec<u8>> needs { std.sys.Fs } fails { BadKeys } {
+    let path = if has_file("$folder/$name") { "$folder/$name" } else { "$folder/$name.txt" }
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, LONGEST_PASSWORD)? } catch {
+        error => fail BadKeys { why: "there is no password for $name: $error" }
+    }
+    let secret = std.bytes.Bytes.into_vec(move bytes)
+    while secret.len() > 0 && (secret[secret.len() - 1] == '\n' || secret[secret.len() - 1] == '\r') { secret.truncate(secret.len() - 1) }
+    std.crypto.Secret.new<Vec<u8>>(move secret)
+}
+
+/// Opens one keystore and adds its key.
+priv fn load_key(keys: std.sync.Mutex<validator_core.Keys>, file: KeyFile, passwords: str)
+    needs { std.sys.Fs, bls.Blst } fails { BadKeys } {
+    let name: view str = file.name
+    let bytes = try { std.sys.Fs.read_regular_bounded(file.path, LONGEST_KEYSTORE)? } catch {
+        error => fail BadKeys { why: "the keystore $name can't be read: $error" }
+    }
+    let store = try { keystore.Keystore.read(bytes.view_of())? } catch { why => fail BadKeys { why: "the keystore $name can't be used: $why" } }
+    let password = read_password(passwords, name)?
+    defer password.wipe()
+    let text = try { std.bytes.to_str(password.expose_bytes())? } catch { _ => fail BadKeys { why: "the password for $name isn't UTF-8" } }
+    let secret = try { move store.open(text)? } catch { why => fail BadKeys { why: "the keystore $name can't be opened: $why" } }
+    // The same key twice would vote twice.
+    if !keys.with({ mut keys => keys.add(move secret) }) { fail BadKeys { why: "the key in $name is in another keystore as well" } }
+}
+
+/// Loads all keys of a folder. If one can't be loaded, none is used: it's better to notice than to
+/// miss a validator.
+pub fn load_keys(keys: std.sync.Mutex<validator_core.Keys>, folder: str, passwords: str) -> u64
+    needs { std.sys.Fs, bls.Blst, std.tasks.Tasks } fails { BadKeys } {
+    let files = find_keystores(folder)?
+    if files.is_empty() { fail BadKeys { why: "there is no keystore in $folder" } }
+    let faults = std.tasks.for_n_bounded(files.len(), OPENED_AT_ONCE) { i =>
+        try { load_key(keys, files[i], passwords)?; "" } catch { BadKeys { why } => why.clone() }
+    }
+    for why in faults {
+        if why != "" { fail BadKeys { why: why.clone() } }
+    }
+    files.len()
+}
