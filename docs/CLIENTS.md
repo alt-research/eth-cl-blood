@@ -57,4 +57,4 @@ The code here is written anew from the [consensus specs](https://github.com/ethe
 | | Lighthouse `consensus/proto_array` | Weights that change by differences. A verdict on a payload holds for every block with the same one. States of checkpoints are kept, a few of them. |
 | | Lodestar `src/fork_choice` | Three nodes for a block whose payload comes apart. Everything that can fail comes before the first change to the store. A bound on how many votes are moved one by one before all are counted again. |
 | | Teku `ethereum/spec` (`ForkChoiceUtilGloas`) | Which parts of the rules change with the payloads that come apart, and which stay. |
-| Checking a block on several threads | eth-cl-rattle `crates/cores`, `bin/beacon` | The signatures are checked while the state's root is worked out, since neither needs the other. |
+| Checking a block on several threads | eth-cl-rattle `crates/cores/src/checks.rs` | The signatures are checked while the state's root is worked out, since neither needs the other. |
