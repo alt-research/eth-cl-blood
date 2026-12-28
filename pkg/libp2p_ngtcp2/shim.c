@@ -80,7 +80,7 @@
 /* The most packets that are taken from a socket or given to it in one call. */
 #define MOST_AT_ONCE 64
 
-/* What Blood reads and writes. libp2p_quic/native.blood has the same structs. */
+/* What Blood reads and writes. libp2p_quic/engine.blood has the same structs. */
 
 typedef struct {
     uint8_t ip[16]; /* The first four for IPv4. */
