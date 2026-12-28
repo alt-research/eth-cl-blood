@@ -1,0 +1,145 @@
+/// The part of the chain that this program has, what it may say of itself because of that, and what
+/// the blocks of others have to be like.
+namespace peer_probe
+
+/// Why the program can't go on.
+struct Trouble { text: str }
+
+/// The slot of a block, its root and that of its parent.
+@derive(Copy, Eq, Show)
+struct Summary { slot: u64, root: [u8; 32], parent: [u8; 32] }
+
+struct Held { block: Summary, ssz: Vec<u8> }
+
+/// A network at some time, and some blocks of it.
+struct Chain {
+    /// With the fork of now.
+    s: spec.Spec
+    genesis: network_config.Genesis
+    /// All digests that the network has had so far. The last one is that of now.
+    digests: Vec<([u8; 4], spec.Fork)>
+    /// Each is the child of the one before.
+    blocks: Vec<Held>
+    /// An epoch and the root of the last block until its first slot.
+    finalized: (u64, [u8; 32])
+    head: (u64, [u8; 32])
+}
+
+fn hex(bytes: [u8]) -> str { "0x${std.enc.hex_str(bytes)}" }
+
+/// The digests of a network until an epoch. A new one comes with each fork, and since Fulu also
+/// with each change of how many blobs there may be.
+fn digests_until(s: spec.Spec, validators_root: [u8; 32], epoch: u64) -> Vec<([u8; 4], spec.Fork)> {
+    let starts: Vec<u64> = [0]
+    for start in s.epochs { starts.push(start) }
+    for (start, _) in s.blob_schedule { starts.push(start) }
+    starts.sort_by { a, b => a.cmp(b) }
+    let digests: Vec<([u8; 4], spec.Fork)> = []
+    for start in starts {
+        if start > epoch { break }
+        let digest = transition.compute_fork_digest(start, validators_root, s)
+        if digests.len() == 0 || digests[digests.len() - 1].0 != digest { digests.push((digest, s.fork_at(start))) }
+    }
+    digests
+}
+
+/// What a block is, if these bytes are one with the rules of `s`.
+fn summary_of(bytes: [u8], s: spec.Spec) -> Option<Summary> {
+    let read: Result<types.SignedBeaconBlock, ssz.Fault> = try ssz.Ssz.read(s, bytes)
+    let .Ok(block) = read else { return .None }
+    .Some(Summary { slot: block.message.slot, root: ssz.Ssz.root(block.message, s), parent: block.message.parent_root })
+}
+
+/// The slot at a time in milliseconds since 1970.
+fn slot_at(s: spec.Spec, genesis: u64, time: u64) -> u64 {
+    if time < genesis * 1000 { 0 } else { (time - genesis * 1000) / s.slot_duration_ms }
+}
+
+/// Knows of no block yet.
+fn Chain.new(n: network_config.Network, time: u64) -> Chain fails { Trouble } {
+    let .Some(genesis) = n.genesis else { fail Trouble { text: "the network's first state isn't known" } }
+    let epoch = slot_at(n.s, genesis.time, time) / n.s.slots_per_epoch
+    Chain {
+        s: n.s.at(n.s.fork_at(epoch)), genesis, digests: digests_until(n.s, genesis.validators_root, epoch), blocks: [],
+        finalized: (0, [0; 32]), head: (0, [0; 32]),
+    }
+}
+
+fn Chain.slot(c: Chain, time: u64) -> u64 { slot_at(c.s, c.genesis.time, time) }
+
+fn Chain.rules_at(c: Chain, slot: u64) -> spec.Spec { c.s.at(c.s.fork_at(slot / c.s.slots_per_epoch)) }
+
+/// The digest of the rules that a block of a slot follows.
+fn Chain.digest_at(c: Chain, slot: u64) -> [u8; 4] {
+    transition.compute_fork_digest(slot / c.s.slots_per_epoch, c.genesis.validators_root, c.s)
+}
+
+fn Chain.digest(c: Chain) -> [u8; 4] { c.digests[c.digests.len() - 1].0 }
+
+/// Puts the block of some slot behind the others.
+fn Chain.add(mut c: Chain, slot: u64, bytes: Vec<u8>) fails { Trouble } {
+    let .Some(block) = summary_of(bytes, c.rules_at(slot)) else { fail Trouble { text: "what should be the block of slot $slot isn't one" } }
+    if block.slot != slot { fail Trouble { text: "the block of slot $slot says that it's of slot ${block.slot}" } }
+    if c.blocks.len() > 0 && c.blocks[c.blocks.len() - 1].block.root != block.parent {
+        fail Trouble { text: "the block before that of slot $slot is missing" }
+    }
+    c.head = (slot, block.root)
+    c.blocks.push(Held { block, ssz: bytes.clone() })
+}
+
+/// Takes an epoch for final.
+fn Chain.finalize(mut c: Chain, epoch: u64) fails { Trouble } {
+    let first = epoch * c.s.slots_per_epoch
+    let count = c.blocks.count({ held => held.block.slot <= first })
+    // One after it is needed to know that no other block came before the epoch.
+    if count == 0 || count == c.blocks.len() { fail Trouble { text: "the blocks don't show how epoch $epoch began" } }
+    c.finalized = (epoch, c.blocks[count - 1].block.root)
+}
+
+/// What this program says of its chain.
+fn Chain.status(c: Chain) -> libp2p.reqresp.StatusV2 {
+    libp2p.reqresp.StatusV2 {
+        fork_digest: c.digest(), finalized_root: c.finalized.1, finalized_epoch: c.finalized.0, head_root: c.head.1,
+        head_slot: c.head.0, earliest_available_slot: if c.blocks.len() > 0 { c.blocks[0].block.slot } else { 0 },
+    }
+}
+
+/// What is wrong with the status of a peer when it's slot `now` here.
+fn Chain.doubts(c: Chain, status: libp2p.reqresp.StatusV2, now: u64) -> Vec<str> {
+    let doubts: Vec<str> = []
+    if status.fork_digest != c.digest() { doubts.push("its digest is ${hex(status.fork_digest)}, not ${hex(c.digest())}") }
+    if status.head_slot > now + 1 { doubts.push("its head is ${status.head_slot - now} slots in the future") }
+    // A node that has just started from a final block without one at the start of the epoch has nothing newer.
+    if status.finalized_epoch * c.s.slots_per_epoch > status.head_slot && status.finalized_root != status.head_root {
+        doubts.push("what is final is after its head")
+    }
+    if status.finalized_epoch > 0 && status.finalized_epoch == c.finalized.0 && status.finalized_root != c.finalized.1 {
+        doubts.push("it is on another chain")
+    }
+    doubts
+}
+
+/// What is wrong with the blocks that answer a request for a range, from a peer that has named its
+/// head before.
+fn check_range(blocks: [Summary], start: u64, count: u64, head: (u64, [u8; 32])) -> Vec<str> {
+    let faults: Vec<str> = []
+    for i in 0..blocks.len() {
+        let slot = blocks[i].slot
+        if slot < start || slot >= start + count { faults.push("the block of slot $slot wasn't asked for") }
+        if slot == head.0 && blocks[i].root != head.1 { faults.push("the block of slot $slot isn't the head that the peer has named") }
+        if i == 0 { continue }
+        if slot <= blocks[i - 1].slot { faults.push("the block of slot $slot comes after that of slot ${blocks[i - 1].slot}") }
+        if blocks[i].parent != blocks[i - 1].root { faults.push("the block of slot $slot isn't a child of the one before") }
+    }
+    if start <= head.0 && head.0 < start + count && blocks.all({ block => block.slot != head.0 }) {
+        faults.push("the head that the peer has named is missing")
+    }
+    faults
+}
+
+/// A number as SSZ has it.
+fn number(x: u64) -> Vec<u8> {
+    let bytes: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut bytes, 0, x)
+    bytes.to_vec()
+}

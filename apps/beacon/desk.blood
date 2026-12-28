@@ -1,0 +1,1482 @@
+/// The chain's own work. A `Desk` has the store of fork choice, the gate of the gossip rules, and all
+/// that waits. One task owns it.
+///
+/// Nothing here talks to anyone: `Desk.step` does one thing, and what others have to do or to know
+/// because of it is in `Desk.out` afterwards. So a test can be all the others, in any order.
+namespace beacon
+
+pub struct Settings {
+    pub network: spec.Spec
+    /// The columns that this node needs of each block.
+    pub columns: std.BitSet128
+    /// Whether there is an execution client. Without one, no payload is ever known to be valid.
+    pub has_execution: bool
+    /// How many epochs lie between two states on disk. A node that starts again has to apply the
+    /// blocks since the last one.
+    pub state_epochs: u64
+    /// Whether payloads that come apart from their blocks are taken for there without having come. Only
+    /// for saved blocks, which are without them.
+    pub believes_payloads: bool
+}
+
+/// The most blocks that wait for something, and payloads.
+pub const MOST_HELD: u64 = 64
+pub const MOST_HELD_BYTES: u64 = 64 << 20
+pub const MOST_HELD_PAYLOAD_BYTES: u64 = 128 << 20
+/// The most payloads that wait for the same block. Nobody can tell yet which one is right.
+priv const MOST_PAYLOADS_OF_ONE: u64 = 2
+/// The most columns that wait for their blocks, and those of one block.
+pub const MOST_EARLY_COLUMNS: u64 = 512
+pub const MOST_COLUMNS_OF_ONE: u64 = 128
+pub const MOST_EARLY_COLUMN_BYTES: u64 = 64 << 20
+/// The most blocks of which nothing is known but such columns.
+priv const MOST_UNKNOWN: u64 = 64
+/// The most bytes of columns that are right and whose blocks aren't in the chain yet.
+priv const MOST_KEPT_BYTES: u64 = 256 << 20
+/// How many slots a payload from the network waits for a block that isn't known.
+priv const EARLY_PAYLOAD_SLOTS: u64 = 2
+/// The most votes that wait for their blocks.
+pub const MOST_EARLY_VOTES: u64 = 4096
+/// The most blocks that are asked for in a slot because votes name them.
+priv const MOST_ASKED_FOR: u64 = 16
+/// The most blocks that are remembered as wrong, and answers of the execution client.
+priv const MOST_REFUSED: u64 = 512
+priv const MOST_VERDICTS: u64 = 128
+/// How many blocks and payloads wait before columns without a block are forgotten.
+priv const MOST_SIDES: u64 = 256
+/// How many votes are looked at in one step, and how many columns.
+priv const VOTES_AT_ONCE: u64 = 64
+priv const COLUMNS_AT_ONCE: u64 = 32
+/// Over how many epochs without a block the state of the head is moved on ahead of time. Each takes
+/// up to half a second in a large network, and nothing else can be done meanwhile. A node that is
+/// further behind gets blocks of those epochs first.
+priv const MOST_EPOCHS_AHEAD: u64 = 4
+/// How long votes that came late wait for others, in milliseconds.
+priv const LATE_VOTES_MS: u64 = 250
+/// How long the journal waits at least before it is written because of votes alone, in milliseconds.
+priv const VOTES_REST_MS: u64 = 2000
+
+/// A block that waits, or is about to be added.
+priv struct Held {
+    signed: types.SignedBeaconBlock
+    root: [u8; 32]
+    origin: Origin
+    size: u64
+    came_ns: u64
+    /// The slot in which it came.
+    since: u64
+    /// Whether the execution client was asked about its payload.
+    is_asked: bool
+    /// What was said to be missing.
+    said: Option<Need>
+    /// Whether whoever gave it knows without being told what is missing.
+    is_quiet: bool
+}
+
+priv struct HeldPayload {
+    signed: types.SignedExecutionPayloadEnvelope
+    root: [u8; 32]
+    origin: Origin
+    size: u64
+    since: u64
+    /// Once its block is known and it was checked.
+    begun: Option<fork_choice.BegunPayload>
+    said: Option<Need>
+    is_quiet: bool
+}
+
+/// The columns of a block.
+priv struct Sides {
+    root: [u8; 32]
+    slot: u64
+    since: u64
+    /// Those that are right.
+    have: std.BitSet128
+    /// Those whose cells are being checked.
+    checking: std.BitSet128
+    /// Those that are right, as long as the block isn't in the chain.
+    kept: Vec<types.DataColumnSidecar>
+    /// Those that can't be checked without the block.
+    early: Vec<Side>
+}
+
+/// Whether nothing but early columns names the block.
+pub fn Sides.is_unknown(sides: Sides) -> bool { sides.have.is_empty() && sides.checking.is_empty() && sides.kept.is_empty() }
+
+priv fn column_bytes(column: types.DataColumnSidecar) -> u64 { 512 + column.column.items.len() * 2144 }
+
+/// What a block or payload waits for.
+priv enum Wait {
+    Nothing
+    /// Its own slot.
+    Time
+    For(Need)
+    /// It can never be added.
+    Never(str)
+}
+
+/// The part that is being applied.
+priv struct Work {
+    id: u64
+    units: Vec<Unit>
+    done: u64
+    /// Whether the first unit was given to the rest of the desk.
+    is_begun: bool
+    root: [u8; 32]
+    /// What the rest of the desk has found out about it.
+    flaw: Option<Flaw>
+    wrong: std.BitSet128
+}
+
+/// What others have to do.
+pub struct Out {
+    events: Vec<Event>
+    questions: Vec<Question>
+    choice: Option<Choice>
+    checks: Vec<Check>
+    writes: Vec<Write>
+    /// Checkpoints whose states shall go to disk.
+    states: Vec<types.Checkpoint>
+    /// Blocks whose payloads the execution client shall look at again.
+    again: Vec<[u8; 32]>
+    /// Whether readers have to see something new.
+    is_new: bool
+    /// Lines for whoever runs the node.
+    lines: Vec<str>
+}
+
+pub fn Out.new() -> Out {
+    Out { events: [], questions: [], choice: .None, checks: [], writes: [], states: [], again: [], is_new: false, lines: [] }
+}
+
+/// The head as others know it.
+@derive(Copy, Eq)
+priv struct HeadNow {
+    root: [u8; 32]
+    slot: u64
+    status: fork_choice.Status
+    is_optimistic: bool
+}
+
+pub struct Desk {
+    store: fork_choice.Store
+    gate: gossip_rules.Gate
+    network: spec.Spec
+    columns: std.BitSet128
+    has_execution: bool
+    state_epochs: u64
+    believes_payloads: bool
+    /// Random. The seeds for checking signatures come from it.
+    secret: [u8; 32]
+    seeds: u64
+    now_ms: u64
+    slot: u64
+    blocks: Vec<Held>
+    payloads: Vec<HeldPayload>
+    sides: Vec<Sides>
+    votes: Vec<(u64, Letter)>
+    /// Votes and columns whose block has come.
+    free_votes: Vec<Letter>
+    free_columns: Vec<Side>
+    ballots: Ballots
+    ballots_ms: u64
+    journal: Journal
+    /// The votes in new blocks, which the journal needn't have.
+    uncovered: Vec<([u8; 32], Vec<types.Attestation>)>
+    refused: Vec<([u8; 32], u64)>
+    verdicts: Vec<([u8; 32], fork_choice.Verdict)>
+    asked_for: Vec<Need>
+    work: Option<Work>
+    head: HeadNow
+    /// The slot and the payload that the execution client heard of last.
+    told: Option<(u64, [u8; 32])>
+    is_there: bool
+    /// Whether the head may be another one.
+    is_moved: bool
+    final_epoch: u64
+    state_epoch: u64
+    /// For which block and slot the committees are known, and the next epoch's state.
+    learned: Option<([u8; 32], u64)>
+    prepared: Option<([u8; 32], u64)>
+    checks_out: u64
+    /// How many writes were given out, how many are done, and which of them had the journal.
+    writes_out: u64
+    writes_done: u64
+    journal_at: u64
+    journal_ms: u64
+    /// Which of the queues with votes comes next.
+    turn: u64
+    /// Why the chain can't go on.
+    trouble: Option<str>
+    out: Out
+}
+
+/// Starts with a store that has at least one block. `secret` has to be random.
+pub fn Desk.new(move store: fork_choice.Store, move journal: Journal, settings: Settings, secret: [u8; 32], state_epoch: u64) -> Desk {
+    let half: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut half, ssz.hash_pair(secret, [1; 32])[..16])
+    let first = store.blocks[0].root
+    let slot = store.current_slot()
+    let final_epoch = store.finalized.epoch
+    let now_ms = store.time_ms
+    Desk {
+        gate: gossip_rules.Gate.new(settings.network, ssz.hash_pair(secret, [2; 32]))
+        store: move store
+        network: settings.network.clone()
+        columns: settings.columns
+        has_execution: settings.has_execution
+        state_epochs: std.num.max<u64>(settings.state_epochs, 1)
+        believes_payloads: settings.believes_payloads
+        secret: ssz.hash_pair(secret, [3; 32])
+        seeds: 0
+        now_ms
+        slot
+        blocks: []
+        payloads: []
+        sides: []
+        votes: []
+        free_votes: []
+        free_columns: []
+        ballots: Ballots.new(std.crypto.SipKey.from_bytes(half))
+        ballots_ms: 0
+        journal
+        uncovered: []
+        refused: []
+        verdicts: []
+        asked_for: []
+        work: .None
+        head: HeadNow { root: first, slot: 0, status: .Pending, is_optimistic: false }
+        told: .None
+        is_there: settings.has_execution
+        is_moved: true
+        final_epoch
+        state_epoch
+        learned: .None
+        prepared: .None
+        checks_out: 0
+        writes_out: 0
+        writes_done: 0
+        journal_at: 0
+        journal_ms: 0
+        turn: 0
+        trouble: .None
+        out: Out.new()
+    }
+}
+
+pub fn Desk.release(move d: Desk) {
+    let Desk { store, .. } = move d
+    fork_choice.Store.release(move store)
+}
+
+// ── Small things ──
+
+pub fn Desk.rules_at(d: Desk, slot: u64) -> view spec.Spec { d.store.rules_of(d.network.fork_at(slot / d.network.slots_per_epoch)) }
+
+pub fn Desk.fork_of(d: Desk, slot: u64) -> spec.Fork { d.network.fork_at(slot / d.network.slots_per_epoch) }
+
+pub fn Desk.next_seed(mut d: Desk) -> [u8; 32] {
+    d.seeds += 1
+    transition.hash_with_number(d.secret, d.seeds)
+}
+
+pub fn Desk.say(mut d: Desk, move event: Event) { d.out.events.push(move event) }
+
+pub fn Desk.judge(mut d: Desk, ticket: u64, is_judged: bool, judgement: Judgement) {
+    if !is_judged { d.say(.Judged { ticket, judgement }) }
+}
+
+priv fn judgement_of(refusal: gossip_rules.Refusal) -> Judgement { if refusal is .Reject(_) { .Reject } else { .Ignore } }
+
+pub fn Desk.is_refused(d: Desk, root: [u8; 32]) -> bool { d.refused.any { one => one.0 == root } }
+
+/// Remembers that a block is wrong, whoever sends it.
+pub fn Desk.refuse(mut d: Desk, root: [u8; 32], slot: u64, why: str) {
+    if d.is_refused(root) { return }
+    if d.refused.len() >= MOST_REFUSED { let _ = d.refused.try_remove(0) }
+    d.refused.push((root, slot))
+    d.gate.on_failed_block(root, slot, false)
+    d.out.lines.push("block ${short(root)} of slot $slot is wrong: $why")
+    d.say(.Refused { root, why: why.clone() })
+}
+
+priv fn short(root: [u8; 32]) -> str {
+    let text = "0x"
+    std.enc.push_hex(mut text, root[..4], 4)
+    text
+}
+
+pub fn Desk.held(d: Desk, root: [u8; 32]) -> Option<u64> { d.blocks.find_index() { held => held.root == root } }
+
+pub fn Desk.sides_of(d: Desk, root: [u8; 32]) -> Option<u64> { d.sides.find_index() { sides => sides.root == root } }
+
+/// The columns of a block that is known by its root, with room for them.
+pub fn Desk.open_sides(mut d: Desk, root: [u8; 32], slot: u64) -> u64 {
+    if d.sides_of(root) is .Some(at) { return at }
+    if d.sides.len() >= MOST_SIDES { let _ = d.sides.try_remove(d.sides.find_index({ sides => sides.is_unknown() }) ?? 0) }
+    let none = std.BitSet128.empty()
+    d.sides.push(Sides { root, slot, since: d.slot, have: none, checking: none, kept: [], early: [] })
+    d.sides.len() - 1
+}
+
+/// The columns that this node still needs of a block with so many blobs.
+pub fn Desk.missing(d: Desk, root: [u8; 32], slot: u64, blobs: u64) -> std.BitSet128 {
+    let oldest = d.store.current_epoch().saturating_sub(d.network.min_epochs_for_data_column_sidecars_requests)
+    if blobs == 0 || d.fork_of(slot) < .Fulu || d.store.epoch_of(slot) < oldest { return std.BitSet128.empty() }
+    match d.sides_of(root) {
+        .Some(at) => d.columns.difference(d.sides[at].have),
+        .None => d.columns,
+    }
+}
+
+/// The blobs that a block promises.
+priv fn commitments_in(block: types.BeaconBlock, fork: spec.Fork) -> view Vec<[u8; 48]> {
+    if fork >= .Gloas { block.body.signed_execution_payload_bid.message.blob_kzg_commitments.items } else { block.body.blob_kzg_commitments.items }
+}
+
+/// Counts what the execution client has said about a payload that is in the store only now.
+pub fn Desk.use_verdict(mut d: Desk, hash: [u8; 32]) {
+    let found: Option<fork_choice.Verdict> = .None
+    for (known, verdict) in d.verdicts { if known == hash { found = .Some(verdict) } }
+    if found is .Some(verdict) { d.take_verdict(hash, verdict) }
+}
+
+// ── Time ──
+
+/// Moves the clock on.
+pub fn Desk.tick(mut d: Desk, now_ms: u64) needs { bls.Blst } {
+    d.now_ms = std.num.max<u64>(now_ms, d.now_ms)
+    d.store.on_tick(d.now_ms)
+    let slot = d.store.current_slot()
+    if slot == d.slot { return }
+    let is_new_epoch = d.store.epoch_of(slot) > d.store.epoch_of(d.slot)
+    d.slot = slot
+    d.is_moved = true
+    d.asked_for.clear()
+    d.count_ballots()
+    d.forget_old()
+    if is_new_epoch { d.gate.prune(d.store) }
+}
+
+/// Counts the votes that can count now.
+pub fn Desk.count_ballots(mut d: Desk) needs { bls.Blst } {
+    d.ballots_ms = d.now_ms
+    let slot = d.slot
+    for group in move d.ballots.take(slot) {
+        let s = d.store.rules_of(d.network.fork_at(group.data.target.epoch))
+        let attestation = group.attestation(s)
+        if (try d.store.on_checked_attestation(attestation)) is .Ok(_) {
+            d.journal.add(d.store.time_ms, .Votes(group))
+            d.is_moved = true
+        }
+    }
+}
+
+/// Drops what has waited too long.
+pub fn Desk.forget_old(mut d: Desk) {
+    let slot = d.slot
+    let patience = 2 * d.network.slots_per_epoch
+    let lost: Vec<[u8; 32]> = []
+    d.blocks.retain { held =>
+        let stays = held.since + patience >= slot
+        if !stays { lost.push(held.root) }
+        stays
+    }
+    d.payloads.retain { held =>
+        let is_early = held.origin == .Gossip && held.begun is .None
+        let stays = held.since + (if is_early { EARLY_PAYLOAD_SLOTS } else { patience }) >= slot
+        if !stays { lost.push(held.root) }
+        stays
+    }
+    for root in lost { d.say(.Lost { root }) }
+    d.votes.retain { one => one.0 + 1 >= slot }
+    let waiting: Vec<[u8; 32]> = []
+    for held in d.blocks { waiting.push(held.root) }
+    for held in d.payloads { waiting.push(held.root) }
+    let store = d.store
+    d.sides.retain { sides =>
+        // Of blocks in the chain, only the numbers are kept.
+        sides.since + 2 >= slot || store.find(sides.root) is .Some(_) || waiting.contains(sides.root)
+    }
+}
+
+// ── One step ──
+
+/// Does the thing that matters most. Whether there was anything to do.
+pub fn Desk.step(mut d: Desk, inbox: Inbox) -> bool needs { bls.Blst, std.tasks.Tasks } {
+    if d.trouble is .Some(_) { return false }
+    d.gate.start(d.now_ms)
+    if d.is_moved {
+        d.find_head()
+        return true
+    }
+    let own = inbox.take(.Own, 1)
+    if !own.is_empty() {
+        for letter in move own { d.take_letter(letter) }
+        return true
+    }
+    // With a slow disk, no more blocks come in.
+    let has_room = d.writes_out - d.writes_done < MOST_WRITES
+    if has_room {
+        if d.step_blocks() { return true }
+        if d.step_payloads() { return true }
+        for lane in [Lane.Blocks, Lane.Envelopes] {
+            let letters = inbox.take(lane, 1)
+            if letters.is_empty() { continue }
+            for letter in move letters { d.take_letter(letter) }
+            return true
+        }
+        if d.step_columns(inbox) { return true }
+        if d.step_work(inbox) { return true }
+    }
+    if d.step_votes(inbox) { return true }
+    d.step_ahead()
+}
+
+pub fn Desk.take_letter(mut d: Desk, move letter: Letter) needs { bls.Blst } {
+    match letter.news.message {
+        .Block(_) => d.take_block(letter),
+        .Envelope(_) => d.take_envelope(letter),
+        .Column { column, subnet } => {
+            let side = Side { ticket: letter.news.ticket, origin: letter.news.origin, column: column.clone(), subnet, is_judged: letter.is_judged }
+            d.look_at_columns([side])
+        }
+        _ => d.look_at_votes([letter]),
+    }
+}
+
+// ── Blocks ──
+
+pub fn Desk.take_block(mut d: Desk, move letter: Letter) needs { bls.Blst } {
+    let Letter { news: News { ticket, origin, message, size }, came_ns, is_judged } = move letter
+    let .Block(signed) = message else { return }
+    let block = signed.message
+    let root = ssz.Ssz.root(block, d.rules_at(block.slot))
+    if d.is_refused(root) || d.is_refused(block.parent_root) {
+        if d.is_refused(block.parent_root) { d.refuse(root, block.slot, "it builds on a wrong one") }
+        d.judge(ticket, is_judged, .Reject)
+        return
+    }
+    if d.store.find(root) is .Some(_) || d.held(root) is .Some(_) {
+        d.judge(ticket, is_judged, .Ignore)
+        return
+    }
+    let held = Held { signed, root, origin, size, came_ns, since: d.slot, is_asked: false, said: .None, is_quiet: false }
+    let wait = d.wait_of(held)
+    if wait is .Never(_) || held.signed.message.slot > d.slot + 1 {
+        d.judge(ticket, is_judged, .Ignore)
+        return
+    }
+    let is_early = wait is .Time | .For(.Block(_)) | .For(.Envelope(_))
+    if origin != .Asked {
+        match (try d.gate.block(mut d.store, held.signed)) {
+            .Ok(_) => {
+                d.judge(ticket, is_judged, .Accept)
+                d.say(.Accepted { message: .Block(held.signed.clone()), voters: .None })
+                d.hold(move held, wait)
+                return
+            }
+            .Err(refusal) => {
+                d.judge(ticket, is_judged, judgement_of(refusal))
+                // What is only too early may count later.
+                if refusal is .Reject(_) || !is_early { return }
+            }
+        }
+    }
+    if is_early && !d.gate.is_signed(mut d.store, held.signed) {
+        if origin == .Asked { d.judge(ticket, is_judged, .Reject) }
+        return
+    }
+    if origin == .Asked { d.judge(ticket, is_judged, .Accept) }
+    d.hold(move held, wait)
+}
+
+/// How much it matters to keep a block that waits, if there isn't room for all. What strangers have
+/// sent and nobody can place comes last.
+pub fn Desk.worth_of(d: Desk, held: Held, wait: Wait) -> u64 {
+    if held.is_quiet { return 4 }
+    if wait is .Nothing { return 3 }
+    // A block may build on others that wait, too. Then it matters whether the first of them can be placed.
+    let parent = held.signed.message.parent_root
+    for _ in 0..d.blocks.len() + 1 {
+        if d.store.find(parent) is .Some(_) { return 2 }
+        let .Some(i) = d.held(parent) else { break }
+        parent = d.blocks[i].signed.message.parent_root
+    }
+    if held.origin == .Gossip { 0 } else { 1 }
+}
+
+/// Keeps a block until it can be added. One that can be added at once always has room.
+pub fn Desk.hold(mut d: Desk, move held: Held, wait: Wait) {
+    let sum = held.size
+    for one in d.blocks { sum += one.size }
+    let worth = d.worth_of(held, wait)
+    while !(wait is .Nothing) && (d.blocks.len() >= MOST_HELD || sum > MOST_HELD_BYTES) {
+        let place: Option<u64> = .None
+        for i in 0..d.blocks.len() { if place is .None && d.worth_of(d.blocks[i], d.wait_of(d.blocks[i])) < worth { place = .Some(i) } }
+        let gone: Option<Held> = if place is .Some(i) { d.blocks.try_remove(i) } else { .None }
+        let .Some(other) = gone else {
+            d.say(.Lost { root: held.root })
+            return
+        }
+        sum -= other.size
+        d.say(.Lost { root: other.root })
+    }
+    d.blocks.push(held)
+}
+
+/// What a block waits for.
+pub fn Desk.wait_of(d: Desk, held: Held) -> Wait {
+    let block = held.signed.message
+    if d.is_refused(held.root) || d.is_refused(block.parent_root) { return .Never("it builds on a wrong one") }
+    if block.slot <= d.store.finalized.epoch * d.network.slots_per_epoch { return .Never("it is older than what is final") }
+    let .Some(parent) = d.store.find(block.parent_root) else { return .For(.Block(block.parent_root)) }
+    if d.store.blocks[parent].is_invalid { return .Never("it builds on an invalid payload") }
+    if block.slot > d.slot { return .Time }
+    let fork = d.fork_of(block.slot)
+    if fork >= .Gloas {
+        let known = d.store.blocks[parent]
+        let needs_payload = known.has_late_payload() && known.block_hash == block.body.signed_execution_payload_bid.message.parent_block_hash
+        if needs_payload && known.payload == .Invalid { return .Never("it builds on an invalid payload") }
+        if needs_payload && known.payload == .Missing { return .For(.Envelope(block.parent_root)) }
+        return .Nothing
+    }
+    let missing = d.missing(held.root, block.slot, commitments_in(block, fork).len())
+    if missing.is_empty() { .Nothing } else { .For(.Columns { root: held.root, columns: missing }) }
+}
+
+/// Goes on with the first block that doesn't wait any more.
+pub fn Desk.step_blocks(mut d: Desk) -> bool needs { bls.Blst } {
+    for i in 0..d.blocks.len() {
+        let wait = d.wait_of(d.blocks[i])
+        match wait {
+            .Time => {}
+            .Never(why) => {
+                let .Some(held) = d.blocks.try_remove(i) else { return false }
+                let is_wrong = d.is_refused(held.signed.message.parent_root)
+                if is_wrong { d.refuse(held.root, held.signed.message.slot, why) } else { d.say(.Lost { root: held.root }) }
+                return true
+            }
+            .For(need) => {
+                if need is .Columns { .. } && !d.blocks[i].is_asked {
+                    d.ask_about(i)
+                    return true
+                }
+                d.say_need(i, need)
+            }
+            .Nothing => {
+                if !d.blocks[i].is_asked { d.ask_about(i) } else { d.add_block(i) }
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Says once what a block waits for, unless that is here and waits, too.
+pub fn Desk.say_need(mut d: Desk, i: u64, need: Need) {
+    if d.blocks[i].is_quiet || d.blocks[i].said == .Some(need) { return }
+    // Of columns only the first list is said: those that are missing later are among them.
+    if need is .Columns { .. } && d.blocks[i].said is .Some(.Columns { .. }) { return }
+    d.blocks[i].said = .Some(need)
+    if need is .Block(root) && d.held(root) is .Some(_) { return }
+    if need is .Envelope(root) && d.payloads.any({ held => held.root == root }) { return }
+    d.say(.Need(need))
+}
+
+/// Asks the execution client about a block's payload, if it has one inside. The answer may come
+/// before the state transition is done.
+pub fn Desk.ask_about(mut d: Desk, i: u64) {
+    d.blocks[i].is_asked = true
+    let block = d.blocks[i].signed.message
+    let fork = d.fork_of(block.slot)
+    if fork < .Bellatrix || fork >= .Gloas { return }
+    let s = d.rules_at(block.slot)
+    let .Some(request) = transition.make_payload_request(block, s) else { return }
+    let hash = request.execution_payload.block_hash
+    let checked = try payload_hash.check(s, request.execution_payload, request.versioned_hashes.items, block.parent_root, request.execution_requests)
+    if checked is .Err(_) {
+        let root = d.blocks[i].root
+        let slot = block.slot
+        // The signature may be wrong, and then this says nothing about the block with this root. But
+        // its root has the payload in it, so no block with it can be right.
+        d.refuse(root, slot, "its payload has another hash")
+        return
+    }
+    if d.has_execution { d.out.questions.push(Question { slot: block.slot, hash, request, size: d.blocks[i].size, tries: 0 }) }
+}
+
+pub fn Desk.add_block(mut d: Desk, i: u64) needs { bls.Blst } {
+    let .Some(held) = d.blocks.try_remove(i) else { return }
+    let slot = held.signed.message.slot
+    let hash = held.signed.message.body.execution_payload.block_hash
+    match (try d.store.begin_block(held.signed, true)) {
+        .Ok(.Some(begun)) => {
+            // What the execution client has said about it counts right after, as if it had come then.
+            match (try d.store.finish_block(held.signed, move begun, .Unknown)) {
+                .Ok(_) => {
+                    d.on_added(held)
+                    d.use_verdict(hash)
+                }
+                .Err(transition.Invalid { why }) => d.on_wrong(held, slot, why),
+            }
+        }
+        .Ok(.None) => {}
+        .Err(transition.Invalid { why }) => d.on_wrong(held, slot, why),
+    }
+}
+
+/// A block couldn't be added. Its root only stands for a wrong block if its signature is right: else
+/// another one with the same root may come.
+pub fn Desk.on_wrong(mut d: Desk, held: Held, slot: u64, why: str) needs { bls.Blst } {
+    d.gate.start(d.now_ms)
+    if d.gate.is_signed(mut d.store, held.signed) { d.refuse(held.root, slot, why) } else {
+        d.out.lines.push("block ${short(held.root)} of slot $slot isn't signed by its proposer")
+        d.say(.Lost { root: held.root })
+    }
+    if d.work is .Some(work) && work.root == held.root && work.is_begun { d.set_flaw(.Block) }
+}
+
+pub fn Desk.set_flaw(mut d: Desk, flaw: Flaw) {
+    let .Some(work) = std.mem.take(mut d.work) else { return }
+    if work.flaw is .None { work.flaw = .Some(flaw) }
+    d.work = .Some(move work)
+}
+
+pub fn Desk.on_added(mut d: Desk, held: Held) {
+    let block = held.signed.message
+    let root = held.root
+    let .Some(place) = d.store.find(root) else { return }
+    if d.believes_payloads { believe_payload(mut d.store, place) }
+    let known = d.store.blocks[place]
+    let s = d.rules_at(block.slot).to_owned()
+    let facts = Facts {
+        slot: block.slot, root, parent: block.parent_root, blobs: commitments_in(block, s.fork).len()
+        has_envelope: known.has_late_payload(), payload: known.block_hash, parent_payload: known.parent_hash
+    }
+    let items: Vec<storage.Item> = []
+    if d.sides_of(root) is .Some(at) {
+        for column in move std.mem.take(mut d.sides[at].kept) { items.push(storage.Item.of(.Column, root, block.slot, column.index, ssz.encode(column, s))) }
+        for side in move std.mem.take(mut d.sides[at].early) { d.free_columns.push(side) }
+    }
+    match (try storage.Item.block(root, ssz.encode(held.signed, s))) {
+        .Ok(item) => items.push(item),
+        .Err(_) => { d.trouble = .Some("a block can't be written for the disk") }
+    }
+    d.write(.Items(items))
+    d.journal.add(d.store.time_ms, .Block { root, slot: block.slot })
+    d.uncovered.push((root, block.body.attestations.items.clone()))
+    d.is_moved = true
+    d.say(.Added { facts, came_ns: held.came_ns })
+    d.release_votes()
+}
+
+pub fn Desk.write(mut d: Desk, move write: Write) {
+    d.writes_out += 1
+    d.out.writes.push(move write)
+}
+
+// ── Payloads ──
+
+pub fn Desk.take_envelope(mut d: Desk, move letter: Letter) needs { bls.Blst } {
+    let Letter { news: News { ticket, origin, message, size }, is_judged, .. } = move letter
+    let .Envelope(signed) = message else { return }
+    let root = signed.message.beacon_block_root
+    let slot = signed.message.payload.slot_number
+    let held = HeldPayload { signed, root, origin, size: 2 * size, since: d.slot, begun: .None, said: .None, is_quiet: false }
+    let .Some(place) = d.store.find(root) else {
+        let is_recent = slot <= d.slot + 1 && slot + 1 >= d.slot
+        let twins = d.payloads.count { one => one.root == root }
+        let is_wanted = !d.is_refused(root) && (origin != .Gossip || is_recent) && twins < MOST_PAYLOADS_OF_ONE
+        if is_wanted { d.hold_payload(move held) }
+        d.judge(ticket, is_judged, .Ignore)
+        return
+    }
+    if d.store.blocks[place].payload != .Missing || d.payloads.any({ one => one.root == root && one.begun is .Some(_) }) {
+        d.judge(ticket, is_judged, .Ignore)
+        return
+    }
+    if origin == .Asked {
+        let is_right = d.begin_payload(mut held)
+        d.judge(ticket, is_judged, if is_right { .Accept } else { .Reject })
+        if is_right { d.hold_payload(move held) }
+        return
+    }
+    match (try d.gate.envelope(mut d.store, held.signed)) {
+        .Ok(begun) => {
+            d.judge(ticket, is_judged, .Accept)
+            d.say(.Accepted { message: .Envelope(held.signed.clone()), voters: .None })
+            d.begun(mut held, move begun)
+            d.hold_payload(move held)
+        }
+        .Err(refusal) => d.judge(ticket, is_judged, judgement_of(refusal)),
+    }
+}
+
+/// How much it matters to keep a payload that waits. Those that fit their blocks come first.
+pub fn HeldPayload.worth(held: HeldPayload) -> u64 {
+    if held.is_quiet { 3 } else if held.begun is .Some(_) { 2 } else if held.origin != .Gossip { 1 } else { 0 }
+}
+
+pub fn Desk.hold_payload(mut d: Desk, move held: HeldPayload) {
+    let sum = held.size
+    for one in d.payloads { sum += one.size }
+    let worth = held.worth()
+    while d.payloads.len() >= MOST_HELD || sum > MOST_HELD_PAYLOAD_BYTES {
+        let place = d.payloads.find_index() { one => one.worth() < worth }
+        let gone: Option<HeldPayload> = if place is .Some(i) { d.payloads.try_remove(i) } else { .None }
+        let .Some(other) = gone else {
+            d.say(.Lost { root: held.root })
+            return
+        }
+        sum -= other.size
+        d.say(.Lost { root: other.root })
+    }
+    d.payloads.push(held)
+}
+
+/// Checks a payload whose block is known, without the rules of gossip. Whether it is right.
+pub fn Desk.begin_payload(mut d: Desk, mut held: HeldPayload) -> bool needs { bls.Blst } {
+    let .Ok(begun) = try d.store.begin_payload(held.signed) else { return false }
+    let envelope = held.signed.message
+    let payload = envelope.payload
+    let s = d.rules_at(payload.slot_number)
+    if payload_hash.block_hash(s, payload, envelope.parent_beacon_block_root, envelope.execution_requests) != payload.block_hash { return false }
+    d.gate.on_payload(payload.block_hash, payload.slot_number, payload.gas_limit)
+    d.begun(mut held, move begun)
+    true
+}
+
+/// Asks the execution client about a payload that fits its block.
+pub fn Desk.begun(mut d: Desk, mut held: HeldPayload, move begun: fork_choice.BegunPayload) {
+    let slot = held.signed.message.payload.slot_number
+    let hash = begun.request.execution_payload.block_hash
+    if d.has_execution { d.out.questions.push(Question { slot, hash, request: begun.request.clone(), size: held.size / 2, tries: 0 }) }
+    held.begun = .Some(begun)
+}
+
+/// Goes on with the first payload that doesn't wait any more.
+pub fn Desk.step_payloads(mut d: Desk) -> bool needs { bls.Blst } {
+    for i in 0..d.payloads.len() {
+        let root = d.payloads[i].root
+        if d.is_refused(root) {
+            let _ = d.payloads.try_remove(i)
+            return true
+        }
+        let .Some(place) = d.store.find(root) else { continue }
+        if d.store.blocks[place].payload != .Missing {
+            let _ = d.payloads.try_remove(i)
+            return true
+        }
+        if d.payloads[i].begun is .None {
+            let .Some(held) = d.payloads.try_remove(i) else { return false }
+            if d.begin_payload(mut held) { d.payloads.push(held) } else if d.work is .Some(work) && work.root == root { d.set_flaw(.Envelope) }
+            return true
+        }
+        let blobs = d.store.state(place).latest_execution_payload_bid.blob_kzg_commitments.items.len()
+        let missing = d.missing(root, d.store.blocks[place].slot, blobs)
+        if missing.is_empty() {
+            let .Some(held) = d.payloads.try_remove(i) else { return false }
+            d.add_payload(held, place)
+            return true
+        }
+        if d.payloads[i].said is .None && !d.payloads[i].is_quiet {
+            let need = Need.Columns { root, columns: missing }
+            d.payloads[i].said = .Some(need)
+            d.say(.Need(need))
+        }
+    }
+    false
+}
+
+pub fn Desk.add_payload(mut d: Desk, held: HeldPayload, place: u64) {
+    let .Some(begun) = held.begun else { return }
+    let hash = begun.request.execution_payload.block_hash
+    let slot = d.store.blocks[place].slot
+    let outcome = try d.store.finish_payload(begun, .Unknown)
+    d.is_moved = true
+    d.journal.add(d.store.time_ms, .Payload { root: held.root, slot })
+    d.write(.Items([storage.Item.of(.Envelope, held.root, slot, 0, ssz.encode(held.signed, d.rules_at(slot)))]))
+    match outcome {
+        .Ok(_) => d.say(.PayloadAdded { root: held.root }),
+        .Err(transition.Invalid { why }) => d.out.lines.push("the payload of block ${short(held.root)} of slot $slot can't be used: $why"),
+    }
+    d.use_verdict(hash)
+}
+
+/// Takes what the execution client says of a payload.
+pub fn Desk.take_verdict(mut d: Desk, hash: [u8; 32], verdict: fork_choice.Verdict) {
+    if verdict is .Unknown { return }
+    d.verdicts.retain { one => one.0 != hash }
+    if d.verdicts.len() >= MOST_VERDICTS { let _ = d.verdicts.try_remove(0) }
+    d.verdicts.push((hash, verdict))
+    let is_news = d.store.blocks.any { block => block.block_hash == hash && block.payload == .Optimistic }
+    if !is_news { return }
+    d.store.on_payload_info(hash, verdict)
+    d.release_votes()
+    d.journal.add(d.store.time_ms, .Verdict { hash, verdict })
+    d.is_moved = true
+    if verdict is .Invalid(_) { d.out.lines.push("the execution client says that the payload ${short(hash)} is invalid") }
+}
+
+// ── Columns ──
+
+pub fn Desk.step_columns(mut d: Desk, inbox: Inbox) -> bool needs { bls.Blst } {
+    if d.checks_out >= MOST_CHECKS { return false }
+    let sides: Vec<Side> = []
+    while sides.len() < COLUMNS_AT_ONCE {
+        let .Some(side) = d.free_columns.try_pop() else { break }
+        sides.push(move side)
+    }
+    if sides.is_empty() {
+        for letter in move inbox.take(.Columns, COLUMNS_AT_ONCE) {
+            let Letter { news: News { ticket, origin, message, .. }, is_judged, .. } = move letter
+            if move message is .Column { column, subnet } { sides.push(Side { ticket, origin, column: move column, subnet, is_judged }) }
+        }
+    }
+    if sides.is_empty() { return false }
+    d.look_at_columns(sides)
+    true
+}
+
+/// The block that a column belongs to, and its slot.
+pub fn Desk.block_of(d: Desk, column: types.DataColumnSidecar) -> ([u8; 32], u64) {
+    let header = column.signed_block_header.message
+    if column.beacon_block_root != ssz.ZERO_ROOT { return (column.beacon_block_root, column.slot) }
+    (ssz.Ssz.root(header, d.rules_at(header.slot)), header.slot)
+}
+
+/// Checks columns but for their cells, and has those checked, block by block.
+pub fn Desk.look_at_columns(mut d: Desk, move sides: Vec<Side>) needs { bls.Blst } {
+    let batches: Vec<([u8; 32], Vec<Side>, Vec<[u8; 48]>)> = []
+    for side in move sides {
+        let (root, slot) = d.block_of(side.column)
+        let index = side.column.index
+        if index >= 128 {
+            d.judge(side.ticket, side.is_judged, .Reject)
+            continue
+        }
+        if d.sides_of(root) is .Some(at) && (d.sides[at].have.get(index) || d.sides[at].checking.get(index)) {
+            d.judge(side.ticket, side.is_judged, .Ignore)
+            continue
+        }
+        let .Some(commitments) = d.check_column(side, root, slot) else { continue }
+        let at = d.open_sides(root, slot)
+        let _ = d.sides[at].checking.set(index)
+        if batches.find_index({ batch => batch.0 == root }) is .Some(k) { batches[k].1.push(side) } else { batches.push((root, [side], commitments)) }
+    }
+    for (root, columns, commitments) in move batches {
+        d.checks_out += 1
+        d.out.checks.push(.Columns { root, columns, commitments })
+    }
+}
+
+/// The commitments that a column has to fit, if nothing else is wrong with it.
+pub fn Desk.check_column(mut d: Desk, side: Side, root: [u8; 32], slot: u64) -> Option<Vec<[u8; 48]>> needs { bls.Blst } {
+    let s = d.rules_at(slot).to_owned()
+    let place = d.store.find(root)
+    if side.origin != .Asked && (place is .Some(_) || s.fork < .Gloas) {
+        match (try d.gate.column(mut d.store, side.column, side.subnet)) {
+            .Ok(commitments) => return .Some(commitments),
+            .Err(refusal) => {
+                d.judge(side.ticket, side.is_judged, judgement_of(refusal))
+                if refusal is .Reject(_) || !(refusal is .Ignore(_)) { return .None }
+                // It may be of use for the chain, if it is right.
+            }
+        }
+    }
+    let known: Option<Vec<[u8; 48]>> = if s.fork < .Gloas {
+        if sidecars.is_column_included(s, side.column) { .Some(side.column.kzg_commitments.items.clone()) } else { .None }
+    } else if place is .Some(at) {
+        .Some(d.store.state(at).latest_execution_payload_bid.blob_kzg_commitments.items.clone())
+    } else if d.held(root) is .Some(i) {
+        .Some(commitments_in(d.blocks[i].signed.message, s.fork).to_owned())
+    } else {
+        d.hold_column(side, root, slot)
+        return .None
+    }
+    let is_right = known is .Some(commitments) && sidecars.is_column_whole(s, side.column, commitments)
+    if is_right { return known }
+    d.judge(side.ticket, side.is_judged, .Reject)
+    d.on_wrong_column(root, side.column.index)
+    .None
+}
+
+/// How many blocks are known only by columns that nobody can check yet.
+pub fn Desk.count_unknown(d: Desk) -> u64 { d.sides.count { sides => sides.is_unknown() } }
+
+/// Keeps a column until its block comes.
+pub fn Desk.hold_column(mut d: Desk, side: Side, root: [u8; 32], slot: u64) {
+    d.judge(side.ticket, side.is_judged, .Ignore)
+    let count: u64 = 0
+    let bytes = column_bytes(side.column)
+    for sides in d.sides {
+        count += sides.early.len()
+        for one in sides.early { bytes += column_bytes(one.column) }
+    }
+    let is_recent = slot <= d.slot + 1 && slot + 2 >= d.slot
+    let is_full = count >= MOST_EARLY_COLUMNS || bytes > MOST_EARLY_COLUMN_BYTES || d.sides_of(root) is .None && d.count_unknown() >= MOST_UNKNOWN
+    if !is_recent || is_full || d.is_refused(root) { return }
+    let at = d.open_sides(root, slot)
+    if d.sides[at].early.len() >= MOST_COLUMNS_OF_ONE { return }
+    let kept = side.clone()
+    kept.is_judged = true
+    d.sides[at].early.push(kept)
+}
+
+/// How many bytes the columns take that are right and wait for their blocks.
+pub fn Desk.kept_bytes(d: Desk) -> u64 {
+    let sum: u64 = 0
+    for sides in d.sides { for column in sides.kept { sum += column_bytes(column) } }
+    sum
+}
+
+pub fn Desk.on_wrong_column(mut d: Desk, root: [u8; 32], index: u64) {
+    let .Some(work) = std.mem.take(mut d.work) else { return }
+    if work.root == root && index < 128 { let _ = work.wrong.set(index) }
+    d.work = .Some(move work)
+}
+
+/// Takes the answer of a check of cells.
+pub fn Desk.settle_columns(mut d: Desk, root: [u8; 32], move columns: Vec<Side>, are_right: Vec<bool>) {
+    d.checks_out -= 1
+    let items: Vec<storage.Item> = []
+    let i: u64 = 0
+    for side in move columns {
+        let is_right = i < are_right.len() && are_right[i]
+        i += 1
+        let index = side.column.index
+        if d.sides_of(root) is .Some(at) { let _ = d.sides[at].checking.clear(index) }
+        if side.origin == .Asked { d.judge(side.ticket, side.is_judged, if is_right { .Accept } else { .Reject }) } else {
+            match (try d.gate.settle_column(d.store, side.column, is_right)) {
+                .Ok(_) => {
+                    d.judge(side.ticket, side.is_judged, .Accept)
+                    d.say(.Accepted { message: .Column { column: side.column.clone(), subnet: side.subnet }, voters: .None })
+                }
+                .Err(refusal) => d.judge(side.ticket, side.is_judged, judgement_of(refusal)),
+            }
+        }
+        if !is_right {
+            d.on_wrong_column(root, index)
+            continue
+        }
+        let (_, slot) = d.block_of(side.column)
+        let at = d.open_sides(root, slot)
+        let is_known = d.store.find(root) is .Some(_)
+        if !is_known && d.kept_bytes() + column_bytes(side.column) > MOST_KEPT_BYTES { continue }
+        if !d.sides[at].have.set(index) { continue }
+        d.say(.ColumnAdded { root, index })
+        if is_known {
+            items.push(storage.Item.of(.Column, root, slot, index, ssz.encode(side.column, d.rules_at(slot))))
+        } else {
+            d.sides[at].kept.push(side.column)
+        }
+    }
+    if !items.is_empty() { d.write(.Items(items)) }
+}
+
+// ── Votes and all else ──
+
+/// The queues that share what is left of the time.
+priv const TURNS: [Lane; 5] = [.PayloadVotes, .Aggregates, .Votes, .Rest, .Votes]
+
+pub fn Desk.step_votes(mut d: Desk, inbox: Inbox) -> bool needs { bls.Blst } {
+    if d.checks_out >= MOST_CHECKS { return false }
+    let letters: Vec<Letter> = []
+    while letters.len() < VOTES_AT_ONCE {
+        let .Some(letter) = d.free_votes.try_pop() else { break }
+        letters.push(move letter)
+    }
+    let tries: u64 = 0
+    while letters.is_empty() && tries < TURNS.len() {
+        letters = inbox.take(TURNS[d.turn % TURNS.len()], VOTES_AT_ONCE)
+        d.turn += 1
+        tries += 1
+    }
+    if letters.is_empty() {
+        if d.now_ms < d.ballots_ms + LATE_VOTES_MS || !d.ballots.has_ready(d.slot) { return false }
+        d.count_ballots()
+        return d.is_moved
+    }
+    d.look_at_votes(letters)
+    true
+}
+
+/// What a vote is about, if it can't be looked at yet: a block that isn't known, or a payload of which
+/// nobody knows yet whether it is valid.
+pub fn Desk.wait_of_vote(d: Desk, message: Message) -> Option<Need> {
+    let (root, slot, index) = match message {
+        .Vote { attestation, .. } => (attestation.data.beacon_block_root, attestation.data.slot, attestation.data.index),
+        .Aggregate(signed) => (signed.message.aggregate.data.beacon_block_root, signed.message.aggregate.data.slot, signed.message.aggregate.data.index),
+        .OldVote { attestation, .. } => (attestation.data.beacon_block_root, attestation.data.slot, 0u64),
+        .PayloadVote(vote) => (vote.data.beacon_block_root, vote.data.slot, 0u64),
+        _ => return .None,
+    }
+    let .Some(place) = d.store.find(root) else { return .Some(.Block(root)) }
+    let is_about_payload = index == 1 && d.fork_of(slot) >= .Gloas && d.store.blocks[place].has_late_payload()
+    if is_about_payload && d.store.blocks[place].payload is .Missing | .Optimistic { .Some(.Envelope(root)) } else { .None }
+}
+
+/// Lets those votes go on that needn't wait any more.
+pub fn Desk.release_votes(mut d: Desk) {
+    let still: Vec<(u64, Letter)> = []
+    for (since, letter) in move std.mem.take(mut d.votes) {
+        if d.wait_of_vote(letter.news.message) is .None { d.free_votes.push(letter) } else { still.push((since, letter)) }
+    }
+    d.votes = still
+}
+
+/// Checks messages but for the signatures of votes, and has those checked together.
+pub fn Desk.look_at_votes(mut d: Desk, move letters: Vec<Letter>) needs { bls.Blst } {
+    let asked: Vec<Letter> = []
+    let unsettled: Vec<gossip_rules.Unsettled> = []
+    for letter in move letters {
+        if d.wait_of_vote(letter.news.message) is .Some(need) {
+            d.hold_vote(letter, need)
+            continue
+        }
+        match (try d.check_message(letter.news.message)) {
+            .Ok(.Some(open)) => {
+                asked.push(letter)
+                unsettled.push(open)
+            }
+            .Ok(.None) => {
+                d.judge(letter.news.ticket, letter.is_judged, .Accept)
+                d.say(.Accepted { message: letter.news.message, voters: .None })
+            }
+            .Err(refusal) => d.judge(letter.news.ticket, letter.is_judged, judgement_of(refusal)),
+        }
+    }
+    if asked.is_empty() { return }
+    let seed = d.next_seed()
+    d.checks_out += 1
+    d.out.checks.push(.Votes { letters: asked, unsettled, seed })
+}
+
+/// Keeps a vote until its block or payload comes, and asks for that, if it isn't here and waits, too.
+pub fn Desk.hold_vote(mut d: Desk, move letter: Letter, need: Need) {
+    d.judge(letter.news.ticket, letter.is_judged, .Ignore)
+    letter.is_judged = true
+    let is_here = match need {
+        .Block(root) => {
+            if d.is_refused(root) { return }
+            d.held(root) is .Some(_)
+        }
+        .Envelope(root) => d.store.find(root) is .Some(place) && d.store.blocks[place].payload != .Missing || d.payloads.any({ held => held.root == root }),
+        .Columns { .. } => true,
+    }
+    if d.votes.len() >= MOST_EARLY_VOTES { let _ = d.votes.try_remove(0) }
+    d.votes.push((d.slot, letter))
+    if is_here || d.asked_for.contains(need) || d.asked_for.len() >= MOST_ASKED_FOR { return }
+    d.asked_for.push(need)
+    d.say(.Need(need))
+}
+
+/// Asks the gate about a message. `None` if all is right with it, and else what is left to check.
+pub fn Desk.check_message(mut d: Desk, message: Message) -> Option<gossip_rules.Unsettled> needs { bls.Blst } fails { gossip_rules.Refusal } {
+    match message {
+        .Vote { attestation, subnet } => .Some(d.gate.single_attestation(mut d.store, attestation, subnet)?),
+        .OldVote { attestation, subnet } => .Some(d.gate.attestation(mut d.store, attestation, subnet)?),
+        .Aggregate(signed) => .Some(d.gate.aggregate(mut d.store, signed)?),
+        .PayloadVote(vote) => .Some(d.gate.payload_attestation(mut d.store, vote)?),
+        .SyncMessage { message: one, subnet } => .Some(d.gate.sync_message(mut d.store, one, subnet)?),
+        .Contribution(signed) => .Some(d.gate.contribution(mut d.store, signed)?),
+        .Exit(signed) => {
+            d.gate.voluntary_exit(mut d.store, signed)?
+            .None
+        }
+        .ProposerSlashing(slashing) => {
+            d.gate.proposer_slashing(mut d.store, slashing)?
+            .None
+        }
+        .AttesterSlashing(slashing) => {
+            d.gate.attester_slashing(mut d.store, slashing)?
+            d.on_slashing(slashing)
+            .None
+        }
+        .CredentialsChange(signed) => {
+            d.gate.credentials_change(mut d.store, signed)?
+            .None
+        }
+        .Bid(signed) => {
+            d.gate.bid(mut d.store, signed)?
+            .None
+        }
+        .Preferences(signed) => {
+            d.gate.proposer_preferences(mut d.store, signed)?
+            .None
+        }
+        // These have queues of their own.
+        .Block(_) | .Envelope(_) | .Column { .. } => .None,
+    }
+}
+
+pub fn Desk.on_slashing(mut d: Desk, slashing: types.AttesterSlashing) needs { bls.Blst } {
+    if (try d.store.on_attester_slashing(slashing)) is .Err(_) { return }
+    let epoch = d.store.epoch_of(slashing.attestation_1.data.slot)
+    d.journal.add(d.store.time_ms, .Slashing { epoch, bytes: ssz.encode(slashing, d.store.rules_of(d.network.fork_at(epoch))) })
+    d.is_moved = true
+}
+
+/// Takes the answer of a check of signatures.
+pub fn Desk.settle_votes(mut d: Desk, move letters: Vec<Letter>, move unsettled: Vec<gossip_rules.Unsettled>, are_signed: Vec<bool>) needs { bls.Blst } {
+    d.checks_out -= 1
+    d.gate.start(d.now_ms)
+    // Both lists have the same order.
+    letters.reverse()
+    let i: u64 = 0
+    for open in move unsettled {
+        let .Some(letter) = letters.try_pop() else { return }
+        let is_signed = i < are_signed.len() && are_signed[i]
+        i += 1
+        match (try d.gate.settle(open, is_signed)) {
+            .Ok(voters) => {
+                d.judge(letter.news.ticket, letter.is_judged, .Accept)
+                d.count(letter.news.message, voters)
+                d.say(.Accepted { message: letter.news.message, voters: .Some(voters) })
+            }
+            .Err(refusal) => d.judge(letter.news.ticket, letter.is_judged, judgement_of(refusal)),
+        }
+    }
+}
+
+/// Notes a checked vote for fork choice.
+pub fn Desk.count(mut d: Desk, message: Message, voters: gossip_rules.Voters) needs { bls.Blst } {
+    let data: types.AttestationData = match message {
+        .Vote { attestation, .. } => attestation.data,
+        .OldVote { attestation, .. } => attestation.data,
+        .Aggregate(signed) => signed.message.aggregate.data,
+        .PayloadVote(vote) => {
+            if (try d.store.on_checked_payload_vote(vote)) is .Ok(_) { d.journal.add_payload_vote(d.store.time_ms, vote.data, vote.validator_index) }
+            return
+        }
+        _ => return,
+    }
+    let name = ssz.Ssz.root(data, d.network)
+    d.ballots.add(name, data, voters.committee, voters.length, voters.places)
+}
+
+// ── Parts of a search ──
+
+pub fn Desk.step_work(mut d: Desk, inbox: Inbox) -> bool {
+    if d.work is .None {
+        let .Some(part) = inbox.next_part() else { return false }
+        let Part { id, units, .. } = part
+        d.work = .Some(Work { id, units, done: 0, is_begun: false, root: ssz.ZERO_ROOT, flaw: .None, wrong: std.BitSet128.empty() })
+    }
+    let .Some(work) = std.mem.take(mut d.work) else { return false }
+    if work.units.is_empty() {
+        d.say(.PartDone { id: work.id, done: work.done, flaw: .None, rest: [] })
+        return true
+    }
+    if !work.is_begun {
+        d.begin_unit(mut work)
+        d.work = .Some(work)
+        return true
+    }
+    if !work.wrong.is_empty() { work.flaw = .Some(.Columns(work.wrong)) }
+    let is_done = work.flaw is .None && d.is_unit_done(mut work)
+    if is_done {
+        let _ = work.units.try_remove(0)
+        work.done += 1
+        work.is_begun = false
+        d.work = .Some(work)
+        return true
+    }
+    if work.flaw is .Some(flaw) {
+        // Whoever has the unit now decides what comes next.
+        d.blocks.retain { held => held.root != work.root }
+        d.payloads.retain { held => held.root != work.root }
+        d.say(.PartDone { id: work.id, done: work.done, flaw: .Some(flaw), rest: work.units })
+        return true
+    }
+    d.work = .Some(work)
+    false
+}
+
+/// Gives what belongs to the first unit to the rest of the desk.
+pub fn Desk.begin_unit(mut d: Desk, mut work: Work) {
+    let unit = work.units[0]
+    work.is_begun = true
+    work.root = unit.root
+    work.flaw = .None
+    work.wrong = std.BitSet128.empty()
+    if unit.block is .Some(signed) {
+        let root = ssz.Ssz.root(signed.message, d.rules_at(signed.message.slot))
+        if root != unit.root || d.is_refused(root) {
+            work.flaw = .Some(.Block)
+            return
+        }
+        if d.store.find(root) is .None && d.held(root) is .None {
+            d.blocks.push(Held { signed: signed.clone(), root, origin: .Asked, size: 0, came_ns: 0, since: d.slot, is_asked: false, said: .None, is_quiet: true })
+        }
+    }
+    for column in unit.columns { d.free_columns.push(Side { ticket: 0, origin: .Asked, column: column.clone(), subnet: 0, is_judged: true }) }
+    if unit.envelope is .Some(signed) {
+        let is_known = d.store.find(unit.root) is .Some(place) && d.store.blocks[place].payload != .Missing
+        if signed.message.beacon_block_root != unit.root { work.flaw = .Some(.Envelope) } else if !is_known {
+            d.payloads.push(HeldPayload { signed: signed.clone(), root: unit.root, origin: .Asked, size: 0, since: d.slot, begun: .None, said: .None, is_quiet: true })
+        }
+    }
+}
+
+/// Whether all of the first unit is in the chain. Notes a flaw if it never will be.
+pub fn Desk.is_unit_done(d: Desk, mut work: Work) -> bool {
+    let root = work.root
+    let is_checking = d.sides_of(root) is .Some(at) && !d.sides[at].checking.is_empty()
+    if is_checking || !d.free_columns.is_empty() { return false }
+    let .Some(place) = d.store.find(root) else {
+        let .Some(i) = d.held(root) else {
+            work.flaw = .Some(if d.is_refused(root) { .Block } else { .Unready })
+            return false
+        }
+        match d.wait_of(d.blocks[i]) {
+            .Nothing | .Never(_) => {}
+            .For(.Columns { .. }) => { work.flaw = .Some(.Missing) }
+            .Time | .For(_) => { work.flaw = .Some(.Unready) }
+        }
+        return false
+    }
+    if work.units[0].envelope is .None || d.store.blocks[place].payload != .Missing { return true }
+    // The payload is still on its way, unless something is missing for it.
+    let blobs = d.store.state(place).latest_execution_payload_bid.blob_kzg_commitments.items.len()
+    if !d.missing(root, d.store.blocks[place].slot, blobs).is_empty() { work.flaw = .Some(.Missing) }
+    if !d.payloads.any({ held => held.root == root }) { work.flaw = .Some(.Envelope) }
+    false
+}
+
+// ── The head ──
+
+/// Looks for the head, and does what follows from it.
+pub fn Desk.find_head(mut d: Desk) needs { bls.Blst } {
+    d.is_moved = false
+    let node: fork_choice.Node = match (try d.store.head()) {
+        .Ok(found) => found,
+        .Err(transition.Invalid { why }) => {
+            d.trouble = .Some("there is no head: $why")
+            return
+        }
+    }
+    let block = d.store.blocks[node.place]
+    let new = HeadNow { root: block.root, slot: block.slot, status: node.status, is_optimistic: d.store.is_optimistic(node) }
+    d.out.is_new = true
+    let hash = if node.status == .Empty { block.parent_hash } else { block.block_hash }
+    if new != d.head {
+        d.head = new
+        d.say(.Head { root: new.root, slot: new.slot, is_optimistic: new.is_optimistic })
+    }
+    if d.has_execution && hash != ssz.ZERO_ROOT && d.told != .Some((d.slot, hash)) {
+        d.told = .Some((d.slot, hash))
+        let forkchoice = engine.Forkchoice { head: hash, safe: d.payload_of(d.store.justified.root), finalized: d.payload_of(d.store.finalized.root) }
+        d.out.choice = .Some(Choice { slot: new.slot, forkchoice })
+    }
+    if d.store.finalized.epoch > d.final_epoch { d.on_final() }
+}
+
+/// The last payload that a checkpoint's block surely has in its chain.
+pub fn Desk.payload_of(d: Desk, root: [u8; 32]) -> [u8; 32] {
+    let .Some(place) = d.store.find(root) else { return ssz.ZERO_ROOT }
+    let block = d.store.blocks[place]
+    if block.has_late_payload() { block.parent_hash } else { block.block_hash }
+}
+
+pub fn Desk.on_final(mut d: Desk) {
+    let checkpoint = d.store.finalized
+    d.final_epoch = checkpoint.epoch
+    let .Some(place) = d.store.find(checkpoint.root) else { return }
+    let slot = d.store.blocks[place].slot
+    d.store.prune()
+    d.gate.prune(d.store)
+    let store = d.store
+    d.journal.trim() { entry =>
+        match entry {
+            .Block { root, .. } => root != checkpoint.root && store.find(root) is .Some(_),
+            .Payload { root, .. } => store.find(root) is .Some(_),
+            .Verdict { hash, .. } => store.blocks.any { block => block.block_hash == hash },
+            .Votes(group) => store.find(group.data.beacon_block_root) is .Some(_),
+            .PayloadVotes { data, .. } => store.find(data.beacon_block_root) is .Some(_),
+            .Slashing { .. } => true,
+        }
+    }
+    d.sides.retain { sides => sides.slot > slot || store.find(sides.root) is .Some(_) }
+    d.refused.retain { one => one.1 > slot }
+    let values: Vec<(str, Vec<u8>)> = [(JOURNAL, d.journal.encode(d.journal_head()))]
+    d.note_saved()
+    d.write(.Final { slot, root: checkpoint.root, values })
+    d.journal_at = d.writes_out
+    d.say(.Final { checkpoint, slot })
+    // A store can't start from a state of another fork than its block, so then the next one is taken.
+    let is_fit = d.network.fork_at(checkpoint.epoch) == d.network.fork_at(slot / d.network.slots_per_epoch)
+    if is_fit && checkpoint.epoch >= d.state_epoch + d.state_epochs {
+        d.state_epoch = checkpoint.epoch
+        d.out.states.push(checkpoint)
+    }
+    d.write(.Tidy(storage.Keep.required(d.network, slot)))
+}
+
+/// The state of a checkpoint, for the disk. It is later than the checkpoint's block if there was none
+/// in the epoch's first slot. A node that starts from it needs that one.
+pub fn Desk.state_job(mut d: Desk, checkpoint: types.Checkpoint) -> Option<StateJob> needs { bls.Blst } {
+    let .Some(place) = d.store.find(checkpoint.root) else { return .None }
+    let jobs: Vec<StateJob> = Vec.new_linear()
+    let done = try d.store.at_epoch(place, checkpoint.epoch) { state, _, mut c =>
+        jobs.push_linear(StateJob { state: share_state(state), block: checkpoint.root })
+    }
+    if done is .Err(transition.Invalid { why }) { d.out.lines.push("the state of epoch ${checkpoint.epoch} can't be stored: $why") }
+    let job: Option<StateJob> = match move (try jobs.pop_linear()) {
+        .Ok(one) => .Some(move one),
+        .Err(_) => .None,
+    }
+    std.Vec.drain_with(move jobs) { move one => drop_job(move one) }
+    move job
+}
+
+pub fn Desk.journal_head(d: Desk) -> Head { Head { root: d.head.root, status: d.head.status.index() } }
+
+/// Writes the journal, if that is worth it: something has changed, and the last one is on disk. New
+/// votes alone wait a little, since each time all of it is written.
+pub fn Desk.save_journal(mut d: Desk, must_be: bool) {
+    if d.journal.is_saved || d.is_moved { return }
+    let is_due = d.journal_at <= d.writes_done && (d.journal.is_urgent || d.now_ms >= d.journal_ms + VOTES_REST_MS)
+    if !must_be && !is_due { return }
+    let values: Vec<(str, Vec<u8>)> = [(JOURNAL, d.journal.encode(d.journal_head()))]
+    d.note_saved()
+    d.write(.Values(values))
+    d.journal_at = d.writes_out
+}
+
+priv fn Desk.note_saved(mut d: Desk) {
+    d.journal.is_saved = true
+    d.journal.is_urgent = false
+    d.journal_ms = d.now_ms
+}
+
+// ── Ahead of time ──
+
+/// What a later block will need, while there is nothing else to do.
+pub fn Desk.step_ahead(mut d: Desk) -> bool needs { bls.Blst, std.tasks.Tasks } {
+    if d.cover() { return true }
+    let .Some(place) = d.store.find(d.head.root) else { return false }
+    let next = d.slot + 1
+    let epoch = d.store.epoch_of(next)
+    let is_last = epoch > d.store.epoch_of(d.slot)
+    let state_epoch = d.store.epoch_of(d.store.blocks[place].state_slot)
+    if epoch > state_epoch + MOST_EPOCHS_AHEAD { return false }
+    if is_last {
+        // Late in the epoch, since the head may still change.
+        let is_late = d.store.time_into_slot_ms() >= d.store.moment_ms(7500)
+        if !is_late || d.prepared == .Some((d.head.root, epoch)) { return false }
+        d.prepared = .Some((d.head.root, epoch))
+        let _ = try d.store.prepare_epoch()
+        return true
+    }
+    // The votes in the next block are mostly from this slot.
+    if d.learned == .Some((d.head.root, d.slot)) || state_epoch > d.store.epoch_of(d.slot) { return false }
+    let slot = d.slot
+    d.learned = .Some((d.head.root, slot))
+    let _ = try d.store.at_epoch(place, d.store.epoch_of(slot)) { state, s, mut c => c.learn_committees_parallel(state, s, slot)? }
+    true
+}
+
+/// The votes in a block, by what they say.
+priv struct Covered {
+    name: [u8; 32]
+    /// For each committee, who has voted.
+    committees: Vec<Option<Vec<u8>>>
+}
+
+/// Takes the votes of a new block out of the journal, since the block brings them again.
+pub fn Desk.cover(mut d: Desk) -> bool needs { bls.Blst } {
+    let .Some((root, attestations)) = d.uncovered.try_pop() else { return false }
+    if d.journal.vote_bytes == 0 { return true }
+    let .Some(place) = d.store.find(root) else { return true }
+    let epoch = d.store.epoch_of(d.store.blocks[place].state_slot)
+    let found: Result<Vec<Covered>, transition.Invalid> = try d.store.at_epoch(place, epoch) { state, s, mut c =>
+        let all: Vec<Covered> = []
+        for attestation in attestations { all.push(covered_by(state, s, mut c, attestation)?) }
+        all
+    }
+    let .Ok(covered) = found else { return true }
+    let is_changed = false
+    for i in 0..d.journal.list.len() {
+        let left: Option<Group> = if d.journal.list[i].entry is .Votes(group) { without(group, covered) } else { .None }
+        if left is .Some(group) {
+            d.journal.list[i].entry = .Votes(group.clone())
+            is_changed = true
+        }
+    }
+    if is_changed {
+        d.journal.trim() { entry => if entry is .Votes(group) { group.bits.any { byte => byte != 0 } } else { true } }
+    }
+    true
+}
+
+/// What is left of the votes of a committee. `None` if none of them is in the block.
+priv fn without(group: Group, covered: Vec<Covered>) -> Option<Group> {
+    for one in covered {
+        if one.name != group.name || group.committee >= one.committees.len() { continue }
+        if one.committees[group.committee] is .Some(bits) {
+            let left = group.clone()
+            for k in 0..std.num.min<u64>(bits.len(), left.bits.len()) { left.bits[k] = left.bits[k] & (bits[k] ^ 0xff) }
+            return .Some(left)
+        }
+    }
+    .None
+}
+
+priv fn covered_by(state: types.BeaconState, s: spec.Spec, mut c: transition.Context, attestation: types.Attestation) -> Covered fails { transition.Invalid } {
+    let data = attestation.data
+    let place = c.find_committees(state, s, data.slot / s.slots_per_epoch)?
+    let committees: Vec<Option<Vec<u8>>> = Vec.filled(s.max_committees_per_slot, .None)
+    let offset: u64 = 0
+    for index in 0..s.max_committees_per_slot {
+        let is_in = if s.has(.Electra) { attestation.committee_bits.get(index) } else { index == data.index }
+        if !is_in { continue }
+        let members: Vec<u64> = []
+        c.add_committee(place, data.slot, index, s, mut members)
+        let bits: Vec<u8> = Vec.zeroed_u8((members.len() + 7) / 8)
+        for i in 0..members.len() { if attestation.aggregation_bits.get(offset + i) { bits[i / 8] = bits[i / 8] | (1u8 << (i % 8).to_u8()) } }
+        offset += members.len()
+        committees[index] = .Some(bits)
+    }
+    Covered { name: ssz.Ssz.root(data, s), committees }
+}
+
+// ── What the others have found out ──
+
+pub fn Desk.take_answer(mut d: Desk, move answer: Answer) needs { bls.Blst } {
+    match move answer {
+        .Verdict { hash, verdict } => d.take_verdict(hash, verdict),
+        .Execution { is_there, why } => {
+            d.is_there = is_there
+            d.out.is_new = true
+            d.say(.Execution { is_there })
+            if is_there {
+                d.out.lines.push("the execution client answers")
+                d.ask_again()
+            } else {
+                d.out.lines.push("the execution client doesn't answer: $why")
+            }
+        }
+        .Votes { letters, unsettled, are_signed } => d.settle_votes(letters, unsettled, are_signed),
+        .Columns { root, columns, are_right } => d.settle_columns(root, columns, are_right),
+        .Stored { writes } => { d.writes_done += writes }
+        .Broken { why } => { d.trouble = .Some(why.clone()) }
+        .Warning { text } => d.out.lines.push(text),
+    }
+}
+
+/// Has the execution client look at the last payloads of the head's chain that it said nothing about.
+/// It may have been away when they came.
+pub fn Desk.ask_again(mut d: Desk) {
+    d.told = .None
+    d.is_moved = true
+    let roots: Vec<[u8; 32]> = []
+    let at = d.store.find(d.head.root)
+    while at is .Some(place) && roots.len() < MOST_QUESTIONS {
+        if d.store.blocks[place].payload == .Optimistic { roots.push(d.store.blocks[place].root) }
+        at = d.store.last_payload_before(place)
+    }
+    roots.reverse()
+    d.out.again = roots
+}
