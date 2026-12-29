@@ -51,6 +51,8 @@ def read_line():
     parser.add_argument("--lead", type=int, default=20, help="seconds until the chain starts (default: %(default)s)")
     parser.add_argument("--epochs", type=int, default=6, help="how many epochs are counted, from the next one on (default: %(default)s)")
     parser.add_argument("--away", metavar="FIRST-LAST", help="run: node 2 is stopped in these epochs")
+    parser.add_argument("--back-options", metavar="OPTIONS", help="run: with --away, the beacon node of node 2 comes back with these options in place of those that it had from "
+                        "--beacon-options, such as \"--custody-group-count 128\"")
     parser.add_argument("--crash", metavar="FIRST-LAST", help="run: in these epochs, node 2's validator client is killed in every second slot and started again")
     return parser.parse_args()
 
@@ -124,7 +126,7 @@ def verdict(bad):
     return 1 if bad else 0
 
 
-def watch(net, first, count, away=None, crash=None):
+def watch(net, first, count, away=None, crash=None, back_options=None):
     watch = Watch(net)
     if watch.slot() >= first * watch.per_epoch:
         raise Trouble("the programs took longer to start than the time until the chain's start: use a larger --lead")
@@ -144,6 +146,8 @@ def watch(net, first, count, away=None, crash=None):
         count_away(watch, gone, back)
         watch.wait_until((back + 1) * watch.per_epoch)
         came = watch.slot()
+        if back_options is not None:
+            net.extras["2"] = back_options.split()
         node.start_all()
         del watch.away[1]
         begin = watch.slot()
@@ -194,9 +198,11 @@ def main():
             raise Trouble("--away has to begin with epoch 2 or later, and end three epochs before the last one of --epochs")
         if crash and (away or not 1 <= crash[0] <= crash[1] < options.epochs - 1):
             raise Trouble("--crash has to end two epochs before the last one of --epochs, and doesn't go with --away")
+        if options.back_options is not None and not away:
+            raise Trouble("--back-options needs --away")
         net = make(options)
         try:
-            return watch(net, 1, options.epochs, away, crash)
+            return watch(net, 1, options.epochs, away, crash, options.back_options)
         finally:
             net.stop()
     if options.command == "start" and not os.path.exists(options.folder):
