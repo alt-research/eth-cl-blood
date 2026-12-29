@@ -62,11 +62,12 @@ One part by itself:
 It names each case that fails, and counts those that it can't run. `BLOOD_THREADS` says how many threads it uses.
 Without that, it takes one for each processor that it may run on.
 
-`blood test` runs the tests of our own, @OWN@ of them, and needs no vectors.
+`blood test` runs the tests of our own, 1,833 of them, and needs no vectors.
 
 ## Results
 
-All @WHEN@ with the code of v0.1.0. None failed.
+All of these ran on December 29, 2026, with the code of v0.1.0 and with the C libraries built as for a release. None
+failed. They took six minutes on 32 threads, beside other work.
 
 | Suite | Minimal | Mainnet | What is compared |
 |---|---|---|---|

@@ -37,7 +37,7 @@ tools/release.sh release
 cat release/SHA256SUMS
 ```
 
-That takes about five minutes on 32 threads, and 2 GB of disk while it runs. It needs Blood 0.0.25, clang, git, curl,
+That takes about two and a half minutes on 32 threads. It needs Blood 0.0.25, clang, git, curl,
 make, Perl, binutils and the usual tools of GNU. It takes the files of the commit and nothing else from the folder,
 fetches the libraries in C with their hashes, and builds everything in a new folder.
 
@@ -47,8 +47,8 @@ the clang of the machine, and Blood calls that clang, too. Releases are built wi
 
 ## Why it isn't static
 
-Blood can also build static programs, with the C library musl. Both programs worked like that at the first try,
-and would run on any Linux. But musl gives large blocks of memory straight back to the system and asks for them again.
+Blood can also build static programs, with the C library musl, and these would run on any Linux. We tried it with
+`beacon`. But musl gives large blocks of memory straight back to the system and asks for them again.
 Applying 374 real blocks of Hoodi with 6 threads took 62 to 68 s in place of 50 to 52, three runs each in turns on
 one machine, with a fifth less memory. Static programs of Blood also lie at a fixed place in memory, which makes
 faults in C code easier to use.
