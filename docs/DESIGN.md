@@ -664,7 +664,7 @@ After the last block, the program had 1.4 GB for Hoodi. The start is that from a
 
 So if all blocks are in time, nothing changes: the next epoch was ready for each of the 11 in both versions. The same holds if the last slot of an epoch is empty, as once in the blocks of Sepolia: the head stays the one that all was made for. The program had 2.07 to 2.12 GB at most in `live` before, and 2.17 to 2.25 now. We haven't found out where the difference comes from.
 
-In four of five runs of `live`, the second block of epoch 144607 took 27 to 32 ms now, and 9 to 11 before. A probe showed that another task was storing a whole state on the disk at the time, which takes it 0.7 s. In a replay, a slot lasts only as long as its work, so the two meet. In a node, the next block comes seconds later. Why they didn't meet so before hasn't been looked into.
+In four of five runs of `live`, the second block of epoch 144607 took 27 to 32 ms now, and 10 to 12 before. In a run with probes, another task was storing a whole state on the disk when this happened, which takes it 0.7 s. In a replay, a slot lasts only as long as its work, so the two meet. In a node, the next block comes seconds later. That this task is the cause is likely, but not proved, and we don't know why it never showed before.
 
 `beacon apply` takes 41 ms for a block of Hoodi on one thread and 21 on six, so the way through the chain adds 13 and 19. Which part of it takes them hasn't been measured. It isn't only that `fork_choice.begin_block` checks signatures on one thread: with all threads there, one run gave 44 ms, at a load of 18. The later version does the hashing for the next epoch on several threads. Its machine was busier, so only the first blocks of an epoch show a gain.
 
