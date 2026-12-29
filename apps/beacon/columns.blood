@@ -1,0 +1,295 @@
+/// The columns that the chain has made by this node itself, and what it does with them.
+///
+/// Only blocks of the chain, or such that wait for nothing but their columns, are worth that work. So nobody can cause any
+/// with columns whose block isn't known, and a block costs at most a few attempts.
+namespace beacon
+
+/// How many columns are enough for all others.
+priv const HALF: u64 = kzg.CELLS_PER_EXT_BLOB / 2
+/// How often the execution client is asked for the blobs of a block, and how long after the last time, in milliseconds.
+priv const MOST_FETCHES: u64 = 3
+priv const FETCH_AGAIN_MS: u64 = 1000
+/// How long the columns of a block may take that this node has published. It mostly has them all.
+priv const OWN_COLUMNS_MS: u64 = 1000
+/// How long a client isn't asked that doesn't know the question.
+priv const NO_FETCHES_MS: u64 = 300_000
+/// How often the columns of a block are worked out from half of them, and how long after an attempt that failed.
+priv const MOST_REPAIRS: u64 = 3
+priv const REPAIR_AGAIN_MS: u64 = 4000
+/// The rest of the columns may still come, so they are waited for: between these parts of a slot, by lot. So not all nodes
+/// begin at the same time, and those that begin later have less to send.
+priv const SHORTEST_WAIT: u64 = 667
+priv const LONGEST_WAIT: u64 = 1000
+/// How long the chain looks away if there is nothing to begin, in milliseconds.
+priv const GLANCE_MS: u64 = 50
+/// Up to how many slots after its own the columns of a block are of use for the network.
+priv const SLOTS_OF_USE: u64 = 2
+/// The first made columns go out so long after they are here, and then so many at a time with a pause between. All that
+/// come from others meanwhile needn't be sent.
+priv const FIRST_SENT_MS: u64 = 250
+priv const NEXT_SENT_MS: u64 = 50
+priv const SENT_AT_ONCE: u64 = 16
+/// The most bytes of columns that wait to be sent. Three blocks of 72 blobs, for a node that keeps all, have less.
+priv const MOST_UNSENT_BYTES: u64 = 64 << 20
+
+/// What a node does to get the columns of a block that didn't come.
+@derive(Copy, Eq)
+priv struct Efforts {
+    /// When the execution client is asked for the blobs, if that is worth it, and how often that was done.
+    fetch_ms: Option<u64> = .None
+    fetches: u64 = 0
+    /// When the others are worked out, once half of them are here, and how often that was done.
+    repair_ms: Option<u64> = .None
+    repairs: u64 = 0
+}
+
+/// A column that was made here, and that others may not have yet.
+priv struct Unsent {
+    root: [u8; 32]
+    slot: u64
+    proposer: u64
+    column: MadeColumn
+}
+
+priv struct Mill {
+    /// Whether the execution client is to be asked for blobs at all.
+    is_asking: bool
+    /// The blocks that are being worked on.
+    fetching: Option<[u8; 32]> = .None
+    repairing: Option<[u8; 32]> = .None
+    /// Until when the client isn't asked.
+    rest_ms: u64 = 0
+    look_ms: u64 = 0
+    unsent: Vec<Unsent> = []
+    unsent_bytes: u64 = 0
+    sent_ms: u64 = 0
+    /// For those who watch the node.
+    counts: MillCounts
+}
+
+/// What came of all this since the start.
+@derive(Copy, Eq)
+pub struct MillCounts {
+    pub fetches: u64 = 0
+    /// How many of them gave blobs.
+    pub finds: u64 = 0
+    pub found_columns: u64 = 0
+    pub repairs: u64 = 0
+    pub repaired_columns: u64 = 0
+    pub repair_ms: u64 = 0
+    /// How many went to the network.
+    pub sent_columns: u64 = 0
+}
+
+pub fn Mill.new(is_asking: bool) -> Mill { Mill { is_asking, counts: MillCounts {} } }
+
+/// Those of the node's columns of a block that aren't here.
+pub fn Desk.lacking(d: Desk, root: [u8; 32], slot: u64) -> std.BitSet128 {
+    let oldest = d.store.current_epoch().saturating_sub(d.network.min_epochs_for_data_column_sidecars_requests)
+    if d.fork_of(slot) < .Fulu || d.store.epoch_of(slot) < oldest { return std.BitSet128.empty() }
+    match d.sides_of(root) {
+        .Some(at) => d.columns.difference(d.sides[at].have),
+        .None => d.columns,
+    }
+}
+
+/// Notes a block whose columns the execution client may be able to give, now that there is nothing else that the block waits
+/// for. Its blobs are in the pool of most clients before the block comes.
+pub fn Desk.want_blobs(mut d: Desk, root: [u8; 32], slot: u64, blobs: u64, origin: Origin) {
+    if !d.mill.is_asking || blobs == 0 || blobs > engine.MOST_BLOBS || slot + SLOTS_OF_USE < d.slot || d.lacking(root, slot).is_empty() { return }
+    let at = d.open_sides(root, slot)
+    if d.sides[at].efforts.fetch_ms is .Some(_) || d.sides[at].efforts.fetches > 0 { return }
+    d.sides[at].efforts.fetch_ms = .Some(d.now_ms + (if origin == .Own { OWN_COLUMNS_MS } else { 0 }))
+    d.mill.look_ms = 0
+}
+
+/// Begins to make columns, or sends some of those that were made. Whether there was anything to do.
+pub fn Desk.step_mill(mut d: Desk) -> bool {
+    if d.send_made() { return true }
+    if d.now_ms < d.mill.look_ms { return false }
+    d.mill.look_ms = d.now_ms + GLANCE_MS
+    let has_fetch = d.begin_fetch()
+    d.begin_repair() || has_fetch
+}
+
+/// The columns of a block that nobody has and nobody is checking.
+priv fn Desk.lacks(d: Desk, at: u64) -> std.BitSet128 { d.lacking(d.sides[at].root, d.sides[at].slot).difference(d.sides[at].checking) }
+
+/// Asks the execution client about the newest block for which that is due.
+priv fn Desk.begin_fetch(mut d: Desk) -> bool {
+    if d.mill.fetching is .Some(_) || d.now_ms < d.mill.rest_ms { return false }
+    let best: Option<u64> = .None
+    for i in 0..d.sides.len() {
+        let .Some(due) = d.sides[i].efforts.fetch_ms else { continue }
+        if d.sides[i].slot + SLOTS_OF_USE < d.slot {
+            d.sides[i].efforts.fetch_ms = .None
+            continue
+        }
+        let is_newer = best is .None || best is .Some(k) && d.sides[i].slot > d.sides[k].slot
+        if due <= d.now_ms && is_newer && !d.lacks(i).is_empty() { best = .Some(i) }
+    }
+    let .Some(at) = best else { return false }
+    let (root, slot) = (d.sides[at].root, d.sides[at].slot)
+    let fork = d.fork_of(slot)
+    let (signed, commitments): (Option<types.SignedBeaconBlock>, Vec<[u8; 48]>) = if fork >= .Gloas {
+        (.None, if d.store.find(root) is .Some(place) { d.store.blocks[place].commitments.clone() } else { [] })
+    } else if d.held(root) is .Some(i) {
+        (.Some(d.blocks[i].signed.clone()), commitments_in(d.blocks[i].signed.message, fork).to_owned())
+    } else {
+        // It is in the chain, since half of its columns have come. The others can be made of these.
+        (.None, [])
+    }
+    if commitments.is_empty() {
+        d.sides[at].efforts.fetch_ms = .None
+        return false
+    }
+    d.sides[at].efforts.fetches += 1
+    d.sides[at].efforts.fetch_ms = if d.sides[at].efforts.fetches < MOST_FETCHES { .Some(d.now_ms + FETCH_AGAIN_MS) } else { .None }
+    d.mill.fetching = .Some(root)
+    d.mill.counts.fetches += 1
+    d.out.fetch = .Some(Fetch { root, slot, signed, commitments, wanted: d.lacks(at) })
+    true
+}
+
+/// Has the columns made that are missing of the newest block of which half are here.
+priv fn Desk.begin_repair(mut d: Desk) -> bool {
+    if d.mill.repairing is .Some(_) { return false }
+    let best: Option<u64> = .None
+    for i in 0..d.sides.len() {
+        let is_ripe = d.sides[i].have.count_ones() >= HALF && d.sides[i].efforts.repairs < MOST_REPAIRS
+        if !is_ripe || d.mill.fetching == .Some(d.sides[i].root) || d.lacks(i).is_empty() { continue }
+        // Only of blocks in the chain are they on disk.
+        let .Some(place) = d.store.find(d.sides[i].root) else { continue }
+        if d.store.blocks[place].is_invalid { continue }
+        if d.sides[i].efforts.repair_ms is .None { d.sides[i].efforts.repair_ms = .Some(d.now_ms + d.wait_for_rest()) }
+        let is_due = d.sides[i].efforts.repair_ms is .Some(due) && due <= d.now_ms
+        if is_due && (best is .None || best is .Some(k) && d.sides[i].slot > d.sides[k].slot) { best = .Some(i) }
+    }
+    let .Some(at) = best else { return false }
+    let (root, slot) = (d.sides[at].root, d.sides[at].slot)
+    d.sides[at].efforts.repairs += 1
+    d.mill.repairing = .Some(root)
+    d.mill.counts.repairs += 1
+    d.out.repair = .Some(Repair { root, slot, wanted: d.lacks(at), is_urgent: slot + SLOTS_OF_USE >= d.slot })
+    true
+}
+
+/// How long the rest of the columns may still take, by lot.
+priv fn Desk.wait_for_rest(mut d: Desk) -> u64 {
+    let dice = std.bytes.load_u64_le(d.next_seed(), 0) % (LONGEST_WAIT - SHORTEST_WAIT + 1)
+    d.network.slot_duration_ms * (SHORTEST_WAIT + dice) / 10_000
+}
+
+/// Takes the columns that were made, as if they had come and were right. Nobody has to check them: those that they were made of
+/// were checked, or the execution client did it.
+pub fn Desk.take_batch(mut d: Desk, move batch: Batch) {
+    let Batch { root, slot, proposer, route, yield, columns, time_ms } = move batch
+    if route == .Pool { d.mill.fetching = .None } else { d.mill.repairing = .None }
+    d.mill.look_ms = 0
+    if yield == .Unknown {
+        if d.now_ms >= d.mill.rest_ms { d.out.lines.push("the execution client doesn't give blobs, so all columns have to come from others") }
+        d.mill.rest_ms = d.now_ms + NO_FETCHES_MS
+        return
+    }
+    let .Some(at) = d.sides_of(root) else { return }
+    if yield == .Lacking {
+        if route == .Half { d.sides[at].efforts.repair_ms = .Some(d.now_ms + REPAIR_AGAIN_MS) }
+        return
+    }
+    let is_known = d.store.find(root) is .Some(_)
+    let is_of_use = slot + SLOTS_OF_USE >= d.slot
+    let count: u64 = 0
+    let items: Vec<storage.Item> = []
+    let fresh: Vec<Unsent> = []
+    let room = MOST_KEPT_BYTES.saturating_sub(d.kept_bytes())
+    for column in move columns {
+        let index = column.index
+        if index >= 128 || !d.columns.get(index) || d.sides[at].have.get(index) { continue }
+        let size = column.bytes.len()
+        if !is_known {
+            if size > room { continue }
+            room -= size
+        }
+        let _ = d.sides[at].have.set(index)
+        count += 1
+        d.say(.ColumnAdded { root, index })
+        // One that came from the network and is being checked goes on from there.
+        if is_of_use && !d.sides[at].checking.get(index) { fresh.push(Unsent { root, slot, proposer, column: column.clone() }) }
+        if is_known { items.push(storage.Item.of(.Column, root, slot, index, column.bytes)) } else { d.sides[at].kept.push(column) }
+    }
+    if route == .Pool {
+        d.mill.counts.finds += 1
+        d.mill.counts.found_columns += count
+    } else {
+        d.mill.counts.repaired_columns += count
+        d.mill.counts.repair_ms += time_ms
+        // All of them can have come from others meanwhile.
+        if count > 0 { d.out.lines.push("made $count columns of slot $slot from half of them in $time_ms ms") }
+    }
+    d.keep_unsent(fresh)
+    if !items.is_empty() { d.write(.Items(items)) }
+    // Now all of them are here.
+    d.out.is_new = true
+}
+
+/// Puts new columns into the queue for the network. Each node begins at another one, so together they send all of them
+/// sooner, and each has less to send. If there are too many, those of older blocks go.
+priv fn Desk.keep_unsent(mut d: Desk, move fresh: Vec<Unsent>) {
+    if fresh.is_empty() { return }
+    if d.mill.unsent.is_empty() { d.mill.sent_ms = d.now_ms + FIRST_SENT_MS - NEXT_SENT_MS }
+    let first = std.bytes.load_u64_le(d.next_seed(), 0) % fresh.len()
+    let later: Vec<Unsent> = []
+    let i: u64 = 0
+    for one in move fresh {
+        d.mill.unsent_bytes += one.column.bytes.len()
+        if i < first { later.push(move one) } else { d.mill.unsent.push(move one) }
+        i += 1
+    }
+    d.mill.unsent.append_move(later)
+    while d.mill.unsent_bytes > MOST_UNSENT_BYTES { if d.next_unsent(0) is .None { break } }
+}
+
+/// Takes a column out of the queue for the network.
+priv fn Desk.next_unsent(mut d: Desk, i: u64) -> Option<Unsent> {
+    let .Some(one) = d.mill.unsent.try_remove(i) else { return .None }
+    d.mill.unsent_bytes -= one.column.bytes.len()
+    .Some(one)
+}
+
+/// Sends some of the made columns, but for those that have come from the network by now.
+priv fn Desk.send_made(mut d: Desk) -> bool {
+    if d.mill.unsent.is_empty() || d.now_ms < d.mill.sent_ms + NEXT_SENT_MS { return false }
+    d.mill.sent_ms = d.now_ms
+    let sent: u64 = 0
+    while sent < SENT_AT_ONCE {
+        let .Some(one) = d.next_unsent(0) else { break }
+        let Unsent { root, slot, proposer, column } = move one
+        if slot + SLOTS_OF_USE < d.slot || !d.gate.own_column(d.store, root, slot, proposer, column.index) { continue }
+        sent += 1
+        d.say(.ColumnMade { slot, index: column.index, bytes: column.bytes })
+    }
+    d.mill.counts.sent_columns += sent
+    true
+}
+
+/// Takes a column from the network that was made here and isn't sent yet. If both are the same, it is right, and
+/// the node only has to pass it on. Whether that is so.
+pub fn Desk.meets_made(mut d: Desk, side: Side, root: [u8; 32], slot: u64) -> bool needs { bls.Blst } {
+    if side.origin != .Gossip { return false }
+    let index = side.column.index
+    let .Some(i) = d.mill.unsent.find_index() { one => one.root == root && one.column.index == index } else { return false }
+    if ssz.encode(side.column, d.rules_at(slot)) != d.mill.unsent[i].column.bytes { return false }
+    let outcome: Result<(), gossip_rules.Refusal> = try {
+        let _ = d.gate.column(mut d.store, side.column, side.subnet)?
+        d.gate.settle_column(d.store, side.column, true)?
+    }
+    match outcome {
+        .Ok(_) => {
+            let _ = d.next_unsent(i)
+            d.judge(side.ticket, side.is_judged, .Accept)
+            d.say(.Accepted { message: .Column { column: side.column.clone(), subnet: side.subnet }, voters: .None })
+        }
+        .Err(refusal) => d.turn_down("column", side.ticket, side.is_judged, refusal),
+    }
+    true
+}
