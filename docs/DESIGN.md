@@ -360,7 +360,9 @@ In a private network with slots of 2 seconds, one of two nodes was away for 44 e
 
 When nothing else is to do, the chain works for blocks that are still to come. It adds up the keys of the committees that vote in this slot, since the next block has their votes. In the last quarter of an epoch's last slot, it makes the state of the next epoch. If the head is more than four epochs behind the clock, it does neither, since going through many epochs would hold up everything else for minutes.
 
-All public keys become points before the chain starts (`Context.learn_saved_keys_parallel`), so no block waits for them. Those that an earlier start has left on disk take almost no time.
+If messages leave no time for that, the state of the next epoch is made in the last tenth of the slot all the same, before more votes are taken (`Desk.step_epoch`). And if the last block of an epoch comes after its end, all of it was made for the wrong head. Then the state of the epoch that has begun is made once more as soon as that block is the head, also before votes: the first vote or duty that asks for it would make it on one thread. While a node is more than an epoch behind, it does none of this, since its head moves on before anybody asks.
+
+All public keys become points before the chain starts (`Context.learn_saved_keys_parallel`), so no block waits for them. Those that an earlier start has left on disk take almost no time. They are read while another thread reads the state, and as nearly all keys are missing then, all threads write them to their places in the table at once.
 
 ### The execution client
 
@@ -399,14 +401,16 @@ The state on disk is the one of the checkpoint: that at the first slot of its ep
 
 This is no protection against somebody who can write into the folder: they could put in a chain of their own, with states and all. The checksum isn't a secret, and nobody signs the files. Whoever fears that has to start from a checkpoint in an empty folder.
 
-`beacon replay fast` with the folder of 133 blocks of Hoodi after its last final state, on an EPYC 7B12 with 32 threads on 16 cores, at a load of about 3, until the chain's part of the node runs. The network and the other parts aren't in these times:
+`beacon replay fast` with the folder of 133 blocks of Hoodi after its last final state, on an EPYC 7B12 with 32 threads on 16 cores, until the chain's part of the node runs. The network and the other parts aren't in these times. The first column is from another day, at a load of about 3. For the other two, the programs from before and after took turns, six times each, at a load of 5.5 to 6.7 with 12 threads and 3.2 to 5.4 with one:
 
-| Threads | All roots worked out | Now |
-|---|---|---|
-| 12, 6 runs each | 6.0 to 6.9 s, the first one 8.7 | 3.5 to 3.7 s |
-| 1, 2 runs each | 8.1 s | 6.9 s |
+| Threads | All roots worked out | One root, one thread reads | Now |
+|---|---|---|---|
+| 12 | 6.0 to 6.9 s, the first one 8.7 | 3.7 to 3.8 s | 2.5 to 2.7 s |
+| 1 | 8.1 s | 7.0 to 7.4 s | 6.7 to 7.2 s |
 
-With 12 threads, reading the state and hashing it once takes 1.6 s, the keys 0.3, the blocks 1.6, and the look at the last states 3 ms. More than half of what was saved is the first state's root, which had one thread before. The state of 236 MiB is still read by one thread.
+With 12 threads, getting the state of 236 MiB back takes 0.5 s, hashing it once 0.3, entering the keys 0.1, the blocks 1.6, and the look at the last states 3 ms. Of the 1.6 s, the first block takes 0.3, since nothing is known of its epoch yet, the four ends of epochs together 0.4 to 0.5, and each other block 6 to 7 ms.
+
+Most of what is left for the state goes into memory that the system hands out page by page. With `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` in its environment, glibc asks for pages of 2 MiB, and a start took 2.4 s in place of 2.9, in one run of an earlier version. The program doesn't set that itself.
 
 ### The network, and a node that follows a chain
 
@@ -610,6 +614,18 @@ One run each on an EPYC 7B12 with 32 threads on 16 cores, at the lowest priority
 
 After the last block, the program had 1.4 GB for Hoodi. The start is that from a state in memory: it is written to disk, read again, and all keys become points. Votes from the network, columns and payloads are missing in these files, so this doesn't say what a node does under its usual load.
 
+`late` is like `live`, but the last block of each epoch comes 100 ms after the epoch's end. By then the next epoch's state is made for the wrong head. Programs from before and after took turns five times, with 12 threads on the same machine, at a load of 6 to 11. All 374 blocks of Hoodi led to the same head. These are the medians of the runs in milliseconds:
+
+| | Before | Now |
+|---|---|---|
+| `late`: the 11 blocks that come after their epoch | 89 to 97 | 10 to 11 |
+| `late`: the 11 that begin an epoch | 31 to 35 | 15 to 17 |
+| `late`: the 320 others | 10.5 to 11.5 | 10.7 to 11.5 |
+| `live`: the 11 that begin an epoch | 12.7 to 13.5 | 13.2 to 14.2 |
+| `live`: the 331 others | 11.0 to 12.2 | 11.2 to 11.9 |
+
+So if all blocks are in time, nothing changes: the next epoch was ready for each of the 11 in both versions. The program had 2.07 to 2.12 GB at most in `live` before, and 2.17 to 2.25 now. We haven't found out where the difference comes from.
+
 `beacon apply` takes 41 ms for a block of Hoodi on one thread and 21 on six, so the way through the chain adds 13 and 19. Which part of it takes them hasn't been measured. It isn't only that `fork_choice.begin_block` checks signatures on one thread: with all threads there, one run gave 44 ms, at a load of 18. The later version does the hashing for the next epoch on several threads. Its machine was busier, so only the first blocks of an epoch show a gain.
 
 ## Upgrades
@@ -641,6 +657,7 @@ What made it faster:
 - **Draws in vectors.** Where most validators have little balance, someone is drawn after about sixty tries. Sixteen tries go at a time, and each slot is drawn on any thread.
 - **Rewards once for each effective balance.** A million validators have a few thousand different ones at most.
 - **One shuffle for two uses.** From Gloas on, the committees that watch payloads come from those of the attesters two epochs later. The context keeps these for when they attest.
+- **What is fixed in two epochs.** Who is active in an epoch, their balance and their increments take a look at all validators. The context keeps these for two epochs. Around the end of an epoch both are in use by turns: a node makes the next state ahead, and then the old epoch's last block comes after all. With room for one, that block took 80 ms more on Hoodi.
 - **Lots only for those who have a chance.** Izar ranks validators by their balance, and draws lots among equals, with a hash for each. Counting the balances first tells who can't get into the core.
 
 The context also learns the next epoch's balances here, so the first block of an epoch needn't go through the validators.
@@ -879,7 +896,7 @@ An address is one of IPv4, or the first 64 bits of one of IPv6. A network is the
 | RPCs that have begun | 12 MB | 128 MiB | the peer that began first goes |
 | Messages that wait for a peer | 32 MiB, 2 s | 128 MiB are kept | dropped |
 | Ids announced, refused | 5,000 and 1,000 in 0.7 s | | passed over |
-| Ids that are known | | 1,000,000, two epochs | the oldest go |
+| Ids that are known, and the form in which each came first | | 1,000,000, two epochs | the oldest go |
 | Topics | | 1,024, only those that exist | passed over |
 | **Requests** | | | |
 | Requests at once | 2 of a kind | | refused |
@@ -1187,6 +1204,8 @@ Where the lists are in a state follows from the encoding of a state of zeros, in
 
 Making a file for a large state takes a second. So a `Reader` does that, in a task of its own, while the store goes on with blocks. `Store.put_state` then only gives the file its name.
 
+At a start, all threads help to get a state back (`Reader.state_parallel`). One reads 16 pieces of the file at a time, and all of them unpack these to where they belong. If the file is a difference, they copy what is as it was, a MiB of the new state each. Then every thread makes the pages of a part of the six longest lists, and those pages stay where they are. Most of the time goes into memory that nobody has touched before, so it helps that no page is copied afterwards. Whatever is wrong in a file or a list is still found, wherever it is.
+
 Of the final states, the two newest stay, and older ones if the node asks for them. Of those after the finalized block, the newest 64 and all whole ones stay.
 
 ### Several tasks at once
@@ -1416,7 +1435,7 @@ All but `Node` and `Service` are values that get bytes and the time and give byt
 - `libp2p.reqresp.Limiter` says how long an answer has to wait when a peer asks for more than its quota. The caller has to ask it, since only the caller knows how much an answer will be.
 - Gossip that waits for a peer is limited to 32 MiB and to two seconds, or five for our own messages. After that the peer has it from somebody else. Messages without a verdict and those that are kept for others have 128 MiB each, counted with all copies of them. One peer gets a quarter of the room for a verdict, and votes leave some of it to blocks, payloads and columns. After 30 seconds a message waits no longer.
 - What was announced as longer than its kind can be is refused before anything of it is unpacked.
-- Whether a message is of use is only known once it is unpacked and hashed. So a peer may send 32 MiB of what nobody needs, and 4 MiB more in each second: copies of its own messages, copies that come when the message is long gone, and what gets the verdict `Ignore`. After that, nothing of it is unpacked for a while. If all together have sent 128 MiB of it, those above the average have to wait.
+- Whether a message is of use is only known once it is unpacked and hashed, unless it came in the same form before. So a peer may send 32 MiB of what nobody needs, and 4 MiB more in each second: copies of its own messages, copies that come when the message is long gone, and what gets the verdict `Ignore`. After that, nothing of it is unpacked for a while. If all together have sent 128 MiB of it, those above the average have to wait.
 - If a peer cuts off the stream for this side's gossip, it gets another one and hears again what this side follows. After the fifth time the connection ends.
 
 **One connection for each peer.** If two nodes dial each other at the same time, both keep the one that was dialed by the node with the smaller name. So they agree without a word. A peer that comes a second time in the same direction is turned away, unless it comes over QUIC and was there over TCP.
@@ -1432,13 +1451,26 @@ Times, each the best of five, from six runs on an AMD EPYC 7B12 with 32 threads 
 | Write, and read, a response of 8 MB that can't be compressed | 1.5 to 2.4 GB/s each |
 | A response of 32 MB between two nodes over loopback, one thread for each, until the caller has it | 303 to 417 MB/s |
 | Check a gossip message of 240 bytes, unpack it and pass it on to 7 peers | 1.2 to 2.3 µs |
-| Each further copy of it | 0.3 to 0.6 µs |
+| Each further copy of it, before the hash below | 0.3 to 0.6 µs |
 | The same for 100 KB | 101 to 113 µs |
-| Each further copy | 68 to 69 µs |
+| Each further copy, before the hash below | 68 to 69 µs |
 
 With a load of 21 the response between two nodes came with 228 to 331 MB/s.
 
-The times for gossip leave out encryption and the checks of the consensus layer. A long copy costs so much because its name is the hash of what is packed in it. IDONTWANT keeps most such copies away.
+The times for gossip leave out encryption and the checks of the consensus layer. IDONTWANT keeps most long copies away.
+
+**Copies.** A message's name is a hash of what is packed in it, so whoever wants to know if a message is there has to unpack it first. Most copies come with the very same bytes, though. So `Messages` also keeps a hash of the packed bytes of each message, as it came first, and a copy in that form is known without unpacking. The hash is SipHash with a key that only this node knows, so nobody can make two messages that look the same. The topic belongs to it, because a message for another topic is another message even if its bytes are the same. A message in another form is still found by its name. Only the first form of each is kept, so nobody can fill the memory with others, and it is forgotten together with the name. What a copy costs its sender stays the same: the bytes that it would have when unpacked count against the limits above, and a copy of a wrong message counts as a wrong message. An own test sends the same RPCs at random to a router with these hashes and to one that always forgets them, and compares all scores, events and counts.
+
+Programs from before and after took turns five times on the same machine with 32 threads, at a load of 2.8 to 2.9. These are the medians in µs, each a program's best of five:
+
+| `speed libp2p` | Before | Now |
+|---|---|---|
+| A message of 240 bytes, passed on to 7 others | 1.3 | 1.4 |
+| The same, and 7 copies of it | 4.2 | 2.6 |
+| 100,000 bytes, passed on to 7 others | 104 | 122 |
+| The same, and 7 copies of it | 581 | 274 |
+
+So the first copy already pays for the hash. A long one takes 22 µs in place of 68, most of them for the hash.
 
 Not written: exchange of peers through gossipsub, which the consensus layer doesn't use.
 
