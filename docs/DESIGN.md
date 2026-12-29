@@ -642,7 +642,7 @@ A folder in which every block has only half of the columns takes long: the block
 
 What was made late goes into a new log beside the pack of its slots. Then both become one new pack, which writes the whole file again, however little came. With six blobs in each block, a file has 99 MiB. The repairs of a file come one right after another, so its log rests only when they are done: 20 gaps in one file cost one new pack, 15 MiB that were made and 99 MiB that are written. A gap in each of seven files costs seven. All at once, they took 3.2 s on a network disk for 695 MiB, and nothing else can be stored meanwhile. So only one pack is written again with each tidying, which comes with each new finality, and that takes 0.45 s here (`speed gaps`).
 
-`beacon_final_blocks_repaired_total` counts these blocks.
+`beacon_final_blocks_repaired_total` counts these blocks. `beacon_reconstructed_blobs_total` counts all blobs that were worked out, so together with the milliseconds it says how long one takes.
 
 #### Around a fork
 
