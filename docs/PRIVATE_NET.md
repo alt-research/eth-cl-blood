@@ -169,6 +169,7 @@ In between, an execution client has to start with `genesis.json`, and `BLOCK.jso
 - Times of blocks are whole seconds in the execution client, so a slot can't be shorter than one. With eth-cl-rattle, it has to be longer than that: a payload has half a second, from a third of a slot before the block until a sixth of a slot after its start. Slots of 1.5 s worked, and with 1 s there was no block at all.
 - If eth-cl-rattle has ordered no payload before the slot, it does so then. That is too late if half a second is more than a sixth of the slot, so with slots of 3 s or less such a block is always missed. It orders all blocks early whose validators it knows.
 - eth-cl-rattle v0.5.2 forgets validators of `apps/validator` some epochs after Gloas, and then orders nothing early. With slots of 2 s, blocks are missed and the check says so.
+- If two nodes have made blocks on different branches, eth-cl-rattle v0.5.2 also gives blocks of the dead ones when it is asked for a range of slots from before the last final block. A node of this repository takes that for wrong, as the specs say, and leaves it after the second time. That happens if a node is cut off and goes on making blocks.
 - Both nodes are on one machine, with no delay between them.
 - The chain has no transactions but those that come with `--stall` and `--blobs`, and nobody deposits, exits or is slashed.
 - With blobs, eth-rattle takes at most 16 transactions of the account at once. So if no block takes them for a while, they aren't sent anew before one does.
