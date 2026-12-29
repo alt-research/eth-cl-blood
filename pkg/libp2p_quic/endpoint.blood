@@ -17,13 +17,20 @@ pub struct Limits {
     pub proof_from: u64 = 16
     /// The same, for the unready ones from one address.
     pub proof_from_one: u64 = 2
+    /// How often others may call. Each call costs a handshake.
+    pub calls: libp2p.CallLimits = libp2p.CallLimits {}
+    /// How often somebody may call without a proof of its address. Beyond that all have to prove it first.
+    pub unproved: libp2p.Rate = libp2p.Rate { every: 100, burst: 16 }
     /// Streams that a peer may have open at the same time.
     pub streams: u64 = 128
     /// Bytes of all streams of a connection that came and were not used yet.
     pub most_held: u64 = 8_388_608
-    /// What one connection may take up besides what waits to be sent: bytes that came before others that
-    /// are missing, with the gaps between them, and what is known of packets that nobody has answered.
+    /// What one connection may take up besides what waits in Blood: bytes that came before others that
+    /// are missing, with the gaps between them, what is known of packets that nobody has answered, and what
+    /// was sent until the other side has it.
     pub most_memory: u64 = 16_777_216
+    /// The same for all connections together. If they have more, the largest one ends, of the address that has the most.
+    pub most_memory_of_all: u64 = 268_435_456
 }
 
 /// Why a connection has ended.
@@ -48,6 +55,8 @@ pub enum Ending {
     NotLibp2p
     /// The handshake took too long.
     TooSlow
+    /// All connections together took up too much memory, and it had the most.
+    Crowded
     /// Nothing came for too long.
     Silent
 }
@@ -56,7 +65,7 @@ pub enum Ending {
 pub fn Ending.error(why: Ending) -> libp2p.ConnectionError {
     match why {
         .Dropped | .Left(_) | .Silent => .Closed,
-        .Refused(_) | .Broken(_) | .NotLibp2p => .Protocol,
+        .Refused(_) | .Broken(_) | .NotLibp2p | .Crowded => .Protocol,
         .Certificate(_) | .OtherKey => .Noise(.Identity),
         .Stranger => .Noise(.Stranger),
         .TooSlow => .TooSlow,
@@ -157,6 +166,8 @@ priv struct Slot {
     due: u64
     /// When a peer began to dial, which counts until it is ready.
     began: u64
+    /// How many bytes it takes up.
+    memory: u64
     /// How long to wait for an answer.
     patience: u64
     /// Something has happened that its user hasn't looked at.
@@ -170,7 +181,7 @@ priv struct Slot {
 priv fn empty_slot(turn: u32) -> Slot {
     Slot {
         turn, state: .Free, is_dialer: false, at: std.sys.SocketAddr.unspecified(0), expected: .None, peer: .None,
-        names: [], due: std.u64.MAX, began: 0, patience: LONG_ENOUGH, is_touched: false, last: [], late: 0, repeat_at: 1,
+        names: [], due: std.u64.MAX, began: 0, memory: 0, patience: LONG_ENOUGH, is_touched: false, last: [], late: 0, repeat_at: 1,
     }
 }
 
@@ -194,6 +205,10 @@ pub linear struct Endpoint {
     priv routes: std.SecureMap<Name, u32>
     priv touched: Vec<Number>
     priv buried: u64
+    priv calls: libp2p.Calls
+    /// When all calls without a proof are free again, and how much memory all connections take up.
+    priv unproved: u64
+    priv memory: u64
     /// Packets that wait to be sent: the first `used` bytes, and where each is.
     priv out: Vec<u8>
     priv used: u64
@@ -230,10 +245,12 @@ priv fn endpoint_with(
     }
     let bytes: [u8; 16] = [0; 16]
     let _ = std.slice.copy_bytes(mut bytes, std.crypto.sha256(random)[..16])
+    let others: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut others, std.crypto.sha256(random)[16..])
     .Some(Endpoint {
         limits, date, joins_packets: false, secret: random, resets, key, for_dialing, for_listening,
         handles: [], slots: [], free: [], routes: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(bytes)),
-        touched: [], buried: 0,
+        touched: [], buried: 0, calls: libp2p.Calls.new(limits.calls, std.crypto.SipKey.from_bytes(others)), unproved: 0, memory: 0,
         out: Vec.filled(MOST_WAITING + LARGEST_WRITE, 0u8), used: 0, packets: [], sent: 0,
     })
 }
@@ -351,9 +368,46 @@ priv fn Endpoint.look(mut e: Endpoint, place: u64) -> Facts needs { Engine } {
     for number in gone { forget_name(mut e, place, name_from(number)) }
     e.slots[place].due = facts.due
     e.slots[place].patience = facts.patience
+    e.weigh(place, facts.memory)
     // It changes if a router on the way forgets who has asked.
     e.slots[place].at = address_of(facts.remote)
     facts
+}
+
+/// Notes how much memory a connection takes up.
+priv fn Endpoint.weigh(mut e: Endpoint, place: u64, memory: u64) {
+    e.memory = e.memory - e.slots[place].memory + memory
+    e.slots[place].memory = memory
+}
+
+/// Ends connections until the others take up no more than all together may. It is always the largest one of the
+/// address that has the most, so whoever only wants to use up memory loses it first.
+priv fn Endpoint.shed(mut e: Endpoint, now: u64) needs { Engine } {
+    if e.memory <= e.limits.most_memory_of_all { return }
+    let open: Vec<(u64, libp2p.Area)> = []
+    let all: u64 = 0
+    for place in 0..e.slots.len() {
+        if e.slots[place].state != .Opening && e.slots[place].state != .Known { continue }
+        open.push((place, libp2p.Area.of_one(e.slots[place].at)))
+        all += e.slots[place].memory
+    }
+    while all > e.limits.most_memory_of_all && open.len() > 0 {
+        let largest: u64 = 0
+        let most: (u64, u64) = (0, 0)
+        for i in 0..open.len() {
+            let of_area: u64 = 0
+            for other in open { if other.1 == open[i].1 { of_area += e.slots[other.0].memory } }
+            let size = (of_area, e.slots[open[i].0].memory)
+            if size.0 > most.0 || size.0 == most.0 && size.1 > most.1 {
+                largest = i
+                most = size
+            }
+        }
+        let place = open[largest].0
+        let _ = open.try_remove(largest)
+        all -= e.slots[place].memory
+        e.end(place, .Crowded, OWN_FAILURE, 0, now)
+    }
 }
 
 priv fn Endpoint.learn_name(mut e: Endpoint, place: u64, name: Name) {
@@ -437,20 +491,11 @@ priv fn Endpoint.greet(mut e: Endpoint, from: std.sys.SocketAddr, packet: [u8], 
     e.open(from, packet, theirs, own, now)
 }
 
-/// Addresses that may belong to the same peer: those of IPv4 count alone, and those of IPv6 with
-/// their network, of which everybody has many.
-priv fn group_of(address: std.sys.SocketAddr) -> (u64, bool) {
-    match address {
-        .V4 { ip, .. } => (ip.bits().to_u64(), false),
-        .V6 { ip, .. } => (std.bytes.load_u64_be(ip.octets(), 0), true),
-    }
-}
-
 /// Opens a connection for the first packet of a peer, unless there are too many.
 priv fn Endpoint.open(
     mut e: Endpoint, from: std.sys.SocketAddr, packet: [u8], theirs: [u8], own: [u8], now: u64,
 ) -> Option<Number> needs { Engine, secp256k1.Native } {
-    let (group, is_v6) = group_of(from)
+    let area = libp2p.Area.of_one(from)
     let unready: u64 = 0
     let unready_from_one: u64 = 0
     let from_one: u64 = 0
@@ -459,8 +504,7 @@ priv fn Endpoint.open(
     let recent_from_one: u64 = 0
     for slot in e.slots {
         if slot.is_dialer || slot.state == .Free { continue }
-        let (other, is_other_v6) = group_of(slot.at)
-        let is_same = other == group && is_other_v6 == is_v6
+        let is_same = libp2p.Area.of_one(slot.at) == area
         if slot.state == .Buried {
             recent += 1
             if is_same { recent_from_one += 1 }
@@ -476,11 +520,14 @@ priv fn Endpoint.open(
     let known = Engine.token(e.secret, place_of(from), packet, mut original, TOKEN_LIFE, now)
     if known < 0 { return .None }
     let are_many = unready + recent >= e.limits.proof_from || unready_from_one + recent_from_one >= e.limits.proof_from_one
-    if known == 0 && are_many {
+    let now_ms = now / 1_000_000
+    if known == 0 && (are_many || !e.limits.unproved.takes(mut e.unproved, now_ms)) {
         e.ask_for_proof(from, theirs, own, now)
         return .None
     }
     if e.len() >= e.limits.most || from_one >= e.limits.most_from_one { return .None }
+    // Anybody can write somebody else's address on a packet, so without a proof it counts for nobody.
+    if known > 0 && !e.calls.takes(from, now_ms) { return .None }
     if unready >= e.limits.most_unready {
         if known == 0 || unready == 0 { return .None }
         e.make_room()
@@ -503,12 +550,13 @@ priv fn Endpoint.open(
     .Some(e.number(place))
 }
 
+
 /// Ends a handshake, so that somebody whose address is right gets a place. Those who only want to be in the
 /// way are many at one address, or never finish: it is the oldest one of the address that has the most.
 priv fn Endpoint.make_room(mut e: Endpoint) {
-    let open: Vec<(u64, (u64, bool))> = []
+    let open: Vec<(u64, libp2p.Area)> = []
     for place in 0..e.slots.len() {
-        if e.slots[place].state == .Opening && !e.slots[place].is_dialer { open.push((place, group_of(e.slots[place].at))) }
+        if e.slots[place].state == .Opening && !e.slots[place].is_dialer { open.push((place, libp2p.Area.of_one(e.slots[place].at))) }
     }
     let most: u64 = 0
     let first: u64 = 0
@@ -547,6 +595,7 @@ priv fn Endpoint.go_on(mut e: Endpoint, place: u64, result: i32, now: u64) needs
     } else if e.slots[place].state == .Opening && facts.is_done != 0 {
         e.judge(place, facts, now)
     }
+    e.shed(now)
 }
 
 /// Gives a packet to its connection.
@@ -686,6 +735,7 @@ pub fn Endpoint.fill(mut e: Endpoint, mut c: Connection, now: u64) needs { Engin
     }
     let facts = e.look(place)
     if result != GOES_ON { e.fall(place, result, facts, now) }
+    e.shed(now)
 }
 
 /// Lists packets that are in the buffer already.
@@ -756,6 +806,7 @@ pub fn Endpoint.wake(mut e: Endpoint, now: u64) needs { Engine } {
         e.touch(place)
         if result != GOES_ON { e.fall(place, result, facts, now) }
     }
+    e.shed(now)
 }
 
 /// Ends a connection, and tells the other side unless it has ended already. The code of
@@ -783,6 +834,7 @@ priv fn Endpoint.bury(mut e: Endpoint, number: Number, code: u64, now: u64) need
 priv fn Endpoint.rest(mut e: Endpoint, place: u64, until: u64) needs { Engine } {
     free_handle(move std.mem.replace(mut e.handles[place], .None))
     e.slots[place].state = .Buried
+    e.weigh(place, 0)
     e.slots[place].due = until
     e.buried += 1
     if e.buried > MOST_BURIED { e.release(place) }

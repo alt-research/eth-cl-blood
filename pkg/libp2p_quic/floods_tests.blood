@@ -1,0 +1,126 @@
+/// What others can cost this side, and where it ends.
+namespace libp2p.quic
+
+/// Somebody at `from` calls, and shows that the address is right if they are asked to. Tells whether this side
+/// began with a handshake, which ends at once.
+priv fn knock(mut e: Endpoint, mut dialer: Endpoint, from: std.sys.SocketAddr, now: u64) -> bool needs { Engine, secp256k1.Native } {
+    let .Some(c) = dialer.dial(address_of_node(0), .None, [ECHO], now) else { return false }
+    let number: Option<Number> = .None
+    for _ in 0..2 {
+        dialer.fill(mut c, now)
+        for packet in dialer.take_packets() {
+            if e.receive(from, packet.bytes, now) is .Some(new) { number = .Some(new) }
+        }
+        let answers = e.take_packets()
+        if answers.len() > 0 && asks_for_proof(answers[0].bytes) { let _ = dialer.receive(address_of_node(0), answers[0].bytes, now) }
+    }
+    dialer.drop(mut c, now)
+    let _ = dialer.take_packets()
+    if number is .Some(number) { e.refuse(number, now) }
+    let _ = e.take_packets()
+    if e.due() <= now { e.wake(now) }
+    number.is_some()
+}
+
+/// The address of somebody in a network.
+priv fn caller(network: u8, number: u8) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([92, 0, network, number]), 9000)
+}
+
+test "somebody who calls all the time" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let e = endpoint_of(0, Limits {})
+        let dialer = endpoint_of(5, Limits {})
+        let (begun, others): (u64, u64) = (0, 0)
+        // They call a hundred times a second for twenty seconds, and in each somebody new does once.
+        for i in 0..2000u64 {
+            let now = SECOND + i * 10 * MS
+            if knock(mut e, mut dialer, caller(1, 1), now) { begun += 1 }
+            if i % 100 == 50 && knock(mut e, mut dialer, caller(2 + (i / 100).to_u8(), 1), now) { others += 1 }
+        }
+        // Sixteen at once and one in five seconds, and now and then one that isn't asked for a proof.
+        assert begun <= 40 && others == 20
+        e.close()
+        dialer.close()
+    }
+}
+
+test "many who call all the time" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let e = endpoint_of(0, Limits {})
+        let dialer = endpoint_of(5, Limits {})
+        let (begun, others): (u64, u64) = (0, 0)
+        for i in 0..2000u64 {
+            let now = SECOND + i * 10 * MS
+            for k in 0..2u64 { if knock(mut e, mut dialer, caller(100 + (i % 20).to_u8(), k.to_u8()), now) { begun += 1 } }
+            if i % 100 == 50 && knock(mut e, mut dialer, caller(2 + (i / 100).to_u8(), 1), now) { others += 1 }
+        }
+        // 128 at once and 50 a second, and 16 and 10 a second without a proof.
+        assert begun <= 128 + 1000 + 16 + 200 && others == 20
+        e.close()
+        dialer.close()
+    }
+}
+
+test "somebody who says that all came but the beginning" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let w = world(2, Limits { most_held: 1 << 30 }, Weather { delay: MS })
+        w.nodes[0].endpoint.limits.most_memory = 256 * 1024
+        assert connect(mut w)
+        let .Some(stream) = w.nodes[0].links[0].connection.open([ECHO], 0) else { assert false }
+        flush(mut w, 0, 0)
+        run(mut w, SECOND)
+        let theirs = agreed(w.nodes[1].links[0].events, false)
+        w.nodes[1].links[0].connection.widen(theirs, 1 << 29)
+        flush(mut w, 1, 0)
+        run(mut w, SECOND)
+        assert w.nodes[0].links[0].connection.send(stream, noise(8_000_000))
+        w.loses_first = true
+        flush(mut w, 0, 0)
+        let most: u64 = 0
+        for _ in 0..5000 {
+            if w.nodes[0].links[0].connection.streams[0].room == 0 { break }
+            run(mut w, 10 * MS)
+            most = std.num.max<u64>(most, w.nodes[0].endpoint.memory)
+        }
+        // A quarter of the share is left for what else a connection needs, so it goes on.
+        let sent = 8_000_000 - w.nodes[0].links[0].connection.waiting(stream)
+        assert sent > 60_000 && sent < 8_000_000 && w.nodes[0].links[0].connection.streams[0].room == 0
+        assert most > 192 * 1024 - 8192 && most <= 256 * 1024 && w.nodes[0].links[0].ending.is_none()
+        // The stream is given up after ten seconds, as one on which the other side takes nothing.
+        let events: Vec<libp2p.Event> = []
+        assert (try w.nodes[0].links[0].connection.tick(1, mut events)) is .Ok(_)
+        assert (try w.nodes[0].links[0].connection.tick(10_001, mut events)) is .Ok(_)
+        assert events == [.Reset(stream)]
+        end(move w)
+    }
+}
+
+test "all connections together have a share of the memory" {
+    provide { libp2p.ngtcp2.Live, secp256k1.Native } {
+        let w = world(5, Limits { most_memory_of_all: 400_000 }, Weather {})
+        for i in 1..5u64 {
+            let _ = join(mut w, i, 0, .None)
+            run(mut w, SECOND)
+        }
+        let quiet = w.nodes[0].endpoint.memory
+        assert w.nodes[0].endpoint.len() == 4 && quiet < 400_000
+        // Two want much and read nothing of it. The one that takes up more goes.
+        for (i, size) in [(0u64, 65_000u64), (1, 40_000)] {
+            for _ in 0..4 {
+                let .Some(stream) = w.nodes[0].links[i].connection.open([ECHO], w.now / MS) else { assert false }
+                assert w.nodes[0].links[i].connection.send(stream, noise(size))
+            }
+        }
+        for i in [1u64, 0] { flush(mut w, 0, i) }
+        assert w.nodes[0].endpoint.memory > 400_000
+        run(mut w, 10 * MS)
+        assert w.nodes[0].links[0].ending == .Some(.Crowded)
+        for i in 1..4u64 { assert w.nodes[0].links[i].ending.is_none() }
+        run(mut w, SECOND)
+        assert w.nodes[0].endpoint.len() == 3 && w.nodes[0].endpoint.memory < 400_000
+        assert w.nodes[1].links[0].ending is .Some(.Refused(_))
+        for i in 2..5u64 { assert w.nodes[i].links[0].ending.is_none() }
+        end(move w)
+    }
+}
