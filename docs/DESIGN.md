@@ -414,7 +414,7 @@ This is no protection against somebody who can write into the folder: they could
 
 With 12 threads, getting the state of 236 MiB back takes 0.5 s, hashing it once 0.3, entering the keys 0.1, the blocks 1.6, and the look at the last states 3 ms. Of the 1.6 s, the first block takes 0.3, since nothing is known of its epoch yet, the four ends of epochs together 0.4 to 0.5, and each other block 6 to 7 ms.
 
-Most of what is left for the state goes into memory that the system hands out page by page. With `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` in its environment, glibc asks for pages of 2 MiB, and a start took 2.4 s in place of 2.9, in one run of an earlier version. The program doesn't set that itself.
+Most of what is left for the state goes into memory that the system hands out page by page. With `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` in its environment, glibc asks for pages of 2 MiB. In four pairs of runs with 12 threads at another time, when the same machine was slower, a start took 3.1 to 3.3 s with it and 3.4 to 4.1 s without. The program doesn't set that itself.
 
 ### The network, and a node that follows a chain
 
@@ -663,6 +663,8 @@ After the last block, the program had 1.4 GB for Hoodi. The start is that from a
 | `live`: the 331 others | 11.0 to 12.2 | 11.2 to 11.9 |
 
 So if all blocks are in time, nothing changes: the next epoch was ready for each of the 11 in both versions. The same holds if the last slot of an epoch is empty, as once in the blocks of Sepolia: the head stays the one that all was made for. The program had 2.07 to 2.12 GB at most in `live` before, and 2.17 to 2.25 now. We haven't found out where the difference comes from.
+
+In four of five runs of `live`, the second block of epoch 144607 took 27 to 32 ms now, and 9 to 11 before. A probe showed that another task was storing a whole state on the disk at the time, which takes it 0.7 s. In a replay, a slot lasts only as long as its work, so the two meet. In a node, the next block comes seconds later. Why they didn't meet so before hasn't been looked into.
 
 `beacon apply` takes 41 ms for a block of Hoodi on one thread and 21 on six, so the way through the chain adds 13 and 19. Which part of it takes them hasn't been measured. It isn't only that `fork_choice.begin_block` checks signatures on one thread: with all threads there, one run gave 44 ms, at a load of 18. The later version does the hashing for the next epoch on several threads. Its machine was busier, so only the first blocks of an epoch show a gain.
 
