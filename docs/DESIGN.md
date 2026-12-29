@@ -390,6 +390,15 @@ A node that starts again takes the newest final state on disk, applies the final
 
 The state on disk is the one of the checkpoint: that at the first slot of its epoch, also if the checkpoint's block is older. With the block's own state, fork choice would call the epoch before final, and refuse the blocks after it. If the two are of different forks, the next checkpoint's state is taken.
 
+**What a start trusts.** The node checked each block before it wrote it down, so a start doesn't check signatures again. It doesn't work out the root of each new state either, which each block names. What matters is that the disk gives back what was written:
+
+- Every record and every state has a checksum. A block's hash has to be its name, and the root of the first state, too, so neither can be another one.
+- The states in between follow from the first one and the blocks. In the end, the last state of each branch in memory is hashed, and has to have the root that its block names. A mistake in a state is still in those that are built on it, so this covers them all. A state that rests and is made again has all its roots worked out then.
+- If one of them is different, a line says so, and the start begins anew and works out all roots. That happens if an older version of this program had taken a wrong block for right. The block is left out then, with those that build on it.
+- If the newest state is damaged or missing, a line says so, and the one of the final checkpoint before it is taken. The folder has both.
+
+This is no protection against somebody who can write into the folder: they could put in a chain of their own, with states and all. The checksum isn't a secret, and nobody signs the files. Whoever fears that has to start from a checkpoint in an empty folder.
+
 ### The network, and a node that follows a chain
 
 Three more tasks stand between the network and the chain:
@@ -1427,18 +1436,24 @@ If a block's parent is from before these two epochs, everyone's balance counts a
 
 - `on_slot` can be called more than once in a slot. The variables move on once, and what is confirmed can become more.
 - If a node was off when an epoch started, nobody has confirmed the chain again. It goes back to the final block then, and waits for the next epoch. The official cases of Fulu, which were looked through for it, have a call in each slot, so they don't say anything about this.
-- If something fails, or the confirmed block is no longer in the store, only what is final counts.
+- If something fails, or the confirmed block is no longer in the store, only what is final counts. Only one thing is no failure: a state that rests and has to be made again. What was confirmed stays then, and the rule has another try in the same slot.
 
 **Tests.** The official cases are passed with and without forgetting what is final. A slow version has the names and the steps of the functions in the specs, and is compared after each slot on random chains: with votes that are late or missing, empty slots, branches, slashings, optimistic payloads, late payloads, and upgrades to Gloas and to Izar in the middle. In half of the slots, each number that a decision could ask for is compared too, since most wrong numbers don't change what is confirmed. In half of the chains, the rule's variables are sometimes set to other blocks and checkpoints, for conditions that hardly ever decide by themselves. A third kind of test tries the promise itself, in a network with two views: honest validators see one, and the node with the rule sees the other. To the node, the dishonest ones vote for the head. To the others, they vote for a rival, which they often keep back until it has more votes. Almost half of the proposers help them. What was confirmed once has to stay in the chain of those who vote.
 
 Then 63 mistakes were made on purpose, one at a time, and at least one test notices each. The first version of the tests had missed 15 of the first 43. The comparison of all numbers, and tests that set up single conditions, came from that. One of the 15 changed nothing at all, because the code was of no use, and that code is gone.
 
-Times with a million validators in Fulu, `speed confirmation`, one thread of a machine on which other programs were busy, the middle of each kind of slot over two epochs, in the best and the worst of seven runs:
+How a node uses the rule has tests of its own in `apps/beacon`: which block is the safe one in each slot, when the rule may run, a pause, a restart, and a state that has to be made again.
 
-| Call | Time |
-|---|---|
-| In most slots | 14 to 15 ms |
-| In the first slot of an epoch, with the balances of a new checkpoint, and confirming the chain again | 44 to 73 ms |
-| In the slot after it, with the seats of a new epoch and the balances of the head | 55 to 76 ms |
+Times with 1,700,000 validators in Fulu, `speed confirmation`, 12 threads of an EPYC 7B12 with 32 on 16 cores, at a load of about 3, the middle of each kind of slot over two epochs, in the best and the worst of three runs. Before, nothing was made ahead, and each slot went through all votes; that is from one run on the same machine:
 
-What could be better: the votes for each block are in fork choice already, if they are weighed with the same checkpoint. Then most slots would only need the seats. That isn't built.
+| Call | Before | Now |
+|---|---|---|
+| In most slots | 22 ms | 14 to 15 µs |
+| The longest of these | | 4.4 to 5.1 ms |
+| In the first slot of an epoch, in which the chain is confirmed again | 91 ms | 1.0 to 1.7 ms |
+| In the slot after it | 94 ms | 3.7 to 4.8 ms |
+| One piece of the work ahead, 12 in two epochs | | 9.4 to 10 ms |
+| The longest of these, the shuffle for the next epoch's committees in the last slot of an epoch | | 113 to 118 ms |
+
+What could be better: the shuffle has one thread. It runs in the last quarter of a slot, and only if there is nothing else to do, but what comes while it runs has to wait for it.
+
