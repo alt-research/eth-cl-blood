@@ -428,11 +428,14 @@ Three more tasks stand between the network and the chain:
 
 The `Front` has the peers, `sync.Sync` and the topics. It touches neither a socket nor a clock, so tests can be the network, the peers and the chain. It says hello with a status, asks for metadata, and leaves those who don't say theirs in 15 seconds, are on another network or chain, or have made too many mistakes. How long a node is left alone after that depends on the reason: a minute if it went without a word, five if it had no room or said nothing of use, ten if it was being stopped or asked for far too much, two hours if it is of another network or has banned this node, and a day if it is on another chain.
 
+A peer is asked for its status once a minute. In between, only gossip says that there is something new. If none comes and the head is late, that isn't enough: a minute is five slots of 12 s, or ten of 6 s, and the statuses of the last minute say that nothing is missing. So once two slots in a row have no block and half of the second is over, the four peers whose statuses are the oldest are asked early, and none within five seconds of its last one, since others answer five in 15 seconds. If they have nothing newer either, the next four are asked after 10, 20 and 40 seconds (12, 24 and 48 with slots of 12 s), and then nobody is before it is due. A new head begins this anew. So a chain that stands still for all costs up to 16 questions more for each head, and the node says all the time that it is synced. If peers get further only after that, it can take a minute to find out.
+
 | What | Most |
 |---|---|
 | Peers | the target and a quarter more |
 | Of these, peers that the node has chosen itself | at least a fifth of the target, as long as it knows enough nodes |
 | Connections that are being made | 16 |
+| Peers that are asked for their status early, if the head is late | 4 at once, at least 5 s after their last one, and four rounds for each head |
 | Nodes that are remembered | 4,096, 8 of them at an address and 64 in a network. One goes that others have only named, before one that has answered, and that before one that was a peer. Every second call is for one that isn't only named |
 | Messages that wait for the chain's word | 32,768 |
 | Pings, statuses and metadata for one peer | four times the quota of `libp2p.reqresp`, then a refusal, and a goodbye once it is half a minute ahead |
@@ -951,6 +954,7 @@ An address is one of IPv4, or the first 64 bits of one of IPv6. A network is the
 | Packets | 50 in a second, 100 at once | those beyond 8,192 addresses share 500 in a second | dropped before they are decrypted |
 | Sessions, challenges, questions of ours | 16 questions for an address, 8 for a node | 1,000, 1,024 and 256 | the oldest goes |
 | Table | 2 of a network in a bucket, 10 in all | 26 in each of 256 buckets | not taken |
+| Peers that are asked for their status early, if the head is late | 4 at once, at least 5 s after their last one, and four rounds for each head |
 | Nodes that are remembered | 8 at an address, 64 in a network | 4,096 | first one goes that is only known by name, then one that has answered, then one that was a peer |
 | **Gossip** | | | |
 | Messages without a verdict | a quarter | 4,096, 128 MiB; votes leave a quarter of the places and half of the bytes to others | not taken |
@@ -1170,6 +1174,10 @@ Somebody is only blamed for what is certain. A peer that says that slots are emp
 Up to 10 batches of 32 slots are under way at once. Their blocks can come in any order, but the program gets them in the order of the chain, and up to three parts at a time, so that it can check one while it applies another. If the first block of a batch builds on something unknown, its peer has to show where that branch leaves ours. If it can't, all that it gave is dropped. The same goes for a branch whose payloads or columns nobody has, and then its peer isn't asked for blocks for five minutes if there are others, on this node's branch or ahead on another one. When all who are ahead are on other branches, the node starts again from the last final block, which all share, and first asks those whose head it doesn't have.
 
 Whoever gave a block has to have what belongs to it. So with each peer that doesn't have it, that one counts for more, and its blocks are only given back after it was asked itself. If it keeps other columns than this node, any half of them will do.
+
+A status is only a claim. For all that peers say to have, the node goes forward and says that it is syncing, so a single one that says to be ahead and never gives a block could keep it so for ever. So the node counts for how long it waited in vain for the next blocks while a peer said to have them. After a minute in all, that peer's head doesn't count for a minute, then for two, and so on up to 32. It doesn't count either if the peer says that there is nothing in the slots up to its own head, or doesn't have the block that it calls its head. Another status changes nothing of it, but blocks that get into the chain do. Blocks that don't stop the count at most 16 times. Meanwhile the peer stays, and is asked for what others have too, since an honest one that is too busy looks the same.
+
+What this doesn't stop is somebody who comes back as another peer each minute. And if the only peer that is ahead is honest but gives nothing for a minute, the node says that it is synced although it is behind, until it asks again.
 
 ### Backward
 
