@@ -1,0 +1,693 @@
+/// Chains that don't get final, and drop the states of older blocks.
+namespace beacon
+
+/// So few states make each branch that isn't new wait.
+priv const FEW: u64 = 4
+
+/// A desk that keeps few states.
+priv fn sparing_stage(move w: World, seed: u64, slot: u64, most: u64) -> Stage fails { transition.Invalid } {
+    let stage = Stage.new(move w, seed, slot)?
+    stage.d.most_states = most
+    move stage
+}
+
+/// Blocks in each slot from 8 on, without a vote. From Gloas on, each takes the payload of the one before, but not
+/// that of the block `left`.
+priv fn quiet_world(fork: spec.Fork, count: u64, left: Option<u64>) -> World needs { bls.Blst } fails { transition.Invalid } {
+    let w = World.new(fork)
+    errdefer World.release(move w)
+    for i in 0..count { let _ = w.build(i, 8 + i, Wish { takes_payload: left != .Some(i), ..plain_wish() })? }
+    move w
+}
+
+/// The same, and in the slot after the last block one on an old block. That one is the last.
+priv fn branched_world(fork: spec.Fork, count: u64, parent: u64) -> World needs { bls.Blst } fails { transition.Invalid } {
+    let w = quiet_world(fork, count, .Some(3))?
+    errdefer World.release(move w)
+    let slot = w.made[count].slot + 1
+    let _ = w.build(parent, slot, Wish { mark: 7, blobs: if fork >= .Fulu { 1 } else { 0 }, takes_payload: true, votes: [] })?
+    move w
+}
+
+/// The most states that may be in memory with so few new ones: those of the newest blocks and their parents, of the
+/// head's chain, the first one, three checkpoints, some that came back, and one for each window of eight epochs.
+priv fn most_in_memory(slots: u64) -> u64 { 2 * FEW + 1 + 1 + 3 + 4 + slots / 64 + 1 }
+
+priv fn Stage.has_state(stage: Stage, i: u64) -> bool { stage.d.store.find(stage.w.made[i].root) is .Some(place) && stage.d.store.has_state(place) }
+
+/// Gives the chain some blocks, each in its slot.
+priv fn Stage.live(mut stage: Stage, from: u64, to: u64) -> str needs { bls.Blst, std.tasks.Tasks } {
+    for i in from..to + 1 {
+        stage.all_of(i)
+        let trouble = stage.go_to(stage.w.made[i].slot)
+        if trouble != "" { return "block $i: $trouble" }
+    }
+    ""
+}
+
+/// What waits for a state.
+priv fn Stage.asleep(stage: Stage) -> (u64, u64, u64) {
+    let blocks = stage.d.blocks.count { one => one.slept is .Some(_) }
+    let payloads = stage.d.payloads.count { one => one.slept is .Some(_) }
+    (blocks, payloads, stage.d.sleepers.votes.len())
+}
+
+test "a chain that doesn't get final keeps few states, and so does the board" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Electra, .Gloas] {
+            let count: u64 = 100
+            let stage = sparing_stage(quiet_world(fork, count, .None)?, 3, 8, FEW)?
+            defer Stage.release(move stage)
+            let board = Board.new()
+            defer Board.release(move board)
+            for i in 1..count + 1 {
+                stage.all_of(i)
+                std.r#test.assert_eq_str("$fork, block $i", stage.go_to(stage.w.made[i].slot), "")
+                board.show(stage.d)
+                let view = board.view()
+                assert view.places.len() == i + 1 && view.states == stage.d.count_states()
+                std.r#test.assert_msg(view.states <= most_in_memory(count), "$fork: ${view.states} states after $i blocks")
+                assert Shared.with_mutex(board.shared) { mut shelf => shelf.states.len_linear() } == view.states
+            }
+            std.r#test.assert_eq_str("$fork", std.text.join(stage.crew.revived, "; "), "")
+            assert stage.d.final_epoch == 0
+            // The board has the newest, and nothing of those that rest but what their blocks say.
+            let gone: u64 = 0
+            for i in 0..count + 1 {
+                let place = board.view().find(stage.w.made[i].root) ?? 0
+                assert board.view().places[place].state_root == stage.w.made[i].signed.message.state_root
+                if move board.state(stage.w.made[i].root) is .Some(state) {
+                    let is_right = state.slot == stage.w.made[i].slot
+                    ssz.Live.release(move state)
+                    assert is_right && stage.has_state(i)
+                } else {
+                    assert !stage.has_state(i) && i + FEW <= count && i > 0
+                    gone += 1
+                }
+            }
+            assert gone > count - most_in_memory(count)
+            // The next blocks have all votes, so epochs become final, and nothing old is left.
+            let last = stage.w.grow(count, 8 + count, 32, plain_wish())?
+            for i in count + 1..last + 1 {
+                stage.all_of(i)
+                std.r#test.assert_eq_str("$fork, block $i", stage.go_to(stage.w.made[i].slot), "")
+            }
+            board.show(stage.d)
+            assert stage.d.final_epoch >= 14 && stage.d.head.root == stage.w.made[last].root
+            assert stage.d.store.blocks.len() < 32 && board.view().places.len() == stage.d.store.blocks.len()
+            assert board.view().states == stage.d.count_states() && !stage.d.sleepers.is_unpruned
+            // Its state went to disk, too.
+            assert stage.crew.states.any { checkpoint => checkpoint == stage.d.store.finalized }
+        }
+    }
+}
+
+test "a block of our own builds on the last head while the state for the next one is made" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        let stage = sparing_stage(quiet_world(.Electra, 60, .None)?, 13, 8, FEW)?
+        defer Stage.release(move stage)
+        assert stage.live(1, 60) == ""
+        // With all votes, an epoch gets justified again, and its state may rest.
+        let last = stage.w.grow(60, 68, 32, plain_wish())?
+        stage.crew.is_lazy = true
+        let waited: u64 = 0
+        for i in 61..last + 1 {
+            stage.all_of(i)
+            let slot = stage.w.made[i].slot
+            assert stage.go_to(slot) == ""
+            if (try stage.d.store.head()) is .Err(transition.Invalid { why }) {
+                assert why == fork_choice.RESTING
+                waited += 1
+                let base = stage.d.base(slot + 1)
+                assert base is .Some(found) && found.root == stage.d.head.root
+            }
+        }
+        assert waited > 0
+        stage.crew.is_lazy = false
+        assert stage.go_to(stage.w.made[last].slot + 1) == ""
+        assert stage.d.head.root == stage.w.made[last].root
+    }
+}
+
+/// A block on an old one, its payload, its columns and the votes for it, in a random order. In the end all count.
+priv fn old_branch(fork: spec.Fork, seed: u64, origin: Origin) -> str needs { bls.Blst, std.tasks.Tasks } fails { transition.Invalid } {
+    old_branch_in(branched_world(fork, 20, 2)?, fork, seed, origin)?
+}
+
+priv fn old_branch_in(move w: World, fork: spec.Fork, seed: u64, origin: Origin) -> str needs { bls.Blst, std.tasks.Tasks } fails { transition.Invalid } {
+    let side: u64 = 21
+    let slot = w.made[side].slot
+    let stage = sparing_stage(move w, seed, 8, FEW)?
+    defer Stage.release(move stage)
+    let trouble = stage.live(1, 2)
+    // The third block comes without its payload.
+    let _ = stage.block(3, .Asked)
+    stage.columns(3, .Asked)
+    if trouble == "" { trouble = stage.go_to(stage.w.made[3].slot) }
+    if trouble == "" { trouble = stage.live(4, 20) }
+    if trouble != "" { return trouble }
+    if stage.has_state(2) || stage.has_state(3) { return "an old state is still there" }
+    // The payload that nobody has seen until now belongs to a block whose state rests as well.
+    let late = stage.payload(3, origin)
+    let block = stage.block(side, origin)
+    let _ = stage.payload(side, origin)
+    stage.columns(side, origin)
+    let tickets: Vec<u64> = []
+    for vote in stage.w.votes(side, slot, false)? { for place in 0..vote.members.len() { tickets.push(stage.crew.send(.Gossip, stage.w.alone(vote, place))) } }
+    trouble = stage.go_to(slot)
+    if trouble != "" { return trouble }
+    // Its votes count from the next slot on.
+    trouble = stage.go_to(slot + 1)
+    if trouble != "" { return trouble }
+    if stage.asleep() != (0, 0, 0) { return "something still waits for a state: ${stage.asleep()}" }
+    if stage.crew.revived.is_empty() { return "no state was made again" }
+    if stage.crew.judged.any({ one => one.1 == .Reject }) { return "something was rejected: ${stage.crew.summary()}" }
+    if !stage.is_known(side) { return "the block isn't there: ${stage.crew.summary()}" }
+    let counted = stage.w.all_votes(side, slot, false)?
+    let (status, head, _) = stage.w.head_of(stage.crew.now_ms, numbers(1, side + 1), counted)?
+    if head != stage.w.made[side].root { return "the test has no votes that matter" }
+    if stage.d.head.root != head || stage.d.head.status != status { return "the head is ${stage.head()}, not $status" }
+    for i in [3u64, side] { if stage.d.store.blocks[stage.d.store.find(stage.w.made[i].root) ?? 0].payload != .Valid { return "the payload of block $i isn't there" } }
+    if late > 0 && stage.said_of(late) == "nothing" || stage.said_of(block) == "nothing" { return "nobody got a word" }
+    ""
+}
+
+test "a block, a payload and votes on a branch whose state rests all count in the end" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Electra, .Fulu, .Gloas] {
+            for seed in 0..6 {
+                for origin in [Origin.Asked, .Gossip] {
+                    let trouble = old_branch(fork, seed, origin)?
+                    std.r#test.assert_msg(trouble == "", "$fork, seed $seed, $origin: $trouble")
+                }
+            }
+        }
+    }
+}
+
+test "a head whose state rests is the head once the state is there, and the last one counts until then" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        let stage = sparing_stage(quiet_world(.Gloas, 20, .Some(3))?, 2, 8, FEW)?
+        defer Stage.release(move stage)
+        let _ = stage.live(1, 2)
+        let _ = stage.block(3, .Asked)
+        assert stage.go_to(stage.w.made[3].slot) == ""
+        assert stage.live(4, 20) == ""
+        std.r#test.assert_eq_str("before", stage.head(), "block 20 (slot 27, on 19) Status.Full")
+        assert !stage.has_state(3) && stage.crew.revived.is_empty()
+        // Without votes, a block with its payload is worth more than one without, whatever builds on that.
+        stage.crew.is_lazy = true
+        let _ = stage.payload(3, .Asked)
+        assert stage.go_to(30) == ""
+        std.r#test.assert_eq_str("while it rests", stage.head(), "block 20 (slot 27, on 19) Status.Full")
+        assert stage.d.trouble is .None && stage.d.base(30) is .Some(base) && base.root == stage.w.made[20].root
+        stage.crew.is_lazy = false
+        assert stage.play() == ""
+        std.r#test.assert_eq_str("after it", stage.head(), "block 3 (slot 10, on 2) Status.Full")
+        assert stage.has_state(3) && stage.crew.revived.len() == 1
+        assert stage.d.base(30) is .Some(better) && better.root == stage.w.made[3].root
+        // The other branch is now the old one. It grows, and its votes bring the head back.
+        let next = stage.w.build(20, 31, plain_wish())?
+        for vote in stage.w.votes(20, 30, true)? { for place in 0..vote.members.len() { let _ = stage.crew.send(.Gossip, stage.w.alone(vote, place)) } }
+        stage.all_of(next)
+        assert stage.go_to(31) == ""
+        std.r#test.assert_eq_str("at the end", stage.head(), "block 21 (slot 31, on 20) Status.Full")
+        assert stage.asleep() == (0, 0, 0)
+    }
+}
+
+test "a wrong block on an old branch is refused once the state is there, and until then nobody is blamed" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        let side: u64 = 21
+        let stage = sparing_stage(branched_world(.Electra, 20, 2)?, 4, 8, FEW)?
+        defer Stage.release(move stage)
+        assert stage.live(1, 20) == ""
+        stage.crew.is_lazy = true
+        stage.crew.questions.clear()
+        // One whose state is another than it says, and one that somebody else has signed.
+        let wrong = stage.w.changed(side, [1; 32])
+        let root = ssz.Ssz.root(wrong.message, stage.w.rules_at(28))
+        let first = stage.crew.send_by(5, .Gossip, .Block(wrong))
+        assert stage.go_to(28) == ""
+        assert !stage.has_state(2)
+        assert stage.said_of(first) == "Judgement.Ignore" && stage.asleep() == (1, 0, 0) && !stage.d.is_refused(root)
+        let forged = stage.w.made[side].signed.clone()
+        forged.signature = stage.w.made[2].signed.signature
+        let second = stage.crew.send_by(6, .Gossip, .Block(forged))
+        assert stage.play() == ""
+        assert stage.said_of(second) != "Judgement.Accept" && !stage.d.is_refused(stage.w.made[side].root)
+        // Until then, strangers can't have the execution client look at anything.
+        assert stage.crew.questions.is_empty()
+        stage.crew.is_lazy = false
+        assert stage.play() == ""
+        assert stage.asleep() == (0, 0, 0) && stage.d.is_refused(root)
+        assert stage.d.store.blocks.len() == 21 && !stage.d.is_refused(stage.w.made[side].root)
+        // The right one still comes in.
+        let third = stage.block(side, .Gossip)
+        assert stage.play() == ""
+        assert stage.said_of(third) == "Judgement.Accept" && stage.is_known(side)
+    }
+}
+
+/// Blocks on old ones of a chain, each signed by a validator, but not by the one whose turn it is. Nobody knows that
+/// before the state of the block below is there.
+priv fn Stage.send_strays(mut stage: Stage, peer: u64, first: u64, count: u64) needs { bls.Blst } {
+    for k in first..first + count {
+        let signed = stage.w.made[20].signed.clone()
+        signed.message.parent_root = stage.w.made[1 + k % 14].root
+        signed.message.proposer_index = k % VALIDATORS
+        let body = signed.message.body
+        signed.message.body.execution_payload.block_hash = payload_hash.block_hash(stage.w.rules_at(signed.message.slot), body.execution_payload, signed.message.parent_root, body.execution_requests)
+        signed.signature = stage.w.signed_for(k % VALIDATORS, signed.message.slot, signed.message, transition.DOMAIN_BEACON_PROPOSER)
+        let _ = stage.crew.send_by(peer, .Gossip, .Block(signed))
+    }
+}
+
+test "a peer with many blocks on old branches makes the chain work only a little" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        let stage = sparing_stage(quiet_world(.Electra, 60, .None)?, 6, 8, FEW)?
+        defer Stage.release(move stage)
+        assert stage.live(1, 20) == ""
+        // Nobody makes a state, so all that is kept is still there.
+        stage.crew.is_lazy = true
+        stage.send_strays(5, 0, 60)
+        assert stage.play() == ""
+        std.r#test.assert_eq_str("asleep", "${stage.asleep()}", "${(MOST_ASLEEP_OF_PEER, 0u64, 0u64)}")
+        for peer in 6..12 { stage.send_strays(peer, 60 * peer, 10) }
+        assert stage.play() == ""
+        assert stage.asleep() == (MOST_ASLEEP, 0, 0)
+        // One at a time is made for others. A second one could only be for the chain itself.
+        let given: u64 = 0
+        let list: Vec<fork_choice.Revival> = Vec.new_linear()
+        for _ in 0..3 { if move stage.d.next_revival() is .Some(revival) { list.push_linear(move revival) } }
+        std.Vec.drain_with(move list) { move revival =>
+            given += 1
+            revival.run() { root => stage.w.block_of(root) }
+            stage.d.take_revival(move revival)
+        }
+        assert given == 1
+        // Now they are made, while the chain goes on. That there are strays costs no slot.
+        stage.crew.is_lazy = false
+        let first = stage.crew.revived.len()
+        for i in 21..61 {
+            stage.send_strays(5 + i % 9, 1000 + 40 * i, 24)
+            stage.all_of(i)
+            assert stage.go_to(stage.w.made[i].slot) == ""
+            assert stage.d.head.root == stage.w.made[i].root
+            assert stage.d.blocks.len() <= MOST_ASLEEP && stage.d.count_states() <= most_in_memory(60)
+        }
+        assert stage.d.store.blocks.len() == 61
+        // In each epoch, those who have signed get 16 states and all others 4.
+        let epochs = stage.w.made[60].slot / 8 - stage.w.made[20].slot / 8 + 1
+        let made = stage.crew.revived.len() - first
+        std.r#test.assert_msg(made > 0 && made <= 20 * epochs, "$made states in $epochs epochs")
+        assert stage.crew.lines.any { line => line.contains("old states were made again") }
+        // Nobody was blamed for a state that the node lacked, but some were for a wrong proposer.
+        assert !stage.crew.lines.any { line => line.contains("can't be made again") }
+    }
+}
+
+test "what others wish for isn't begun at the end of a slot, but in the next one" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        let stage = sparing_stage(quiet_world(.Electra, 20, .None)?, 15, 8, FEW)?
+        defer Stage.release(move stage)
+        assert stage.live(1, 20) == ""
+        stage.crew.is_lazy = true
+        stage.send_strays(5, 0, 1)
+        assert stage.play() == ""
+        assert stage.asleep() == (1, 0, 0)
+        let slot = stage.w.made[20].slot
+        let length = stage.w.network.slot_duration_ms
+        for (now_ms, is_given) in [(stage.w.time_of(slot, length - length / 8), false), (stage.w.time_of(slot, length - 1), false), (stage.w.time_of(slot + 1, 0), true)] {
+            stage.d.tick(now_ms)
+            let given = move stage.d.next_revival()
+            assert given is .Some(_) == is_given
+            if move given is .Some(revival) {
+                revival.run() { root => stage.w.block_of(root) }
+                stage.d.take_revival(move revival)
+            }
+        }
+    }
+}
+
+test "votes for old blocks wait within limits, and count once the state is there" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        let stage = sparing_stage(quiet_world(.Electra, 20, .None)?, 7, 8, FEW)?
+        defer Stage.release(move stage)
+        // A second block of slot 11, which nobody votes for in time.
+        let side = stage.w.build(2, 11, Wish { mark: 7, ..plain_wish() })?
+        assert stage.live(1, 3) == ""
+        stage.all_of(side)
+        assert stage.live(4, 20) == ""
+        assert !stage.has_state(side) && stage.d.head.root == stage.w.made[20].root
+        stage.crew.is_lazy = true
+        let slot = stage.w.made[20].slot
+        let votes = stage.w.votes(side, slot, false)?
+        let good: Vec<u64> = []
+        for vote in votes { for place in 0..vote.members.len() { good.push(stage.crew.send_by(4, .Gossip, stage.w.alone(vote, place))) } }
+        assert stage.play() == ""
+        for ticket in good { assert stage.said_of(ticket) == "Judgement.Ignore" }
+        assert stage.asleep() == (0, 0, good.len())
+        // Someone sends many that no validator has signed.
+        for k in 0..MOST_RESTING_OF_PEER + 40 {
+            let one = ssz.Ssz.zero<types.SingleAttestation>(stage.w.rules_at(slot))
+            one.data = votes[0].data
+            one.attester_index = k
+            let _ = stage.crew.send_by(9, .Gossip, .Vote { attestation: one, subnet: 0 })
+        }
+        assert stage.play() == ""
+        assert stage.asleep() == (0, 0, good.len() + MOST_RESTING_OF_PEER)
+        for peer in 10..20 {
+            for k in 0..MOST_RESTING_OF_PEER {
+                let one = ssz.Ssz.zero<types.SingleAttestation>(stage.w.rules_at(slot))
+                one.data = votes[0].data
+                one.attester_index = 1000 * peer + k
+                let _ = stage.crew.send_by(peer, .Gossip, .Vote { attestation: one, subnet: 0 })
+            }
+        }
+        assert stage.play() == ""
+        assert stage.asleep() == (0, 0, MOST_RESTING)
+        stage.crew.is_lazy = false
+        assert stage.go_to(slot + 1) == ""
+        // One state for the votes, and one for the new head.
+        assert stage.asleep() == (0, 0, 0) && stage.crew.revived.len() == 2
+        // Each of them has had its word before, and gets no other. Those that were signed count.
+        assert !stage.crew.judged.any { one => one.1 == .Reject }
+        std.r#test.assert_eq_str("the head", stage.head(), "block 21 (slot 11, on 2) Status.Pending")
+    }
+}
+
+/// Blocks in the same slot on as many old ones, the first of which has the number `first`.
+priv fn bushy_world(fork: spec.Fork, count: u64, first: u64, sides: u64) -> World needs { bls.Blst } fails { transition.Invalid } {
+    let w = quiet_world(fork, count, .None)?
+    errdefer World.release(move w)
+    for i in 0..sides { let _ = w.build(first + i, w.made[count].slot + 1, Wish { mark: 7, ..plain_wish() })? }
+    move w
+}
+
+test "a search gets blocks on old branches, and comes again in the next epoch if there are too many" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Electra, .Gloas] {
+            let stage = sparing_stage(bushy_world(fork, 41, 1, 18)?, 8, 8, FEW)?
+            defer Stage.release(move stage)
+            assert stage.live(1, 41) == ""
+            let slot = stage.w.made[42].slot
+            assert stage.go_to(slot) == "" && slot % 8 == 1
+            // Two that build on each other are one search.
+            let next = stage.w.build(42, slot + 1, Wish { mark: 8, ..plain_wish() })?
+            assert stage.go_to(slot + 1) == ""
+            std.r#test.assert_eq_str("$fork, two blocks", stage.apply(1, [stage.unit(42), stage.unit(next)]), "part 1: 2 done, no flaw, 0 left")
+            assert stage.crew.revived.len() == 1
+            // Sixteen states of an epoch are for blocks that their proposers have signed.
+            for i in 43..58 { std.r#test.assert_eq_str("$fork, block $i", stage.apply(i, [stage.unit(i)]), "part $i: 1 done, no flaw, 0 left") }
+            assert stage.crew.revived.len() == 16
+            std.r#test.assert_eq_str("$fork, one too many", stage.apply(58, [stage.unit(58)]), "part 58: 0 done, not ready, 1 left")
+            assert !stage.is_known(58) && !stage.d.is_refused(stage.w.made[58].root) && stage.d.work is .None
+            assert stage.go_to(slot + 7) == ""
+            std.r#test.assert_eq_str("$fork, in the next epoch", stage.apply(59, [stage.unit(58)]), "part 59: 1 done, no flaw, 0 left")
+        }
+    }
+}
+
+test "what found no share of the states in one epoch has one in the next" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        let stage = sparing_stage(bushy_world(.Electra, 41, 1, 18)?, 9, 8, FEW)?
+        defer Stage.release(move stage)
+        assert stage.live(1, 41) == ""
+        let slot = stage.w.made[42].slot
+        for i in 42..60 { let _ = stage.block(i, .Asked) }
+        assert stage.go_to(slot) == ""
+        assert stage.asleep() == (2, 0, 0) && stage.crew.revived.len() == 16
+        assert stage.go_to(slot + 6) == ""
+        assert stage.asleep() == (2, 0, 0)
+        assert stage.go_to(slot + 7) == ""
+        assert stage.asleep() == (0, 0, 0) && stage.crew.revived.len() == 18
+        for i in 42..60 { assert stage.is_known(i) }
+    }
+}
+
+test "a state that can't be made is tried again in the next slot" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        let stage = sparing_stage(bushy_world(.Electra, 20, 2, 1)?, 9, 8, FEW)?
+        defer Stage.release(move stage)
+        assert stage.live(1, 20) == ""
+        let slot = stage.w.made[21].slot
+        // The disk doesn't have the blocks yet.
+        stage.crew.is_forgetful = true
+        let _ = stage.block(21, .Asked)
+        assert stage.go_to(slot) == ""
+        assert stage.asleep() == (1, 0, 0) && stage.crew.revived.len() == 1
+        assert stage.crew.lines.any { line => line.starts_with("a state can't be made again, that after block 0x") && line.ends_with(": a block isn't there any more") }
+        stage.crew.is_forgetful = false
+        assert stage.go_to(slot + 1) == ""
+        assert stage.asleep() == (0, 0, 0) && stage.is_known(21)
+    }
+}
+
+/// A block can also get final three epochs after its slot, if the votes come late. By then its state may be gone.
+test "a final block whose state rests has it made again, and only then what is older goes" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Electra, .Gloas] {
+            let stage = sparing_stage(quiet_world(fork, 42, .None)?, 5, 8, FEW)?
+            defer Stage.release(move stage)
+            std.r#test.assert_eq_str("$fork", stage.live(1, 42), "")
+            // The first blocks of epochs 3 and 6.
+            assert stage.w.made[17].slot == 24 && !stage.has_state(17) && stage.w.made[41].slot == 48 && stage.has_state(41)
+            let before = stage.crew.revived.len()
+            stage.d.store.finalized = types.Checkpoint { epoch: 3, root: stage.w.made[17].root }
+            stage.d.store.justified = types.Checkpoint { epoch: 6, root: stage.w.made[41].root }
+            stage.crew.is_lazy = true
+            std.r#test.assert_eq_str("$fork, while it rests", stage.go_to(50), "")
+            assert stage.d.final_epoch == 3 && stage.d.trouble is .None
+            assert stage.d.sleepers.is_unpruned && stage.d.store.blocks.len() == 43 && stage.is_known(16)
+            // The one for the disk was wished for, too, and can't be had yet.
+            let checkpoint = stage.d.store.finalized
+            match move stage.d.state_job(checkpoint) {
+                .Some(job) => {
+                    drop_job(move job)
+                    assert false
+                }
+                .None => assert stage.d.sleepers.checkpoint == .Some(checkpoint) && stage.crew.states == [checkpoint],
+            }
+            stage.crew.is_lazy = false
+            std.r#test.assert_eq_str("$fork, after it", stage.play(), "")
+            // Pruning and the disk need the same state, so it is made once.
+            assert stage.crew.revived.len() == before + 1 && stage.has_state(17) && !stage.d.sleepers.is_unpruned
+            assert stage.d.store.blocks.len() == 26 && stage.d.store.blocks[0].root == stage.w.made[17].root && !stage.is_known(16)
+            assert stage.crew.states == [checkpoint, checkpoint]
+            match move stage.d.state_job(checkpoint) {
+                .Some(job) => drop_job(move job),
+                .None => assert false,
+            }
+            assert stage.d.trouble is .None
+        }
+    }
+}
+
+// ── With a disk ──
+
+/// A chain that isn't final for five epochs, and then is. A branch on an old block gets a second block much later,
+/// and votes for both of its blocks, so its states have to be made again. The last block has the number that is given
+/// back.
+priv fn resting_world(fork: spec.Fork) -> (World, u64) needs { bls.Blst } fails { transition.Invalid } {
+    let w = World.new(fork)
+    errdefer World.release(move w)
+    w.most_states = FEW
+    let (last, first, side) = (0u64, 0u64, 0u64)
+    for slot in 8..48 {
+        if slot == 20 { side = w.build(first, slot, Wish { mark: 7, ..plain_wish() })? }
+        if slot == 35 { side = w.build(side, slot, Wish { mark: 7, ..plain_wish() })? }
+        if slot == 21 || slot == 30 || slot == 36 {
+            for vote in w.votes(side, slot, fork >= .Gloas)? { for place in 0..vote.members.len() { w.gossip.push((slot, w.alone(vote, place))) } }
+        }
+        last = w.build(last, slot, plain_wish())?
+        if slot == 9 { first = last }
+    }
+    last = w.grow(last, 48, 25, plain_wish())?
+    (move w, last)
+}
+
+test "a node that drops states goes on where it was after a stop at any step, before Gloas" {
+    provide { bls.Blst, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live, std.tasks.Tasks.Deterministic } { stop_while_resting(.Electra, 0)? }
+}
+
+test "a node that drops states goes on where it was after a stop at any step, from Gloas on" {
+    provide { bls.Blst, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live, std.tasks.Tasks.Deterministic } { stop_while_resting(.Gloas, 0)? }
+}
+
+test "a start makes the states again that its journal needs" {
+    provide { bls.Blst, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Electra, .Gloas] {
+            let (w, last) = resting_world(fork)?
+            defer World.release(move w)
+            let _ = std.sim.Disk.run(.Reset)?
+            let safe = Safe { blocks: [], payloads: [], final_epoch: 0 }
+            // Until the slot after the votes for the old branch.
+            let first = live(w, last, 3, 8, 37, mut safe)?
+            std.r#test.assert_eq_str("$fork, the first time", first.end, "")
+            assert first.revived >= 1 && first.final_epoch == 0 && first.blocks > 28
+            std.r#test.assert_eq_str("$fork, the head", w.name_of(first.head.root), w.name_of(w.made[w.last_with_mark(7)].root))
+            let second = live(w, last, 4, 38, 37, mut safe)?
+            std.r#test.assert_eq_str("$fork, the second time", second.end, "")
+            assert second.head == first.head && second.blocks == first.blocks
+            std.r#test.assert_msg(second.in_memory < most_in_memory(40), "$fork: ${second.in_memory} states after the start")
+            let read = states_after_reading(w)
+            std.r#test.assert_msg(read > 0 && read <= most_in_memory(40), "$fork: $read states after the folder was read")
+        }
+    }
+}
+
+/// How many states are in memory once the folder is read, before anything else happens.
+priv fn states_after_reading(w: World) -> u64 needs { bls.Blst, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let network = test_settings(w).network
+    let .Ok(disk) = move (try storage.Store.open("/node", name_of(network), WINDOWS)) else { return 0 }
+    defer storage.Store.close(move disk)
+    let .Ok(restored) = move (try restore(disk.reader, network, true, FEW, [9; 32])) else { return 0 }
+    let Restored { store, .. } = move restored
+    defer fork_choice.Store.release(move store)
+    let count: u64 = 0
+    for place in 0..store.blocks.len() { if store.has_state(place) { count += 1 } }
+    count
+}
+
+/// The last block with a mark.
+pub fn World.last_with_mark(w: World, mark: u8) -> u64 {
+    let found: u64 = 0
+    for i in 0..w.made.len_linear() { if w.made[i].signed.message.body.graffiti[0] == mark { found = i } }
+    found
+}
+
+/// Runs a chain until it has all blocks of a world up to `last`, and then sends it those after that, which are on old
+/// branches. It waits until they are there, or stops so many milliseconds after it has sent them. What went wrong.
+priv fn run_and_branch(folder: str, w: World, last: u64, sides: u64, stop_ms: Option<u64>) -> str
+    needs { Execution, bls.Blst, kzg.Ckzg, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let anchor = Anchor { state: share_state(w.made[0].state), block: w.made[0].signed.clone() }
+    let .Ok(opened) = move (try Chain.open(folder, test_settings(w), .Some(move anchor), [3; 32])) else { return "the chain can't be opened" }
+    let (chain, lines) = move opened
+    defer Chain.close(move chain)
+    chain.ahead_ms.store(w.time_of(w.made[last].slot + 1, 100).to_i64() - std.sys.Clock.wall().ns / 1_000_000, .Relaxed)
+    let parcels = w.parcels()
+    let main = parcels[..last]
+    let trouble = std.text.join(lines, "; ")
+    let begun = clock_ms()
+    scope {
+        let run = fork { chain.run() }
+        let helper = fork { help(chain, parcels) }
+        send_all(chain, main, 5)
+        while !main.all({ one => chain.board.view().find(one.root) is .Some(_) }) && clock_ms() - begun < LONGEST_RUN_MS { nap(2) }
+        if chain.board.view().states > most_in_memory(40) { trouble = "${chain.board.view().states} states are in memory" }
+        for i in last..last + sides {
+            insist(chain, .Block(parcels[i].signed.clone()))
+            if parcels[i].envelope is .Some(envelope) { insist(chain, .Envelope(envelope.clone())) }
+        }
+        if stop_ms is .Some(time) { nap(time) } else {
+            while !parcels[last..last + sides].all({ one => chain.board.view().find(one.root) is .Some(_) }) && clock_ms() - begun < LONGEST_RUN_MS { nap(2) }
+            let view = chain.board.view()
+            for i in last..last + sides { if trouble == "" && view.find(parcels[i].root) is .None { trouble = "block ${i + 1} isn't there, with ${view.revived} states made again" } }
+            if trouble == "" && view.revived == 0 { trouble = "no state was made again" }
+        }
+        let before = clock_ms()
+        chain.stop()
+        let why = std.tasks.Task.join_ok(move run)
+        std.tasks.Task.join_ok(move helper)
+        if trouble == "" { trouble = why ?? "" }
+        if trouble == "" && clock_ms() - before > LONGEST_END_MS { trouble = "the end took ${clock_ms() - before} ms" }
+    }
+    trouble
+}
+
+test "the chain with its tasks makes states again from its disk, and can stop while it does" {
+    provide {
+        bls.Blst, kzg.Ckzg, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks
+    } {
+        for fork in [spec.Fork.Electra, .Gloas] {
+            let w = quiet_world(fork, 36, .None)?
+            defer World.release(move w)
+            w.most_states = FEW
+            for i in 0..5 { let _ = w.build(2 + 2 * i, w.made[36].slot + 1, Wish { mark: 7, ..plain_wish() })? }
+            let folder = std.r#test.TempDir.with_prefix("chain")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let client = Shared.new_mutex(a_client(.Well, 5))
+            defer Shared.release_mutex(move client)
+            for (turn, stop_ms) in [(1u64, Option<u64>.Some(0)), (2, .Some(2)), (3, .Some(10)), (4, .None), (5, .None)] {
+                let trouble = provide { Moody(client) } { run_and_branch(folder.join("node")?, w, 36, turn, stop_ms) }
+                std.r#test.assert_eq_str("$fork, turn $turn", trouble, "")
+            }
+        }
+    }
+}
+
+// ── The Beacon API ──
+
+/// Asks a node for the states of blocks, of which some rest. What was wrong.
+priv fn ask_for_resting(w: World, chain: Chain, api: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } {
+    let count = w.made.len_linear() - 2
+    let made = w.made[5]
+    let (newest, old) = (w.made[count].slot, made.slot)
+    let text = "0x"
+    std.enc.push_hex(mut text, made.signed.message.state_root, 32)
+    // Its root and what its block says are known. All else is in the state.
+    let all: Vec<(u64, str, str)> = [
+        (200, "/eth/v1/beacon/states/$old/root", text.clone()), (200, "/eth/v1/beacon/states/$text/root", text.clone()), (200, "/eth/v2/beacon/blocks/$old", text.clone())
+        (404, "/eth/v1/beacon/states/$old/finality_checkpoints", "State not found"), (404, "/eth/v2/debug/beacon/states/$text", "State not found")
+        (404, "/eth/v1/beacon/states/$text/validators?id=3", "State not found"), (404, "/eth/v1/beacon/states/$old/committees", "State not found")
+        (200, "/eth/v1/beacon/states/head/finality_checkpoints", "\"data\""), (200, "/eth/v1/beacon/states/$newest/validators?id=3", "\"index\":\"3\"")
+        (200, "/eth/v1/beacon/states/genesis/root", hex_of(w.made[0].signed.message.state_root)), (200, "/eth/v1/beacon/headers/$old", hex_of(made.root))
+    ]
+    for (status, target, words) in all {
+        let (got, said) = ask_server(api, "GET", target, [], [])
+        if got != status || !said.contains(words) { return "$target: $got ${said[..std.num.min<u64>(said.len(), 300)]}" }
+    }
+    // A block on it brings it back.
+    insist(chain, .Block(w.made[count + 1].signed.clone()))
+    if w.made[count + 1].envelope is .Some(envelope) { insist(chain, .Envelope(envelope.clone())) }
+    let begun = clock_ms()
+    while chain.board.view().find(w.made[count + 1].root) is .None && clock_ms() - begun < LONGEST_SYNC_MS { nap(2) }
+    let side = hex_of(w.made[count + 1].signed.message.state_root)
+    let (later, said) = ask_server(api, "GET", "/eth/v1/beacon/states/$side/finality_checkpoints", [], [])
+    if later != 200 { return "the new block's state: $later $said" }
+    ""
+}
+
+@timeout(ms: 60_000)
+test "the Beacon API says which states it has while nothing is final" {
+    provide {
+        std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, bls.Blst, kzg.Ckzg, libp2p.node.Ends, libp2p.ngtcp2.Live, secp256k1.Native
+    } {
+        for fork in [spec.Fork.Electra, .Gloas] {
+            let w = quiet_world(fork, 30, .None)?
+            defer World.release(move w)
+            w.most_states = FEW
+            let _ = w.build(5, w.made[30].slot + 1, Wish { mark: 7, ..plain_wish() })?
+            let folder = std.r#test.TempDir.with_prefix("node")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let place = folder.join("node")?
+            let client = Shared.new_mutex(a_client(.Well, 5))
+            defer Shared.release_mutex(move client)
+            let localhost = std.sys.SocketAddr.localhost(0).ip()
+            let door = Door { address: localhost, port: 0, hosts: ["localhost", "127.0.0.1"] }
+            let setup = Setup { api: .Some(door.clone()), metrics: .Some(door), has_execution: true, ..local_setup(w, 1, false) }
+            let .Some(chain) = move open_local(place, w, setup, w.time_of(w.made[30].slot + 1, 100)) else { fail std.NotFound {} }
+            defer Chain.close(move chain)
+            let signs = Signs.new()
+            defer Signs.release(move signs)
+            let trouble = ""
+            scope {
+                let run = fork { provide { Moody(client) } { try run_node(chain, setup, signs) } }
+                let parcels = w.parcels()
+                give_all(chain, parcels[..30])
+                if wait_for_head(chain, w.made[30].root) {
+                    let _ = wait_for_record(signs)
+                    trouble = ask_for_resting(w, chain, signs.api_port.load(.Acquire))
+                    let (_, text) = ask_server(signs.metrics_port.load(.Acquire), "GET", "/metrics", [], [])
+                    if trouble == "" && !text.contains("beacon_states_made_again_total 1\n") { trouble = text }
+                } else { trouble = "the head is of slot ${chain.board.view().head_slot}" }
+                let before = clock_ms()
+                signs.stop.store(true, .Release)
+                let end = std.tasks.Task.join_ok(move run)
+                if trouble == "" { trouble = trouble_at_end(end, clock_ms() - before) }
+            }
+            std.r#test.assert_eq_str("$fork", trouble, "")
+        }
+    }
+}
