@@ -334,7 +334,7 @@ Votes that come before their block wait for it, at most 4,096 of them for two sl
 
 `Event.Added` has the same numbers as `sync.Facts`. A `Part` comes back whole from the unit on that was wrong.
 
-The program will implement the services `Chain`, `Work` and `Records` of `beacon_api` with the board, the inbox and the reader. `web.Settings.hosts` has to be `localhost`, `127.0.0.1`, `[::1]` and what the user adds: an empty list allows every name, and then a web page could reach the API through a browser on the same machine.
+The program implements the services `Chain`, `Work` and `Records` of `beacon_api` with the board, the inbox and the reader. `web.Settings.hosts` has `localhost`, `127.0.0.1`, `[::1]` and what the user adds: an empty list would allow every name, and then a web page could reach the API through a browser on the same machine.
 
 `Outbox` holds 8,192 events and 64 MiB. If nobody takes them, the newest ones go and are counted. Whoever finds that some are missing looks at the `Board`, which always has the last state of things.
 
@@ -1086,8 +1086,6 @@ A call costs this side about 0.18 ms over TCP and 0.36 over QUIC. So before, 2,8
 
 Honest traffic costs as much as before, as far as this can be measured beside other programs. A gossip message that comes from 8 peers takes 18 µs instead of 19 (medians of three runs, which lay between 18 and 22), and answers go from one node to another with 431 MB/s instead of 436 (medians of 27 runs between 407 and 476).
 
-What isn't limited: packets for discovery from many made-up addresses are looked at until the system drops them. Only that one task suffers. Whoever has thousands of addresses in many networks still gets a part of the places for each. And while nothing is final, fork choice makes 16 states in an epoch for blocks on old branches and 4 for votes, for all peers together. Whoever uses them up keeps such blocks of others waiting until the next epoch. The node's own chain has a share of its own.
-
 ## Payloads
 
 A consensus client can check a payload's hash without running it, and has to before it asks the execution client. `payload_hash` computes the header of the payload's block and the roots of its two tries. All items of such a trie are known at once, so it is never built: the keys are sorted, and each node is made from its part of the list.
@@ -1243,8 +1241,6 @@ Up to 10 batches of 32 slots are under way at once. Their blocks can come in any
 Whoever gave a block has to have what belongs to it. So with each peer that doesn't have it, that one counts for more, and its blocks are only given back after it was asked itself. If it keeps other columns than this node, any half of them will do.
 
 A status is only a claim. For all that peers say to have, the node goes forward and says that it is syncing, so a single one that says to be ahead and never gives a block could keep it so for ever. So the node counts for how long it waited in vain for the next blocks, or for what belongs to them if nobody has it, while a peer said to be ahead. After a minute in all, that peer's head doesn't count for a minute, then for two, and so on up to 32. It doesn't count either if the peer says that there is nothing in the slots up to its own head, or doesn't have the block that it calls its head. Another status changes nothing of it, but blocks that get into the chain do. Meanwhile the peer stays, and is asked for what others have too, since an honest one that is too busy looks the same.
-
-What this doesn't stop is somebody who comes back as another peer each minute. And if the only peer that is ahead is honest but gives nothing for a minute, the node says that it is synced although it is behind, until it asks again.
 
 ### Backward
 
@@ -1515,7 +1511,7 @@ What keeps others from using or stopping a node:
 - **No amplification.** A packet that can't be decrypted is answered with 63 bytes, and is itself at least that long. Everything longer goes only to a node that has answered a challenge from its address.
 - **Floods.** Each IPv4 address, and each 64 bits of IPv6, may send 50 packets per second and 100 at once. That is checked before anything is decrypted. At most 8192 addresses are watched, and all others then share one limit. Answers to our own questions always get in.
 - **A bound for everything.** 1000 sessions, 1024 open challenges, 256 open questions, 8 of them to one node and 16 to one public address, 8 lookups with at most 64 questions each, and 16 nodes in each of the 256 buckets. The oldest goes first.
-- **Packets in another node's name.** A session belongs to a node and its address. It stays when a packet can't be decrypted, and a wrong handshake doesn't end the challenge. Somebody who can send with a false address can still start a challenge that the real node then can't answer, which holds up a new session between the two for up to three seconds each time. That is so in go-ethereum too.
+- **Packets in another node's name.** A session belongs to a node and its address. It stays when a packet can't be decrypted, and a wrong handshake doesn't end the challenge.
 - **False nodes.** A node is named to others only after it has answered us. Nodes that others name count only at the distances that were asked for, with an address that the sender can know, and with a port above 1024. At most 2 nodes of one network (24 bits of IPv4, 64 of IPv6) are in a bucket and 10 in the table, except in private networks.
 
 A node sends the same packet again after a second without an answer. If that was a handshake, the message follows it in the new session, since the handshake may have come and only its answer may be lost.
@@ -1619,7 +1615,7 @@ So the first copy already pays for the hash. A long one takes 22 µs in place of
 
 Not written: exchange of peers through gossipsub, which the consensus layer doesn't use.
 
-**With others.** `apps/peer_probe` talked with eth-cl-rattle and eight other clients; [the table](../README.md#with-other-clients) says what worked. Four things came out of it: nodes without yamux, which had no way to speak with this one, peers that name the first slot of which they have blocks, a peer that cut off the stream for gossip, which ended the connection here, and calls over TCP that nobody took, which looked like connections that broke. A request for blocks before that slot is refused, so the probe asks for none. Before a peer lets another one stay, it looks at the status: the digest has to be the same, the head may be at most a slot ahead of the clock, and what is final has to be on the same chain. The probe's status is true: its head is the last block that it has been given, however old. All peers took it. It passes no gossip on, because it can't check any signature, and says goodbye before it goes.
+**With others.** `apps/peer_probe` talked with eth-cl-rattle and eight other clients; [the table](TESTS.md#with-other-clients) says what worked. Four things came out of it: nodes without yamux, which had no way to speak with this one, peers that name the first slot of which they have blocks, a peer that cut off the stream for gossip, which ended the connection here, and calls over TCP that nobody took, which looked like connections that broke. A request for blocks before that slot is refused, so the probe asks for none. Before a peer lets another one stay, it looks at the status: the digest has to be the same, the head may be at most a slot ahead of the clock, and what is final has to be on the same chain. The probe's status is true: its head is the last block that it has been given, however old. All peers took it. It passes no gossip on, because it can't check any signature, and says goodbye before it goes.
 
 ## Connections over QUIC
 

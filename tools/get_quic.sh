@@ -42,14 +42,18 @@ fetch "https://github.com/openssl/openssl/releases/download/$openssl/$openssl.ta
 fetch "https://github.com/ngtcp2/ngtcp2/releases/download/v1.27.1/$ngtcp2.tar.gz" $ngtcp2.tar.gz $ngtcp2_hash
 
 # Only what TLS 1.3 needs. OpenSSL reads no settings from files, so that those of the system can't
-# change what it does, and its own QUIC is left out, since ngtcp2 does that part.
+# change what it does, and its own QUIC is left out, since ngtcp2 does that part. The folders that it
+# would look into are part of the library, so they have names that no system has, and nothing says
+# where or when it was built.
 (
     cd "$work/$openssl"
-    ./config --prefix="$folder" --libdir=lib --openssldir="$folder/none" -fPIC -fstack-protector-strong \
+    export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-0}
+    ./config --prefix=/nowhere --libdir=lib --openssldir=/nowhere/ssl -fPIC -fstack-protector-strong \
         no-shared no-apps no-docs no-tests no-quic no-dtls no-ssl3 no-tls1 no-tls1_1 no-tls1_2 no-autoload-config \
         no-module no-dso no-engine no-legacy no-comp no-srp no-cms no-ts no-ct no-ui-console > configure.log
     make -j "$jobs" build_libs > build.log 2>&1 || { tail -n 30 build.log >&2; exit 1; }
-    make install_dev > install.log 2>&1 || { tail -n 30 install.log >&2; exit 1; }
+    make install_dev DESTDIR="$work/made" > install.log 2>&1 || { tail -n 30 install.log >&2; exit 1; }
+    mv "$work/made/nowhere/include" "$work/made/nowhere/lib" "$folder"
 )
 (
     cd "$work/$ngtcp2"
