@@ -151,6 +151,28 @@ For these there are only our own:
   [DESIGN.md](DESIGN.md#the-network-and-a-node-that-follows-a-chain) has the details.
 - **Not yet:** validators on a public network, mainnet, and runs of days.
 
+## Beside other clients
+
+On December 29, 2026 four clients followed Hoodi on one machine for an hour, each with an execution client that doesn't
+know the chain's blocks, so none had its payloads checked. Before that they had 45 minutes to get to the head and
+settle. All had the same 279 blocks in the end. Times are from the start of the slot to when the client's API says that
+the block is there, or the payload.
+
+| | Block, median | 9 of 10 | Payload, median | 9 of 10 | Processor | Memory, mean | Most |
+|---|---|---|---|---|---|---|---|
+| eth-cl-blood | 0.93 s | 1.66 s | 1.61 s | 3.19 s | 46 % of one | 1,615 MB | 1,774 MB |
+| eth-cl-rattle v0.5.5 | 0.96 s | 1.68 s | 1.62 s | 3.18 s | 41 % | 1,359 MB | 1,457 MB |
+| Lodestar v2.0.0 | 1.03 s | 1.76 s | 1.66 s | 3.22 s | 90 % | 3,705 MB | 3,853 MB |
+| Lighthouse v8.4.0-rc.2 | 1.35 s | 2.08 s | 1.81 s | 3.20 s | 170 % | 4,756 MB | 5,487 MB |
+
+What to keep in mind:
+
+- It was one run. Most of each time is the way of the block through the network, which is another one for each node.
+- eth-cl-rattle and Lighthouse were still fetching older blocks in that hour. This client couldn't do that yet: the
+  program was that of the commit 296b5b4, from before older blocks. With them it needs
+  [about twice the processor time](DESIGN.md#blocks-from-before-the-start) until they are there.
+- From the start to the head it took 115 s, eth-cl-rattle 43, Lodestar 95 and Lighthouse 388.
+
 ## With other clients
 
 `apps/peer_probe` dials a node, or waits for one, and says who it is, what it answers and what went wrong. It asks for the status, the metadata and a ping, for the last five blocks and payloads, and then for one of them by its root, for the blocks up to one, and for a column. It follows the gossip of its fork and puts what comes onto a tape. `peer_probe judge` goes through such tapes afterwards with a state and its block: it applies the blocks, and asks the rules of gossip about each message.

@@ -28,12 +28,13 @@ anew. [docs/CLIENTS.md](docs/CLIENTS.md) says what was learned from which client
 - **Speed.** A block of Hoodi, with 1.74 million validators, takes 24 ms with all its signatures on one thread of an AMD
   EPYC 7B12, and 8 ms on six.
 
-[docs/TESTS.md](docs/TESTS.md) has all results and how to get them again.
+[docs/TESTS.md](docs/TESTS.md) has all results and how to get them again, and
+[an hour on Hoodi beside three other clients](docs/TESTS.md#beside-other-clients).
 
 ## What isn't there
 
 - **An audit**, and any experience with validators on a public network. They only ran in private ones.
-- **Runs of days.** The longest one on a public network took 67 minutes.
+- **Runs of days.** The longest one on a public network took less than two hours.
 - **Mainnet.** Its settings are built in, but the node never ran there.
 - **Builders from Izar on**, and a test with a real relay. Those that were tried were our own.
 - **Port mapping in the node.** `pkg/portmap` can ask a router for it, but the node doesn't use it yet. At home, you have
