@@ -399,6 +399,15 @@ The state on disk is the one of the checkpoint: that at the first slot of its ep
 
 This is no protection against somebody who can write into the folder: they could put in a chain of their own, with states and all. The checksum isn't a secret, and nobody signs the files. Whoever fears that has to start from a checkpoint in an empty folder.
 
+`beacon replay fast` with the folder of 133 blocks of Hoodi after its last final state, on an EPYC 7B12 with 32 threads on 16 cores, at a load of about 3, until the chain's part of the node runs. The network and the other parts aren't in these times:
+
+| Threads | All roots worked out | Now |
+|---|---|---|
+| 12, 6 runs each | 6.0 to 6.9 s, the first one 8.7 | 3.5 to 3.7 s |
+| 1, 2 runs each | 8.1 s | 6.9 s |
+
+With 12 threads, reading the state and hashing it once takes 1.6 s, the keys 0.3, the blocks 1.6, and the look at the last states 3 ms. More than half of what was saved is the first state's root, which had one thread before. The state of 236 MiB is still read by one thread.
+
 ### The network, and a node that follows a chain
 
 Three more tasks stand between the network and the chain:
@@ -753,6 +762,7 @@ A `Setup` owns the library's struct, whose pointers lead to the library's own me
 | Check the 128 cells of a blob at once | 22.7 ms |
 | Check a column of 6 blobs | 5.2 ms |
 | All cells and proofs from 64 cells | 377 ms |
+| All cells from 64 cells, without proofs | 27 ms |
 | The same with tables | 250 ms |
 
 So a cell costs 0.18 ms to check among 128 and 0.87 ms among 6: columns that arrive together should be checked together. A node that only checks doesn't need the tables.
@@ -1455,5 +1465,5 @@ Times with 1,700,000 validators in Fulu, `speed confirmation`, 12 threads of an 
 | One piece of the work ahead, 12 in two epochs | | 9.4 to 10 ms |
 | The longest of these, the shuffle for the next epoch's committees in the last slot of an epoch | | 113 to 118 ms |
 
-What could be better: the shuffle has one thread. It runs in the last quarter of a slot, and only if there is nothing else to do, but what comes while it runs has to wait for it.
+What could be better: the shuffle has one thread. It runs in the last quarter of a slot, and only if there is nothing else to do, but what comes while it runs has to wait for it. The chain needs the same committees for the votes of the new epoch, so it is work that comes earlier, and not more.
 
