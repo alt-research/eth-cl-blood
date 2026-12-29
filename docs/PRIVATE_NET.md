@@ -178,4 +178,5 @@ In between, an execution client has to start with `genesis.json`, and `BLOCK.jso
 - The chain has no transactions but those that come with `--stall` and `--blobs`, and nobody deposits, exits or is slashed.
 - With blobs, eth-rattle takes at most 16 transactions of the account at once. So if no block takes them for a while, they aren't sent anew before one does.
 - With 32 validators each, finality needs both nodes. eth-cl-rattle makes no blocks without another node.
-- eth-blood runs no Amsterdam yet, so it can't be used from Gloas on.
+- eth-blood, an execution client in Blood, isn't public yet. It runs no Amsterdam yet, so it can't be used from Gloas on.
+- What is said about eth-cl-rattle here holds for v0.5.2, which these runs used. v0.5.5 no longer gives blocks of dead branches. The rest wasn't tried again with it.
