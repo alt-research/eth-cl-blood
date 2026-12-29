@@ -417,11 +417,67 @@ On orb-devnet-1, a public test network with all forks up to Izar from the start,
 | Votes on payloads by their committee | 9,648 right, none wrong. 61 of them waited for their block |
 | Peers at the end of ten epochs, on average | 10 of Prysm, 10 of Lighthouse, 9 of Silver, 9 of Lodestar, 8 of Teku, 2 of Erigon, 1 each of Nimbus, Grandine, ethlambda and eth-cl-rattle, and 1 that didn't say |
 | Processor time | 13% of one core |
-| Most memory | 331 MiB. It was 245 after six minutes and still rose at the end |
+| Most memory | 331 MiB. It was 245 after six minutes and still rose at the end. [Why it did, and where it ends now](#where-the-memory-goes-and-where-it-ends) |
 
 An equal head means an equal state, since a block names the root of its state and the node checks it. In one of the two slots with another head, the public node stayed on the block before one that later lost. In the other, the slot was over between the two looks, and both nodes went back to the block before when the slot's votes counted, this one 27 ms into the next slot and the other one 29.
 
 The line about a slot is written when the next one begins, before the votes of the slot count. So the node also says when the head goes to another branch, and when that was. In a second run of 23 minutes, 113 of 115 heads were those of the other node. The two others are blocks that came after 2.94 and 2.85 seconds here, and that the other node named after 3.29 and 3.37. Three seconds are the limit for the bonus of a block that comes on time, so for the rest of those slots this node had them as the head and the other one didn't. Both blocks lost.
+
+#### With an execution client, from the first slot on
+
+Later that day the node ran in the same network with [eth-rattle](https://github.com/alt-research/eth-rattle) as its execution client on the same machine. Both began with the network's first state and nothing else, and there were no validators. The node had TCP and QUIC, a target of 40 peers, and eight threads at the lowest priority. While it was at the head, other programs made a load of 1 to 18, 7 in the middle.
+
+| | |
+|---|---|
+| From slot 0 to the head, 2,590 slots | 135 s, 19 slots a second |
+| At the head after that | 61 minutes, 308 slots |
+| Blocks, payloads and votes that were refused | none |
+| Heads that were those of the network's public node, 0.6 s before the end of each slot | 307 of 307 |
+| From the arrival of a block to the event that names it as the new head | half within 21 ms, 90% within 32, 99% within 50, all within 70 |
+| From when a block and its payload were both there to the execution client's word on it | half within 42 ms, 90% within 69, 99% within 99, all within 125 |
+| Processor time of the node / of the execution client | 11% / 16% of one core |
+| Memory of the node | 390 MiB at most on the way to the head, then 160. From the 25th minute on 230 to 280 |
+
+What limits the way to the head is the execution client. It takes one payload after the other, 41 ms for each, and saves its state now and then, which makes 109 of 126 seconds together. No thread of the node was busy for more than 18% of the time.
+
+38 payloads came before their block and had to wait for it. A payload with blobs also waits for its columns: 49 of 290 went into fork choice more than 120 ms after the later one of block and payload had come, the last one 841 ms after it. Of these, 47 are still in the chain, and all 47 had blobs.
+
+In 33 minutes after that hour, in which the program was started anew twice, 159 of 163 heads were those of the public node, which is one of Prysm. One was missed because the program was just starting. In the three others, blocks had come after 3.2 to 5.7 seconds, too late for the bonus:
+
+- In slot 3036 this node took the late block of that slot, which wasn't built on the late one before it. No vote for either counted yet, as far as later blocks show, and then the greater root decides. In the next slot 250 of 256 votes were for the older one, and this node went back to it 70 ms into that slot.
+- The block of slot 3097 was built on the public node's head and stayed in the chain. The public node named it one slot later than this one.
+- The block of slot 3098 came in time here, after 2.66 seconds, and was built on the block before 3097. Its bonus is worth 102 votes, and 3097 had 39. Then 204 of 256 votes were for 3097, and this node went back 75 ms into the next slot.
+
+So two of the three blocks that only this node named lost, and one stayed. By its source, Prysm leaves its head where it is when a block comes late and it makes the next one itself. We don't know if that was the reason here.
+
+Six times in that hour the node sent a node of Teku away, because requests of it could not be read. The last one was a ping each time. We looked closer in a later run: nothing of these requests had come. Teku had acknowledged the answer on the protocol, sent nothing after it, and closed the stream in the normal way five seconds later. Now a request that ends too early counts as one point and not as ten, and at twenty a peer has to go.
+
+Killed with SIGKILL and started again at once, the node was at the head within four seconds. When it had been away for two minutes, it was there again seven seconds after its start, 11 slots further on. While the execution client was dead for a minute, the node followed the chain with unchecked payloads. One second after the client answered again, all of them were checked.
+
+#### Where the memory goes, and where it ends
+
+The first run had 331 MiB after an hour, and it still rose. So a small library took samples of what is allocated and by whom, about one for each 64 KiB, in one run before the corrections and one after. MiB after 16 minutes at the head:
+
+| | Before | After | Where it ends |
+|---|---|---|---|
+| Bytes for peers that wait to be sent | 79.1 | 1.1 | 512 MiB of responses for all peers together, and 32 MiB for one, where one more chunk may come on top. As much of gossip for one |
+| Bytes of gossip that peers have begun to send | 53.2 | 4.5 | 128 MiB for all, 12 for one |
+| Votes and other messages of 2 to 4 KB | 27.1 | 21.2 | The pool has the votes of this epoch and the last one, and 256 MiB of them at most |
+| States of the blocks since the last final one, with their registry and trees | 24.4 | 22.7 | With finality, at three to four epochs. Without it this program keeps them all |
+| The chain's queues, blocks and payloads | 29.4 | 26.2 | Each queue has its limit, see above |
+| Curve points for blobs | 8.9 | 8.7 | Always the same |
+| Validators' keys as points | 6.0 | 6.0 | One for each validator |
+| QUIC and TLS | 9.5 | 8.8 | With the number of peers |
+| Fork choice, what is on disk, seen messages, other nodes | 4.4 | 5.0 | Two epochs, 1,000,000 messages, 4,096 nodes, and 130 bytes for each block on disk |
+| All | 242.2 | 104.3 | |
+
+Three things made the memory rise:
+
+- A buffer kept the room of the longest message that ever went through it, for each peer in both directions. With blocks of 0.6 MB that came to 130 MiB, and it would have got worse with peers that send long messages on purpose. Now a buffer with more than 64 KiB gives back what it doesn't need once less than a quarter is in use. Each connection looks at that every 700 ms.
+- Votes with signatures of their own take 2 to 4 KB each. They come and go with the epochs, so their number has an end, but a limit in bytes was missing.
+- The allocator kept what was freed. After 16 minutes the system counted 361 MiB for the 250 that were in use. In the last quarter of each slot, the task that looks for nodes now gives that back to the system. It takes 4 to 7 ms in this network, and up to 50 ms in saved blocks of Hoodi with its 1.7 million validators, where nothing waits for this task. With these blocks the most memory went from 2.1 to 1.8 GiB, while the time from a block to the new head stayed the same.
+
+In the 61 minutes above, what was in use went up and down between 109 and 142 MiB with each epoch from the 13th minute on, since the votes of an epoch go all at once. What the system counts is about 100 MiB more: pieces of pages between things that are in use, the program itself, and what was freed since the last slot. Over the last 35 minutes its lowest value in each epoch stayed between 226 and 233 MiB.
 
 ### What validators ask, and blocks of their own
 
@@ -1160,6 +1216,7 @@ All but `Node` and `Service` are values that get bytes and the time and give byt
 
 - A stream has a window of 256 KiB, or 1 MiB for a response, and all streams of a connection may hold 32 MiB. A window grows again only when the caller has used the bytes. With yamux, a peer that sends more than its window loses the connection.
 - 128 KiB are encrypted ahead for each connection. The rest waits as it is, so a small message can pass a large response, because the streams take turns.
+- A buffer for more than 64 KiB of which less than a quarter is in use gives the rest back. Each connection looks at that every 700 ms, so a long message costs its room only while it is there.
 - A peer may have two requests of a kind open, and as many of ours. After ten seconds without progress a request has failed.
 - At most 32 MiB of responses wait for a slow reader, and one more chunk, however many it has asked for, and 512 MiB for all peers together. 128 MiB of these go to whoever comes first, and each of 200 peers has 2 MB for itself, which nobody else can use up. A caller hears of a request, and after each chunk of the next ones, once there is room for 1.5 MB of them or for one chunk of any size. What was promised to one stream counts as sent for the peer's others, so none of them can take the room of a chunk that was asked for, and they take turns. Who doesn't wait may find no room. A stream on which so much waits has to take 64 KiB in every ten seconds, or it is given up.
 - 200 connections over both transports together, 32 of them getting ready, and 8 from one address. If somebody new comes when 32 are getting ready, one that came over TCP has to go: the oldest one of the address that has the most of them. So silent sockets keep nobody out. A quarter of the 32 places is always there for QUIC.
