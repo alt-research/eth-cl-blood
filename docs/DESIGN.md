@@ -845,7 +845,7 @@ An address is one of IPv4, or the first 64 bits of one of IPv6. A network is the
 | Columns that wait for a block | whoever has the most gives one up | 512, 128 for a block, 64 MiB, 64 blocks | |
 | Votes that wait, and those whose verdict is open | 256 open ones | 4,096 and 1,024 | `Ignore` |
 | Blocks that votes ask for | 4, one of which is always possible | 64 in a slot | not looked for |
-| What waits for a state that has to be made again | 8 blocks, 8 payloads, 256 votes | 32 blocks, 2,048 votes, 8 MiB of them, and the states that [fork choice makes again](#states-that-rest) in an epoch | not kept; it may come again |
+| What waits for a state that has to be made again | 8 blocks, 8 payloads, 256 votes | 32 blocks, 2,048 votes, 8 MiB of them, and the states that [fork choice makes again](#states-that-rest) in an epoch | the last one goes of whoever has most of them |
 | **Search** | | | |
 | Names that peers give | 8 | 64 | whoever has the most gives one up |
 | Bytes of answers | 16 MiB for one, 2 requests at once | 256 MiB, 128 of them for single blocks, and 96 requests | nobody is asked |
