@@ -269,6 +269,7 @@ One task owns the store of fork choice and the gate of the gossip rules, so neit
                                  │  └── answers ──┬── checks of signatures and columns, several tasks
                                  │                ├── the execution client, one task
                                  │                ├── columns of the node's own making, two tasks
+                                 │                ├── blocks from before the start, one task
                                  │                └── the disk, one task, and one that writes states
                                  └──> Board ──> any number of readers
 
@@ -683,6 +684,21 @@ In a private network, a node that had kept 8 columns came back with 128. It got 
 
 `beacon_final_columns_fetched_total` counts these columns, and `beacon_final_blocks_without_columns_total` how often a block was given up. A line in the log says what came for each few blocks.
 
+#### Blocks from before the start
+
+A node that starts from a checkpoint has nothing from before it. The specs want it to get the blocks that every node keeps, five months of them on mainnet, and to look at the roots and at the signatures of the proposers. [`pkg/sync`](#backward) decides whom to ask for what. The node does the rest (`apps/beacon/older.blood` and `past.blood`):
+
+- **When it asks.** Not while it is behind or looks for something newer, and in each slot only from 40 to 90 % of it, so that the slot's own block, votes and columns have the network for themselves. Votes for blocks that don't exist could keep it looking for ever. So if its head is near, older blocks have every fourth slot in any case.
+- **What it checks.** A root says for sure that a block is the right one, but not who signed it. So one task of its own checks the signatures of all proposers of a part together, and one by one only if that fails, with the keys of the newest state: each state has all validators from before. From Gloas on, it checks that a payload is the one that the block has announced, works out its hash again, and looks at its signature. If a builder has gone since, or another one has its place, nobody can say who signed, and then the payload counts by its hash alone. Columns have to belong to their block and fit its blobs. The chain's task and its fork choice never hear of any of this.
+- **What no node can check.** Izar takes the old keys of validators away. A node whose state is from after that can't check signatures from before it. The roots still say that the blocks are right.
+- **How it writes.** The newest block goes first, in pieces of 4 MiB at most, but for a single block that is larger. The next piece only goes to the task at the disk once the last one is there. So a new block waits for one of them at most. Final windows are packed one at a time, while nothing else is to be written.
+- **What it says of itself.** After each part, a record on disk names the oldest block with all that belongs to it. It is written after the blocks, and before the first of them, so it never says too much. The `earliest_available_slot` in the node's status follows it down, and goes up again when blocks get too old and are removed. Answers to peers have nothing from before that slot.
+- **After a stop** it goes on from the record. A folder without one, such as those of earlier versions, has all from the second block of its final chain on. The first one came as a checkpoint, without its columns and its payload. From Gloas on, only the next block says whether that payload counts, so the work begins once one is final.
+
+If nobody has the columns that this node keeps, but others together have half of all, it takes these. If it keeps fewer than that itself, it makes its own from them and stores them too. If it keeps more, the [task for gaps](#gaps-of-final-blocks) does that later.
+
+`--backfill false` turns this off. Then the node says that it has blocks from its start on, or from where it had got to.
+
 #### Around a fork
 
 Peers join the topics of a fork an epoch before it, and each of them says that only once. Two mistakes with that cost blocks in the private network, and both are fixed:
@@ -1019,6 +1035,7 @@ An address is one of IPv4, or the first 64 bits of one of IPv6. A network is the
 | **Search** | | | |
 | Names that peers give | 8 | 64 | whoever has the most gives one up |
 | Bytes of answers | 16 MiB for one, 2 requests at once | 256 MiB, 128 of them for single blocks, and 96 requests | nobody is asked |
+| Older blocks | 16 MiB for an answer, one request of a kind at once | counted with the bytes above. 4 ranges of 32 slots, 3 parts that wait to be checked, one piece of 4 MiB on its way to the disk, or one block with its columns | nobody is asked |
 | Checkpoint server | | 1 GiB for a state, 32 MiB for a block | the start fails |
 | **Pools** | | | |
 | Votes, their data, their sums | | 256 MiB with signatures of their own, 256 in a slot, 16 for a committee | not taken |
@@ -1288,7 +1305,7 @@ Each record has a head with a check of its own, a check of its body, its root, a
 
 Only one thing on disk says so: the finalized checkpoint, which is a named value. A node may set other values with it, such as the justified checkpoint, and they change together. Everything else follows from the parents that the blocks name, so no list of the chain can contradict the blocks. Blocks beside the chain are gone for readers at once. Their bytes go when their slots are packed.
 
-A node that starts from a checkpoint fills in the blocks before it from above. As long as there is a gap, nobody knows which blocks below it are final, and they stay in logs.
+The first block of the chain names the one before it. So when a node that has started from a checkpoint gets that one, it is final, too, and so is each one before it. Older blocks have to come in this order: those below a gap stay in logs, and nobody knows whether they are final.
 
 ### The order of writes
 
@@ -1299,6 +1316,8 @@ Each step is on disk before the next one begins:
 3. The finalized checkpoint is on disk before anything goes because of it.
 4. A pack is on disk before the log goes that it was made from. If a crash brings the log back, the pack's higher number says that it isn't needed.
 5. States that are stored as a difference go first, then `fsync` of the folder, then the whole states that they needed.
+
+Older blocks can make many windows final at once. `Store.trim` only finds out which, and `Store.pack_one` packs one of them. The task at the disk calls that only while nothing else is to be written.
 
 After a crash only the last batch of a log can be torn. Each record says how much of the file was on disk before its batch. So if something is wrong before that place, it is damage, and it is counted. Behind it, it is a torn tail, and it is cut off. Two things can't be told apart: a last batch that was damaged later looks torn, and a log that was cut exactly between two batches looks like one that was never longer.
 

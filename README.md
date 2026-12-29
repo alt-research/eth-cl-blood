@@ -41,6 +41,7 @@ All 97,952 published cases that eth-cl-rattle is tested with pass here too.
 | The deposit contract's tree, with its snapshots (EIP-4881) | 512 of 512 cases |
 | Votes, operations and bids that wait for a block, and blocks of all forks made from them | None are published. In the tests, each block of a chain through all forks passes the whole transition with its signatures |
 | What to ask other nodes for: from a checkpoint to the head, back to the oldest blocks, and single blocks | None are published. Of the last 2.5 million made-up networks with slow, silent, lying and withholding nodes, all but one gave the whole chain without a standstill. What held that one up is corrected |
+| Blocks from before the state that a node starts from, with their payloads and columns | None are published. MARK-README |
 | Networks' files: `config.yaml`, the first state, nodes to start from | The files of mainnet, Sepolia and Hoodi say the same as what is built in |
 | A private network: its settings, keys and first state, and a script that runs two nodes of finished programs in it | eth-cl-rattle v0.5.2 starts from it and gets final over the forks from Electra to Heze, with 100 % of blocks and votes. For 64 validators from the same words, ethereum-genesis-generator has the same proposers and payload committees ([more](docs/PRIVATE_NET.md)) |
 | A validator client: duties, checks, slashing protection, several nodes, exits, a key manager, from Electra to Izar | 1,601 of 1,601 tests of blocks and gossip have messages that it would have signed the same way (minimal, all forks). It also ran with a made-up network, and all its questions went to our own Beacon API with made-up answers behind it. With a node of eth-cl-rattle in a private network from Electra to Heze, all its blocks and votes got into the chain. In one that begins with Izar, those of the counted epochs did too. In three other epochs it was killed twelve times, and none of the 628 signatures in all blocks used a leaf a second time. That was a corrected node: v0.5.2 misses some of its blocks from some epochs after Gloas on ([why](docs/PRIVATE_NET.md#limits)) |
@@ -123,6 +124,8 @@ A node on the test network Hoodi, with an execution client beside it:
     --execution-endpoint http://127.0.0.1:8551 --execution-jwt-secret FILE --api-port 5052
 ./beacon node --help
 ```
+
+A node that starts from a checkpoint gets the older blocks from others, too, as far back as the specs want every node to have them. They wait for everything newer. `--backfill false` leaves them out ([more](docs/DESIGN.md#blocks-from-before-the-start)).
 
 The program names each case that fails, and counts those that it can't run yet. `replay` and the tests of blocks use as many threads as `BLOOD_THREADS` says, or one for each CPU that they may run on.
 
