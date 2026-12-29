@@ -4,7 +4,7 @@ namespace fast_confirmation
 
 /// The balance of a slashed validator has this bit as well. Its votes don't count, but it still has
 /// its seat in a committee.
-priv const SLASHED: u64 = 0x8000_0000_0000_0000
+priv const SLASHED: u64 = fork_choice.NO_VOTE
 
 /// Who counts at a checkpoint.
 priv struct Source {
@@ -24,15 +24,40 @@ priv struct Seats {
     before: [u8; 32]
     /// By the validator: the slot, counted from the epoch's first one.
     slots: Vec<u8>
+    /// The other way round: all who attest in the epoch, slot after slot, and in order in each of them, since
+    /// that is how their votes lie in memory.
+    members: Vec<u32>
+    /// Where each slot begins in `members`, and at the end where the last one ends.
+    starts: Vec<u64>
 }
 
 /// The validator doesn't attest in the epoch.
 priv const NO_SEAT: u8 = 255
 
+/// How much balance of a source attests in each pair of slots, one from an epoch and one from the epoch
+/// before.
+///
+/// All sums over some slots come from here. They change with each slot, since a validator counts in the
+/// later one of its two as soon as that is over, but this stays.
+priv struct Spread {
+    checkpoint: types.Checkpoint
+    /// The seats, by their epochs and the last blocks before them. Without the older ones, nobody has a seat
+    /// in that epoch.
+    older: Option<([u8; 32], u64)>
+    newer: ([u8; 32], u64)
+    /// A row for each slot of the older epoch and one for those without a seat, and columns in the same way.
+    sums: Vec<u64>
+}
+
 priv struct Kept {
     sources: Vec<Source>
     seats: Vec<Seats>
+    spreads: Vec<Spread>
 }
+
+/// So many sources and seats stay at most, if nothing else says that they are needed. More than two or three
+/// come only from chains beside each other.
+priv const MOST_KEPT: u64 = 4
 
 /// A block itself, whatever happens to its payload.
 priv fn block_at(place: u64) -> fork_choice.Node { fork_choice.Node { place, status: .Pending } }
@@ -45,8 +70,18 @@ priv fn marked_balance(validator: types.Validator) -> u64 {
     if validator.slashed { validator.effective_balance | SLASHED } else { validator.effective_balance }
 }
 
+/// How many validators a task looks at.
+priv const LOOKED_AT_ONCE: u64 = 65_536
+
+/// The first validator of each task.
+priv fn starts_of(count: u64) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    while starts.len() * LOOKED_AT_ONCE < count { starts.push(starts.len() * LOOKED_AT_ONCE) }
+    starts
+}
+
 /// Who counts in a state's epoch: all active validators, or from Izar on only the core.
-priv fn read_source(state: types.BeaconState, s: spec.Spec, checkpoint: types.Checkpoint) -> Source fails { transition.Invalid } {
+priv fn read_source(state: types.BeaconState, s: spec.Spec, checkpoint: types.Checkpoint) -> Source needs { std.tasks.Tasks } fails { transition.Invalid } {
     let epoch = transition.get_current_epoch(state, s)
     let count = state.validators.len()
     let balances: Vec<u64> = Vec.with_capacity(count)
@@ -58,7 +93,12 @@ priv fn read_source(state: types.BeaconState, s: spec.Spec, checkpoint: types.Ch
             if index < count { balances[index] = state.validators.with(index) { v => marked_balance(v) } }
         }
     } else {
-        state.validators.each { _, v => balances.push(if transition.is_active_validator(v, epoch) { marked_balance(v) } else { 0 }) }
+        let parts = std.tasks.par_map_dynamic(starts_of(count), 1) { from =>
+            let some: Vec<u64> = Vec.with_capacity(LOOKED_AT_ONCE)
+            state.validators.each_in(from, std.num.min<u64>(from + LOOKED_AT_ONCE, count)) { _, v => some.push(if transition.is_active_validator(v, epoch) { marked_balance(v) } else { 0 }) }
+            some
+        }
+        for part in parts { balances.append_copy(part) }
     }
     let total: u64 = 0
     let voting: u64 = 0
@@ -76,7 +116,7 @@ priv fn read_source(state: types.BeaconState, s: spec.Spec, checkpoint: types.Ch
 }
 
 /// The place in `kept.sources` of who counts at a checkpoint.
-priv fn find_source(mut kept: Kept, mut store: fork_choice.Store, checkpoint: types.Checkpoint) -> u64 needs { bls.Blst } fails { transition.Invalid } {
+priv fn find_source(mut kept: Kept, mut store: fork_choice.Store, checkpoint: types.Checkpoint) -> u64 needs { bls.Blst, std.tasks.Tasks } fails { transition.Invalid } {
     let .Some(place) = known_source(kept, checkpoint) else {
         let .Some(block) = store.find(checkpoint.root) else { fail transition.Invalid { why: "a checkpoint's block isn't known" } }
         return add_source(mut kept, mut store, block, checkpoint)?
@@ -84,14 +124,11 @@ priv fn find_source(mut kept: Kept, mut store: fork_choice.Store, checkpoint: ty
     place
 }
 
-priv fn known_source(kept: Kept, checkpoint: types.Checkpoint) -> Option<u64> {
-    for i in 0..kept.sources.len() { if kept.sources[i].checkpoint == checkpoint { return .Some(i) } }
-    .None
-}
+priv fn known_source(kept: Kept, checkpoint: types.Checkpoint) -> Option<u64> { kept.sources.find_index() { source => source.checkpoint == checkpoint } }
 
 /// Reads who counts in an epoch of a block's chain.
 priv fn add_source(mut kept: Kept, mut store: fork_choice.Store, block: u64, checkpoint: types.Checkpoint) -> u64
-    needs { bls.Blst } fails { transition.Invalid } {
+    needs { bls.Blst, std.tasks.Tasks } fails { transition.Invalid } {
     let source = store.at_epoch(block, checkpoint.epoch) { state, s, mut _c => read_source(state, s, checkpoint)? }?
     kept.sources.push(move source)
     kept.sources.len() - 1
@@ -100,8 +137,9 @@ priv fn add_source(mut kept: Kept, mut store: fork_choice.Store, block: u64, che
 /// The same for the current epoch as the head's state has it.
 ///
 /// Effective balances and who is active only change at the end of an epoch, so all blocks of an
-/// epoch have the same source, unless one of them slashed someone.
-priv fn find_head_source(mut kept: Kept, mut store: fork_choice.Store, head: u64) -> u64 needs { bls.Blst } fails { transition.Invalid } {
+/// epoch have the same source, unless one of them slashed someone. When the epoch gets justified, this is also
+/// the source that all votes of the next one are weighed with.
+priv fn find_head_source(mut kept: Kept, mut store: fork_choice.Store, head: u64) -> u64 needs { bls.Blst, std.tasks.Tasks } fails { transition.Invalid } {
     let epoch = store.current_epoch()
     let root = store.blocks[head].root
     let is_in_epoch = store.epoch_of(store.blocks[head].state_slot) == epoch
@@ -115,7 +153,9 @@ priv fn find_head_source(mut kept: Kept, mut store: fork_choice.Store, head: u64
 }
 
 /// Where everyone attests in an epoch.
-priv fn read_seats(state: types.BeaconState, s: spec.Spec, mut c: transition.Context, epoch: u64) -> Vec<u8> fails { transition.Invalid } {
+priv fn read_seats(state: types.BeaconState, s: spec.Spec, mut c: transition.Context, epoch: u64, before: [u8; 32]) -> Seats fails { transition.Invalid } {
+    // A seat is a byte.
+    transition.check(s.slots_per_epoch < NO_SEAT.to_u64(), "epochs are too long for the rule")?
     let place = c.find_committees(state, s, epoch)?
     let first = epoch.saturating_mul(s.slots_per_epoch)
     let slots: Vec<u8> = Vec.filled(state.validators.len(), NO_SEAT)
@@ -125,18 +165,37 @@ priv fn read_seats(state: types.BeaconState, s: spec.Spec, mut c: transition.Con
         for index in 0..c.committees_per_slot(place) { c.add_committee(place, first + i, index, s, mut members) }
         for member in members { slots[member] = i.to_u8() }
     }
-    slots
+    sort_seats(epoch, before, move slots, s.slots_per_epoch)
+}
+
+/// Makes the lists of each slot from the seats.
+priv fn sort_seats(epoch: u64, before: [u8; 32], move slots: Vec<u8>, count: u64) -> Seats {
+    let sizes: Vec<u64> = Vec.filled(256, 0u64)
+    for slot in slots { sizes[slot.to_u64()] += 1 }
+    let starts: Vec<u64> = [0]
+    for i in 0..count { starts.push(starts[i] + sizes[i]) }
+    let next = starts.clone()
+    let members: Vec<u32> = Vec.filled(starts[count], 0u32)
+    for i in 0..slots.len() {
+        let slot = slots[i].to_u64()
+        if slot >= count { continue }
+        members[next[slot]] = i.to_u32()
+        next[slot] += 1
+    }
+    Seats { epoch, before, slots: move slots, members: move members, starts: move starts }
+}
+
+/// The last block before an epoch in the head's chain.
+priv fn block_before(store: fork_choice.Store, head: u64, epoch: u64) -> [u8; 32] {
+    if store.ancestor(block_at(head), first_slot(store, epoch).saturating_sub(1)) is .Some(found) { store.blocks[found.place].root } else { ssz.ZERO_ROOT }
 }
 
 /// The place in `kept.seats` of an epoch's committees in the head's chain.
 priv fn find_seats(mut kept: Kept, mut store: fork_choice.Store, head: u64, epoch: u64) -> u64 needs { bls.Blst } fails { transition.Invalid } {
     let first = first_slot(store, epoch)
     let counts_core = store.counts_core()
-    let before = if store.ancestor(block_at(head), first.saturating_sub(1)) is .Some(found) { store.blocks[found.place].root } else { ssz.ZERO_ROOT }
-    for i in 0..kept.seats.len() {
-        let known = kept.seats[i]
-        if known.epoch == epoch && known.before == before { return i }
-    }
+    let before = block_before(store, head, epoch)
+    if kept.seats.find_index({ known => known.epoch == epoch && known.before == before }) is .Some(place) { return place }
     // The head's state knows all committees that matter. But from Izar on, a state only has the
     // attesters of three epochs, so ask one from then.
     let block = head
@@ -148,13 +207,66 @@ priv fn find_seats(mut kept: Kept, mut store: fork_choice.Store, head: u64, epoc
     }
     let own = store.epoch_of(store.blocks[block].state_slot)
     let at = if counts_core { std.num.max<u64>(own, epoch) } else { own }
-    let slots = store.at_epoch(block, at) { state, s, mut c => read_seats(state, s, mut c, epoch)? }?
-    kept.seats.push(Seats { epoch, before, slots: move slots })
+    let seats = store.at_epoch(block, at) { state, s, mut c => read_seats(state, s, mut c, epoch, before)? }?
+    kept.seats.push(move seats)
     kept.seats.len() - 1
 }
 
-/// Forgets what isn't of use any more. `checkpoints` are those of the sources that still are.
-priv fn forget(mut kept: Kept, checkpoints: [types.Checkpoint; 3], oldest: u64) {
-    kept.sources.retain { source => source.checkpoint == checkpoints[0] || source.checkpoint == checkpoints[1] || source.checkpoint == checkpoints[2] }
-    kept.seats.retain { seats => seats.epoch >= oldest }
+/// The place in `kept.spreads` of a source over some seats. If the older ones aren't asked for, it doesn't
+/// matter which they are.
+priv fn find_spread(mut kept: Kept, source: u64, older: Option<u64>, newer: u64, per_epoch: u64) -> u64 needs { std.tasks.Tasks } {
+    let checkpoint = kept.sources[source].checkpoint
+    let after = (kept.seats[newer].before, kept.seats[newer].epoch)
+    let before: Option<([u8; 32], u64)> = if older is .Some(place) { .Some((kept.seats[place].before, kept.seats[place].epoch)) } else { .None }
+    let known = kept.spreads.find_index() { one => one.checkpoint == checkpoint && one.newer == after && (before is .None || one.older == before) }
+    if known is .Some(place) { return place }
+    let none: Vec<u8> = []
+    let sums = if older is .Some(place) {
+        spread_out(kept.sources[source].balances, kept.seats[place].slots, kept.seats[newer].slots, per_epoch)
+    } else { spread_out(kept.sources[source].balances, none, kept.seats[newer].slots, per_epoch) }
+    kept.spreads.push(Spread { checkpoint, older: before, newer: after, sums: move sums })
+    kept.spreads.len() - 1
 }
+
+priv fn spread_out(balances: Vec<u64>, older: Vec<u8>, newer: Vec<u8>, per_epoch: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    let cells = (per_epoch + 1) * (per_epoch + 1)
+    let sums: Vec<u64> = Vec.filled(cells, 0u64)
+    let count = balances.len()
+    let parts = std.tasks.par_map_dynamic(starts_of(count), 1) { from =>
+        let some: Vec<u64> = Vec.filled(cells, 0u64)
+        for i in from..std.num.min<u64>(from + LOOKED_AT_ONCE, count) {
+            let balance = balances[i] & ~SLASHED
+            if balance == 0 { continue }
+            let cell = seat_in(older, i, per_epoch) * (per_epoch + 1) + seat_in(newer, i, per_epoch)
+            some[cell] = some[cell].saturating_add(balance)
+        }
+        some
+    }
+    for part in parts {
+        for i in 0..cells { sums[i] = sums[i].saturating_add(part[i]) }
+    }
+    sums
+}
+
+/// In which slot of an epoch a validator attests. If it doesn't, the slot after the last one.
+priv fn seat_in(seats: [u8], validator: u64, per_epoch: u64) -> u64 {
+    if validator < seats.len() { std.num.min<u64>(seats[validator].to_u64(), per_epoch) } else { per_epoch }
+}
+
+/// Forgets what isn't of use any more. `used` are the checkpoints whose sources are, and the sources of the
+/// current epoch may be soon.
+priv fn forget(mut kept: Kept, used: Vec<types.Checkpoint>, epoch: u64, oldest: u64) {
+    kept.sources.retain { source => used.contains(source.checkpoint) || source.checkpoint.epoch >= epoch }
+    while kept.sources.len() > MOST_KEPT {
+        let .Some(place) = kept.sources.find_index({ source => !used.contains(source.checkpoint) }) else { break }
+        let _ = kept.sources.try_remove(place)
+    }
+    kept.seats.retain { seats => seats.epoch >= oldest }
+    while kept.seats.len() > MOST_KEPT { let _ = kept.seats.try_remove(0) }
+    let known: Vec<([u8; 32], u64)> = [(seats.before, seats.epoch) for seats in kept.seats]
+    let checkpoints: Vec<types.Checkpoint> = [source.checkpoint for source in kept.sources]
+    kept.spreads.retain { one => checkpoints.contains(one.checkpoint) && known.contains(one.newer) && (one.older is .None || known.contains(one.older ?? one.newer)) }
+}
+
+/// How many things are kept.
+priv fn things_in(kept: Kept) -> u64 { kept.sources.len() + kept.seats.len() + kept.spreads.len() }
