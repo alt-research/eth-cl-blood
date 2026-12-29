@@ -674,6 +674,8 @@ Nothing of this is on disk but the columns. A node that is stopped begins with w
 
 Whoever sends a column that wasn't asked for, can't be read or is wrong gets the same fault as in the search, so the second time it has to go. An answer that is cut off or refused is a small fault. One without the columns is none: an honest peer may lack them, too, as this node does. If the block can't be read here, nobody is blamed.
 
+In a private network, a node that had kept 8 columns came back with 128. It got what it needed of 39 blocks within five slots, and making the others kept one thread busy for 53 to 55 s ([more](PRIVATE_NET.md#with-blobs)).
+
 `beacon_final_columns_fetched_total` counts these columns, and `beacon_final_blocks_without_columns_total` how often a block was given up. A line in the log says what came for each few blocks.
 
 #### Around a fork
@@ -1004,7 +1006,7 @@ An address is one of IPv4, or the first 64 bits of one of IPv6. A network is the
 | Payloads that wait | 2 for a block | 64, 128 MiB | |
 | Columns that wait for a block | whoever has the most gives one up | 512, 128 for a block, 64 MiB, 64 blocks | |
 | Columns that the node makes | nothing: it asks and works only for blocks that are in the chain or lack only their columns | 3 questions and 3 repairs for a block, one block at a time for each, on at most 8 threads and half of all. 64 MiB wait to be sent | the block keeps its gaps |
-| Final blocks that lack columns | nothing: only the disk says which | one block and one blob at a time, on one thread, and one attempt for each after a start. One that waits for a newer block keeps what is done, 28 MiB for 72 blobs | the block keeps its gaps until the next start |
+| Final blocks that lack columns | nothing: only the disk says which | one block and one blob at a time, on one thread, and one attempt for each after a start. One that waits for a newer block keeps what is done, 28 MiB for 72 blobs | the block keeps its gaps until the next start, or until columns come from others |
 | Columns of final blocks from others | one request, 4 MiB, and three failures for a few blocks | 4 requests, 16 MiB until they are checked, 8 blocks at a time, 128 answers for each block. Only the disk says which blocks | a request ends after 30 s. The block is given up, and comes again after 1, 2, 4 and 8 epochs, and then with the next start |
 | Votes that wait, and those whose verdict is open | 256 open ones | 4,096 and 1,024 | `Ignore` |
 | Blocks that votes ask for | 4, one of which is always possible | 64 in a slot | not looked for |
