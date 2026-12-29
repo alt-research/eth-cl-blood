@@ -624,7 +624,7 @@ After the last block, the program had 1.4 GB for Hoodi. The start is that from a
 | `live`: the 11 that begin an epoch | 12.7 to 13.5 | 13.2 to 14.2 |
 | `live`: the 331 others | 11.0 to 12.2 | 11.2 to 11.9 |
 
-So if all blocks are in time, nothing changes: the next epoch was ready for each of the 11 in both versions. The program had 2.07 to 2.12 GB at most in `live` before, and 2.17 to 2.25 now. We haven't found out where the difference comes from.
+So if all blocks are in time, nothing changes: the next epoch was ready for each of the 11 in both versions. The same holds if the last slot of an epoch is empty, as once in the blocks of Sepolia: the head stays the one that all was made for. The program had 2.07 to 2.12 GB at most in `live` before, and 2.17 to 2.25 now. We haven't found out where the difference comes from.
 
 `beacon apply` takes 41 ms for a block of Hoodi on one thread and 21 on six, so the way through the chain adds 13 and 19. Which part of it takes them hasn't been measured. It isn't only that `fork_choice.begin_block` checks signatures on one thread: with all threads there, one run gave 44 ms, at a load of 18. The later version does the hashing for the next epoch on several threads. Its machine was busier, so only the first blocks of an epoch show a gain.
 
