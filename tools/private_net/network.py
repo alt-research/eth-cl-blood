@@ -34,6 +34,19 @@ def ask(url, body=None, timeout=5):
         raise Trouble(f"{url}: {error}") from None
 
 
+def fetch(url, kind, timeout=30):
+    """The bytes of an answer, or None for a 404."""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": kind}), timeout=timeout) as answer:
+            return answer.read()
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return None
+        raise Trouble(f"{url}: {error.code} {error.read(300).decode(errors='replace')}") from None
+    except OSError as error:
+        raise Trouble(f"{url}: {error}") from None
+
+
 def wait_for(what, seconds, test, each=0.2):
     """Tries `test` until it gives something, and says what was missing if it never does."""
     end = time.time() + seconds
@@ -61,7 +74,7 @@ def born(pid):
 
 
 class Node:
-    PARTS = ("execution", "stall", "beacon", "validator")
+    PARTS = ("execution", "stall", "beacon", "validator", "blobs")
 
     def __init__(self, net, number, kinds):
         self.net, self.number, self.kinds = net, number, kinds
@@ -69,6 +82,7 @@ class Node:
         self.rpc, self.engine, self.api, self.tcp, self.udp, self.quic = range(first, first + 6)
         # The stand-in for builders, and where it stands between the beacon node and its execution client.
         self.shop, self.proxy = first + 6, first + 7
+        self.metrics = first + 8
         self.home = os.path.join(net.folder, f"node{number}")
         self.jwt = self.file("jwt.hex")
 
@@ -85,6 +99,9 @@ class Node:
     def beacon(self, path, body=None, timeout=5):
         answer = ask(f"http://{HOST}:{self.api}{path}", body, timeout)
         return answer
+
+    def bytes(self, path, kind="application/octet-stream", port=None):
+        return fetch(f"http://{HOST}:{port or self.api}{path}", kind)
 
     def execution(self, method, *params):
         answer = ask(f"http://{HOST}:{self.rpc}", {"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
@@ -150,6 +167,11 @@ class Node:
         if self.net.stall:
             self.start("stall", programs.stall(self.net, self, self.net.files))
 
+    def start_blobs(self):
+        # One for the whole network, which sends to all execution clients.
+        if self.net.blobs and self.number == 1:
+            self.start("blobs", programs.blobs(self.net, self.net.files))
+
     def start_beacon(self):
         friends = []
         for other in self.net.nodes:
@@ -185,6 +207,7 @@ class Node:
         self.start_beacon()
         self.wait("the beacon node", 30, self.record)
         self.start_validator()
+        self.start_blobs()
 
     def stop_all(self):
         for part in reversed(self.PARTS):
@@ -201,11 +224,15 @@ class Node:
 class Network:
     """What `net.json` in the folder keeps between two commands."""
 
-    def __init__(self, folder, port, files, kinds, running=None, stall=None):
+    def __init__(self, folder, port, files, kinds, running=None, stall=None, blobs=None, extras=None):
         self.folder, self.port, self.files = os.path.abspath(folder), port, files
         self.kinds, self.running, self.processes = kinds, running or {}, []
         # What the stand-in for builders does in one slot after another, as "TRICKS" or "TRICKS/DEEDS", if there is one.
         self.stall = stall
+        # How many blobs one transaction after another has, as "COUNTS" or "COUNTS/AT-ONCE", if any are sent.
+        self.blobs = blobs
+        # More options for the beacon nodes, by the nodes' numbers.
+        self.extras = extras or {}
         self.nodes = [Node(self, i + 1, kind) for i, kind in enumerate(kinds)]
 
     def file(self, name):
@@ -213,7 +240,8 @@ class Network:
 
     def save(self):
         with open(self.file("net.json.new"), "w") as file:
-            json.dump({"port": self.port, "files": self.files, "kinds": self.kinds, "stall": self.stall, "running": self.running}, file, indent=1)
+            kept = {"port": self.port, "files": self.files, "kinds": self.kinds, "stall": self.stall, "blobs": self.blobs, "extras": self.extras, "running": self.running}
+            json.dump(kept, file, indent=1)
         os.replace(self.file("net.json.new"), self.file("net.json"))
 
     @staticmethod
@@ -223,12 +251,12 @@ class Network:
                 kept = json.load(file)
         except OSError:
             raise Trouble(f"there is no network in {folder}") from None
-        return Network(folder, kept["port"], kept["files"], kept["kinds"], kept["running"], kept.get("stall"))
+        return Network(folder, kept["port"], kept["files"], kept["kinds"], kept["running"], kept.get("stall"), kept.get("blobs"), kept.get("extras"))
 
     def check_ports(self):
         for node in self.nodes:
             for port, kind in [(node.rpc, socket.SOCK_STREAM), (node.engine, socket.SOCK_STREAM), (node.api, socket.SOCK_STREAM),
-                               (node.shop, socket.SOCK_STREAM), (node.proxy, socket.SOCK_STREAM),
+                               (node.shop, socket.SOCK_STREAM), (node.proxy, socket.SOCK_STREAM), (node.metrics, socket.SOCK_STREAM),
                                (node.tcp, socket.SOCK_STREAM), (node.udp, socket.SOCK_DGRAM), (node.quic, socket.SOCK_DGRAM)]:
                 with socket.socket(socket.AF_INET, kind) as probe:
                     if kind == socket.SOCK_STREAM:
@@ -277,6 +305,8 @@ class Network:
         for node in self.nodes:
             if not node.is_up("validator"):
                 node.start_validator()
+        if self.blobs and not self.nodes[0].is_up("blobs"):
+            self.nodes[0].start_blobs()
 
     def stop(self):
         for node in self.nodes:

@@ -22,6 +22,8 @@ pub struct Settings {
     /// How many states of the newest blocks and of the head's chain stay in memory. Others are made again
     /// if something needs them. The blocks for that have to be on disk by then.
     pub most_states: u64 = MOST_STATES
+    /// Whether the execution client is asked for the blobs of new blocks, so that not all columns have to come from others.
+    pub asks_for_blobs: bool = true
 }
 
 /// How many states stay in memory, as in other clients.
@@ -135,13 +137,15 @@ priv struct Sides {
     /// Those whose cells are being checked.
     checking: std.BitSet128
     /// Those that are right, as long as the block isn't in the chain.
-    kept: Vec<types.DataColumnSidecar>
+    kept: Vec<MadeColumn>
     /// Those that can't be checked without the block.
     early: Vec<Side>
+    /// What this node does itself to get the others.
+    efforts: Efforts
 }
 
 /// Whether nothing but early columns names the block.
-pub fn Sides.is_unknown(sides: Sides) -> bool { sides.have.is_empty() && sides.checking.is_empty() && sides.kept.is_empty() }
+pub fn Sides.is_unknown(sides: Sides) -> bool { sides.have.is_empty() && sides.checking.is_empty() && sides.kept.is_empty() && sides.efforts == Efforts {} }
 
 priv fn column_bytes(column: types.DataColumnSidecar) -> u64 { 512 + column.column.items.len() * 2144 }
 
@@ -178,6 +182,9 @@ pub struct Out {
     questions: Vec<Question>
     choice: Option<Choice>
     checks: Vec<Check>
+    /// What the tasks that make columns shall do next.
+    fetch: Option<Fetch>
+    repair: Option<Repair>
     writes: Vec<Write>
     /// Checkpoints whose states shall go to disk.
     states: Vec<types.Checkpoint>
@@ -190,7 +197,7 @@ pub struct Out {
 }
 
 pub fn Out.new() -> Out {
-    Out { events: [], replies: [], questions: [], choice: .None, checks: [], writes: [], states: [], again: [], is_new: false, lines: [] }
+    Out { events: [], replies: [], questions: [], choice: .None, checks: [], fetch: .None, repair: .None, writes: [], states: [], again: [], is_new: false, lines: [] }
 }
 
 /// The head as others know it.
@@ -257,6 +264,7 @@ pub struct Desk {
     learned: Option<([u8; 32], u64)>
     prepared: Option<([u8; 32], u64)>
     checks_out: u64
+    mill: Mill
     /// How many writes were given out, how many are done, and which of them had the journal.
     writes_out: u64
     writes_done: u64
@@ -323,6 +331,7 @@ pub fn Desk.new(move store: fork_choice.Store, move journal: Journal, settings: 
         learned: .None
         prepared: .None
         checks_out: 0
+        mill: Mill.new(settings.asks_for_blobs && settings.has_execution)
         writes_out: 0
         writes_done: 0
         journal_at: 0
@@ -425,18 +434,15 @@ pub fn Desk.open_sides(mut d: Desk, root: [u8; 32], slot: u64) -> u64 {
     if d.sides_of(root) is .Some(at) { return at }
     if d.sides.len() >= MOST_SIDES { let _ = d.sides.try_remove(d.least_sides()) }
     let none = std.BitSet128.empty()
-    d.sides.push(Sides { root, slot, since: d.slot, have: none, checking: none, kept: [], early: [] })
+    d.sides.push(Sides { root, slot, since: d.slot, have: none, checking: none, kept: [], early: [], efforts: Efforts {} })
     d.sides.len() - 1
 }
 
-/// The columns that this node still needs of a block with so many blobs.
+/// The columns that this node still needs of a block with so many blobs. With any half of all, it can make the
+/// others, so nothing has to wait for them.
 pub fn Desk.missing(d: Desk, root: [u8; 32], slot: u64, blobs: u64) -> std.BitSet128 {
-    let oldest = d.store.current_epoch().saturating_sub(d.network.min_epochs_for_data_column_sidecars_requests)
-    if blobs == 0 || d.fork_of(slot) < .Fulu || d.store.epoch_of(slot) < oldest { return std.BitSet128.empty() }
-    match d.sides_of(root) {
-        .Some(at) => d.columns.difference(d.sides[at].have),
-        .None => d.columns,
-    }
+    if blobs == 0 || d.sides_of(root) is .Some(at) && d.sides[at].have.count_ones() >= HALF { return std.BitSet128.empty() }
+    d.lacking(root, slot)
 }
 
 /// Tells the others what is missing, with all that they have to know to look for it.
@@ -578,6 +584,7 @@ pub fn Desk.step(mut d: Desk, inbox: Inbox) -> bool needs { bls.Blst, std.tasks.
         d.find_head()
         return true
     }
+    if d.step_mill() { return true }
     let own = if d.checks_out < MOST_CHECKS + 2 { inbox.take(.Own, OWN_AT_ONCE) } else { [] }
     if !own.is_empty() {
         d.take_own(own)
@@ -859,7 +866,12 @@ pub fn Desk.ask_about(mut d: Desk, i: u64) {
     }
     if !d.has_execution { return }
     let question = Question { slot: block.slot, hash, request, size: d.blocks[i].size, tries: 0 }
-    if d.blocks[i].is_unproven { d.blocks[i].question = .Some(question) } else { d.out.questions.push(question) }
+    if d.blocks[i].is_unproven {
+        d.blocks[i].question = .Some(question)
+        return
+    }
+    d.out.questions.push(question)
+    if !d.blocks[i].is_quiet { d.want_blobs(d.blocks[i].root, block.slot, commitments_in(block, fork).len(), d.blocks[i].origin) }
 }
 
 pub fn Desk.add_block(mut d: Desk, i: u64) needs { bls.Blst, std.tasks.Tasks } {
@@ -873,6 +885,7 @@ pub fn Desk.add_block(mut d: Desk, i: u64) needs { bls.Blst, std.tasks.Tasks } {
                 held.is_unproven = false
                 let wait = d.wait_of(held)
                 if !(wait is .Nothing) {
+                    d.want_blobs(held.root, slot, commitments_in(held.signed.message, d.fork_of(slot)).len(), held.origin)
                     fork_choice.Begun.release(move begun)
                     d.hold(move held, wait)
                     return
@@ -932,7 +945,7 @@ pub fn Desk.on_added(mut d: Desk, held: Held) {
     }
     let items: Vec<storage.Item> = []
     if d.sides_of(root) is .Some(at) {
-        for column in move std.mem.take(mut d.sides[at].kept) { items.push(storage.Item.of(.Column, root, block.slot, column.index, ssz.encode(column, s))) }
+        for column in move std.mem.take(mut d.sides[at].kept) { items.push(storage.Item.of(.Column, root, block.slot, column.index, column.bytes)) }
         for side in move std.mem.take(mut d.sides[at].early) { d.free_columns.push(side) }
     }
     match (try storage.Item.block(root, ssz.encode(held.signed, s))) {
@@ -944,6 +957,8 @@ pub fn Desk.on_added(mut d: Desk, held: Held) {
     // If the chain has no time for that, the journal keeps votes that it needn't have.
     if d.uncovered.len() >= MOST_UNCOVERED { let _ = d.uncovered.try_remove(0) }
     d.uncovered.push((root, block.body.attestations.items.clone()))
+    if s.fork >= .Gloas && !held.is_quiet { d.want_blobs(root, block.slot, facts.blobs, held.origin) }
+    d.mill.look_ms = 0
     d.is_moved = true
     if held.question is .Some(question) { d.out.questions.push(question.clone()) }
     d.say(.Added { facts, came_ns: held.came_ns })
@@ -1213,7 +1228,7 @@ pub fn Desk.look_at_columns(mut d: Desk, move sides: Vec<Side>) needs { bls.Blst
             continue
         }
         if d.sides_of(root) is .Some(at) && (d.sides[at].have.get(index) || d.sides[at].checking.get(index)) {
-            d.judge_known(side.ticket, side.is_judged)
+            if !d.meets_made(side, root, slot) { d.judge_known(side.ticket, side.is_judged) }
             continue
         }
         let .Some(commitments) = d.check_column(mut side, root, slot) else { continue }
@@ -1311,7 +1326,7 @@ pub fn Desk.hold_column(mut d: Desk, side: Side, root: [u8; 32], slot: u64) {
 /// How many bytes the columns take that are right and wait for their blocks.
 pub fn Desk.kept_bytes(d: Desk) -> u64 {
     let sum: u64 = 0
-    for sides in d.sides { for column in sides.kept { sum += column_bytes(column) } }
+    for sides in d.sides { for column in sides.kept { sum += column.bytes.len() } }
     sum
 }
 
@@ -1348,12 +1363,15 @@ pub fn Desk.settle_columns(mut d: Desk, root: [u8; 32], move columns: Vec<Side>,
         let at = d.open_sides(root, slot)
         let is_known = d.store.find(root) is .Some(_)
         if !is_known && d.kept_bytes() + column_bytes(side.column) > MOST_KEPT_BYTES { continue }
-        if !d.sides[at].have.set(index) { continue }
+        if d.sides[at].have.get(index) { continue }
+        let _ = d.sides[at].have.set(index)
+        if d.sides[at].have.count_ones() >= HALF { d.mill.look_ms = 0 }
         d.say(.ColumnAdded { root, index })
+        let bytes = ssz.encode(side.column, d.rules_at(slot))
         if is_known {
-            items.push(storage.Item.of(.Column, root, slot, index, ssz.encode(side.column, d.rules_at(slot))))
+            items.push(storage.Item.of(.Column, root, slot, index, bytes))
         } else {
-            d.sides[at].kept.push(side.column)
+            d.sides[at].kept.push(MadeColumn { index, bytes })
         }
     }
     if !items.is_empty() {
@@ -1971,6 +1989,7 @@ pub fn Desk.take_answer(mut d: Desk, move answer: Answer) needs { bls.Blst } {
         }
         .Votes { letters, unsettled, are_signed } => d.settle_votes(letters, unsettled, are_signed),
         .Columns { root, columns, are_right } => d.settle_columns(root, columns, are_right),
+        .Batch(batch) => d.take_batch(batch),
         .Stored { writes } => { d.writes_done += writes }
         .Broken { why } => { d.trouble = .Some(why.clone()) }
         .Warning { text } => d.out.lines.push(text),

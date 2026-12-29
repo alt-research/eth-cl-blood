@@ -35,11 +35,13 @@ This takes about two and a half minutes with slots of 2 s and epochs of 8 slots:
 | `--electra`, `--fulu`, `--gloas`, `--heze`, `--izar EPOCH` | When the forks come, or `never`. Electra and Fulu are there from the start, and the others don't come, if nothing is said. `--izar` needs `--heze 0` |
 | `--validators 32,32` | How many each node has |
 | `--slot-ms 2000`, `--preset minimal` | The length of a slot, at least 1000, and `minimal` or `mainnet` |
-| `--port 21000` | The first of 20 ports. Each node has six: JSON-RPC, Engine API, Beacon API, TCP, discovery, QUIC. With `--stall`, it has two more |
+| `--port 21000` | The first of 20 ports. Each node has six: JSON-RPC, Engine API, Beacon API, TCP, discovery, QUIC. It has three more, for `--stall` and for the metrics |
 | `--epochs 6` | How many epochs are counted |
 | `--away 3-4` | Node 2 is stopped in these epochs and then comes back |
 | `--crash 2-4` | Node 2's validator client is killed in every second slot of these epochs and started again |
 | `--stall good,late/honest` | Each beacon node gets a stand-in for a relay and a builder, which does this in one slot after another, over and over. Before the stroke is what it does with a question for a bid, and after it what it does with a signed block |
+| `--blobs 3,1,6` | A transaction in each slot from Fulu on, with so many blobs in one after another, over and over, at most 6. `--blobs 3,6/2` sends two in a slot. Then both beacon nodes keep all 128 columns, unless their options say otherwise |
+| `--beacon-options "2:--NAME VALUE"` | More options for the beacon node of node 2. Can be there several times |
 
 A few that were run with nodes of eth-cl-rattle v0.5.2, all with 100 % of the blocks and votes:
 
@@ -100,9 +102,32 @@ It has no payloads of its own. So it also stands between the beacon node and its
 
 At the end, the tool says how many blocks have a payload of the stall, and for how many it had a good one. All is well only if there is one at all, and if no block took a bid that anybody could have known to be bad.
 
+With `--blobs`, it sells payloads with blobs, too. In Fulu it publishes them with the block. From Gloas on it gives them to its node together with the payload, since that node only knows the blobs of its own payloads:
+
+```sh
+private_net.py run NEW-FOLDER --nodes blood/blood/eth-rattle,blood/blood/eth-rattle --slot-ms 3000 --gloas 2 --heze 6 --epochs 8 --stall good --blobs 3,1,6
+```
+
+All 64 blocks had blobs there, 211 in all, and 48 of them had a payload of the stall. All blocks, votes and payloads came, and both nodes had all columns. The first try lost a payload in every slot right after one that the stall had sold: the bid is paid with a withdrawal in the next payload, and the stall's own order had its address there, too, not only for the fees. Nobody had seen that before, since the good offers never came one after another.
+
 None of the bad answers costs a block. `phantom`, `refuses` and `keeps` do until Fulu: they come after the signature, and from then on there can be no other block of the slot. From Gloas on, they cost the payload.
 
 With the command above, all 96 blocks of the counted epochs came, with all votes, and 24 of them had a payload of the stall. Half of the blocks came within 19 ms of the slot's start and nine of ten within 28 ms. Those that waited for a slow answer took 412 to 515 ms, since a sixth of the slot is all that a builder gets. With `rattle/rattle/eth-rattle` as the first node, slots of 6 s and `--fulu 2 --gloas 4 --epochs 7`, all 56 came too. With `good/keeps` in Gloas and Heze, all 64 blocks came, but 12 of the 79 in the chain have no payload. With a relay that kept every seventh payload in Electra and Fulu, 5 of 64 blocks were lost. In the slots after each one, the node made its own.
+
+## With blobs
+
+```sh
+private_net.py run NEW-FOLDER --nodes rattle/rattle/eth-rattle,blood/blood/eth-rattle --epochs 9 --fulu 2 --gloas 4 --heze 7 --blobs 3,1,6
+private_net.py run NEW-FOLDER --nodes rattle/rattle/eth-rattle,blood/blood/eth-rattle --epochs 10 --away 3-4 --gloas 2 --heze 6 --blobs 3,1,6
+private_net.py run NEW-FOLDER --nodes blood/blood/eth-rattle,blood/blood/eth-rattle --epochs 7 --gloas 2 --heze 5 --blobs 3,1,6 \
+    --beacon-options "1:--withhold-columns 64" --beacon-options "2:--disable-get-blobs true"    # node 2 has to make the rest
+```
+
+`stall blobs FOLDER --rpc URL,URL` sends them. An account of the first block pays for it, `0xa65b…6a0f`, whose key is the Keccak hash of words that are in `apps/stall/blobs.blood`. The numbers in the blobs come from a hash, so nobody has to keep them. It makes the transactions as they are since Osaka, with a proof for each cell, and sends them to both execution clients, since these aren't connected with each other. It begins with Fulu: before that, blobs go around in another form, and the beacon node of this repository can't hand on blocks of its own with blobs then.
+
+At the end, the tool counts the blobs in the blocks. Of each block it asks both beacon nodes for all columns that they have, and for its blobs. The columns have to be the same on both nodes, and the blobs have to be the ones that were sent, byte by byte: the sender's log has a hash of each. All is well only if every fork since Fulu had blobs, and if both nodes have as many columns of every block as they should. Of a node of this repository, it also says how it got its columns.
+
+In the first run above, 63 of 72 blocks had 210 blobs. In the second, the node in Blood was away for two epochs. It then made 416 columns of 7 blocks itself, and had all columns of all 70 blocks at the end. In the third, node 1 kept the first 64 columns of its blocks to itself, and node 2 made them all: 1,856 columns of 30 blocks, in 0.4 to 0.8 s for each block, but 3.1 s for the first one, since the numbers for it had to be loaded. All blocks and votes came in time in all three. With `--beacon-options "2:--custody-group-count 8"`, node 2 had its 8 columns of each block, which are too few for the blobs. A network that went from Heze to Izar with `--slot-ms 3000 --gloas 0 --heze 0 --izar 1 --epochs 5 --blobs 3,1,6` had 131 blobs in 40 blocks of Izar, and nothing was missing there either.
 
 ## What it checks
 
@@ -141,6 +166,7 @@ In between, an execution client has to start with `genesis.json`, and `BLOCK.jso
 - If eth-cl-rattle has ordered no payload before the slot, it does so then. That is too late if half a second is more than a sixth of the slot, so with slots of 3 s or less such a block is always missed. It orders all blocks early whose validators it knows.
 - eth-cl-rattle v0.5.2 forgets validators of `apps/validator` some epochs after Gloas, and then orders nothing early. With slots of 2 s, blocks are missed and the check says so.
 - Both nodes are on one machine, with no delay between them.
-- The chain has no transactions but the one per slot that comes with `--stall`, and no blobs, and nobody deposits, exits or is slashed.
+- The chain has no transactions but those that come with `--stall` and `--blobs`, and nobody deposits, exits or is slashed.
+- With blobs, eth-rattle takes at most 16 transactions of the account at once. So if no block takes them for a while, they aren't sent anew before one does.
 - With 32 validators each, finality needs both nodes. eth-cl-rattle makes no blocks without another node.
 - eth-blood runs no Amsterdam yet, so it can't be used from Gloas on.
