@@ -1,0 +1,142 @@
+/// Stands between the node and its execution client, and hands everything on. Before the node has a payload built, the stall
+/// has another one built beside it, which pays its fees to the stall.
+namespace stall
+
+/// To whom the stall's payloads pay their fees, by which they can be told apart in the chain.
+pub const TILL: str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+priv const HAND_ON_MS: u64 = 10_000
+/// How long the stall waits for the node to say what to build, in milliseconds.
+priv const PATIENCE_MS: u64 = 300
+/// How long the execution client has for the stall's payload before it hears of the node's, in milliseconds.
+priv const MAKING_MS: i64 = 60
+
+/// What the execution client is building for the stall.
+pub struct Order {
+    pub time: u64
+    /// The hash of the payload before, and the root of the block before.
+    pub parent: [u8; 32]
+    pub root: [u8; 32]
+    pub prev_randao: [u8; 32]
+    /// Who should have got the fees.
+    pub fee_recipient: [u8; 20]
+    pub id: [u8; 8]
+}
+
+priv fn words(text: str) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(std.bytes.of_str(text))
+    bytes
+}
+
+/// The bytes of hexadecimal digits, or none if there are others among them.
+pub fn digits(text: str) -> Vec<u8> { (try std.enc.hex_decode_vec(text)).ok() ?? [] }
+
+/// A number like 0x1f.
+pub fn number_of(text: str) -> Option<u64> {
+    if !text.starts_with("0x") { return .None }
+    (try std.num.parse_u64_radix(text[2..], 16)).ok()
+}
+
+/// The text of a member in JSON, wherever the first one with this name is.
+pub fn text_of(json: str, name: str) -> Option<str> {
+    let parts = json.split("\"$name\"")
+    if parts.len() < 2 { return .None }
+    let rest = parts[1].trim()
+    if !rest.starts_with(":") { return .None }
+    let value = rest[1..].trim()
+    if !value.starts_with("\"") { return .None }
+    let found = ""
+    for c in value[1..].chars() {
+        if c == '"' { break }
+        found.push_char(c)
+    }
+    .Some(found)
+}
+
+/// The bytes of a member that is in hexadecimal digits, all `count` of them.
+priv fn bytes_of(json: str, name: str, count: u64) -> Option<Vec<u8>> {
+    let text = text_of(json, name)?
+    if !text.starts_with("0x") { return .None }
+    let bytes = digits(text[2..])
+    if bytes.len() == count { .Some(bytes) } else { .None }
+}
+
+/// What a call to build a payload asks for, without the payload's name. Nothing if it asks for none.
+pub fn read_order(call: str) -> Option<Order> {
+    let time = text_of(call, "timestamp")?
+    if !time.starts_with("0x") { return .None }
+    let order = Order { time: number_of(time)?, parent: [0; 32], root: [0; 32], prev_randao: [0; 32], fee_recipient: [0; 20], id: [0; 8] }
+    let _ = std.slice.copy_bytes(mut order.parent, bytes_of(call, "headBlockHash", 32)?)
+    let _ = std.slice.copy_bytes(mut order.root, bytes_of(call, "parentBeaconBlockRoot", 32)?)
+    let _ = std.slice.copy_bytes(mut order.prev_randao, bytes_of(call, "prevRandao", 32)?)
+    let _ = std.slice.copy_bytes(mut order.fee_recipient, bytes_of(call, "suggestedFeeRecipient", 20)?)
+    .Some(order)
+}
+
+/// Calls a program on this machine. Gives the status and the body, or 0 and why there is none.
+pub fn call(url: str, fields: Vec<web.Field>, body: [u8]) -> (u64, Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let opened: Result<web.Client, web.Failure> = move try web.Client.open(url, web.Limits {})
+    let .Ok(client) = move opened else { return (0, words("$url is no address")) }
+    let answer: Result<web.Reply, web.Failure> = try client.call("POST", "/", fields, body, HAND_ON_MS)
+    client.close()
+    match answer {
+        .Ok(reply) => (reply.status, reply.body.view_of().to_vec()),
+        .Err(why) => (0, words("$why")),
+    }
+}
+
+pub layer Proxy(url: str, orders: Shared<Mutex<Vec<Order>>>): web.Handler needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    fn allow(head: web.Head) -> u64 fails { web.Refusal } { 64_000_000 }
+
+    fn answer(move request: web.Request, mut answer: web.Answer) {
+        let fields: Vec<web.Field> = [web.Field { name: "Content-Type", value: "application/json" }]
+        let token = ""
+        if request.head.field("authorization") is .Some(text) { token.push(text) }
+        if token != "" { fields.push(web.Field { name: "Authorization", value: token }) }
+        order_first(url, orders, fields, request.body.view_of())
+        let (status, said) = call(url, fields, request.body.view_of())
+        if status == 0 {
+            answer.refuse(502, std.text.from_utf8_lossy(said))
+            return
+        }
+        answer.status = status
+        answer.kind("application/json")
+        answer.body.push_bytes(said)
+    }
+}
+
+/// Orders a payload for the stall if the node is about to order one. Some execution clients only go on with the newest order,
+/// so the stall's comes first, and has a moment to be done.
+priv fn order_first(url: str, orders: Shared<Mutex<Vec<Order>>>, fields: Vec<web.Field>, body: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    if body.len > 2_000_000 { return }
+    let text = std.text.from_utf8_lossy(body)
+    let .Some(order) = read_order(text) else { return }
+    let own = text.replace(std.enc.hex_str(order.fee_recipient), TILL)
+    let (_, answer) = call(url, fields, std.bytes.of_str(own))
+    let .Some(id) = bytes_of(std.text.from_utf8_lossy(answer), "payloadId", 8) else { return }
+    let _ = std.slice.copy_bytes(mut order.id, id)
+    Shared.with_mutex(orders) { mut all => keep<Order>(mut all, order) }
+    std.sys.Clock.sleep(std.time.millis(MAKING_MS))
+}
+
+/// Payloads that an execution client has built.
+pub layer Kitchen(link: Shared<Mutex<engine_link.Link>>, orders: Shared<Mutex<Vec<Order>>>): Oven needs { http.Client, std.sys.Clock } {
+    fn find(s: spec.Spec, time: u64, parent: [u8; 32], root: Option<[u8; 32]>) -> Option<Baked> {
+        let until = std.sys.Clock.now() + PATIENCE_MS * 1_000_000
+        loop {
+            // The newest one counts.
+            let found: Option<Order> = Shared.with_mutex(orders) { mut all =>
+                let found: Option<Order> = .None
+                for one in all { if one.time == time && one.parent == parent && (root is .None || root == .Some(one.root)) { found = .Some(one.clone()) } }
+                found
+            }
+            if found is .Some(order) {
+                let built: Result<Option<engine.BuiltPayload>, engine.Error> = Shared.with_mutex(link) { mut one => try one.get_payload(s, order.id) }
+                let .Ok(.Some(built)) = built else { return .None }
+                return .Some(Baked { prev_randao: order.prev_randao, fee_recipient: order.fee_recipient, built })
+            }
+            if std.sys.Clock.now() >= until { return .None }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+}

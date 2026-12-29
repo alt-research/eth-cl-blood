@@ -1,0 +1,716 @@
+/// A whole node whose validators sell blocks: until Fulu to a relay, and from Gloas on to a builder that they name. The one that
+/// buys them is `Stall`.
+namespace beacon
+
+/// What the own payload is worth in these tests, and what the stall pays for a good one, in gwei.
+priv const OWN_VALUE: u64 = 1_000
+priv const GOOD_VALUE: u64 = 2_000
+
+/// What the node has made for a slot.
+priv struct Offered {
+    status: u64
+    is_blinded: bool
+    /// The builder that the node names.
+    url: str
+    bytes: Vec<u8>
+}
+
+priv fn list_text(texts: [str]) -> str {
+    let all = "["
+    for i in 0..texts.len() {
+        if i > 0 { all.push(",") }
+        all.push(texts[i])
+    }
+    all.push("]")
+    all
+}
+
+priv fn words_of_offer(offer: Offered) -> str { "${offer.status}, blinded ${offer.is_blinded}, ${if offer.status == 200 { "" } else { std.text.from_utf8_lossy(offer.bytes.view_of()) }}" }
+
+/// Asks for the block of a slot as its proposer does. From Gloas on, the question names builders.
+priv fn ask_offer(w: World, chain: Chain, api: u64, slot: u64, proposer: u64, boost: u64, min_bid: u64, entries: Vec<types.BuilderEntry>) -> Offered
+    needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } { ask_offer_at(w, chain, api, slot, 100, proposer, boost, min_bid, entries) }
+
+/// The same, so many milliseconds after the start of the slot.
+priv fn ask_offer_at(w: World, chain: Chain, api: u64, slot: u64, time: u64, proposer: u64, boost: u64, min_bid: u64, entries: Vec<types.BuilderEntry>) -> Offered
+    needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let s = w.rules_at(slot)
+    let reveal = "0x"
+    std.enc.push_hex(mut reveal, w.signed_for(proposer, slot, slot / s.slots_per_epoch, transition.DOMAIN_RANDAO), 96)
+    let fields: Vec<web.Field> = [web.Field { name: "Accept", value: "application/octet-stream" }]
+    let method = "GET"
+    let target = "/eth/v3/validator/blocks/$slot?randao_reveal=$reveal&builder_boost_factor=$boost"
+    let body = ""
+    if s.has(.Gloas) {
+        method = "POST"
+        target = "/eth/v4/validator/blocks/$slot?randao_reveal=$reveal&include_payload=false"
+        fields.push(web.Field { name: "Eth-Consensus-Version", value: s.fork.name() })
+        fields.push(web.Field { name: "Content-Type", value: "application/json" })
+        let texts: Vec<str> = [json_text(entry, s) for entry in entries]
+        body = "{\"min_bid\":\"$min_bid\",\"builder_boost_factor\":\"$boost\",\"builders\":${list_text(texts)}}"
+    }
+    set_clock(w, chain, slot, time)
+    let opened: Result<web.Client, web.Failure> = move try web.Client.open("http://127.0.0.1:$api", web.Limits {})
+    let .Ok(client) = move opened else { return Offered { status: 0, is_blinded: false, url: "", bytes: [] } }
+    let answer: Result<web.Reply, web.Failure> = try client.call(method, target, fields, std.bytes.of_str(body), ANSWER_MS)
+    client.close()
+    match answer {
+        .Ok(reply) => {
+            let url = ""
+            if reply.field("eth-builder-url") is .Some(text) { url.push(text) }
+            let is_blinded = if reply.field("eth-execution-payload-blinded") is .Some(text) { text == "true" } else { false }
+            Offered { status: reply.status, is_blinded, url, bytes: reply.body.view_of().to_vec() }
+        }
+        .Err(_) => Offered { status: 0, is_blinded: false, url: "", bytes: [] },
+    }
+}
+
+/// Lets the chain's clock get to a slot.
+priv fn go_to(w: World, chain: Chain, slot: u64) needs { std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    let begun = clock_ms()
+    set_clock(w, chain, slot, 100)
+    while chain.board.view().slot < slot {
+        need(clock_ms() - begun < POOL_MS, "the chain's clock stands still")?
+        nap(5)
+    }
+}
+
+priv fn proposers_of(mut w: World, last: u64, slots: Vec<u64>) -> Vec<u64> needs { bls.Blst } fails { transition.Invalid } {
+    let all: Vec<u64> = []
+    for slot in slots {
+        let state = move w.state_at(last, slot)?
+        let found: Result<u64, transition.Invalid> = try w.c.proposer(state, w.rules_at(slot))
+        ssz.Live.release(move state)
+        all.push(found?)
+    }
+    all
+}
+
+priv fn questions_of(book: Shared<Mutex<stall.Book>>) -> u64 { Shared.with_mutex(book) { mut all => all.asked.len() } }
+
+priv fn told_of(book: Shared<Mutex<stall.Book>>) -> Vec<str> { Shared.with_mutex(book) { mut all => all.told.clone() } }
+
+priv fn has_seen(book: Shared<Mutex<stall.Book>>, root: [u8; 32]) -> bool { Shared.with_mutex(book) { mut all => all.signed.any({ one => one.1 == root }) } }
+
+priv fn set_stall(book: Shared<Mutex<stall.Book>>, mood: stall.Trick, value: u64) {
+    Shared.with_mutex(book) { mut all =>
+        all.tricks = [mood]
+        all.value = value
+    }
+}
+
+/// Hands in a block that the node made whole, before Gloas.
+priv fn hand_in_whole(w: World, chain: Chain, api: u64, slot: u64, someone: u64, contents: types.BlockContents) -> (u64, Vec<u8>)
+    needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let s = w.rules_at(slot)
+    let signed = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+    signed.message = contents.block.clone()
+    signed.signature = w.signed_for(someone, slot, contents.block, transition.DOMAIN_BEACON_PROPOSER)
+    let body = ssz.encode(types.SignedBlockContents { signed_block: signed, kzg_proofs: contents.kzg_proofs.clone(), blobs: contents.blobs.clone() }, s)
+    set_clock(w, chain, slot, 100)
+    ask_raw(api, "POST", "/eth/v2/beacon/blocks", stall_fields(s), body)
+}
+
+priv fn hand_in_blinded(w: World, chain: Chain, api: u64, slot: u64, someone: u64, block: types.BlindedBeaconBlock) -> (u64, Vec<u8>)
+    needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let s = w.rules_at(slot)
+    let signed = ssz.Ssz.zero<types.SignedBlindedBeaconBlock>(s)
+    signed.message = block.clone()
+    signed.signature = w.signed_for(someone, slot, block, transition.DOMAIN_BEACON_PROPOSER)
+    set_clock(w, chain, slot, 100)
+    ask_raw(api, "POST", "/eth/v2/beacon/blinded_blocks", stall_fields(s), ssz.encode(signed, s))
+}
+
+/// Asks until the node takes the stall's payload. A busy machine may be too slow for it once or twice.
+priv fn sell_blindly(w: World, chain: Chain, api: u64, slot: u64, proposer: u64, boost: u64) -> types.BlindedBeaconBlock
+    needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { Trouble } {
+    let last = ""
+    for _ in 0..10 {
+        let offer = ask_offer(w, chain, api, slot, proposer, boost, 0, [])
+        if offer.status == 200 && offer.is_blinded { return read_as<types.BlindedBeaconBlock>(w.rules_at(slot), offer.bytes)? }
+        last = words_of_offer(offer)
+    }
+    fail Trouble { text: "the relay's payload isn't taken in slot $slot: $last" }
+}
+
+priv fn registration(w: World, s: spec.Spec, someone: u64, signer: u64, time: u64, recipient: u8) -> str needs { bls.Blst } {
+    let signed = ssz.Ssz.zero<types.SignedValidatorRegistration>(s)
+    signed.message.fee_recipient = [recipient; 20]
+    signed.message.gas_limit = 30_000_000
+    signed.message.timestamp = time
+    signed.message.pubkey = key_with(someone + 1)
+    signed.signature = signed_with(signer + 1, builder_link.builder_root(signed.message, s))
+    json_text(signed, s)
+}
+
+/// Waits until something holds.
+priv fn wait_until(is_so: || -> bool) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let begun = clock_ms()
+    while !is_so() {
+        if clock_ms() - begun > POOL_MS { return false }
+        nap(5)
+    }
+    true
+}
+
+/// All that validators have to say before they can sell blocks to a relay.
+priv fn register_all(w: World, chain: Chain, api: u64, slot: u64, book: Shared<Mutex<stall.Book>>)
+    needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { Trouble } {
+    let s = w.rules_at(slot)
+    let is_json: Vec<web.Field> = [web.Field { name: "Content-Type", value: "application/json" }]
+    let fees: Vec<str> = ["{\"validator_index\":\"$i\",\"fee_recipient\":\"0x5555555555555555555555555555555555555555\"}" for i in 0..VALIDATORS]
+    let prepared = ask_raw(api, "POST", "/eth/v1/validator/prepare_beacon_proposer", is_json, std.bytes.of_str(list_text(fees)))
+    need(prepared.0 == 200, "who gets the fees: ${words_in(prepared)}")?
+    let time = w.time_of(slot, 0) / 1_000
+    let good: Vec<str> = [registration(w, s, i, i, time, 0x55) for i in 0..VALIDATORS]
+    // Nobody knows this validator.
+    good.push(registration(w, s, VALIDATORS + 7, VALIDATORS + 7, time, 0x77))
+    set_clock(w, chain, slot, 100)
+    let first = ask_raw(api, "POST", "/eth/v1/validator/register_validator", is_json, std.bytes.of_str(list_text(good)))
+    need(first.0 == 200, "good registrations: ${words_in(first)}")?
+    need(wait_until({ => !told_of(book).is_empty() }), "the relay hears of no registration")?
+    // A wrong one doesn't keep the others from the relay, and nobody can change what another one wants.
+    let mixed = [registration(w, s, 1, 2, time + 1, 0x88), registration(w, s, 6, 6, std.u64.MAX, 0x99), registration(w, s, 3, 3, time + 1, 0x33), registration(w, s, 4, 4, time + 1_000, 0x99), registration(w, s, 5, 5, time, 0x55)]
+    set_clock(w, chain, slot, 100)
+    let second = ask_raw(api, "POST", "/eth/v1/validator/register_validator", is_json, std.bytes.of_str(list_text(mixed)))
+    need(second.0 == 400, "registrations that aren't signed, or from the future: ${words_in(second)}")?
+    for (alone, word) in [(registration(w, s, 1, 2, time + 1, 0x88), "signed"), (registration(w, s, 6, 6, std.u64.MAX, 0x99), "future")] {
+        set_clock(w, chain, slot, 100)
+        let said = ask_raw(api, "POST", "/eth/v1/validator/register_validator", is_json, std.bytes.of_str(list_text([alone.clone()])))
+        need(said.0 == 400 && words_in(said).contains(word), "one bad registration: ${words_in(said)}")?
+    }
+    need(wait_until({ => told_of(book).len() >= 2 }), "the relay doesn't hear of a new registration")?
+    let told = told_of(book)
+    need(told[0].split("0x5555555555555555555555555555555555555555").len() == VALIDATORS + 1, "the relay hears of others than all known validators")?
+    need(!told[0].contains("0x7777"), "the relay hears of a validator that nobody knows")?
+    need(told[1].contains("0x3333") && told[1].split("fee_recipient").len() == 2, "the relay hears of more than the new registration: ${told[1]}")?
+}
+
+/// Asks for a block until the node makes it alone and without a question to the relay. It hears of a relay's state a little later.
+priv fn make_alone(w: World, chain: Chain, api: u64, slot: u64, proposer: u64, book: Shared<Mutex<stall.Book>>) -> Option<types.BlockContents>
+    needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { Trouble } {
+    for _ in 0..100 {
+        let before = questions_of(book)
+        let offer = ask_offer(w, chain, api, slot, proposer, 100, 0, [])
+        if offer.status == 200 && !offer.is_blinded && questions_of(book) == before { return .Some(read_as<types.BlockContents>(w.rules_at(slot), offer.bytes)?) }
+        nap(20)
+    }
+    .None
+}
+
+/// Sells blocks to a relay that is bad in all ways.
+priv fn trade_blindly(mut w: World, chain: Chain, last: u64, api: u64, baker: Shared<Mutex<BakerBook>>, book: Shared<Mutex<stall.Book>>)
+    needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { Trouble, transition.Invalid } {
+    let first = w.made[last].slot + 1
+    let s = w.rules_at(first)
+    let turns = [first, first + 1, first + 2, first + 3, first + 4]
+    let proposers = proposers_of(mut w, last, turns.to_vec())?
+    // The clock says that the node is in the first slot, so it soon asks the relay how it is. But nobody has registered yet.
+    let early = ask_offer(w, chain, api, first, proposers[0], 100, 0, [])
+    need(early.status == 500 || early.status == 400 || early.status == 200 && !early.is_blinded, "before anybody has registered: ${words_of_offer(early)}")?
+    need(questions_of(book) == 0, "the relay is asked for somebody who hasn't registered")?
+    register_all(w, chain, api, first, book)?
+
+    // ── Bids that aren't taken, all for the same slot ──
+    let spare: Option<types.BlockContents> = .None
+    let usual: u64 = 0
+    for (mood, value, boost, is_advised, is_asked) in [
+        (stall.Trick.Empty, GOOD_VALUE, 100u64, false, true), (.Broken, GOOD_VALUE, 100, false, true), (.Forged, GOOD_VALUE, 100, false, true), (.Elsewhere, GOOD_VALUE, 100, false, true)
+        (.Mad, GOOD_VALUE, 100, false, true), (.Blobs, GOOD_VALUE, 100, false, true), (.Late, GOOD_VALUE, 100, false, true), (.Good, OWN_VALUE - 1, 100, false, true), (.Good, OWN_VALUE, 100, false, true)
+        (.Good, GOOD_VALUE, 40, false, true), (.Good, GOOD_VALUE, 0, false, false), (.Good, GOOD_VALUE, 100, true, true)
+    ] {
+        set_stall(book, mood, value)
+        Shared.with_mutex(baker) { mut all => all.is_advised = is_advised }
+        let before = questions_of(book)
+        let begun = clock_ms()
+        let offer = ask_offer(w, chain, api, first, proposers[0], boost, 0, [])
+        let took = clock_ms() - begun
+        need(offer.status == 200 && !offer.is_blinded, "$mood, $value gwei, boost $boost, advised $is_advised: ${words_of_offer(offer)}")?
+        need((questions_of(book) > before) == is_asked, "$mood, $value gwei, boost $boost: asked ${questions_of(book) - before} times")?
+        if mood == .Empty { usual = took }
+        if mood == .Late { need(took < usual + 2_000, "the node waits $took ms for a slow relay, and ${usual} ms for a quick one")? }
+        spare = .Some(read_as<types.BlockContents>(s, offer.bytes)?)
+    }
+    Shared.with_mutex(baker) { mut all => all.is_advised = false }
+    if !s.has(.Fulu) {
+        set_stall(book, .Phantom, GOOD_VALUE)
+        let offer = ask_offer(w, chain, api, first, proposers[0], 100, 0, [])
+        need(offer.status == 200 && !offer.is_blinded, "blobs that nobody could publish: ${words_of_offer(offer)}")?
+    }
+    // A sixth of the slot is all the time that there is.
+    set_stall(book, .Good, GOOD_VALUE)
+    let far = questions_of(book)
+    let late = ask_offer_at(w, chain, api, first, LONG_SLOT_MS / 6 + 50, proposers[0], 100, 0, [])
+    need(late.status == 200 && !late.is_blinded && questions_of(book) == far, "the relay is asked late in the slot: ${words_of_offer(late)}")?
+    // Nobody is asked for a block that can't be signed.
+    let before = questions_of(book)
+    set_stall(book, .Good, GOOD_VALUE)
+    set_clock(w, chain, first, 100)
+    let sample = ask_raw(api, "GET", "/eth/v3/validator/blocks/$first?skip_randao_verification=&randao_reveal=0xc0${"0".repeat(190)}", [web.Field { name: "Accept", value: "application/octet-stream" }], [])
+    need(sample.0 == 200 && questions_of(book) == before, "a block without a reveal: ${sample.0}, and ${questions_of(book) - before} questions")?
+    // Without a payload of its own, the node takes what there is, and fails only if there is nothing.
+    Shared.with_mutex(baker) { mut all => all.is_away = true }
+    let _ = sell_blindly(w, chain, api, first, proposers[0], 100)?
+    set_stall(book, .Empty, GOOD_VALUE)
+    let none = ask_offer(w, chain, api, first, proposers[0], 100, 0, [])
+    need(none.status >= 500, "a block without any payload: ${words_of_offer(none)}")?
+    Shared.with_mutex(baker) { mut all => all.is_away = false }
+
+    // ── A good one ──
+    set_stall(book, .Good, GOOD_VALUE)
+    let block = sell_blindly(w, chain, api, first, proposers[0], 60)?
+    need(block.body.execution_payload_header.extra_data.items == STALL_MARK && block.proposer_index == proposers[0], "the blinded block has another payload")?
+    let root = ssz.Ssz.root(block, s)
+    // The slot and the proposer's number, each with the largest numbers and others, are signed by nobody.
+    let plain = ssz.Ssz.zero<types.SignedBlindedBeaconBlock>(s)
+    plain.message = block.clone()
+    for at in [100u64, 108] {
+        for number in [std.u64.MAX, std.u64.MAX - 1, 1u64 << 63, 0x07ff_ffff_ffff_ffff, VALIDATORS, 0, first + 1, first + 2] {
+            let bytes = ssz.encode(plain, s)
+            std.bytes.store_u64_le_slice(mut bytes, at, number)
+            set_clock(w, chain, first, 100)
+            let said = ask_raw(api, "POST", "/eth/v2/beacon/blinded_blocks", stall_fields(s), bytes)
+            need(said.0 == 400, "a blinded block with $number at $at: ${words_in(said)}")?
+        }
+    }
+    let impostor = block.clone()
+    impostor.proposer_index = proposers[0] ^ 1
+    let another = hand_in_blinded(w, chain, api, first, proposers[0] ^ 1, impostor)
+    need(another.0 == 400 && words_in(another).contains("proposer"), "a blinded block of somebody whose turn it isn't: ${words_in(another)}")?
+    let forged = hand_in_blinded(w, chain, api, first, proposers[0] + 1, block)
+    need(forged.0 == 400 && !has_seen(book, root), "a blinded block that somebody else has signed: ${words_in(forged)}")?
+    let done = hand_in_blinded(w, chain, api, first, proposers[0], block)
+    need(done.0 == 200 || done.0 == 202, "the signed blinded block: ${words_in(done)}")?
+    need(wait_for_head(chain, root), "the block of the relay's payload isn't the head")?
+    let again = hand_in_blinded(w, chain, api, first, proposers[0], block)
+    need(again.0 == 200, "the signed blinded block once more: ${words_in(again)}")?
+    // There can be no other block of this slot now.
+    let refused = ask_offer(w, chain, api, first, proposers[0], 100, 0, [])
+    need(refused.status == 400, "a block for a slot that has a signed one: ${words_of_offer(refused)}")?
+    let other = hand_in_whole(w, chain, api, first, proposers[0], spare ?? fail Trouble { text: "there is no other block" })
+    need(other.0 == 400 && words_in(other).contains("blinded"), "another block of the slot: ${words_in(other)}")?
+
+    // Builders hear of preferences only from Gloas on.
+    let entry = ssz.Ssz.zero<types.BuilderPreferencesEntry>(s)
+    entry.proposer_pubkey = key_with(proposers[1] + 1)
+    entry.url.text = "http://127.0.0.1:1"
+    entry.auth.message.slot = turns[1]
+    entry.auth.message.data.items = [1]
+    set_clock(w, chain, first, 100)
+    let wish = ask_raw(api, "POST", "/eth/v1/validator/builder_preferences", [web.Field { name: "Content-Type", value: "application/json" }, web.Field { name: "Eth-Consensus-Version", value: "gloas" }], std.bytes.of_str("[${json_text(entry, s)}]"))
+    need(wish.0 >= 400 && words_in(wish).contains("Gloas"), "what a proposer wants of builders before Gloas: ${words_in(wish)}")?
+
+    // ── A block that nobody signs ──
+    go_to(w, chain, turns[1])?
+    let _ = sell_blindly(w, chain, api, turns[1], proposers[1], 100)?
+    let plain = ask_offer(w, chain, api, turns[1], proposers[1], 0, 0, [])
+    let own = read_as<types.BlockContents>(s, plain.bytes)?
+    let taken = hand_in_whole(w, chain, api, turns[1], proposers[1], own)
+    need(taken.0 == 200 || taken.0 == 202, "the own block, though a blinded one was made too: ${words_in(taken)}")?
+    need(wait_for_head(chain, ssz.Ssz.root(own.block, s)), "the own block isn't the head")?
+
+    // ── A relay that says that it can't bid ──
+    Shared.with_mutex(book) { mut all => all.is_closed = true }
+    go_to(w, chain, turns[2])?
+    let .Some(alone) = make_alone(w, chain, api, turns[2], proposers[2], book)? else { fail Trouble { text: "a relay that can't bid is asked" } }
+    let quiet = hand_in_whole(w, chain, api, turns[2], proposers[2], alone)
+    need(quiet.0 == 200 || quiet.0 == 202, "the own block while the relay can't bid: ${words_in(quiet)}")?
+    need(wait_for_head(chain, ssz.Ssz.root(alone.block, s)), "the own block isn't the head while the relay can't bid")?
+    Shared.with_mutex(book) { mut all => all.is_closed = false }
+
+    // ── A relay that keeps the payload ──
+    go_to(w, chain, turns[3])?
+    // The node has looked at the slot before by now, and the relay owes nothing for it.
+    nap(4 * LOOK_AGAIN_MS)
+    let kept = sell_blindly(w, chain, api, turns[3], proposers[3], 100)?
+    // The node only hears that it was taken, or that it wasn't.
+    let is_silent = s.has(.Fulu)
+    Shared.with_mutex(book) { mut all => all.deeds = [if is_silent { .Keeps } else { .Refuses }] }
+    let lost = hand_in_blinded(w, chain, api, turns[3], proposers[3], kept)
+    need(lost.0 == if is_silent { 202 } else { 500 }, "a block whose payload is kept: ${words_in(lost)}")?
+    need(has_seen(book, ssz.Ssz.root(kept, s)), "the relay hasn't got the block")?
+    let instead = ask_offer(w, chain, api, turns[3], proposers[3], 0, 0, [])
+    need(instead.status == 400, "another block for the slot whose payload is kept: ${words_of_offer(instead)}")?
+    go_to(w, chain, turns[4])?
+    // The node notes at the end of the slot that nothing came.
+    let .Some(final) = make_alone(w, chain, api, turns[4], proposers[4], book)? else { fail Trouble { text: "a relay that has kept a payload is asked again" } }
+    let ended = hand_in_whole(w, chain, api, turns[4], proposers[4], final)
+    need(ended.0 == 200 || ended.0 == 202, "the last block: ${words_in(ended)}")?
+    need(wait_for_head(chain, ssz.Ssz.root(final.block, s)), "the last block isn't the head")?
+    need(told_of(book).len() == 2, "the relay hears of the same registrations ${told_of(book).len()} times")?
+}
+
+/// What a proposer wants of the stall.
+priv fn entry_of(s: spec.Spec, url: str, slot: u64, boost: u64, min_bid: u64) -> types.BuilderEntry {
+    let entry = ssz.Ssz.zero<types.BuilderEntry>(s)
+    entry.url.text = url.clone()
+    entry.auth.message.slot = slot
+    entry.auth.message.data.items = [1, 2, 3]
+    entry.min_bid = min_bid
+    entry.builder_boost_factor = boost
+    entry
+}
+
+priv fn bid_in(block: types.BeaconBlock) -> types.ExecutionPayloadBid { block.body.signed_execution_payload_bid.message.clone() }
+
+/// Asks until the node takes a bid of the stall.
+priv fn sell_openly(w: World, chain: Chain, api: u64, slot: u64, proposer: u64, entries: Vec<types.BuilderEntry>) -> (types.BeaconBlock, str)
+    needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { Trouble } {
+    let last = ""
+    for _ in 0..10 {
+        let offer = ask_offer(w, chain, api, slot, proposer, 100, 0, entries)
+        last = words_of_offer(offer)
+        if offer.status != 200 { continue }
+        let block = read_as<types.BeaconBlock>(w.rules_at(slot), offer.bytes)?
+        if bid_in(block).builder_index != transition.BUILDER_INDEX_SELF_BUILD { return (block, offer.url) }
+    }
+    fail Trouble { text: "no bid is taken in slot $slot: $last" }
+}
+
+priv fn hand_in_late(w: World, chain: Chain, api: u64, slot: u64, someone: u64, block: types.BeaconBlock, url: str) -> (u64, Vec<u8>)
+    needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let s = w.rules_at(slot)
+    let signed = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+    signed.message = block.clone()
+    signed.signature = w.signed_for(someone, slot, block, transition.DOMAIN_BEACON_PROPOSER)
+    let fields = stall_fields(s)
+    if url != "" { fields.push(web.Field { name: "Eth-Builder-Url", value: url.clone() }) }
+    set_clock(w, chain, slot, 100)
+    ask_raw(api, "POST", "/eth/v2/beacon/blocks", fields, ssz.encode(signed, s))
+}
+
+/// Whether the payload of a block came.
+priv fn has_payload(chain: Chain, root: [u8; 32]) -> bool {
+    let view = chain.board.view()
+    if view.find(root) is .Some(i) { view.places[i].has_payload && view.places[i].is_valid } else { false }
+}
+
+/// Tells the network what proposers want, which bids have to follow.
+priv fn prefer_all(w: World, chain: Chain, api: u64, last: u64, turns: Vec<u64>, proposers: Vec<u64>)
+    needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { Trouble } {
+    let s = w.rules_at(turns[0])
+    let fields: Vec<web.Field> = [web.Field { name: "Content-Type", value: "application/json" }, web.Field { name: "Eth-Consensus-Version", value: s.fork.name() }]
+    let texts: Vec<str> = []
+    for i in 0..turns.len() {
+        let wanted = ssz.Ssz.zero<types.SignedProposerPreferences>(s)
+        wanted.message = types.ProposerPreferences {
+            dependent_root: w.root_before(last, (turns[i] / s.slots_per_epoch - 1) * s.slots_per_epoch), proposal_slot: turns[i], validator_index: proposers[i], fee_recipient: [0x66; 20], target_gas_limit: 30_000_000
+        }
+        wanted.signature = w.signed_for(proposers[i], turns[i], wanted.message, transition.DOMAIN_PROPOSER_PREFERENCES)
+        texts.push(json_text(wanted, s))
+    }
+    set_clock(w, chain, turns[0] - 1, 100)
+    let said = ask_raw(api, "POST", "/eth/v1/validator/proposer_preferences", fields, std.bytes.of_str(list_text(texts)))
+    need(said.0 == 200, "what proposers want: ${words_in(said)}")?
+}
+
+/// Hands what proposers want to the stall, and to nobody that can't have it.
+priv fn tell_stall(w: World, chain: Chain, api: u64, slot: u64, proposer: u64, url: str, book: Shared<Mutex<stall.Book>>)
+    needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { Trouble } {
+    let s = w.rules_at(slot)
+    let fields: Vec<web.Field> = [web.Field { name: "Content-Type", value: "application/json" }, web.Field { name: "Eth-Consensus-Version", value: s.fork.name() }]
+    let good = ssz.Ssz.zero<types.BuilderPreferencesEntry>(s)
+    good.proposer_pubkey = key_with(proposer + 1)
+    good.url.text = url.clone()
+    good.auth.message.slot = slot
+    good.auth.message.data.items = [1, 2, 3]
+    good.max_execution_payment = 77
+    let stranger = good.clone()
+    stranger.proposer_pubkey = key_with(VALIDATORS + 1)
+    let over = good.clone()
+    over.auth.message.slot = slot - 2
+    let far = good.clone()
+    far.auth.message.slot = slot + 100
+    let furthest = good.clone()
+    furthest.auth.message.slot = std.u64.MAX
+    let empty = good.clone()
+    empty.auth.message.data.items = []
+    let nowhere = good.clone()
+    nowhere.url.text = "http://127.0.0.1:1"
+    let odd = good.clone()
+    odd.url.text = "ftp://127.0.0.1"
+    let texts: Vec<str> = [json_text(one, s) for one in [stranger, good, over, far, furthest, empty, nowhere, odd]]
+    set_clock(w, chain, slot, 100)
+    let said = ask_raw(api, "POST", "/eth/v1/validator/builder_preferences", fields, std.bytes.of_str(list_text(texts)))
+    let words = words_in(said)
+    for i in 0..8u64 { need(words.contains("\"index\":$i,") == (i != 1), "entry $i of what proposers want of builders: $words")? }
+    let told = told_of(book)
+    need(words.contains("the slot is over"), "an entry for a slot that is over: $words")?
+    need(said.0 == 500 && told.len() == 1 && told[0].contains("\"77\""), "the builder has heard ${told.len()} times: $words")?
+    set_clock(w, chain, slot, 100)
+    let alone = ask_raw(api, "POST", "/eth/v1/validator/builder_preferences", fields, std.bytes.of_str("[${texts[1]}]"))
+    need(alone.0 == 200 && told_of(book).len() == 2, "a good entry: ${words_in(alone)}")?
+}
+
+/// Sells blocks to a builder that is bad in all ways, from Gloas on.
+priv fn trade_openly(mut w: World, chain: Chain, last: u64, api: u64, baker: Shared<Mutex<BakerBook>>, book: Shared<Mutex<stall.Book>>, url: str)
+    needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { Trouble, transition.Invalid } {
+    let first = w.made[last].slot + 1
+    let s = w.rules_at(first)
+    let turns = [first, first + 1, first + 2, first + 3]
+    let proposers = proposers_of(mut w, last, turns.to_vec())?
+    prefer_all(w, chain, api, last, turns.to_vec(), proposers)?
+    go_to(w, chain, first)?
+    tell_stall(w, chain, api, first, proposers[0], url, book)?
+
+    // ── Bids that aren't taken, all for the same slot ──
+    let usual: u64 = 0
+    for (mood, value, boost, min_bid, is_advised, is_asked) in [
+        (stall.Trick.Empty, GOOD_VALUE, 100u64, 0u64, false, true), (.Broken, GOOD_VALUE, 100, 0, false, true), (.Forged, GOOD_VALUE, 100, 0, false, true), (.Elsewhere, GOOD_VALUE, 100, 0, false, true)
+        (.Mad, GOOD_VALUE, 100, 0, false, true), (.Blobs, GOOD_VALUE, 100, 0, false, true), (.Late, GOOD_VALUE, 100, 0, false, true), (.Good, OWN_VALUE - 1, 100, 0, false, true), (.Good, OWN_VALUE, 100, 0, false, true)
+        (.Good, GOOD_VALUE, 40, 0, false, true), (.Good, GOOD_VALUE, 0, 0, false, false), (.Good, GOOD_VALUE, 100, GOOD_VALUE + 1, false, true), (.Good, GOOD_VALUE, 100, 0, true, true)
+    ] {
+        set_stall(book, mood, value)
+        Shared.with_mutex(baker) { mut all => all.is_advised = is_advised }
+        let before = questions_of(book)
+        let begun = clock_ms()
+        let offer = ask_offer(w, chain, api, first, proposers[0], 100, 0, [entry_of(s, url, first, boost, min_bid)])
+        let took = clock_ms() - begun
+        need(offer.status == 200 && offer.url == "", "$mood, $value gwei, boost $boost, at least $min_bid, advised $is_advised: ${words_of_offer(offer)}")?
+        need(bid_in(read_as<types.BeaconBlock>(s, offer.bytes)?).builder_index == transition.BUILDER_INDEX_SELF_BUILD, "$mood, $value gwei, boost $boost, at least $min_bid, advised $is_advised: the bid is taken")?
+        need((questions_of(book) > before) == is_asked, "$mood, $value gwei, boost $boost: asked ${questions_of(book) - before} times")?
+        if mood == .Empty { usual = took }
+        if mood == .Late { need(took < usual + 2_000, "the node waits $took ms for a slow builder, and ${usual} ms for a quick one")? }
+    }
+    Shared.with_mutex(baker) { mut all => all.is_advised = false }
+    set_stall(book, .Good, GOOD_VALUE)
+    let far = questions_of(book)
+    let late = ask_offer_at(w, chain, api, first, LONG_SLOT_MS / 6 + 50, proposers[0], 100, 0, [entry_of(s, url, first, 100, 0)])
+    need(late.status == 200 && late.url == "" && questions_of(book) == far, "a builder is asked late in the slot: ${words_of_offer(late)}")?
+    // Whoever was asked for another slot has nothing to say here.
+    let before = questions_of(book)
+    set_stall(book, .Good, GOOD_VALUE)
+    let _ = ask_offer(w, chain, api, first, proposers[0], 100, 0, [entry_of(s, url, first + 1, 100, 0)])
+    need(questions_of(book) == before, "a builder is asked with the words for another slot")?
+
+    // ── A good one ──
+    let (block, from) = sell_openly(w, chain, api, first, proposers[0], [entry_of(s, url, first, 60, GOOD_VALUE)])?
+    let root = ssz.Ssz.root(block, s)
+    need(from == url && bid_in(block).value == GOOD_VALUE && bid_in(block).fee_recipient == [0x66; 20], "the block has another bid")?
+    let forged = hand_in_late(w, chain, api, first, proposers[0] + 1, block, "")
+    need(forged.0 == 400, "a block that somebody else has signed: ${words_in(forged)}")?
+    need(!has_seen(book, root), "the builder gets a block that isn't signed")?
+    let done = hand_in_late(w, chain, api, first, proposers[0], block, "")
+    need(done.0 == 200 || done.0 == 202, "the block with a bid: ${words_in(done)}")?
+    need(wait_until({ => has_seen(book, root) }), "the builder doesn't get the block")?
+    need(wait_until({ => has_payload(chain, root) }), "the builder's payload isn't there")?
+
+    // ── A bid that comes through the network ──
+    go_to(w, chain, turns[1])?
+    set_stall(book, .Good, GOOD_VALUE - 1)
+    // The question makes the node order its own payload, so that the stall knows what to build.
+    let (direct, _) = sell_openly(w, chain, api, turns[1], proposers[1], [entry_of(s, url, turns[1], 100, 0)])?
+    let .Some(baked) = stall_payload(s, baker, w.time_of(turns[1], 0) / 1_000, bid_in(direct).parent_block_hash) else { fail Trouble { text: "the stall has no payload" } }
+    let bid = stall.offer(book, turns[1], direct.parent_root, baked, GOOD_VALUE)
+    set_clock(w, chain, turns[1], 100)
+    let heard = ask_raw(api, "POST", "/eth/v1/beacon/execution_payload_bids", stall_fields(s), ssz.encode(bid, s))
+    need(heard.0 == 200, "a bid for everybody: ${words_in(heard)}")?
+    set_stall(book, .Good, GOOD_VALUE + 1)
+    let (_, better) = sell_openly(w, chain, api, turns[1], proposers[1], [entry_of(s, url, turns[1], 100, 0)])?
+    need(better == url, "the better one of two bids isn't taken")?
+    let dear = ask_offer(w, chain, api, turns[1], proposers[1], 100, GOOD_VALUE + 1, [])
+    need(dear.status == 200 && bid_in(read_as<types.BeaconBlock>(s, dear.bytes)?).builder_index == transition.BUILDER_INDEX_SELF_BUILD, "a bid below the least one is taken: ${words_of_offer(dear)}")?
+    set_stall(book, .Good, GOOD_VALUE)
+    let (open, nobody_asked) = sell_openly(w, chain, api, turns[1], proposers[1], [entry_of(s, url, turns[1], 100, 0)])?
+    need(nobody_asked == "", "of two bids that are worth the same, the network's isn't taken")?
+    // The client may name the builder itself.
+    let second = ssz.Ssz.root(open, s)
+    let named = hand_in_late(w, chain, api, turns[1], proposers[1], open, url)
+    need(named.0 == 200 || named.0 == 202, "the block with the network's bid: ${words_in(named)}")?
+    need(wait_until({ => has_payload(chain, second) }), "the payload of the network's bid isn't there")?
+
+    // ── A builder that keeps the payload ──
+    go_to(w, chain, turns[2])?
+    Shared.with_mutex(book) { mut all => all.deeds = [.Keeps] }
+    let (kept, _) = sell_openly(w, chain, api, turns[2], proposers[2], [entry_of(s, url, turns[2], 100, 0)])?
+    let third = ssz.Ssz.root(kept, s)
+    let lost = hand_in_late(w, chain, api, turns[2], proposers[2], kept, "")
+    need(lost.0 == 200 || lost.0 == 202, "the block whose payload is kept: ${words_in(lost)}")?
+    need(wait_until({ => has_seen(book, third) }), "the builder that keeps the payload doesn't get the block")?
+    need(wait_for_head(chain, third), "the block whose payload is kept isn't the head")?
+    go_to(w, chain, turns[3])?
+    for i in 0..100u64 {
+        let before = questions_of(book)
+        let offer = ask_offer(w, chain, api, turns[3], proposers[3], 100, 0, [entry_of(s, url, turns[3], 100, 0)])
+        if offer.status == 200 && questions_of(book) == before {
+            let next = read_as<types.BeaconBlock>(s, offer.bytes)?
+            need(bid_in(next).builder_index == transition.BUILDER_INDEX_SELF_BUILD && next.parent_root == third, "a bid is taken from nobody")?
+            // The network's bid of the same builder isn't taken either.
+            let .Some(baked) = stall_payload(s, baker, w.time_of(turns[3], 0) / 1_000, bid_in(next).parent_block_hash) else { fail Trouble { text: "the stall has no payload after a kept one" } }
+            set_clock(w, chain, turns[3], 100)
+            let heard = ask_raw(api, "POST", "/eth/v1/beacon/execution_payload_bids", stall_fields(s), ssz.encode(stall.offer(book, turns[3], third, baked, GOOD_VALUE), s))
+            need(heard.0 == 200, "a bid for everybody after a kept payload: ${words_in(heard)}")?
+            let without = ask_offer(w, chain, api, turns[3], proposers[3], 100, 0, [])
+            need(bid_in(read_as<types.BeaconBlock>(s, without.bytes)?).builder_index == transition.BUILDER_INDEX_SELF_BUILD, "a builder that has kept a payload sells through the network")?
+            // Another name for its host doesn't help: its number in the chain is the same.
+            let elsewhere = url.replace("127.0.0.1", "localhost")
+            for _ in 0..100u64 {
+                let again = ask_offer(w, chain, api, turns[3], proposers[3], 100, 0, [entry_of(s, elsewhere, turns[3], 100, 0)])
+                need(bid_in(read_as<types.BeaconBlock>(s, again.bytes)?).builder_index == transition.BUILDER_INDEX_SELF_BUILD, "a builder that has kept a payload sells under another name")?
+                if questions_of(book) > before { return }
+                // The host's name is looked up while the node goes on.
+                nap(20)
+            }
+            fail Trouble { text: "the builder isn't asked at its other name" }
+        }
+        nap(20)
+    }
+    fail Trouble { text: "a builder that has kept a payload is asked again" }
+}
+
+priv fn run_stall(counter: std.sync.Channel<web.Server>, book: Shared<Mutex<stall.Book>>, baker: Shared<Mutex<BakerBook>>)
+    needs { bls.Blst, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
+    let .Ok(one) = move counter.try_recv() else { return }
+    provide { web.Out.Socket, Leftovers(baker) } { provide { stall.Shop(book) } { web.Server.run(move one) } }
+}
+
+/// After too many empty slots nobody is asked, and the node makes blocks alone.
+priv fn trade_with_nobody(mut w: World, chain: Chain, last: u64, api: u64, baker: Shared<Mutex<BakerBook>>, book: Shared<Mutex<stall.Book>>, url: str)
+    needs { bls.Blst, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { Trouble, transition.Invalid } {
+    let slot = w.made[last].slot + 1
+    let s = w.rules_at(slot)
+    let proposer = proposers_of(mut w, last, [slot])?[0]
+    if s.has(.Gloas) { prefer_all(w, chain, api, last, [slot], [proposer])? } else { register_all(w, chain, api, slot, book)? }
+    go_to(w, chain, slot)?
+    set_stall(book, .Good, GOOD_VALUE)
+    for _ in 0..5 {
+        let offer = ask_offer(w, chain, api, slot, proposer, 100, 0, [entry_of(s, url, slot, 100, 0)])
+        need(offer.status == 200 && !offer.is_blinded && questions_of(book) == 0, "after four empty slots: ${words_of_offer(offer)}, ${questions_of(book)} questions")?
+    }
+    if !s.has(.Gloas) { return }
+    let own = read_as<types.BeaconBlock>(s, ask_offer(w, chain, api, slot, proposer, 100, 0, []).bytes)?
+    let .Some(baked) = stall_payload(s, baker, w.time_of(slot, 0) / 1_000, bid_in(own).parent_block_hash) else { fail Trouble { text: "the stall has no payload after empty slots" } }
+    set_clock(w, chain, slot, 100)
+    let heard = ask_raw(api, "POST", "/eth/v1/beacon/execution_payload_bids", stall_fields(s), ssz.encode(stall.offer(book, slot, own.parent_root, baked, GOOD_VALUE), s))
+    need(heard.0 == 200, "a bid for everybody after four empty slots: ${words_in(heard)}")?
+    let without = read_as<types.BeaconBlock>(s, ask_offer(w, chain, api, slot, proposer, 100, 0, []).bytes)?
+    need(bid_in(without).builder_index == transition.BUILDER_INDEX_SELF_BUILD, "after four empty slots, a bid of the network is taken")?
+}
+
+/// Runs a node with the stall beside it. What was wrong.
+priv fn trade_in_node(mut w: World, last: u64, place: str, has_gap: bool, baker: Shared<Mutex<BakerBook>>, book: Shared<Mutex<stall.Book>>) -> str
+    needs {
+        bls.Blst, kzg.Ckzg, secp256k1.Native, libp2p.quic.Engine, libp2p.node.Ends, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio
+        std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, Execution
+    } {
+    let localhost = std.sys.SocketAddr.localhost(0).ip()
+    let opened: Result<web.Server, std.sys.IoError> = move try web.Server.open(0, web.Settings { address: .Some(localhost), workers: 4, farewell: 100 })
+    let .Ok(server) = move opened else { return "the stall can't be opened" }
+    let url = "http://127.0.0.1:${server.port()}"
+    let remote = move server.remote()
+    defer web.Remote.release(move remote)
+    let counter = std.sync.Channel.new<web.Server>(1)
+    defer std.sync.Channel.close_drain<web.Server>(move counter) { move one => one.close() }
+    give<web.Server>(counter, move server) { move back => back.close() }
+    let relay = try { builder_link.Address.of_relay(url)? } catch { builder_link.BadAddress { why } => return why }
+    let door = Door { address: localhost, port: 0, hosts: ["localhost", "127.0.0.1"] }
+    let setup = Setup { api: .Some(door), has_execution: true, relay: .Some(relay), takes_private_builders: true, ..local_setup(w, 1, false) }
+    let .Some(chain) = move open_local(place, w, setup, w.time_of(w.made[last].slot, 100)) else { return "the chain can't be opened" }
+    defer Chain.close(move chain)
+    let signs = Signs.new()
+    defer Signs.release(move signs)
+    let trouble = ""
+    scope {
+        let shop = fork { run_stall(counter, book, baker) }
+        let run = fork { try run_node(chain, setup, signs) }
+        give_all(chain, w.parcels_for([setup.clone()]))
+        if wait_for_head(chain, w.made[last].root) {
+            let _ = wait_for_record(signs)
+            let api = signs.api_port.load(.Acquire)
+            Shared.with_mutex(book) { mut all => all.api = "http://127.0.0.1:$api" }
+            trouble = try {
+                if has_gap { trade_with_nobody(mut w, chain, last, api, baker, book, url)? } else if w.rules_at(w.made[last].slot).has(.Gloas) { trade_openly(mut w, chain, last, api, baker, book, url)? } else { trade_blindly(mut w, chain, last, api, baker, book)? }
+                ""
+            } catch {
+                Trouble { text } => text.clone(),
+                transition.Invalid { why } => "the test's own world: $why",
+            }
+        } else { trouble = "the head is of slot ${chain.board.view().head_slot}" }
+        if trouble != "" { trouble = "$trouble; the stall heard ${Shared.with_mutex(book) { mut all => all.said.clone() }}" }
+        let before = clock_ms()
+        signs.stop.store(true, .Release)
+        let end = std.tasks.Task.join_ok(move run)
+        if trouble == "" { trouble = trouble_at_end(end, clock_ms() - before) }
+        remote.stop()
+        std.tasks.Task.join_ok(move shop)
+    }
+    trouble
+}
+
+/// What makes the stall a builder in the state.
+priv fn builder_requests(s: spec.Spec) -> types.ExecutionRequests needs { bls.Blst } {
+    let message = types.DepositMessage { pubkey: key_with(stall.BUILDER), withdrawal_credentials: [0x44; 32], amount: 100_000_000_000 }
+    message.withdrawal_credentials[0] = transition.BUILDER_WITHDRAWAL_PREFIX
+    let domain = transition.compute_domain(transition.DOMAIN_BUILDER_DEPOSIT, s.version_of(.Phase0), ssz.ZERO_ROOT, s)
+    let signature = signed_with(stall.BUILDER, transition.compute_signing_root(message, domain, s))
+    let requests = ssz.Ssz.zero<types.ExecutionRequests>(s)
+    requests.builder_deposits.items.push(types.BuilderDepositRequest { pubkey: message.pubkey, withdrawal_credentials: message.withdrawal_credentials, amount: message.amount, signature })
+    requests
+}
+
+/// Slots are long here, so that a busy machine doesn't miss the time in which builders are asked.
+priv const LONG_SLOT_MS: u64 = 24_000
+
+priv fn trade_in(fork: spec.Fork, has_gap: bool)
+    needs {
+        bls.Blst, kzg.Ckzg, secp256k1.Native, libp2p.quic.Engine, libp2p.node.Ends, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random
+        std.sys.Stdio, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.r#test.Asserts
+    } fails { transition.Invalid, std.sys.IoError } {
+    let w = World.new(fork)
+    defer World.release(move w)
+    w.network.slot_duration_ms = LONG_SLOT_MS
+    let requests: Option<types.ExecutionRequests> = if fork >= .Gloas { .Some(builder_requests(w.rules_at(8))) } else { .None }
+    let start = w.build(0, 8, Wish { requests, ..plain_wish() })?
+    let last = if has_gap {
+        let before = w.grow(start, 9, 40, plain_wish())?
+        // Nothing comes from slot 49 to 52.
+        w.grow(before, 53, 3, plain_wish())?
+    } else { w.grow(start, 9, 47, plain_wish())? }
+    let folder = std.r#test.TempDir.with_prefix("trade")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let place = folder.join("node")?
+    let baker: Shared<Mutex<BakerBook>> = Shared.new_mutex(BakerBook { orders: [], value: OWN_VALUE, height: 55 })
+    defer Shared.release_mutex(move baker)
+    let book: Shared<Mutex<stall.Book>> = Shared.new_mutex(stall.Book { network: w.network.clone(), start_ms: 1_700_000_000_000, root: [9; 32] })
+    defer Shared.release_mutex(move book)
+    let said = provide { Baker(baker) } { trade_in_node(mut w, last, place, has_gap, baker, book) }
+    std.r#test.assert_eq_str("$fork, a gap: $has_gap", said, "")
+}
+
+@timeout(ms: 180_000)
+test "validators sell blocks to a relay, and a bad one costs none: Electra" {
+    provide {
+        std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, bls.Blst, kzg.Ckzg, libp2p.node.Ends, libp2p.ngtcp2.Live, secp256k1.Native
+    } { trade_in(.Electra, false)? }
+}
+
+@timeout(ms: 180_000)
+test "validators sell blocks to a relay, and a bad one costs none: Fulu, where the relay publishes them" {
+    provide {
+        std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, bls.Blst, kzg.Ckzg, libp2p.node.Ends, libp2p.ngtcp2.Live, secp256k1.Native
+    } { trade_in(.Fulu, false)? }
+}
+
+@timeout(ms: 180_000)
+test "validators sell blocks to a builder that they name, and a bad one costs none: Gloas" {
+    provide {
+        std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, bls.Blst, kzg.Ckzg, libp2p.node.Ends, libp2p.ngtcp2.Live, secp256k1.Native
+    } { trade_in(.Gloas, false)? }
+}
+
+@timeout(ms: 180_000)
+test "after too many empty slots, nobody is asked for a payload" {
+    provide {
+        std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, bls.Blst, kzg.Ckzg, libp2p.node.Ends, libp2p.ngtcp2.Live, secp256k1.Native
+    } {
+        trade_in(.Fulu, true)?
+        trade_in(.Gloas, true)?
+    }
+}
+
+@timeout(ms: 180_000)
+test "validators sell blocks to a builder that they name, and a bad one costs none: Heze" {
+    provide {
+        std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, bls.Blst, kzg.Ckzg, libp2p.node.Ends, libp2p.ngtcp2.Live, secp256k1.Native
+    } { trade_in(.Heze, false)? }
+}

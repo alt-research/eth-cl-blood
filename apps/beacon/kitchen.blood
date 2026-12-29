@@ -259,9 +259,20 @@ priv fn drop_dish(move dish: Dish) {
     ssz.Live.release(move state)
 }
 
+/// The node's own payload, if a block can take it.
+priv fn own_payload(chain: Chain, hall: Hall, slot: u64, base: Base, s: spec.Spec) -> engine.BuiltPayload
+    needs { Execution, bls.Blst, std.sys.Clock, std.tasks.Tasks } fails { web.Refusal } {
+    let built = fetch_payload(chain, hall, slot, base)?
+    if !s.has(.Fulu) && !built.blobs.blobs.is_empty() { fail failed("this node can't hand on blobs before Fulu") }
+    built
+}
+
 /// Makes a block for a validator to sign.
+///
+/// Builders are asked while the own payload is fetched. So it's there if they offer nothing, nothing that is worth more,
+/// or nothing in time.
 priv fn cook(chain: Chain, hall: Hall, slot: u64, move reveal: beacon_api.Reveal, graffiti: [u8; 32], move wishes: beacon_api.Wishes) -> beacon_api.NewBlock
-    needs { Execution, bls.Blst, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { web.Refusal } {
+    needs { Execution, Relay, Builders, bls.Blst, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { web.Refusal } {
     if !hall.has_execution { fail failed("without an execution client there are no payloads for blocks") }
     let now = chain.now_ms()
     let current = hall.station.slot_at(now)
@@ -270,35 +281,58 @@ priv fn cook(chain: Chain, hall: Hall, slot: u64, move reveal: beacon_api.Reveal
     let network = hall.station.network
     let early = std.num.min<u64>(network.maximum_gossip_clock_disparity, network.slot_duration_ms / 2)
     if now + early < hall.station.start_ms(slot) { fail wrong("it isn't time for the block of this slot") }
+    // Nobody can sign a block without the proposer's reveal, so no builder is asked for one.
+    let is_sample = reveal is .Signature(signature) && signature == transition.INFINITY_SIGNATURE
+    if !is_sample && !hall.market.is_open(slot) { fail wrong("a blinded block of this slot is signed, so there can be no other") }
     expect_ready(chain, hall)?
     let .Some(counter) = chain.replies.open() else { fail beacon_api.is_behind() }
     let answer = chain.base(counter, slot)
     chain.replies.close(counter)
     let .Some(base) = answer else { fail failed("there is no head to build on") }
-    let _ = make_ready(chain, hall, slot, base)?
+    let proposer = make_ready(chain, hall, slot, base)?
     let dish = move serve(hall, slot, base, move reveal, graffiti)?
     defer drop_dish(move dish)
-    // The client builds meanwhile.
-    let contents = choose(hall, dish)?
-    let built = fetch_payload(chain, hall, slot, base)?
-    if !dish.s.has(.Fulu) && !built.blobs.blobs.is_empty() { fail failed("this node can't hand on blobs before Fulu") }
-    let bid = best_bid(hall, slot, base, dish.s, wishes, built)
-    let made = if bid is .Some(signed) {
-        let with_bid: Result<produce.Made, web.Refusal> = try put_together(hall, dish, contents, .Bid { signed: signed.clone() })
-        if with_bid is .Ok(one) { one.clone() } else { put_together(hall, dish, contents, .Own { built: built.clone() })? }
-    } else { put_together(hall, dish, contents, .Own { built: built.clone() })? }
-    let is_own = made.envelope is .Some(_) || !dish.s.has(.Gloas)
-    // Nobody can sign a block without the proposer's reveal.
-    if dish.s.has(.Izar) || dish.wish.randao_reveal != transition.INFINITY_SIGNATURE {
-        let blobs = if is_own { built.blobs.clone() } else { engine.BlobsBundle { commitments: [], proofs: [], blobs: [] } }
-        Shared.with_mutex(hall.drafts) { mut drafts =>
-            if drafts.len() >= MOST_DRAFTS { let _ = drafts.try_remove(0) }
-            drafts.push(Draft { slot, root: made.root, envelope: made.envelope.clone(), blobs })
+    let doubt = why_no_builder(chain, hall, slot, base)
+    // A task can't borrow a state, so it gets one of its own.
+    let desk = std.sync.Channel.new<types.BeaconState>(1)
+    defer std.sync.Channel.close_drain<types.BeaconState>(move desk) { move one => ssz.Live.release(move one) }
+    if !is_sample && doubt is .None { give<types.BeaconState>(desk, move share_state(dish.state)) { move back => ssz.Live.release(move back) } }
+    let s = dish.s.clone()
+    let requests = dish.wish.parent_requests.clone()
+    let contents: Result<pools.Contents, web.Refusal> = .Err(failed("nothing is chosen"))
+    let built: Result<engine.BuiltPayload, web.Refusal> = .Err(failed("there is no payload"))
+    let offers = Offers { header: .None, direct: [] }
+    scope {
+        let others = fork { ask_builders(chain, hall, slot, base, proposer, desk, s, requests, wishes) }
+        contents = try choose(hall, dish)
+        built = try own_payload(chain, hall, slot, base, s)
+        offers = std.tasks.Task.join_ok(move others)
+    }
+    let chosen = contents?
+    let own: Option<builder_link.Own> = if built is .Ok(one) { .Some(builder_link.Own { value: builder_link.Wei.of_bytes(one.value), is_advised: one.should_override_builder }) } else { .None }
+    if offers.header is .Some(good) && builder_link.takes_bid(own, good.value, wishes.boost_factor) {
+        let blinded: Result<beacon_api.NewBlock, web.Refusal> = try blind_block(hall, slot, dish, chosen, good)
+        match move blinded {
+            .Ok(new) => return new,
+            .Err(refusal) => say("slot $slot: the relay's payload isn't taken: ${refusal.why}"),
         }
     }
-    let value = if !is_own && bid is .Some(signed) { produce.wei_of(signed.message.value) } else { built.value }
-    let blobs = if is_own { api_blobs(built.blobs) } else { beacon_api.Blobs.none() }
-    beacon_api.NewBlock { block: .Whole { block: made.block, blobs, envelope: made.envelope }, payload_value: value, reward: 0, builder_url: .None }
+    if dish.s.has(.Gloas) && doubt is .None {
+        // If two are worth the same, everyone could have seen the first one.
+        let bids = heard_bids(hall, slot, base, proposer, wishes)
+        for one in offers.direct { bids.push(Bid { signed: one.signed.clone(), offer: one.offer, url: .Some(one.address.clone()) }) }
+        if sell(hall, slot, dish, chosen, own, bids, is_sample) is .Some(new) { return new }
+    }
+    if doubt is .Some(why) && (hall.market.relay is .Some(_) || dish.s.has(.Gloas)) { say("slot $slot: no builder's payload is taken: $why") }
+    let payload = built?
+    let made = put_together(hall, dish, chosen, .Own { built: payload.clone() })?
+    if !is_sample {
+        Shared.with_mutex(hall.drafts) { mut drafts =>
+            if drafts.len() >= MOST_DRAFTS { let _ = drafts.try_remove(0) }
+            drafts.push(Draft { slot, root: made.root, envelope: made.envelope.clone(), blobs: payload.blobs.clone() })
+        }
+    }
+    beacon_api.NewBlock { block: .Whole { block: made.block, blobs: api_blobs(payload.blobs), envelope: made.envelope }, payload_value: payload.value, reward: 0, builder_url: .None }
 }
 
 priv fn api_blobs(bundle: engine.BlobsBundle) -> beacon_api.Blobs {
@@ -331,17 +365,6 @@ priv fn choose(hall: Hall, dish: Dish) -> pools.Contents needs { bls.Blst } fail
         .Ok(contents) => contents.clone(),
         .Err(transition.Invalid { why }) => fail failed("nothing can be chosen for the block: $why"),
     }
-}
-
-/// A builder's bid that is worth more than the own payload, from Gloas on, as the validator counts it.
-priv fn best_bid(hall: Hall, slot: u64, base: Base, s: spec.Spec, wishes: beacon_api.Wishes, built: engine.BuiltPayload) -> Option<types.SignedExecutionPayloadBid> {
-    if !s.has(.Gloas) || wishes.boost_factor == 0 || built.should_override_builder { return .None }
-    let all = Shared.with_mutex(hall.pools) { mut waiting => waiting.bids.list(slot, base.payload, base.root) }
-    let best: Option<types.SignedExecutionPayloadBid> = .None
-    for signed in all { if best is .None || best is .Some(other) && signed.message.value > other.message.value { best = .Some(signed.clone()) } }
-    let .Some(signed) = best else { return .None }
-    if signed.message.value < wishes.min_bid || !produce.prefers_builder(built.value, produce.wei_of(signed.message.value), wishes.boost_factor) { return .None }
-    .Some(signed)
 }
 
 priv fn put_together(hall: Hall, dish: Dish, contents: pools.Contents, move source: produce.Source) -> produce.Made needs { bls.Blst, std.sys.Random } fails { web.Refusal } {

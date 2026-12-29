@@ -218,6 +218,8 @@ class Watch:
                 bad.append(f"these signed twice with the same leaf: {', '.join(twice)}")
         self.report_heads(calm, bad)
         self.report_payloads(blocks, begin, end, bad)
+        if self.net.stall:
+            self.report_stall(blocks, begin, end, bad)
         return bad
 
     def report_heads(self, calm, bad):
@@ -245,6 +247,33 @@ class Watch:
         print(f"blocks of the execution chain: {', '.join(map(str, numbers))}, and {due} of the beacon chain")
         if min(numbers) < LEAST["payloads"] * due - 2:
             bad.append(f"only {min(numbers)} of {due} blocks brought a payload")
+
+    def report_stall(self, blocks, begin, end, bad):
+        """How many blocks took a payload of the stand-in for builders, and how many could have."""
+        tricks = [trick.strip() for trick in self.net.stall.partition("/")[0].split(",")]
+        counts, wrong = {}, []
+        for slot in range(begin, end + 1):
+            if slot not in blocks:
+                continue
+            _, version, message, _ = blocks[slot]
+            body = message["body"]
+            if "signed_execution_payload_bid" in body:
+                is_sold = body["signed_execution_payload_bid"]["message"]["builder_index"] != str(2**64 - 1)
+            else:
+                is_sold = body["execution_payload"]["fee_recipient"] == "0x" + "5a" * 20
+            is_good = tricks[slot % len(tricks)] == "good"
+            count = counts.setdefault(version, [0, 0])
+            count[0] += is_sold
+            count[1] += is_good
+            # Nobody can know before it is sold what is wrong with a phantom.
+            if is_sold and not is_good and tricks[slot % len(tricks)] != "phantom":
+                wrong.append(slot)
+        print("blocks with a payload of the stall, of those for which it had a good one: "
+              + ", ".join(f"{version} {sold} of {due}" for version, (sold, due) in counts.items()))
+        if wrong:
+            bad.append(f"blocks took bad bids of the stall in the slots {wrong}")
+        if "good" in tricks and not any(sold for sold, _ in counts.values()):
+            bad.append("no block has a payload of the stall")
 
 
 def net_keys(node):
