@@ -65,6 +65,10 @@ pub struct Gossip {
     listed: Vec<Peer>
     beat: u64
     decayed: u64
+    /// What all peers together have sent without use, how many have, and when some of it was forgiven last.
+    waste: u64
+    wasters: u64
+    forgiven: u64
     /// How many peers were picked for meshes whose messages are timed.
     picks: u64
     compressor: snappy.CompressScratch
@@ -105,7 +109,7 @@ pub fn Gossip.new(config: Config, seed: [u8; 32], now: u64) -> Gossip {
     Gossip {
         config, digests: [], columns: 128, dice: Dice { seed, count: 0, left: [] }, key, peers: [], free_peers: [],
         gone: std.SecureMap.with_key(key), channels: [], places: std.SecureMap.with_key(key),
-        messages: Messages.new(key), promises: [], timed: [], listed: [], beat: 0, decayed: now, picks: 0,
+        messages: Messages.new(key), promises: [], timed: [], listed: [], beat: 0, decayed: now, waste: 0, wasters: 0, forgiven: now, picks: 0,
         compressor: snappy.CompressScratch.new(), decompressor: snappy.DecompressScratch.new(),
     }
 }
@@ -242,14 +246,15 @@ priv fn Gossip.count_group(mut g: Gossip, group: [u8], now: u64) {
 
 /// A peer with which gossip can start. One id must not be there twice.
 pub fn Gossip.connect(mut g: Gossip, id: libp2p.PeerId, version: Version, is_dialed: bool, group: [u8], now: u64) -> Peer {
-    let old = g.gone.remove(id) ?? Gone { left: now, behaviour: 0.0, application: 0.0, counters: [] }
+    let old = g.gone.remove(id) ?? Gone { left: now, behaviour: 0.0, application: 0.0, counters: [], waste: 0 }
     let place = g.free_peers.try_pop() ?? g.peers.len()
     let turn: u32 = if place < g.peers.len() { g.peers[place].turn.wrapping_add(1) } else { 0 }
+    let waste = old.waste.saturating_sub(g.config.waste_rate * std.num.min<u64>(passed(now, old.left), 60_000) / 1000)
     let state = PeerState {
         turn, is_here: true, id, version, is_dialed, group: group.to_vec(), same: 1, follows: [0; 16],
         counters: old.counters.clone(), behaviour: old.behaviour, application: old.application, score: 0.0, ihaves: 0,
         asked: 0, refused: std.SecureMap.with_key(g.key), subscriptions: [], control: [],
-        messages: std.VecDeque.new(), queued_bytes: 0, is_listed: false, is_stuck: false,
+        messages: std.VecDeque.new(), queued_bytes: 0, is_listed: false, is_stuck: false, waste: 0,
     }
     if place == g.peers.len() { g.peers.push(state) } else { g.peers[place] = state }
     for i in 0..g.channels.len() {
@@ -257,6 +262,7 @@ pub fn Gossip.connect(mut g: Gossip, id: libp2p.PeerId, version: Version, is_dia
     }
     g.rescore(place, now)
     g.count_group(group, now)
+    if waste > 0 { g.add_waste(place, waste) }
     g.list(place)
     g.name_peer(place)
 }
@@ -288,7 +294,7 @@ pub fn Gossip.disconnect(mut g: Gossip, peer: Peer, now: u64) {
     g.peers[place].refused.clear()
     g.free_peers.push(place)
     g.count_group(g.peers[place].group.clone(), now)
-    if score >= 0.0 { return }
+    if score >= 0.0 && g.peers[place].waste <= g.config.most_waste / 4 { return }
     // A bad peer can't start anew by coming back. What it has done well doesn't count any more.
     let counters = std.mem.take(mut g.peers[place].counters)
     for i in 0..counters.len() { counters[i].first = 0.0 }
@@ -305,6 +311,7 @@ pub fn Gossip.disconnect(mut g: Gossip, peer: Peer, now: u64) {
     }
     let state = Gone {
         left: now, behaviour: g.peers[place].behaviour, application: g.peers[place].application, counters,
+        waste: g.peers[place].waste,
     }
     g.gone.insert(g.peers[place].id, state)
 }
@@ -535,10 +542,12 @@ pub fn Gossip.report(mut g: Gossip, id: MessageId, verdict: Verdict, now: u64) {
     if g.messages.list[message].verdict.is_some() { return }
     let channel = g.messages.list[message].topic
     let senders = g.messages.list[message].senders.clone()
+    let load = g.messages.list[message].load
     g.messages.decide(message, verdict, g.beat)
     for i in 0..senders.len() {
         let .Some(place) = g.find(senders[i]) else { continue }
         if verdict == .Reject { g.note_invalid(place, channel, now) }
+        if verdict == .Ignore { g.note_waste(place, load) }
         if verdict == .Accept && i == 0 {
             let j = g.peers[place].counters_of(channel)
             let most = g.channels[channel].config.first_cap
@@ -591,6 +600,7 @@ priv fn Gossip.receive_message(mut g: Gossip, place: u64, message: [u8], now: u6
         g.note_invalid(place, channel, now)
         return true
     }
+    if g.is_wasteful(place) { return true }
     let from = g.name_peer(place)
     let ssz: Vec<u8> = []
     let is_good = (try snappy.decompress_with_scratch_into(data, largest, mut g.decompressor, mut ssz)).is_ok()
@@ -599,7 +609,7 @@ priv fn Gossip.receive_message(mut g: Gossip, place: u64, message: [u8], now: u6
     g.keep_promise(id)
     if g.messages.known.get_cloned(id) is .Some(known) {
         note_time(mut g.timed, id, from, now)
-        g.receive_copy(place, channel, known, now)
+        g.receive_copy(place, channel, known, ssz.len(), now)
         return true
     }
     if !is_good {
@@ -610,7 +620,10 @@ priv fn Gossip.receive_message(mut g: Gossip, place: u64, message: [u8], now: u6
     let rpc = write_message(g.channels[channel].name, data)
     let load = rpc.len() + ssz.len()
     let is_vital = topic.is_vital()
-    if !g.messages.has_room(from, is_vital, load, g.config) { return true }
+    if !g.messages.has_room(from, is_vital, load, g.config) {
+        if !g.messages.has_own_room(from, load, g.config) { g.note_waste(place, load) }
+        return true
+    }
     let _ = g.messages.add(Message {
         id, topic: channel, verdict: .None, beat: 0, is_kept: true, users: 0, load, is_vital,
         rpc, senders: [from], asked: [],
@@ -623,12 +636,15 @@ priv fn Gossip.receive_message(mut g: Gossip, place: u64, message: [u8], now: u6
 }
 
 /// A peer sent a message that this side has, or had.
-priv fn Gossip.receive_copy(mut g: Gossip, place: u64, channel: u64, known: Known, now: u64) {
+priv fn Gossip.receive_copy(mut g: Gossip, place: u64, channel: u64, known: Known, size: u64, now: u64) {
     let peer = g.name_peer(place)
     if known.place is .Some(message) {
-        if g.messages.list[message].senders.any({ other => other == peer }) { return }
+        if g.messages.list[message].senders.any({ other => other == peer }) {
+            g.note_waste(place, size)
+            return
+        }
         g.messages.list[message].senders.push(peer)
-    }
+    } else { g.note_waste(place, size) }
     if known.is_bad { g.note_invalid(place, channel, now) }
 }
 
@@ -878,6 +894,7 @@ priv fn Gossip.receive_prune(mut g: Gossip, place: u64, message: [u8], now: u64)
 pub fn Gossip.heartbeat(mut g: Gossip, now: u64, mut events: Vec<Event>) {
     g.beat += 1
     g.break_promises(now)
+    g.forgive_waste(now)
     let decays = passed(now, g.decayed) >= g.config.decay_interval
     if decays {
         g.decayed = now
