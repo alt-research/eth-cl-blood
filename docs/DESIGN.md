@@ -300,6 +300,9 @@ The last four take turns, and give a batch each. New votes are worth more than o
 | A right column | its block's import | 256 MiB | as long as its block waits |
 | A vote | its block, or the verdict on its payload | 4,096 | 1 slot |
 | A checked vote | the next slot | 4,096 different ones | until then |
+| A block | the state of its parent, if that rests | 32, and 8 from one peer | 2 epochs |
+| A payload | the state of its block, if that rests | 8 from one peer, 2 for a block | 2 epochs |
+| A vote or another small message | a state that rests | 2,048, 8 MiB, and 256 from one peer | until states come back |
 
 A block only waits if its proposer has signed it. What is missing is said once with `Event.Need`, and `Event.Lost` says that nobody waits for it any more.
 
@@ -334,7 +337,24 @@ The program will implement the services `Chain`, `Work` and `Records` of `beacon
 
 ### Views for readers
 
-After each change of the head, the chain puts a new `View` on the board: the blocks since the last final one, which of them are in the head's chain, what is justified and final, and how the execution client is. States are there by the root of their block, and taking one shares its memory. The lock is only held to copy these few things, never during the work on a block.
+After each change of the head, the chain puts a new `View` on the board: the blocks since the last final one, which of them are in the head's chain, what is justified and final, and how the execution client is. States are there by the root of their block, as far as the chain has them in memory, and taking one shares its memory. The lock is only held to copy these few things, never during the work on a block.
+
+### States that rest
+
+While nothing is final, the chain keeps the states of the newest 64 blocks and a few older ones (`States that rest` in the section about fork choice says which). It lets the others go after each block and each change of the head, and so does a node that starts again while it goes through its blocks. The board lets go of its handles then, too, or the memory would stay in use.
+
+Whatever needs such a state fails with `fork_choice.RESTING`. That says nothing about the message, so nobody loses score for it. The message is put aside, within the limits of the table above, and `Desk.next_revival` gives the work to one of two tasks beside the chain. It takes the blocks from the disk, applies them on all threads, and gives the state back through a queue. After that, all that was put aside has another try. The second task only works on what the chain needs itself, such as the state of a new head, so that this doesn't wait for what strangers have asked for. In the last eighth of a slot, when free memory goes back to the system, nothing is begun for strangers. If a state can't be made, the log says why, and the next slot is another chance. Whoever finds no share left in an epoch gets one in the next.
+
+- **A block from the network** that needs such a state gets the answer `Ignore` at once, since the network has forgotten it by the time the state is there. Until then nobody knows whether it was that proposer's turn. So neither the execution client nor other peers are asked for anything that belongs to it.
+- **Votes** get `Ignore`, too, and count for this node's own head later. The gate only looks at votes for four old blocks of other chains in an epoch, whatever their number.
+- **The head.** If the new head's state rests, the last head stays until the state is there. Blocks of our own build on that meanwhile.
+- **A search** waits for the state. If the epoch has no share left, it hears that the chain isn't ready, and nobody is blamed.
+- **The end.** The chain takes every revival back before it ends. One that is under way stops at the next block or epoch.
+- **The Beacon API** knows the root and the slot of each state, also of those that rest, and answers 404 to all other questions about them, as our client in Rattle does. Lodestar makes such a state again for whoever asks. That is kinder, but then a reader of the API can make the node work.
+
+`beacon_fork_choice_states` and `beacon_states_made_again_total` among the metrics say how many states are in memory and how many were made again.
+
+In a private network with slots of 2 seconds, one of two nodes was away for 44 epochs, so nothing was final for 50. The other one made all blocks of its 217 turns, and had at most 70 states in memory for up to 258 blocks. The one that came back had the same head 7 slots after its start, also with 70 states, and 40 slots after its start epoch 50 was final. Both then had 17 blocks and as many states. No state had to be made again there, as nobody built on old blocks. Tests do that, also with all tasks of the chain.
 
 ### Ahead of time
 
@@ -401,6 +421,18 @@ On Hoodi, with TCP and QUIC, a target of 40 peers and no execution client, on an
 | From the signal to the end | 2 s |
 | Most memory in twelve minutes | 2.9 GB |
 
+Since then the node drops states and checks a block's signatures while it applies the block. On December 29, 2026 it followed Hoodi for an hour in the same way on the same kind of machine, but with less beside it, a load of 0.4 to 11 and 4 in the middle. So only the memory can be compared, not the times:
+
+| | |
+|---|---|
+| From the arrival of a block to the same event as above, 310 blocks | 12 ms, nine in ten within 15, at most 21 |
+| Heads that were those of a public node at the end of the slot | 305 of 305 |
+| Memory after 2 minutes / 30 / 62 | 1.4 GB / 1.6 / 1.7 |
+| Most memory | 2.1 GB, for a moment when a state was stored as a difference from the last one that is whole |
+| States in memory, with up to 91 blocks | 61 to 66 |
+
+In this hour free memory didn't go back to the system yet. With that, in a further half hour beside all own tests and two private networks, the node had 1.2 to 1.35 GB, and 1.5 at most. 155 of 155 heads were right, and a block took 13 ms.
+
 Payloads are unchecked in these runs, since there was no execution client. Nobody has measured yet how it does beside other clients on the same machine at the same time.
 
 On orb-devnet-1, a public test network with all forks up to Izar from the start, whose blocks and votes have post-quantum signatures, it ran for 67 minutes on December 28, 2026. It had TCP and QUIC, a target of 40 peers, neither an execution client nor validators, and ten threads at the lowest priority on the same kind of machine, beside other programs that made a load of 13 to 53, 26 in the middle:
@@ -463,7 +495,7 @@ The first run had 331 MiB after an hour, and it still rose. So a small library t
 | Bytes for peers that wait to be sent | 79.1 | 1.1 | 512 MiB of responses for all peers together, and 32 MiB for one, where one more chunk may come on top. As much of gossip for one |
 | Bytes of gossip that peers have begun to send | 53.2 | 4.5 | 128 MiB for all, 12 for one |
 | Votes and other messages of 2 to 4 KB | 27.1 | 21.2 | The pool has the votes of this epoch and the last one, and 256 MiB of them at most |
-| States of the blocks since the last final one, with their registry and trees | 24.4 | 22.7 | With finality, at three to four epochs. Without it this program keeps them all |
+| States of the blocks since the last final one, with their registry and trees | 24.4 | 22.7 | With finality, at three to four epochs. Without it, those of the newest 64 blocks and a few older ones stay ([more](#states-that-rest)) |
 | The chain's queues, blocks and payloads | 29.4 | 26.2 | Each queue has its limit, see above |
 | Curve points for blobs | 8.9 | 8.7 | Always the same |
 | Validators' keys as points | 6.0 | 6.0 | One for each validator |
@@ -506,6 +538,8 @@ Peers join the topics of a fork an epoch before it, and each of them says that o
 
 - A peer was a few milliseconds earlier, so it named topics that this node didn't take for real yet. They were dropped. Nobody noticed at the time, but after the fork this node's messages went out on topics that seemed to have no followers. Now topics of all forks that are planned count (`Station.heard`).
 - The first status from after the fork came before this node's own clock had got there, and it left the peer as one of another network. Now all digests count whose topics are followed.
+
+A third one only shows once somebody lacks payloads: a node offered the requests of the fork in which it had started. So one that was there before Gloas gave nobody a payload afterwards, and a second node that came back after 44 epochs stayed where it was. Now a node offers from its start what it can answer in any fork that is planned, like Lighthouse (`Station.offers`).
 
 Two more came up when a network started in Heze and went on to Izar:
 
