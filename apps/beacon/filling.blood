@@ -1,0 +1,342 @@
+/// The front's part in filling final blocks that have less than half of their columns (`lacking.blood`): whom to ask for what.
+///
+/// The chain names a few blocks at a time. Each request goes to one peer, for columns that it has to keep by what it says of
+/// itself, by the roots of their blocks. If the node keeps enough columns to make the others, no more are asked for than
+/// half of all needs. What comes goes to the chain, which checks it against the blocks.
+///
+/// All of this comes after everything else. Requests only begin in the later part of a slot, while the node has all that its
+/// peers have and misses nothing newer. If that changes, they are stopped, and nobody is worse off for it. There are few at a
+/// time, one for each peer, and the next one goes to the peer that was asked for the least so far. A peer that has nothing
+/// of an old block isn't at fault, but isn't asked for the same again. One that sends what nobody asked for or what is wrong is
+/// treated as if the search had asked. If no peer is left that could have more, the chain hears what is missing still.
+namespace beacon
+
+/// How many requests may be open, and how many bytes one may bring, and all of them with what the chain is still checking.
+priv const MOST_FILLS: u64 = 4
+priv const MOST_FILL_BYTES: u64 = 4 << 20
+priv const MOST_FILLING_BYTES: u64 = 16 << 20
+/// How long an answer may take, in milliseconds.
+priv const FILL_MS: u64 = 30_000
+/// How often a peer may fail before it is left out for these blocks, and how long it is left alone after each time.
+priv const MOST_FAILED_FILLS: u64 = 3
+priv const REST_AFTER_MISS_MS: u64 = 10_000
+/// How many answers there may be for a block before it is given up. More peers than that may come and go.
+priv const MOST_TRIES: u64 = 128
+/// The part of a slot that belongs to its block, in percent.
+priv const HEAD_PERCENT: u64 = 40
+/// How many slots a block waits for peers that may have its columns.
+priv const SLOTS_OF_PATIENCE: u64 = 2
+
+/// A block that is being filled.
+priv struct Gappy {
+    sought: Sought
+    /// What came and was right.
+    got: std.BitSet128
+    /// What peers were asked for, whether they had it or not.
+    tried: Vec<(u64, std.BitSet128)>
+}
+
+/// A request, until the chain has checked what came.
+priv struct Fill {
+    number: u64
+    contact: u64
+    since: u64
+    wanted: Vec<sync.Wanted>
+    most_bytes: u64
+    /// What came so far.
+    came: Vec<sync.Wanted>
+    columns: Vec<([u8; 32], types.DataColumnSidecar)>
+    is_sifting: bool
+}
+
+/// What is known of a peer as a helper.
+priv struct Helper {
+    contact: u64
+    asked_bytes: u64 = 0
+    misses: u64 = 0
+    rest_until: u64 = 0
+}
+
+pub struct Filling {
+    blocks: Vec<Gappy> = []
+    fills: Vec<Fill> = []
+    helpers: Vec<Helper> = []
+    /// When the blocks came, or when the node was behind for the last time since.
+    since: u64 = 0
+}
+
+/// How many columns of a block have to come, apart from those that are already on their way.
+priv fn Gappy.needs(block: Gappy, makes_rest: bool) -> u64 {
+    let left = block.sought.missing.difference(block.got).count_ones()
+    if !makes_rest { return left }
+    std.num.min<u64>(left, HALF.saturating_sub(block.sought.here.count_ones() + block.got.count_ones()))
+}
+
+/// Notes columns of a block in a list that has each block once.
+priv fn note_columns(mut list: Vec<sync.Wanted>, root: [u8; 32], columns: std.BitSet128) {
+    if list.find_index({ one => one.root == root }) is .Some(at) { list[at].columns = list[at].columns.union(columns) } else { list.push(sync.Wanted { root, columns }) }
+}
+
+priv fn columns_noted(list: Vec<sync.Wanted>, root: [u8; 32]) -> std.BitSet128 {
+    if list.find_index({ one => one.root == root }) is .Some(at) { list[at].columns } else { std.BitSet128.empty() }
+}
+
+/// What is on its way for a block.
+priv fn Filling.under_way(filling: Filling, root: [u8; 32]) -> std.BitSet128 {
+    let sum = std.BitSet128.empty()
+    for fill in filling.fills { sum = sum.union(columns_noted(fill.wanted, root)) }
+    sum
+}
+
+priv fn Filling.held_bytes(filling: Filling) -> u64 {
+    let sum: u64 = 0
+    for fill in filling.fills { sum += fill.most_bytes }
+    sum
+}
+
+/// The place of a peer among the helpers.
+priv fn Filling.helper(mut filling: Filling, contact: u64) -> u64 {
+    if filling.helpers.find_index({ one => one.contact == contact }) is .Some(at) { return at }
+    filling.helpers.push(Helper { contact })
+    filling.helpers.len() - 1
+}
+
+/// Leaves a peer alone for a while after a request that failed.
+priv fn Front.note_miss(mut f: Front, contact: u64) {
+    let at = f.filling.helper(contact)
+    f.filling.helpers[at].misses += 1
+    f.filling.helpers[at].rest_until = f.now + REST_AFTER_MISS_MS * f.filling.helpers[at].misses
+}
+
+/// Whether this node makes the other half itself.
+priv fn Front.makes_rest(f: Front) -> bool { f.station.columns.count_ones() >= HALF }
+
+/// Takes blocks from the chain. It has no others until it hears what came of these.
+pub fn Front.take_blocks_to_fill(mut f: Front, blocks: Vec<Sought>) {
+    f.filling.blocks = [Gappy { sought, got: std.BitSet128.empty(), tried: [] } for sought in blocks]
+    f.filling.since = f.now
+    // Who has left isn't known by the same number again.
+    let old = std.mem.take(mut f.filling.helpers)
+    for helper in old { if f.at_number(helper.contact) is .Some(_) { f.filling.helpers.push(Helper { contact: helper.contact, asked_bytes: helper.asked_bytes }) } }
+}
+
+/// Goes on with the blocks that are to be filled.
+pub fn Front.fill_up(mut f: Front) {
+    if f.filling.blocks.is_empty() { return }
+    f.drop_late_fills()
+    let report = f.search.report()
+    if !report.is_synced || report.lookups > 0 || f.head.1.saturating_add(f.station.network.slots_per_epoch) < f.slot {
+        f.stop_fills(.None)
+        f.filling.since = f.now
+        return
+    }
+    let slot_ms = f.station.network.slot_duration_ms
+    if f.wall.saturating_sub(f.station.genesis_ms) % slot_ms * 100 >= slot_ms * HEAD_PERCENT {
+        while f.filling.fills.len() < MOST_FILLS && f.begin_fill() {}
+    }
+    f.finish_filling()
+}
+
+/// Stops the requests to a peer, or all of them, for something that is more important. They count for nothing.
+priv fn Front.stop_fills(mut f: Front, contact: Option<u64>) {
+    let i: u64 = 0
+    while i < f.filling.fills.len() {
+        let fill = f.filling.fills[i]
+        if fill.is_sifting || contact is .Some(only) && fill.contact != only {
+            i += 1
+            continue
+        }
+        let (number, whose) = (fill.number, fill.contact)
+        let _ = f.filling.fills.try_remove(i)
+        f.asked.retain { asked => asked.number != number }
+        if f.at_number(whose) is .Some(at) { f.command(.Cancel { conn: f.peers[at].conn, request: number }) }
+    }
+}
+
+/// Makes way for a request of the search.
+pub fn Front.make_way(mut f: Front, contact: u64) { f.stop_fills(.Some(contact)) }
+
+/// Ends requests that take too long, and forgets those whose peers have gone.
+priv fn Front.drop_late_fills(mut f: Front) {
+    let i: u64 = 0
+    while i < f.filling.fills.len() {
+        let (number, contact, since, is_sifting) = (f.filling.fills[i].number, f.filling.fills[i].contact, f.filling.fills[i].since, f.filling.fills[i].is_sifting)
+        if is_sifting {
+            i += 1
+        } else if !f.asked.any({ asked => asked.number == number }) {
+            let _ = f.filling.fills.try_remove(i)
+        } else if f.now >= since + FILL_MS {
+            if f.at_number(contact) is .Some(at) { f.command(.Cancel { conn: f.peers[at].conn, request: number }) }
+            f.asked.retain { asked => asked.number != number }
+            f.settle_fill(i, .Cut)
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Which columns of a block a peer may have that nobody has given yet and that it wasn't asked for.
+priv fn Front.can_give(f: Front, i: u64, block: Gappy) -> std.BitSet128 {
+    let none = std.BitSet128.empty()
+    if !f.peers[i].is_ready || f.peers[i].left_at is .Some(_) || block.tried.len() >= MOST_TRIES { return none }
+    let .Some(status) = f.peers[i].status else { return none }
+    if status.earliest_available_slot > block.sought.slot || status.head_slot < block.sought.slot { return none }
+    let number = f.peers[i].number
+    if f.filling.helpers.any({ helper => helper.contact == number && helper.misses >= MOST_FAILED_FILLS }) { return none }
+    let left = f.peers[i].columns.intersection(block.sought.missing).difference(block.got)
+    for (contact, columns) in block.tried { if contact == number { left = left.difference(columns) } }
+    left
+}
+
+/// Whether a peer has time for a request now.
+priv fn Front.is_free(f: Front, i: u64) -> bool {
+    let number = f.peers[i].number
+    if f.filling.fills.any({ fill => fill.contact == number }) || f.filling.helpers.any({ helper => helper.contact == number && helper.rest_until > f.now }) { return false }
+    !f.asked.any({ asked => asked.contact == number && asked.purpose == .Search && (asked.kind == .Columns || asked.kind == .ColumnRoots) })
+}
+
+/// What a peer is to be asked for next, and how many bytes that is at most.
+priv fn Front.plan_fill(f: Front, i: u64) -> (Vec<sync.Wanted>, u64) {
+    let wanted: Vec<sync.Wanted> = []
+    let bytes: u64 = 0
+    let most = std.num.min<u64>(MOST_FILL_BYTES, MOST_FILLING_BYTES.saturating_sub(f.filling.held_bytes()))
+    for block in f.filling.blocks {
+        let under_way = f.filling.under_way(block.sought.root)
+        let left = block.needs(f.makes_rest()).saturating_sub(under_way.count_ones())
+        let size = largest_column(block.sought.blobs)
+        let chosen = std.BitSet128.empty()
+        f.can_give(i, block).difference(under_way).for_each_set() { index =>
+            // The first one fits always, however large it is, if nothing else is here.
+            let fits = bytes + size <= most || bytes == 0 && f.filling.fills.is_empty()
+            if left > 0 && fits {
+                let _ = chosen.set(index)
+                bytes += size
+                left -= 1
+            }
+        }
+        if !chosen.is_empty() { wanted.push(sync.Wanted { root: block.sought.root, columns: chosen }) }
+    }
+    (wanted, bytes)
+}
+
+/// Asks the peer that was asked for the least so far. Whether there was one.
+priv fn Front.begin_fill(mut f: Front) -> bool {
+    let best: Option<(u64, u64)> = .None
+    for i in 0..f.peers.len() {
+        if !f.is_free(i) { continue }
+        let number = f.peers[i].number
+        let asked = if f.filling.helpers.find_index({ one => one.contact == number }) is .Some(at) { f.filling.helpers[at].asked_bytes } else { 0 }
+        if best is .Some((_, least)) && least <= asked { continue }
+        let (wanted, _) = f.plan_fill(i)
+        if !wanted.is_empty() { best = .Some((i, asked)) }
+    }
+    let .Some((i, _)) = best else { return false }
+    let (wanted, most_bytes) = f.plan_fill(i)
+    let contact = f.peers[i].number
+    let bytes: Vec<u8> = []
+    push_columns_by_root(mut bytes, wanted)
+    let number = f.next_number()
+    let ask = f.ask_of(.ColumnsByRoot, bytes)
+    f.asked.push(Asked { number, contact, purpose: .Fill, search: 0, kind: .ColumnRoots, most_bytes, bytes: 0, blocks: [], sides: [], code: .None })
+    f.command(.Ask { conn: f.peers[i].conn, request: number, asks: [ask] })
+    let at = f.filling.helper(contact)
+    f.filling.helpers[at].asked_bytes += most_bytes
+    f.filling.fills.push(Fill { number, contact, since: f.now, wanted, most_bytes, came: [], columns: [], is_sifting: false })
+    true
+}
+
+/// Takes a column that a peer has sent for a block.
+pub fn Front.take_filling(mut f: Front, at: u64, digest: [u8; 4], bytes: Vec<u8>) {
+    let (number, size) = (f.asked[at].number, bytes.len())
+    let .Some(i) = f.filling.fills.find_index() { fill => fill.number == number } else { return }
+    f.asked[at].bytes += size
+    // No right answer is larger than this.
+    if f.asked[at].bytes > f.asked[at].most_bytes { return f.refuse_fill(at, i, "more bytes than columns have") }
+    let .Some(era) = f.station.era_named(digest) else { return f.refuse_fill(at, i, "a column of an unknown fork") }
+    let .Some((root, slot, column)) = f.station.read_column(era, bytes) else { return f.refuse_fill(at, i, "a column that can't be read") }
+    let index = column.index
+    let is_wanted = index < 128 && columns_noted(f.filling.fills[i].wanted, root).get(index) && !columns_noted(f.filling.fills[i].came, root).get(index)
+    if !is_wanted || !f.filling.blocks.any({ block => block.sought.root == root && block.sought.slot == slot }) { return f.refuse_fill(at, i, "a column that nobody asked for") }
+    let one = std.BitSet128.empty()
+    let _ = one.set(index)
+    note_columns(mut f.filling.fills[i].came, root, one)
+    f.filling.fills[i].columns.push((root, move column))
+}
+
+/// Reads no more of an answer that is wrong, and keeps nothing of it.
+priv fn Front.refuse_fill(mut f: Front, at: u64, i: u64, what: str) {
+    let (number, contact) = (f.asked[at].number, f.asked[at].contact)
+    let _ = f.asked.try_remove(at)
+    f.filling.fills[i].columns = []
+    if f.at_number(contact) is .Some(peer) {
+        f.command(.Cancel { conn: f.peers[peer].conn, request: number })
+        f.blame(peer, .Wrong, "for $what")
+    }
+    f.settle_fill(i, .Broken)
+}
+
+/// Hears that an answer is over.
+pub fn Front.end_filling(mut f: Front, asked: Asked, end: sync.End) {
+    let .Some(i) = f.filling.fills.find_index() { fill => fill.number == asked.number } else { return }
+    if end == .Broken && f.at_number(asked.contact) is .Some(peer) {
+        f.filling.fills[i].columns = []
+        f.blame(peer, .Wrong, "for an answer that can't be read")
+    }
+    f.settle_fill(i, end)
+}
+
+/// Notes what a request has brought. The columns go to the chain.
+priv fn Front.settle_fill(mut f: Front, i: u64, end: sync.End) {
+    let contact = f.filling.fills[i].contact
+    let is_over = end != .Cut && end != .Busy
+    for k in 0..f.filling.blocks.len() {
+        let root = f.filling.blocks[k].sought.root
+        // If the answer was cut off, the rest can still come from the same peer.
+        let columns = columns_noted(if is_over { f.filling.fills[i].wanted.clone() } else { f.filling.fills[i].came.clone() }, root)
+        if !columns.is_empty() { f.filling.blocks[k].tried.push((contact, columns)) }
+    }
+    if end != .Done && end != .Missing { f.note_miss(contact) }
+    if (end == .Cut || end == .Refused) && f.at_number(contact) is .Some(peer) { f.blame(peer, .Slow, "for columns of final blocks that didn't come") }
+    let columns = std.mem.take(mut f.filling.fills[i].columns)
+    if columns.is_empty() {
+        let _ = f.filling.fills.try_remove(i)
+        return
+    }
+    f.filling.fills[i].is_sifting = true
+    f.out.answers.push(.Haul(Haul { number: f.filling.fills[i].number, columns }))
+}
+
+/// Hears from the chain which of them were right.
+pub fn Front.on_sifted(mut f: Front, number: u64, taken: Vec<([u8; 32], std.BitSet128)>, has_wrong: bool) {
+    let .Some(i) = f.filling.fills.find_index() { fill => fill.number == number } else { return }
+    let contact = f.filling.fills[i].contact
+    let _ = f.filling.fills.try_remove(i)
+    for (root, columns) in taken {
+        let .Some(k) = f.filling.blocks.find_index() { block => block.sought.root == root } else { continue }
+        f.filling.blocks[k].got = f.filling.blocks[k].got.union(columns)
+    }
+    if !has_wrong { return }
+    f.note_miss(contact)
+    if f.at_number(contact) is .Some(peer) { f.blame(peer, .Wrong, "for wrong columns of a final block") }
+}
+
+/// Tells the chain what came of the blocks, once nothing more can come for any of them.
+priv fn Front.finish_filling(mut f: Front) {
+    if !f.filling.fills.is_empty() { return }
+    let is_late = f.now >= f.filling.since + SLOTS_OF_PATIENCE * f.station.network.slot_duration_ms
+    let filled = Filled { ripe: [], lost: 0, blocks: 0, columns: 0 }
+    for block in f.filling.blocks {
+        let needs = block.needs(f.makes_rest())
+        if needs > 0 {
+            if !is_late { return }
+            for i in 0..f.peers.len() { if !f.can_give(i, block).is_empty() { return } }
+            filled.lost += 1
+        } else if !block.sought.missing.difference(block.got).is_empty() {
+            filled.ripe.push(block.sought.slot)
+        }
+        if !block.got.is_empty() { filled.blocks += 1 }
+        filled.columns += block.got.count_ones()
+    }
+    f.filling.blocks = []
+    f.out.answers.push(.FilledUp(filled))
+}
