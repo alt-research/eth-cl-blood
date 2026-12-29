@@ -9,6 +9,8 @@ namespace beacon
 priv const REPLAY_STATE_EPOCHS: u64 = 4
 /// When a block comes, after the start of its slot, in milliseconds.
 priv const ARRIVAL_MS: u64 = 500
+/// When a late block comes, after the end of its slot, in milliseconds.
+priv const LATE_MS: u64 = 100
 /// When the chain does what it can ahead, in a slot before that.
 priv const QUIET_TIME_MS: u64 = 10_000
 /// The longest wait for the chain, in milliseconds.
@@ -22,6 +24,17 @@ pub layer Nobody: Execution {
     fn choose(s: spec.Spec, choice: engine.Forkchoice) -> engine.PayloadStatus fails { engine.Error } { unasked() }
 }
 
+/// When the blocks come.
+@derive(Copy, Eq)
+pub enum Pace {
+    /// As fast as they can, like those from a search.
+    Fast
+    /// Each in its slot.
+    Live
+    /// The same, but the last one of each epoch only when the next epoch has begun.
+    Late
+}
+
 /// What to replay, and where.
 pub struct Replay {
     pub config: str
@@ -29,8 +42,7 @@ pub struct Replay {
     pub blocks: str
     /// The node's folder. If there is something in it, the chain goes on from there.
     pub folder: str
-    /// Whether the blocks come as fast as they can, like those from a search. Else each has its slot.
-    pub is_fast: bool
+    pub pace: Pace
 }
 
 /// Waits until the chain has done all that there is to do.
@@ -149,7 +161,7 @@ priv fn play(plan: Replay, watcher: std.sys.SignalWatcher)
     chain.go_to(view.genesis_time_ms + view.head_slot * network.slot_duration_ms + QUIET_TIME_MS)
     scope {
         let run = fork { chain.run() }
-        trouble = if plan.is_fast { try_fast(chain, network, files, watcher) } else { try_live(chain, network, files, watcher) }
+        trouble = if plan.pace == .Fast { try_fast(chain, network, files, watcher) } else { try_live(chain, network, files, plan.pace == .Late, watcher) }
         chain.stop()
         let why = std.tasks.Task.join_ok(move run)
         if why is .Some(_) { trouble = why }
@@ -180,16 +192,18 @@ priv fn memory_line() -> str needs { std.sys.Fs } {
 
 /// Each block comes in its slot, and the chain has had time before that, as it is in a network. Says
 /// how long each takes from its arrival to the new head.
-priv fn try_live(chain: Chain, network: spec.Spec, files: Vec<(u64, str)>, watcher: std.sys.SignalWatcher) -> Option<str>
+priv fn try_live(chain: Chain, network: spec.Spec, files: Vec<(u64, str)>, are_last_late: bool, watcher: std.sys.SignalWatcher) -> Option<str>
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals } {
     let from = chain.board.view().head_slot
     let genesis_ms = chain.board.view().genesis_time_ms
     let slot_ms = network.slot_duration_ms
     let first: Vec<u64> = []
     let others: Vec<u64> = []
+    let late: Vec<u64> = []
     let added: Vec<u64> = []
     let ahead: Vec<u64> = []
     let before = from
+    let was_late = false
     let count: u64 = 0
     // When the block before became the head.
     let quiet = std.sys.Clock.now()
@@ -201,9 +215,15 @@ priv fn try_live(chain: Chain, network: spec.Spec, files: Vec<(u64, str)>, watch
             .Err(Trouble { text }) => return .Some(text.clone()),
         }
         let root = ssz.Ssz.root(signed.message, network.at(network.fork_at(slot / network.slots_per_epoch)))
-        chain.go_to(genesis_ms + (slot - 1) * slot_ms + QUIET_TIME_MS)
+        // After a late block, the next slot has begun already.
+        if !was_late { chain.go_to(genesis_ms + (slot - 1) * slot_ms + QUIET_TIME_MS) }
         if !chain.settle(LONGEST_REPLAY_WAIT_MS) { return .Some("the chain isn't ready before slot $slot") }
-        chain.go_to(genesis_ms + slot * slot_ms + ARRIVAL_MS)
+        let is_late = are_last_late && (slot + 1) % network.slots_per_epoch == 0
+        if is_late {
+            chain.go_to(genesis_ms + slot * slot_ms + QUIET_TIME_MS)
+            if !chain.settle(LONGEST_REPLAY_WAIT_MS) { return .Some("the chain isn't ready late in slot $slot") }
+        }
+        chain.go_to(genesis_ms + slot * slot_ms + (if is_late { slot_ms + LATE_MS } else { ARRIVAL_MS }))
         if !chain.settle(LONGEST_REPLAY_WAIT_MS) { return .Some("the chain isn't ready in slot $slot") }
         let spent = std.sys.Clock.now() - quiet
         let _ = chain.outbox.take()
@@ -232,17 +252,19 @@ priv fn try_live(chain: Chain, network: spec.Spec, files: Vec<(u64, str)>, watch
                 count += 1
                 say("$slot: the head after ${ms(time)} ms, in the chain after ${ms(in_chain)}; ahead of it ${ms(spent)} ms")
                 if count > 32 {
-                    if before / network.slots_per_epoch != slot / network.slots_per_epoch { first.push(time) } else { others.push(time) }
+                    if is_late { late.push(time) } else if before / network.slots_per_epoch != slot / network.slots_per_epoch { first.push(time) } else { others.push(time) }
                     added.push(in_chain)
                     ahead.push(spent)
                 }
             }
         }
         before = slot
+        was_late = is_late
         quiet = std.sys.Clock.now()
     }
     say("$count blocks. After the first 32, from the arrival to the new head:")
     say("    the ${first.len()} that begin an epoch: ${spread(first)}")
+    if are_last_late { say("    the ${late.len()} that came after their epoch: ${spread(late)}") }
     say("    the ${others.len()} others: ${spread(others)}")
     say("    until it was in the chain, all: ${spread(added)}")
     say("    work ahead of each: ${spread(ahead)}")

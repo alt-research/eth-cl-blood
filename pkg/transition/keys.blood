@@ -49,9 +49,24 @@ priv fn settled_count(c: Context, state: types.BeaconState) -> u64 {
 priv fn enter_key(mut c: Context, state: types.BeaconState, index: u64, entry: bls.Entry) {
     if c.keys.get(index) == entry { return }
     c.keys.set(index, entry)
-    // Someone else can have this place on another branch.
+    lower_settled(mut c, state, index)
+}
+
+/// Notes that a place in the table is right for a state now: someone else can have it on another branch.
+priv fn lower_settled(mut c: Context, state: types.BeaconState, index: u64) {
     for i in 0..c.settled.len() {
         if index < c.settled[i].count && !comes_after(state, c.settled[i].mark) { c.settled[i].count = index }
+    }
+}
+
+/// What the table gets for a validator, and 1 if that is a valid key whose half wasn't in `saved`.
+priv fn read_key(state: types.BeaconState, index: u32, saved: [u8]) -> (bls.Entry, u64) needs { bls.Blst } {
+    let pubkey = state.validators.with(index.to_u64()) { validator => validator.pubkey }
+    let half = half_at(saved, index.to_u64())
+    if half != NO_HALF && bls.PublicKey.read_with_half(pubkey, half) is .Some(key) { return (.Key { key }, 0) }
+    match bls.PublicKey.read(pubkey) {
+        .Some(key) => (.Key { key }, 1),
+        .None => (.Invalid, 0),
     }
 }
 
@@ -99,21 +114,30 @@ priv fn settle_keys(mut c: Context, state: types.BeaconState, at: u64) -> bool n
 /// that takes little time. Returns how many of the others are valid.
 priv fn read_keys(mut c: Context, state: types.BeaconState, indices: Vec<u32>, saved: [u8]) -> u64 needs { bls.Blst, std.tasks.Tasks } {
     let anew: u64 = 0
+    if indices.len() > c.keys.len() && indices.len() > state.validators.len() / 2 {
+        // Nearly all of them, as at a start. Then they go to their places at once.
+        let first = indices[0].to_u64()
+        let all: Vec<u32> = Vec.from_fn(state.validators.len()) { i => i.to_u32() | STAYS }
+        for index in indices { all[index.to_u64()] = index }
+        let keys = c.keys
+        let count = std.sync.Atomic.new<u64>(0)
+        let points = std.tasks.par_map_dynamic(all, READ_AT_ONCE) { number =>
+            if number & STAYS != 0 { keys.get((number & ~STAYS).to_u64()).point() } else {
+                let (entry, is_new) = read_key(state, number, saved)
+                if is_new != 0 { let _ = count.fetch_add(is_new, .AcqRel) }
+                entry.point()
+            }
+        }
+        c.keys = bls.KeyTable.of(move points)
+        // As `enter_key` does for each of them.
+        lower_settled(mut c, state, first)
+        return count.load(.Acquire)
+    }
     // Not all at once, since the entries lie in memory twice until they are in the table.
     let from: u64 = 0
     while from < indices.len() {
         let some = indices[from..std.num.min<u64>(from + ENTERED_AT_ONCE, indices.len())].to_vec()
-        let found = std.tasks.par_map_dynamic(some, READ_AT_ONCE) { index =>
-            let pubkey = state.validators.with(index.to_u64()) { validator => validator.pubkey }
-            let half = half_at(saved, index.to_u64())
-            let known = if half == NO_HALF { Option<bls.PublicKey>.None } else { bls.PublicKey.read_with_half(pubkey, half) }
-            if known is .Some(key) { (bls.Entry.Key { key }, 0u64) } else {
-                match bls.PublicKey.read(pubkey) {
-                    .Some(key) => (bls.Entry.Key { key }, 1u64),
-                    .None => (bls.Entry.Invalid, 0u64),
-                }
-            }
-        }
+        let found = std.tasks.par_map_dynamic(some, READ_AT_ONCE) { index => read_key(state, index, saved) }
         for i in 0..some.len() {
             let (entry, is_new) = found[i]
             enter_key(mut c, state, some[i].to_u64(), entry)
@@ -123,6 +147,9 @@ priv fn read_keys(mut c: Context, state: types.BeaconState, indices: Vec<u32>, s
     }
     anew
 }
+
+/// Marks a validator whose entry stays as it is.
+priv const STAYS: u32 = 0x8000_0000
 
 /// How many entries are read before they are put into the table.
 priv const ENTERED_AT_ONCE: u64 = 262_144
@@ -204,18 +231,37 @@ pub fn Context.learn_saved_keys_parallel(mut c: Context, state: types.BeaconStat
     // Whoever is active by the next epoch joined long before this one.
     let count: u64 = 0
     let missing: Vec<u32> = []
-    state.validators.each { i, validator =>
-        if validator.activation_epoch <= epoch + 1 { count = i + 1 }
-        if c.keys.get(i) != .Unknown {
-            if i >= settled { are_all_right = false }
-        } else if validator.exit_epoch > epoch {
-            missing.push(i.to_u32())
+    let all = state.validators.len()
+    let keys = c.keys
+    let starts: Vec<u64> = Vec.from_fn((all + LOOKED_AT_ONCE - 1) / LOOKED_AT_ONCE) { i => i * LOOKED_AT_ONCE }
+    let looks = std.tasks.par_map_dynamic(starts, 1) { from =>
+        let look = Look { count: 0, are_right: true, missing: [] }
+        state.validators.each_in(from, std.num.min<u64>(from + LOOKED_AT_ONCE, all)) { i, validator =>
+            if validator.activation_epoch <= epoch + 1 { look.count = i + 1 }
+            if keys.get(i) != .Unknown {
+                if i >= settled { look.are_right = false }
+            } else if validator.exit_epoch > epoch {
+                look.missing.push(i.to_u32())
+            }
         }
+        look
+    }
+    for look in looks {
+        count = std.num.max<u64>(count, look.count)
+        are_all_right = are_all_right && look.are_right
+        missing.append_copy(look.missing)
     }
     let anew = read_keys(mut c, state, missing, saved)
     if are_all_right && root_before(state, s, epoch) is .Some(root) { note_settled(mut c, Settled { mark: Mark { slot: slot_before(s, epoch), root }, count }) }
     anew
 }
+
+/// What a look at some validators finds: up to which one they are active soon, whether the table has a key that
+/// was never compared, and whose key it lacks.
+priv struct Look { count: u64, are_right: bool, missing: Vec<u32> }
+
+/// How many validators one thread looks at at a time.
+priv const LOOKED_AT_ONCE: u64 = 16_384
 
 /// What `learn_saved_keys_parallel` can use at another start: 48 bytes for each validator, by their index.
 /// They are half of the point that a key stands for, or zeros where there is none.

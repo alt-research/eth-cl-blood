@@ -129,26 +129,58 @@ priv fn read_state_head(file: std.os.Fd, tag: u64, slot: u64, root: [u8; 32]) ->
     .Some((Saved { slot, root, block: head.parent, base: about.base }, about))
 }
 
-/// The bytes that a state's file holds, with what it says about them. Nothing if it is damaged.
-priv fn read_held(file: std.os.Fd, tag: u64, slot: u64, root: [u8; 32]) -> Option<(About, Vec<u8>)>
+/// A piece as it is in a state's file.
+priv struct Packed { head: Head, body: std.bytes.Bytes }
+
+/// How many pieces are read before several threads unpack them. More would only need more memory.
+priv const PIECES_AT_ONCE: u64 = 16
+
+/// Unpacks pieces into `out`, which they fill one after the other. Says whether they are what was stored.
+priv fn unpack_pieces(mut out: [u8], some: [Packed]) -> bool {
+    for i in 0..some.len {
+        let to = std.num.min<u64>((i + 1) * PIECE, out.len)
+        if !unpack_to(some[i].head, some[i].body.view_of(), mut out[i * PIECE..to]) { return false }
+    }
+    true
+}
+
+priv fn unpack_pieces_parallel(mut out: [u8], some: [Packed]) -> bool needs { std.tasks.Tasks } {
+    let good = std.sync.Atomic.new<u64>(0)
+    std.tasks.par_for_chunks_mut(mut out, PIECE) { i, mut part =>
+        if unpack_to(some[i].head, some[i].body.view_of(), mut part) { let _ = good.fetch_add(1, .AcqRel) }
+    }
+    good.load(.Acquire) == some.len
+}
+
+/// The bytes that a state's file holds, with what it says about them. Nothing if it is damaged. `unpack` does
+/// what `unpack_pieces` does.
+priv fn read_held(file: std.os.Fd, tag: u64, slot: u64, root: [u8; 32], unpack: |mut [u8], [Packed]| -> bool) -> Option<(About, Vec<u8>)>
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let .Some((_, about)) = read_state_head(file, tag, slot, root)? else { return .None }
     let size = std.sys.Fs.size(file)?
     let seed = seed_of(state_header(slot), tag)
-    let held: Vec<u8> = Vec.with_capacity(about.held)
+    let count = (about.held + PIECE - 1) / PIECE
+    let held = Vec.zeroed_u8(about.held)
     let at = HEADER_SIZE + record_size(ABOUT_SIZE)
-    let index: u64 = 0
     let buffer = std.bytes.Bytes.new()
-    while held.len() < about.held {
-        let .Some(head) = head_at(file, size, seed, at, mut buffer)? else { return .None }
-        if head.kind != PIECE_CODE || head.index != index || head.root != root { return .None }
-        if head.full == 0 || head.full > PIECE || head.full > about.held - held.len() { return .None }
-        buffer.clear()
-        let _ = std.sys.Fs.read_at(file, at + HEAD_SIZE, head.stored, mut buffer)?
-        let .Some(piece) = unpack(head, buffer.view_of()) else { return .None }
-        held.push_bytes(piece)
-        at += record_size(head.stored)
-        index += 1
+    let some: Vec<Packed> = []
+    let from: u64 = 0
+    while from < count {
+        let to = std.num.min<u64>(from + PIECES_AT_ONCE, count)
+        for index in from..to {
+            let .Some(head) = head_at(file, size, seed, at, mut buffer)? else { return .None }
+            if head.kind != PIECE_CODE || head.index != index || head.root != root { return .None }
+            // All pieces but the last one are full.
+            if head.full != std.num.min<u64>(about.held - index * PIECE, PIECE) { return .None }
+            let i = index - from
+            if i == some.len() { some.push(Packed { head, body: std.bytes.Bytes.new() }) }
+            some[i].head = head
+            some[i].body.clear()
+            let _ = std.sys.Fs.read_at(file, at + HEAD_SIZE, head.stored, mut some[i].body)?
+            at += record_size(head.stored)
+        }
+        if !unpack(mut held[from * PIECE..std.num.min<u64>(to * PIECE, about.held)], some[..to - from]) { return .None }
+        from = to
     }
     .Some((about, held))
 }
@@ -285,17 +317,32 @@ pub fn Reader.states(reader: Reader) -> Vec<Saved> {
 
 /// A state in SSZ, by its root. Nothing if it isn't stored, and a failure if it is damaged.
 pub fn Reader.state_bytes(reader: Reader, root: [u8; 32]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Trouble } {
+    state_bytes_with(reader, root, { mut out, some => unpack_pieces(mut out, some) }, { mut out, stretches, old, delta => copy_stretches(mut out, 0, stretches, old, delta) })?
+}
+
+/// The same with as many threads as `Tasks` gives.
+pub fn Reader.state_bytes_parallel(reader: Reader, root: [u8; 32]) -> Option<Vec<u8>> needs { std.sys.Fs, std.tasks.Tasks } fails { Trouble } {
+    state_bytes_with(reader, root, { mut out, some => unpack_pieces_parallel(mut out, some) }, { mut out, stretches, old, delta => copy_stretches_parallel(mut out, stretches, old, delta) })?
+}
+
+/// The same, where `unpack` does what `unpack_pieces` does, and `copy` what `copy_stretches` does.
+priv fn state_bytes_with(
+    reader: Reader,
+    root: [u8; 32],
+    unpack: |mut [u8], [Packed]| -> bool,
+    copy: |mut [u8], Vec<Stretch>, [u8], [u8]| -> (),
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Trouble } {
     // A file can go while this looks for it, if it isn't kept any longer or is stored anew.
     for _ in 0..8 {
         let state: Option<Saved> = Shared.with_mutex(reader.shared) { mut ix => ix.states.lookup(key(root)) }
         let .Some(state) = state else { return .None }
-        let .Some((about, held)) = reader.read_held_of(state.slot, root)? else { continue }
+        let .Some((about, held)) = reader.read_held_of(state.slot, root, unpack)? else { continue }
         let .Some((base_slot, base_root)) = about.base else {
             if held.len() == about.full && std.hash.xxh64(held, 0) == about.check { return .Some(held) }
             fail reader.note_state(state.slot, root)
         }
-        let .Some((base, whole)) = reader.read_held_of(base_slot, base_root)? else { continue }
-        if apply_delta(whole, held) is .Some(made) {
+        let .Some((base, whole)) = reader.read_held_of(base_slot, base_root, unpack)? else { continue }
+        if apply_delta(whole, held, copy) is .Some(made) {
             if made.len() == about.full && std.hash.xxh64(made, 0) == about.check { return .Some(made) }
         }
         // One of the two files is wrong. If the whole state is right, it's the difference.
@@ -309,21 +356,34 @@ pub fn Reader.state_bytes(reader: Reader, root: [u8; 32]) -> Option<Vec<u8>> nee
 pub fn Reader.state(reader: Reader, s: spec.Spec, root: [u8; 32]) -> Option<types.BeaconState>
     needs { std.sys.Fs } fails { Trouble } {
     let .Some(bytes) = reader.state_bytes(root)? else { return .None }
-    if bytes.len() < STATE_START { fail .Refused { why: "not a state" } }
-    let fork = s.fork_at(std.bytes.load_u64_le(bytes, SLOT_PLACE) / s.slots_per_epoch)
-    try { .Some(ssz.Live.read<types.BeaconState>(s.at(fork), bytes)?) } catch {
-        ssz.Fault { at } => fail .Refused { why: "not a state of this network, at byte $at" }
-    }
+    let own = rules_for(s, bytes)?
+    try { .Some(ssz.Live.read<types.BeaconState>(own, bytes)?) } catch { ssz.Fault { at } => fail not_a_state(at) }
 }
 
+/// The same with as many threads as `Tasks` gives.
+pub fn Reader.state_parallel(reader: Reader, s: spec.Spec, root: [u8; 32]) -> Option<types.BeaconState>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Trouble } {
+    let .Some(bytes) = reader.state_bytes_parallel(root)? else { return .None }
+    let own = rules_for(s, bytes)?
+    try { .Some(types.BeaconState.read_parallel(own, bytes)?) } catch { ssz.Fault { at } => fail not_a_state(at) }
+}
+
+/// The rules of the fork of a state in SSZ.
+priv fn rules_for(s: spec.Spec, bytes: [u8]) -> spec.Spec fails { Trouble } {
+    if bytes.len() < STATE_START { fail .Refused { why: "not a state" } }
+    s.at(s.fork_at(std.bytes.load_u64_le(bytes, SLOT_PLACE) / s.slots_per_epoch))
+}
+
+priv fn not_a_state(at: u64) -> Trouble { .Refused { why: "not a state of this network, at byte $at" } }
+
 /// What the file of a state holds. Nothing if the file has gone.
-priv fn Reader.read_held_of(reader: Reader, slot: u64, root: [u8; 32]) -> Option<(About, Vec<u8>)>
+priv fn Reader.read_held_of(reader: Reader, slot: u64, root: [u8; 32], unpack: |mut [u8], [Packed]| -> bool) -> Option<(About, Vec<u8>)>
     needs { std.sys.Fs } fails { Trouble } {
     let path = "${reader.folder}/states/${state_name(slot, root)}"
     let held = try {
         let file = std.sys.Fs.open(path, .Read)?
         defer std.sys.Fs.close_quiet(move file)
-        read_held(file, reader.tag, slot, root)?
+        read_held(file, reader.tag, slot, root, unpack)?
     } catch {
         error => {
             if error.kind is .NotFound { return .None }

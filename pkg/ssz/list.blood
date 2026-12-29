@@ -86,8 +86,12 @@ priv fn release_cache(move cache: Shared<Cache>) {
 pub fn List.new<T: Ssz + Item + std.Storable + std.Portable + std.Shareable, S>() -> List<T, S> { List.of([]) }
 
 pub fn List.of<T: Ssz + Item + std.Storable + std.Portable + std.Shareable, S>(items: Vec<T>) -> List<T, S> {
+    List.of_pages(Pages.of(items, Item.page_shift<T>()))
+}
+
+priv fn List.of_pages<T: std.Portable + std.Shareable, S>(move items: Pages<T>) -> List<T, S> {
     List {
-        items: Pages.of(items, Item.page_shift<T>()),
+        items: move items,
         cache: Shared.new(new_cache(.Growing, 0)),
         changed: [],
         is_stale: true,
@@ -368,6 +372,62 @@ pub fn List.landmarks<T: Ssz + std.Portable + std.Shareable, S>(xs: List<T, S>, 
     .Some(marks)
 }
 
+/// Reads a list that takes up all of `bytes`, with as many threads as `Tasks` gives. Each of them makes its pages
+/// where they stay: most of the time goes into memory that nobody has touched before.
+pub fn List.read_parallel<T: Ssz + Item + std.Storable + std.Portable + std.Shareable, S: Shape>(s: spec.Spec, bytes: [u8]) -> List<T, S> needs { std.tasks.Tasks } fails { Fault } {
+    read_with<T, S>(s, bytes) { size, page =>
+        let share = std.num.max<u64>(BYTES_AT_ONCE / page, 1) * page
+        let starts: Vec<u64> = Vec.from_fn((bytes.len() + share - 1) / share) { i => i * share }
+        std.tasks.par_map_dynamic(starts, 1) { from => read_pages<T>(s, bytes[from..std.num.min<u64>(from + share, bytes.len())], size, page) }
+    }?
+}
+
+priv fn read_alone<T: Ssz + Item + std.Storable + std.Portable + std.Shareable, S: Shape>(s: spec.Spec, bytes: [u8]) -> List<T, S> fails { Fault } {
+    read_with<T, S>(s, bytes) { size, page => [read_pages<T>(s, bytes, size, page)] }?
+}
+
+/// How many bytes a task reads at once.
+priv const BYTES_AT_ONCE: u64 = 1 << 19
+
+/// Reads a list, where `read` makes the pages. It learns how many bytes an item and a page have.
+priv fn read_with<T: Ssz + Item + std.Storable + std.Portable + std.Shareable, S: Shape>(
+    s: spec.Spec,
+    bytes: [u8],
+    read: |u64, u64| -> Vec<Result<Vec<Vec<T>>, Fault>>,
+) -> List<T, S> fails { Fault } {
+    let .Some(size) = Ssz.fixed_size<T>(s) else {
+        // These are few, and only a look at each says where the next one is.
+        let some = Ssz.read<Seq<T, S>>(s, bytes)?
+        return List.of(some.items)
+    }
+    if size == 0 || bytes.len() % size != 0 { fail Fault { at: bytes.len() } }
+    check_count(Shape.of<S>(s), bytes.len() / size)?
+    let shift = Item.page_shift<T>()
+    let parts = read(size, size << shift)
+    let pages: Vec<Vec<T>> = []
+    for i in 0..parts.len() {
+        match move std.mem.replace(mut parts[i], .Ok([])) {
+            .Ok(some) => pages.append_move(move some),
+            .Err(fault) => fail fault,
+        }
+    }
+    List.of_pages(join_pages(mut pages, bytes.len() / size, shift))
+}
+
+/// The items that `bytes` holds, in pages.
+priv fn read_pages<T: Ssz>(s: spec.Spec, bytes: [u8], size: u64, page: u64) -> Result<Vec<Vec<T>>, Fault> {
+    let pages: Vec<Vec<T>> = Vec.with_capacity((bytes.len() + page - 1) / page)
+    let from: u64 = 0
+    while from < bytes.len() {
+        let to = std.num.min<u64>(from + page, bytes.len())
+        let items: Vec<T> = Vec.with_capacity((to - from) / size)
+        if (try Ssz.read_all<T>(s, bytes[from..to], size, mut items)) is .Err(fault) { return .Err(fault) }
+        pages.push(items)
+        from = to
+    }
+    .Ok(pages)
+}
+
 impl<T: Ssz + Item + std.Storable + std.Portable + std.Shareable, S: Shape> Live for List<T, S> {
     fn zero(s: spec.Spec) -> List<T, S> {
         let empty = Ssz.zero<Seq<T, S>>(s)
@@ -391,8 +451,7 @@ impl<T: Ssz + Item + std.Storable + std.Portable + std.Shareable, S: Shape> Live
     }
 
     fn read(s: spec.Spec, bytes: [u8]) -> List<T, S> fails { Fault } {
-        let some = Ssz.read<Seq<T, S>>(s, bytes)?
-        List.of(some.items)
+        read_alone<T, S>(s, bytes)?
     }
 
     fn tree(mut x: Self, s: spec.Spec) -> Tree { single_chunk(List.root(mut x, s)) }

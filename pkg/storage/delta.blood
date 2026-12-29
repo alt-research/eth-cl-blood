@@ -206,13 +206,21 @@ priv fn push_flag_changes(mut out: Vec<u8>, old: [u8], new: [u8]) {
     out.push_bytes(new[both..])
 }
 
-/// The new state from the old one. Nothing if the bytes aren't a delta for a state like this.
-priv fn apply_delta(old: [u8], delta: [u8]) -> Option<Vec<u8>> {
+/// Bytes of the new state that are as they were, or stand in the delta.
+@derive(Copy)
+priv struct Stretch { to: u64, from: u64, size: u64, is_new: bool }
+
+/// The new state from the old one. Nothing if the bytes aren't a delta for a state like this. `copy` does what
+/// `copy_stretches` does, from the start of the state on.
+priv fn apply_delta(old: [u8], delta: [u8], copy: |mut [u8], Vec<Stretch>, [u8], [u8]| -> ()) -> Option<Vec<u8>> {
     let at: u64 = 0
     let .Some(size) = take_number(delta, mut at) else { return .None }
     let .Some(count) = take_number(delta, mut at) else { return .None }
     if size > LONGEST_STATE { return .None }
-    let out: Vec<u8> = Vec.with_capacity(size)
+    let out = Vec.zeroed_u8(size)
+    let done: u64 = 0
+    // Nearly all bytes are only copied. That is left to several threads at the end.
+    let stretches: Vec<Stretch> = []
     for _ in 0..std.num.min<u64>(count, 256) {
         if at >= delta.len { return .None }
         let way = delta[at]
@@ -220,42 +228,76 @@ priv fn apply_delta(old: [u8], delta: [u8]) -> Option<Vec<u8>> {
         let .Some(from) = take_number(delta, mut at) else { return .None }
         let .Some(old_size) = take_number(delta, mut at) else { return .None }
         let .Some(new_size) = take_number(delta, mut at) else { return .None }
-        if from > old.len || old_size > old.len - from || new_size > size - out.len() { return .None }
+        if from > old.len || old_size > old.len - from || new_size > size - done { return .None }
         let before = old[from..from + old_size]
         let is_good = match way {
-            0 => take_bytes_changes(mut out, before, new_size, delta, mut at)
-            1 => take_number_changes(mut out, before, new_size, delta, mut at)
-            2 => take_flag_changes(mut out, before, new_size, delta, mut at)
+            0 => take_bytes_changes(mut stretches, done, from, old_size, new_size, delta, mut at)
+            1 => take_number_changes(mut out[done..done + new_size], before, delta, mut at)
+            2 => take_flag_changes(mut out[done..done + new_size], before, delta, mut at)
             _ => false
         }
         if !is_good { return .None }
+        done += new_size
     }
-    if out.len() == size && at == delta.len { .Some(out) } else { .None }
+    if done != size || at != delta.len { return .None }
+    copy(mut out, stretches, old, delta)
+    .Some(out)
 }
 
-priv fn take_bytes_changes(mut out: Vec<u8>, old: [u8], size: u64, delta: [u8], mut at: u64) -> bool {
+/// How many bytes a task copies at once.
+priv const COPIED_AT_ONCE: u64 = 1 << 20
+
+/// Copies what belongs into `part`, which starts at `start` in the new state. The stretches are in the order of
+/// their places.
+priv fn copy_stretches(mut part: [u8], start: u64, stretches: Vec<Stretch>, old: [u8], delta: [u8]) {
+    let end = start + part.len
+    // The first one that reaches into this part.
+    let i: u64 = 0
+    let last = stretches.len()
+    while i < last {
+        let middle = (i + last) / 2
+        if stretches[middle].to + stretches[middle].size <= start { i = middle + 1 } else { last = middle }
+    }
+    while i < stretches.len() && stretches[i].to < end {
+        let one = stretches[i]
+        let from = std.num.max<u64>(one.to, start)
+        let to = std.num.min<u64>(one.to + one.size, end)
+        let source = one.from + (from - one.to)
+        let bytes = if one.is_new { delta[source..source + (to - from)] } else { old[source..source + (to - from)] }
+        let _ = std.slice.copy_bytes(mut part[from - start..to - start], bytes)
+        i += 1
+    }
+}
+
+priv fn copy_stretches_parallel(mut out: [u8], stretches: Vec<Stretch>, old: [u8], delta: [u8]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut out, COPIED_AT_ONCE) { i, mut part => copy_stretches(mut part, i * COPIED_AT_ONCE, stretches, old, delta) }
+}
+
+/// Notes what makes up `size` bytes of the new state at `done`, from a list at `from` in the old one.
+priv fn take_bytes_changes(mut stretches: Vec<Stretch>, done: u64, from: u64, old_size: u64, size: u64, delta: [u8], mut at: u64) -> bool {
     let .Some(shift) = take_number(delta, mut at) else { return false }
-    if shift > old.len { return false }
-    let before = old[shift..]
-    let done: u64 = 0
-    while done < size {
+    if shift > old_size { return false }
+    let place: u64 = 0
+    while place < size {
         let .Some(same) = take_number(delta, mut at) else { return false }
         let .Some(fresh) = take_number(delta, mut at) else { return false }
         // At least one of the two has to lead on, or a damaged delta could make this run for ever.
-        if same > size - done || fresh > size - done - same || same + fresh == 0 { return false }
+        if same > size - place || fresh > size - place - same || same + fresh == 0 { return false }
         if same > 0 {
-            if done > before.len || same > before.len - done { return false }
-            out.push_bytes(before[done..done + same])
+            if place > old_size - shift || same > old_size - shift - place { return false }
+            stretches.push(Stretch { to: done + place, from: from + shift + place, size: same, is_new: false })
         }
         if fresh > delta.len - at { return false }
-        out.push_bytes(delta[at..at + fresh])
+        if fresh > 0 { stretches.push(Stretch { to: done + place + same, from: at, size: fresh, is_new: true }) }
         at += fresh
-        done += same + fresh
+        place += same + fresh
     }
     true
 }
 
-priv fn take_number_changes(mut out: Vec<u8>, old: [u8], size: u64, delta: [u8], mut at: u64) -> bool {
+/// Fills `out`, which holds zeros.
+priv fn take_number_changes(mut out: [u8], old: [u8], delta: [u8], mut at: u64) -> bool {
+    let size = out.len
     if old.len % 8 != 0 || size % 8 != 0 { return false }
     let done: u64 = 0
     while done < size {
@@ -265,33 +307,34 @@ priv fn take_number_changes(mut out: Vec<u8>, old: [u8], size: u64, delta: [u8],
             if more >= (size - done) / 8 { return false }
             let to = done + (more + 1) * 8
             let both = std.num.clamp<u64>(old.len, done, to)
-            out.push_bytes(old[std.num.min<u64>(done, old.len)..std.num.min<u64>(both, old.len)])
-            for _ in 0..(to - both) / 8 { out.push_u64_le(0) }
+            if done < both { let _ = std.slice.copy_bytes(mut out[done..both], old[done..both]) }
             done = to
             continue
         }
         let before: u64 = if done < old.len { std.bytes.load_u64_le(old, done) } else { 0 }
         let change = word >> 1 ^ (0u64).wrapping_sub(word & 1)
-        out.push_u64_le(before.wrapping_add(change))
+        std.bytes.store_u64_le_slice(mut out, done, before.wrapping_add(change))
         done += 8
     }
     true
 }
 
-priv fn take_flag_changes(mut out: Vec<u8>, old: [u8], size: u64, delta: [u8], mut at: u64) -> bool {
+/// Fills `out`.
+priv fn take_flag_changes(mut out: [u8], old: [u8], delta: [u8], mut at: u64) -> bool {
+    let size = out.len
     if size > delta.len - at { return false }
     let changes = delta[at..at + size]
     at += size
     let both = std.num.min<u64>(old.len, size)
     let i: u64 = 0
     while i + 8 <= both {
-        out.push_u64_le(std.bytes.load_u64_le(old, i) ^ std.bytes.load_u64_le(changes, i))
+        std.bytes.store_u64_le_slice(mut out, i, std.bytes.load_u64_le(old, i) ^ std.bytes.load_u64_le(changes, i))
         i += 8
     }
     while i < both {
-        out.push(old[i] ^ changes[i])
+        out[i] = old[i] ^ changes[i]
         i += 1
     }
-    out.push_bytes(changes[both..])
+    if both < size { let _ = std.slice.copy_bytes(mut out[both..], changes[both..]) }
     true
 }

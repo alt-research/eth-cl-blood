@@ -167,3 +167,88 @@ test "a task makes the file of a state while the store takes blocks" {
         std.test.assert_eq("states", states_in(store.reader), "1w 3")
     }
 }
+
+/// What is wrong with a state that several threads read, compared with one.
+priv fn read_both(reader: Reader, root: [u8; 32], right: [u8]) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let one: Result<Option<Vec<u8>>, Trouble> = try reader.state_bytes(root)
+    let many: Result<Option<Vec<u8>>, Trouble> = try reader.state_bytes_parallel(root)
+    let read = one is .Ok(.Some(bytes)) && bytes[..] == right
+    if read != (many is .Ok(.Some(bytes)) && bytes[..] == right) { return "one reads it: $read, and several threads don't agree" }
+    if !read && !(one is .Err(_) && many is .Err(_)) { return "another state" }
+    if read { "right" } else { "damaged" }
+}
+
+/// Whether several threads find each piece of a file as it was stored.
+priv fn are_pieces_good(reader: Reader, path: str, slot: u64, root: [u8; 32]) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    read_held(file, reader.tag, slot, root, { mut out, some => unpack_pieces_parallel(mut out, some) })? is .Some(_)
+}
+
+test "several threads read a state back, and notice damage in any piece" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("states")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let place = folder.join("node")?
+        let store = open_test(place)?
+        defer Store.close(move store)
+        let s = test_spec()
+        let dice = Dice { state: 8 }
+        // Two pieces and a little of a third.
+        let state = delta_state(s, 61_000)
+        defer ssz.Live.release(move state)
+        state.fork.current_version = s.version_of(.Fulu)
+        let files: Vec<(str, [u8; 32], Vec<u8>)> = []
+        for slot in 1..3u64 {
+            state.slot = slot
+            let root = test_state_root(slot, 0)
+            if store.reader.write_state(s, [9; 32], root, state)? is .Some(draft) { let _ = store.put_state(move draft)? }
+            let bytes = state_bytes(state, s)
+            std.r#test.assert_eq_str("the state of slot $slot", read_both(store.reader, root, bytes), "right")
+            let copy: Option<types.BeaconState> = store.reader.state_parallel(s, root)?
+            let is_same = false
+            if move copy is .Some(read) {
+                is_same = state_bytes(read, s) == bytes
+                ssz.Live.release(move read)
+            }
+            assert is_same && bytes.len() > 2 * PIECE
+            files.push(("$place/states/${state_name(slot, root)}", root, bytes))
+            age(mut state, s, mut dice)
+        }
+        assert states_in(store.reader) == "1w 2"
+        assert store.reader.state_bytes_parallel(test_state_root(7, 0))? is .None
+        // The whole one is needed for both.
+        for k in 0..2 {
+            let good = std.sys.Fs.read(files[k].0)?
+            for part in 1..12u64 {
+                let bad = good.clone()
+                let at = good.len() * part / 12
+                bad[at] = bad[at] ^ 32
+                std.sys.Fs.write(files[k].0, bad)?
+                std.r#test.assert_eq_str("file $k, byte $at of ${good.len()}", read_both(store.reader, files[1].1, files[1].2), "damaged")
+                // The piece says so itself, before the whole state is compared with anything.
+                assert !are_pieces_good(store.reader, files[k].0, k + 1, files[k].1)?
+            }
+            std.sys.Fs.write(files[k].0, good)?
+            std.r#test.assert_eq_str("file $k is whole again", read_both(store.reader, files[1].1, files[1].2), "right")
+            assert are_pieces_good(store.reader, files[k].0, k + 1, files[k].1)?
+        }
+    }
+}
+
+test "a state of more pieces than are read at once comes back" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("states")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let store = open_test(folder.join("node")?)?
+        defer Store.close(move store)
+        let start = test_state(1, 0)
+        let bytes = Vec.zeroed_u8(PIECES_AT_ONCE * PIECE + 5)
+        for i in 0..start.len() { bytes[i] = start[i] }
+        // Each piece says which one it is.
+        for i in 1..PIECES_AT_ONCE + 1 { bytes[i * PIECE + 3] = i.to_u8() }
+        let root = test_state_root(1, 0)
+        if store.reader.write_state_bytes(test_spec(), [9; 32], root, bytes)? is .Some(draft) { let _ = store.put_state(move draft)? }
+        std.r#test.assert_eq_str("17 pieces", read_both(store.reader, root, bytes), "right")
+    }
+}
