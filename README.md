@@ -45,8 +45,10 @@ All 97,952 published cases that eth-cl-rattle is tested with pass here too.
 | A private network: its settings, keys and first state, and a script that runs two nodes of finished programs in it | eth-cl-rattle v0.5.2 starts from it and gets final over the forks from Electra to Heze, with 100 % of blocks and votes. For 64 validators from the same words, ethereum-genesis-generator has the same proposers and payload committees ([more](docs/PRIVATE_NET.md)) |
 | A validator client: duties, checks, slashing protection, several nodes, exits, a key manager, from Electra to Izar | 1,601 of 1,601 tests of blocks and gossip have messages that it would have signed the same way (minimal, all forks). It also ran with a made-up network, and all its questions went to our own Beacon API with made-up answers behind it. With a node of eth-cl-rattle in a private network from Electra to Heze, all its blocks and votes got into the chain. In one that begins with Izar, those of the counted epochs did too. In three other epochs it was killed twelve times, and none of the 628 signatures in all blocks used a leaf a second time. That was a corrected node: v0.5.2 misses some of its blocks from some epochs after Gloas on ([why](docs/PRIVATE_NET.md#limits)) |
 | Izar's keys that sign, and their secrets for RANDAO | 630 of 636 values that the specs' code gave: keys and signatures, secrets and their tree, signing roots. The other six are bids, which only builders sign |
-| The Beacon API for validators, explorers and light clients, on an HTTP server of its own. No node stands behind it yet | 751 of 751 chains of `sanity`, `finality` and `random` (minimal) are answered as the files say, and the JSON of all containers agrees with the values of 63,482 of 63,482 cases of `ssz_static` (minimal) |
-| Everything else | Not there yet |
+| The Beacon API for validators, explorers and light clients, on an HTTP server of its own. A node answers with it, and a server for tests can too | 751 of 751 chains of `sanity`, `finality` and `random` (minimal) are answered as the files say, and the JSON of all containers agrees with the values of 63,482 of 63,482 cases of `ssz_static` (minimal) |
+| A node, `beacon node`: it starts from a checkpoint or from its own folder, follows the chain with an execution client, makes blocks and serves validators | In private networks with a second node of eth-cl-rattle or of its own kind, all blocks and votes got into the chain, from Electra to Heze and from Heze to Izar, also when one node was away for some epochs. Without validators it followed two public networks for an hour each: Hoodi without an execution client (305 of 305 heads), and `orb-devnet-1` with one (307 of 307) ([more](docs/DESIGN.md#the-network-and-a-node-that-follows-a-chain)) |
+| Fair shares for all peers, so that a few can't take what is there for everybody | There are none for this. Each of the limits has a test, and many were measured with a peer that does its worst ([all limits](docs/DESIGN.md#what-others-can-take-and-where-it-ends)) |
+| Not there yet | A node doesn't make the columns that it lacks from the others. From Izar on there are no builders. Validators never ran on a public network, no real relay was asked for a bid, and nothing ran for days |
 
 ## With other clients
 
@@ -112,6 +114,14 @@ blood build genesis.main -o genesis
 ./genesis network NEW-FOLDER
 tools/private_net/private_net.py --help
 ./beacon replay live CONFIG.yaml STATE.ssz PATH/TO/BLOCKS NEW_FOLDER
+```
+
+A node on the test network Hoodi, with an execution client beside it:
+
+```sh
+./beacon node --network hoodi --data-dir NEW-FOLDER --checkpoint-sync-url URL-OF-A-NODE-YOU-TRUST \
+    --execution-endpoint http://127.0.0.1:8551 --execution-jwt-secret FILE --api-port 5052
+./beacon node --help
 ```
 
 The program names each case that fails, and counts those that it can't run yet. `replay` and the tests of blocks use as many threads as `BLOOD_THREADS` says, or one for each CPU that they may run on.
