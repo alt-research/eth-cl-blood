@@ -1,0 +1,141 @@
+/// Whole nodes on this machine, of which one starts in the middle of the chain and gets what was before.
+namespace beacon
+
+/// The block that the later node starts from: the first one of an epoch, with some final epochs after it.
+priv const START_SLOT: u64 = 24
+
+/// A chain that gets final, with empty slots, and with blobs now and then.
+priv fn aged_world(fork: spec.Fork, last_slot: u64) -> (World, u64) needs { bls.Blst } fails { transition.Invalid } {
+    let w = World.new(fork)
+    errdefer World.release(move w)
+    let last: u64 = 0
+    for slot in 8..last_slot + 1 {
+        if slot % 11 == 5 { continue }
+        let is_full = fork >= .Gloas && w.made[last].slot < slot - 1
+        let votes: Vec<types.Attestation> = if slot == 8 { [] } else { w.all_votes(last, slot - 1, is_full)? }
+        last = w.build(last, slot, Wish { votes, blobs: if fork >= .Fulu && slot % 4 == 1 { 1 } else { 0 }, ..plain_wish() })?
+    }
+    (move w, last)
+}
+
+/// Opens the chain of a node that starts from a later block.
+priv fn open_later(folder: str, w: World, start: u64, setup: Setup, now_ms: u64) -> Option<Chain> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, bls.Blst, std.tasks.Tasks } {
+    let anchor = Anchor { state: share_state(w.made[start].state), block: w.made[start].signed.clone() }
+    let settings = Settings { state_epochs: 100, columns: needed_columns(w.network, setup.name, setup.groups), ..test_settings(w) }
+    let .Ok(pair) = move (try Chain.open(folder, settings, .Some(move anchor), [3; 32])) else { return .None }
+    let (chain, _) = move pair
+    chain.ahead_ms.store(now_ms.to_i64() - std.sys.Clock.wall().ns / 1_000_000, .Relaxed)
+    .Some(move chain)
+}
+
+/// What of the chain a node lacks: all blocks, their payloads, and the columns that it has to keep.
+priv fn lacks(chain: Chain, w: World, all: [Parcel], own: std.BitSet128) -> str needs { std.sys.Fs } {
+    for one in all {
+        let slot = one.signed.message.slot
+        let s = w.rules_at(slot)
+        if !((try chain.reader.get(.Block, one.root, 0)) is .Ok(.Some(bytes)) && bytes == ssz.encode(one.signed, s)) { return "the block of slot $slot" }
+        if one.envelope is .Some(envelope) { if !((try chain.reader.get(.Envelope, one.root, 0)) is .Ok(.Some(bytes)) && bytes == ssz.encode(envelope, s)) { return "the payload of slot $slot" } }
+        if one.columns.is_empty() { continue }
+        for index in numbers_in(own) { if !has_item(chain.reader, .Column, one.root, index) { return "column $index of slot $slot" } }
+    }
+    ""
+}
+
+/// How far a node says that its older blocks are, in the end.
+priv fn wait_for_older(chain: Chain) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let begun = clock_ms()
+    loop {
+        if chain.reader.value(OLDER) is .Some(bytes) && sync.Record.read(bytes) is .Some(record) && record.is_done { return true }
+        // Each part of them comes in another slot, of six seconds.
+        if clock_ms() - begun > 4 * LONGEST_SYNC_MS { return false }
+        nap(20)
+    }
+}
+
+/// The first node has the chain. The second one starts in the middle, and knows the first. The third one starts with the
+/// first block of all, and only knows the second. So what the third one gets of older blocks went through the second.
+priv fn hand_down(w: World, last: u64, place: str, has_third: bool) -> str
+    needs {
+        bls.Blst, kzg.Ckzg, secp256k1.Native, libp2p.quic.Engine, libp2p.node.Ends, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio
+        std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, Execution
+    } {
+    // The first one keeps all columns, so that it has those of the others.
+    let setups = [Setup { groups: 128, ..local_setup(w, 1, false) }, local_setup(w, 2, false), local_setup(w, 3, false)]
+    let now_ms = w.time_of(w.made[last].slot + 3, 100)
+    let all = w.parcels_for(setups)
+    let start = last
+    while w.made[start].slot > START_SLOT { start = w.made[start].parent }
+    let .Some(old) = move open_local("$place/old", w, setups[0], now_ms) else { return "the first chain can't be opened" }
+    defer Chain.close(move old)
+    let .Some(later) = move open_later("$place/later", w, start, setups[1], now_ms) else { return "the second chain can't be opened" }
+    defer Chain.close(move later)
+    let one = Signs.new()
+    defer Signs.release(move one)
+    let two = Signs.new()
+    defer Signs.release(move two)
+    let trouble = ""
+    scope {
+        let first = fork { try run_node(old, setups[0], one) }
+        // None of the many columns may get lost.
+        for one in all {
+            insist(old, .Block(one.signed.clone()))
+            if one.envelope is .Some(envelope) { insist(old, .Envelope(envelope.clone())) }
+            for column in one.columns { insist(old, .Column { column: column.clone(), subnet: column.index }) }
+        }
+        if !wait_for_head(old, w.made[last].root) { trouble = "the first node doesn't get to the end" }
+        let known: Vec<discv5.Record> = []
+        if (try discv5.Record.from_text(wait_for_record(one))) is .Ok(found) { known.push(found.clone()) }
+        let whole = Setup { trusted: known, ..setups[1].clone() }
+        let before = later.first_slot()
+        let second = fork { try run_node(later, whole, two) }
+        if trouble == "" && !wait_for_head(later, w.made[last].root) { trouble = "the second node doesn't get to the end" }
+        if trouble == "" && !wait_for_older(later) { trouble = "the second node has blocks from slot ${later.first_slot()} on" }
+        if trouble == "" {
+            trouble = lacks(later, w, all, needed_columns(w.network, setups[1].name, setups[1].groups))
+            if trouble != "" { trouble = "the second node lacks $trouble" }
+        }
+        if trouble == "" && (before < START_SLOT || later.first_slot() != 8) { trouble = "it said that it has all from slot $before on, and then from ${later.first_slot()} on" }
+        // Nobody else can give it the older ones.
+        if trouble == "" && has_third {
+            trouble = catch_up("$place/third", w, setups[2], wait_for_record(two), w.made[last].root, now_ms)
+            if trouble != "" { trouble = "the third node: $trouble" }
+        }
+        two.stop.store(true, .Release)
+        one.stop.store(true, .Release)
+        for end in [std.tasks.Task.join_ok(move second), std.tasks.Task.join_ok(move first)] { if trouble == "" { trouble = trouble_at_end(end, 0) } }
+    }
+    trouble
+}
+
+priv fn hand_down_in(fork: spec.Fork, has_third: bool)
+    needs {
+        bls.Blst, kzg.Ckzg, secp256k1.Native, libp2p.quic.Engine, libp2p.node.Ends, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random
+        std.sys.Stdio, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.r#test.Asserts, Execution
+    } fails { transition.Invalid, std.sys.IoError } {
+    let (w, last) = aged_world(fork, 60)?
+    defer World.release(move w)
+    let folder = std.r#test.TempDir.with_prefix("older")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    std.r#test.assert_eq_str("$fork", hand_down(w, last, folder.join("nodes")?, has_third), "")
+}
+
+@timeout(ms: 180_000)
+test "a node that starts in the middle gets the rest and hands it down: Electra" {
+    provide {
+        std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, bls.Blst, kzg.Ckzg, Nobody, libp2p.node.Ends, libp2p.ngtcp2.Live, secp256k1.Native
+    } { hand_down_in(.Electra, true)? }
+}
+
+@timeout(ms: 180_000)
+test "a node that starts in the middle gets the rest, with its columns: Fulu" {
+    provide {
+        std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, bls.Blst, kzg.Ckzg, Nobody, libp2p.node.Ends, libp2p.ngtcp2.Live, secp256k1.Native
+    } { hand_down_in(.Fulu, false)? }
+}
+
+@timeout(ms: 180_000)
+test "a node that starts in the middle gets the rest, with its payloads and columns: Gloas" {
+    provide {
+        std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, bls.Blst, kzg.Ckzg, Nobody, libp2p.node.Ends, libp2p.ngtcp2.Live, secp256k1.Native
+    } { hand_down_in(.Gloas, false)? }
+}
