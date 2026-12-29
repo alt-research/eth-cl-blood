@@ -877,12 +877,15 @@ Some numbers from tests with peers of our own on one machine, before and after t
 | Honest newcomers that get through meanwhile | | 20 of 20 |
 | Memory that 200 connections over QUIC can take | 3.2 GB | 256 MiB |
 | Honest nodes left in the book after 12,288 made-up records | 0 of 200 | 200 of 200 |
-| Time for 100 copies of a message of 10 MB, 469 KB when packed | 893 ms | 60 ms |
+| Time for 100 copies of a message of 10 MB, 469 KB when packed | 911 ms | 54 ms |
+| How long the API keeps somebody waiting if heads that never end have all places | 12.1 s | 2.0 s |
 | Lines about 100 wrong blocks that come within five slots | 100 | 41 |
 
 A call costs this side about 0.18 ms over TCP and 0.36 over QUIC. So before, 2,800 calls in a second kept a thread busy.
 
-What isn't limited: packets for discovery from many made-up addresses are looked at until the system drops them. Only that one task suffers. Whoever has thousands of addresses in many networks still gets a part of the places for each.
+Honest traffic costs as much as before, as far as this can be measured beside other programs. A gossip message that comes from 8 peers takes 18 µs instead of 19 (medians of three runs, which lay between 18 and 22), and answers go from one node to another with 431 MB/s instead of 436 (medians of 27 runs between 407 and 476).
+
+What isn't limited: packets for discovery from many made-up addresses are looked at until the system drops them. Only that one task suffers. Whoever has thousands of addresses in many networks still gets a part of the places for each. And while nothing is final, fork choice makes 16 states in an epoch for blocks on old branches and 4 for votes, for all peers together. Whoever uses them up keeps such blocks of others waiting until the next epoch. The node's own chain has a share of its own.
 
 ## Payloads
 
