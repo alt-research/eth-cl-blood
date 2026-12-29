@@ -320,7 +320,7 @@ class Watch:
             if i in self.away:
                 continue
             groups = int(node.beacon("/eth/v1/node/identity")["data"]["metadata"].get("custody_group_count", 0))
-            lacking, wrong, other, least = [], [], [], 128
+            lacking, wrong, other, least, asked = [], [], [], 128, 0
             for slot, (root, version, hashes) in wanted.items():
                 if version != "electra":
                     data = node.bytes(f"/eth/v1/debug/beacon/data_column_sidecars/{root}")
@@ -331,13 +331,16 @@ class Watch:
                     for index, column in columns.items():
                         if seen.setdefault((slot, index), column) != column:
                             other.append(f"{slot}/{index}")
+                    # Fewer aren't enough for the blobs.
                     if len(columns) < 64:
                         continue
+                asked += 1
                 answer = node.beacon(f"/eth/v1/beacon/blobs/{root}", timeout=30)
                 found = ["0x" + hashlib.sha256(bytes.fromhex(blob[2:])).hexdigest() for blob in (answer or {"data": []})["data"]]
                 if found != hashes:
                     wrong.append(slot)
-            print(f"node {node.number} keeps {groups} columns, and has {least} or more of each block; it gives back the blobs of {len(wanted) - len(wrong)} of {len(wanted)} blocks as they were sent")
+            print(f"node {node.number} keeps {groups} columns, and has {least} or more of each block"
+                  + (f"; it gives back the blobs of {asked - len(wrong)} of {asked} blocks as they were sent" if asked else ", too few for the blobs"))
             for what, slots in (("lacks columns of the blocks", lacking), ("doesn't give back the blobs of the blocks", wrong), ("has other columns than another node", other)):
                 if slots:
                     bad.append(f"node {node.number} {what} {slots}")
