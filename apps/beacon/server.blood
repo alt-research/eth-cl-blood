@@ -12,19 +12,30 @@ priv const BURST_BYTES: u64 = 256 << 10
 priv const LONGEST_WAIT_MS: u64 = 180_000
 /// The most that one step gives to the network for all peers together.
 priv const MOST_STEP_BYTES: u64 = 8 << 20
-/// The most answers that are open at the same time, for all peers.
-priv const MOST_ANSWERS: u64 = 128
+/// The most answers that are open at the same time, for all peers. If there are so many, a peer that has fewer than
+/// another one takes the place of one of its. There are more places than peers, so each has at least one.
+priv const MOST_ANSWERS: u64 = 512
+/// Chunks that were read but were too much for the last time may have so many bytes together. Others are read again.
+priv const MOST_SPARE_BYTES: u64 = 64 << 20
 /// A peer that asks for more than it may waits for its answers, but nobody waits longer than this.
 priv const MOST_WAIT_MS: u64 = 10_000
 /// How long the task waits if there is nothing to do, in milliseconds.
 priv const SERVER_WAIT_MS: u64 = 500
 
-/// Something on disk.
+/// Something on disk: a block, a payload, or some of a block's columns.
 @derive(Copy)
 priv struct Piece {
     kind: storage.Kind
     root: [u8; 32]
-    index: u64
+    columns: std.BitSet128
+}
+
+priv fn whole(kind: storage.Kind, root: [u8; 32]) -> Piece { Piece { kind, root, columns: std.BitSet128.empty() } }
+
+/// The first of some columns.
+priv fn first_column(columns: std.BitSet128) -> Option<u64> {
+    let (low, high) = columns.bits()
+    if low != 0 { .Some(low.trailing_zeros()) } else if high != 0 { .Some(64 + high.trailing_zeros()) } else { .None }
 }
 
 /// An answer that isn't finished.
@@ -36,7 +47,7 @@ priv struct Serving {
     next: u64
     /// The next chunk, if it was read already but was too much for the last time.
     kept: Option<Vec<u8>>
-    /// Whether the next piece is counted in what the peer may ask for.
+    /// Whether the next chunk is counted in what the peer may ask for.
     is_paid: bool
     /// Nothing more is sent before this time, since the peer has asked for much.
     from: u64
@@ -56,7 +67,7 @@ pub struct Server {
     first_slot: u64
     servings: Vec<Serving>
     guests: Vec<Guest>
-    /// Which answer is the next one's turn.
+    /// Which peer comes first the next time.
     turn: u64
     pub commands: Vec<libp2p.node.Command>
 }
@@ -81,7 +92,7 @@ priv fn refusal(conn: libp2p.node.Conn, stream: u32, code: libp2p.reqresp.Code, 
 }
 
 pub fn Server.begin(mut sv: Server, conn: libp2p.node.Conn, stream: u32, protocol: libp2p.reqresp.Protocol, bytes: [u8], reader: storage.Reader, view: View, now: u64) {
-    if sv.servings.len() >= MOST_ANSWERS {
+    if sv.servings.len() >= MOST_ANSWERS && !sv.make_room(conn) {
         sv.commands.push(refusal(conn, stream, .RateLimited, "too many are asking"))
         return
     }
@@ -132,13 +143,13 @@ priv fn pieces_of(s: spec.Spec, protocol: libp2p.reqresp.Protocol, bytes: [u8], 
             let most = libp2p.reqresp.most_chunks(s, protocol, bytes)?
             let range: libp2p.reqresp.BlocksByRange = ssz.Ssz.read(s, bytes)?
             let .Some((from, count)) = known_range(range.start_slot, std.num.min<u64>(range.count, most), first) else { return .None }
-            for root in chain_roots(reader, view, from, count) { pieces.push(Piece { kind: .Block, root, index: 0 }) }
+            for root in chain_roots(reader, view, from, count) { pieces.push(whole(.Block, root)) }
         }
         .PayloadsByRange => {
             let most = libp2p.reqresp.most_chunks(s, protocol, bytes)?
             let range: libp2p.reqresp.SlotRange = ssz.Ssz.read(s, bytes)?
             let .Some((from, count)) = known_range(range.start_slot, std.num.min<u64>(range.count, most), first) else { return .None }
-            for root in chain_roots(reader, view, from, count) { if !reader.indices(.Envelope, root).is_empty() { pieces.push(Piece { kind: .Envelope, root, index: 0 }) } }
+            for root in chain_roots(reader, view, from, count) { if !reader.indices(.Envelope, root).is_empty() { pieces.push(whole(.Envelope, root)) } }
         }
         .ColumnsByRange => {
             let range: libp2p.reqresp.ColumnsByRange = ssz.Ssz.read(s, bytes)?
@@ -147,11 +158,11 @@ priv fn pieces_of(s: spec.Spec, protocol: libp2p.reqresp.Protocol, bytes: [u8], 
         }
         .BlocksByRoot => {
             let roots: ssz.Seq<[u8; 32], libp2p.reqresp.RequestedBlocks> = ssz.Ssz.read(s, bytes)?
-            for root in roots.items { if !reader.indices(.Block, root).is_empty() { pieces.push(Piece { kind: .Block, root, index: 0 }) } }
+            for root in roots.items { if !reader.indices(.Block, root).is_empty() { pieces.push(whole(.Block, root)) } }
         }
         .PayloadsByRoot => {
             let roots: ssz.Seq<[u8; 32], libp2p.reqresp.RequestedPayloads> = ssz.Ssz.read(s, bytes)?
-            for root in roots.items { if !reader.indices(.Envelope, root).is_empty() { pieces.push(Piece { kind: .Envelope, root, index: 0 }) } }
+            for root in roots.items { if !reader.indices(.Envelope, root).is_empty() { pieces.push(whole(.Envelope, root)) } }
         }
         .ColumnsByRoot => {
             let ids: ssz.Seq<types.DataColumnsByRootIdentifier, libp2p.reqresp.RequestedColumns> = ssz.Ssz.read(s, bytes)?
@@ -160,7 +171,7 @@ priv fn pieces_of(s: spec.Spec, protocol: libp2p.reqresp.Protocol, bytes: [u8], 
         .BlocksByHead => {
             let most = libp2p.reqresp.most_chunks(s, protocol, bytes)?
             let wanted: libp2p.reqresp.BlocksByHead = ssz.Ssz.read(s, bytes)?
-            for root in chain_before(reader, view, wanted.beacon_root, most) { pieces.push(Piece { kind: .Block, root, index: 0 }) }
+            for root in chain_before(reader, view, wanted.beacon_root, most) { pieces.push(whole(.Block, root)) }
             if pieces.is_empty() && most > 0 { return .None }
         }
         _ => return .None,
@@ -169,8 +180,9 @@ priv fn pieces_of(s: spec.Spec, protocol: libp2p.reqresp.Protocol, bytes: [u8], 
 }
 
 priv fn push_columns(mut pieces: Vec<Piece>, reader: storage.Reader, root: [u8; 32], wanted: [u64]) {
-    let there = reader.indices(.Column, root)
-    for index in wanted { if there.contains(index) { pieces.push(Piece { kind: .Column, root, index }) } }
+    let columns = std.BitSet128.empty()
+    for index in reader.indices(.Column, root) { if index < 128 && wanted.any({ one => one == index }) { let _ = columns.set(index) } }
+    if !columns.is_empty() { pieces.push(Piece { kind: .Column, root, columns }) }
 }
 
 /// A block and those before it, from new to old.
@@ -201,40 +213,83 @@ priv fn chain_before(reader: storage.Reader, view: View, from: [u8; 32], most: u
     roots
 }
 
-/// Gives the network the next parts of the answers whose time has come, and says how much that was.
-pub fn Server.work(mut sv: Server, reader: storage.Reader, now: u64) -> u64 needs { std.sys.Fs } {
-    let bytes: u64 = 0
-    let left = sv.servings.len()
-    while left > 0 && !sv.servings.is_empty() && bytes < MOST_STEP_BYTES {
-        left -= 1
-        let i = sv.turn % sv.servings.len()
-        sv.turn = i + 1
-        let sent: Option<u64> = .Some(0)
-        if sv.servings[i].waits_since is .Some(since) {
-            if now >= since + LONGEST_WAIT_MS {
-                sv.commands.push(refusal(sv.servings[i].conn, sv.servings[i].stream, .ServerError, "it takes too long"))
-                sent = .None
-            }
-        } else if now >= sv.servings[i].from { sent = sv.go_on(i, reader, now) }
-        if sent is .Some(size) { bytes += size } else {
-            let _ = sv.servings.try_remove(i)
-            sv.turn = i
+/// How many answers each connection has, by its place among them.
+priv fn Server.counts(sv: Server) -> Vec<u64> {
+    let counts: Vec<u64> = []
+    for one in sv.servings {
+        while counts.len() <= one.conn.place.to_u64() { counts.push(0) }
+        counts[one.conn.place.to_u64()] += 1
+    }
+    counts
+}
+
+/// Has the peer with the most answers give up its last one. Not if it has hardly more than the one that asks.
+priv fn Server.make_room(mut sv: Server, conn: libp2p.node.Conn) -> bool {
+    let counts = sv.counts()
+    let most = 1 + (if conn.place.to_u64() < counts.len() { counts[conn.place.to_u64()] } else { 0 })
+    let last: Option<u64> = .None
+    for i in 0..sv.servings.len() {
+        let count = counts[sv.servings[i].conn.place.to_u64()]
+        if count > most || count == most && last.is_some() {
+            most = count
+            last = .Some(i)
         }
     }
+    let .Some(i) = last else { return false }
+    sv.commands.push(refusal(sv.servings[i].conn, sv.servings[i].stream, .RateLimited, "too many are asking"))
+    let _ = sv.servings.try_remove(i)
+    true
+}
+
+/// The answers that can go on, in the order of their turns: first one of each peer, then a second one of those that
+/// have more, and so on. So a peer with many answers holds nobody else up.
+priv fn Server.in_turn(sv: Server, now: u64) -> Vec<u64> {
+    let rounds: Vec<u64> = []
+    let list: Vec<(u64, u64)> = []
+    for i in 0..sv.servings.len() {
+        if sv.servings[i].waits_since.is_some() || sv.servings[i].from > now { continue }
+        let place = sv.servings[i].conn.place.to_u64()
+        while rounds.len() <= place { rounds.push(0) }
+        let seat = if place >= sv.turn { place - sv.turn } else { place + (1 << 32) - sv.turn }
+        list.push(((rounds[place] << 33) + seat, i))
+        rounds[place] += 1
+    }
+    list.sort_by { a, b => a.0.cmp(b.0) }
+    list.map({ one => one.1 })
+}
+
+/// Gives the network the next parts of the answers whose time has come, and says how much that was.
+pub fn Server.work(mut sv: Server, reader: storage.Reader, now: u64) -> u64 needs { std.sys.Fs } {
+    for one in sv.servings {
+        if one.waits_since is .Some(since) { if now >= since + LONGEST_WAIT_MS { sv.commands.push(refusal(one.conn, one.stream, .ServerError, "it takes too long")) } }
+    }
+    sv.servings.retain() { one => match one.waits_since { .Some(since) => now < since + LONGEST_WAIT_MS, .None => true } }
+    let bytes: u64 = 0
+    let ended: Vec<u64> = []
+    for i in sv.in_turn(now) {
+        if bytes >= MOST_STEP_BYTES { break }
+        sv.turn = sv.servings[i].conn.place.to_u64() + 1
+        let (size, is_over) = sv.go_on(i, reader, now)
+        bytes += size
+        if is_over { ended.push(i) }
+    }
+    ended.sort_u64()
+    while ended.try_pop() is .Some(i) { let _ = sv.servings.try_remove(i) }
     bytes
 }
 
-/// Sends more of an answer, and gives how much that was. `None` if that was the end of it.
-pub fn Server.go_on(mut sv: Server, i: u64, reader: storage.Reader, now: u64) -> Option<u64> needs { std.sys.Fs } {
+/// Sends more of an answer, and gives how much that was, and whether it was the end of it.
+pub fn Server.go_on(mut sv: Server, i: u64, reader: storage.Reader, now: u64) -> (u64, bool) needs { std.sys.Fs } {
     let conn = sv.servings[i].conn
     let stream = sv.servings[i].stream
     let sent: u64 = 0
     loop {
         if sv.servings[i].next >= sv.servings[i].pieces.len() {
             sv.commands.push(.EndResponse { conn, stream })
-            return .None
+            return (sent, true)
         }
         let piece = sv.servings[i].pieces[sv.servings[i].next]
+        let index = first_column(piece.columns) ?? 0
         if !sv.servings[i].is_paid {
             // Each chunk counts once, however often it has to wait.
             sv.servings[i].is_paid = true
@@ -243,17 +298,17 @@ pub fn Server.go_on(mut sv: Server, i: u64, reader: storage.Reader, now: u64) ->
         if sv.servings[i].from > now { break }
         let chunk = std.mem.take(mut sv.servings[i].kept)
         if chunk is .None {
-            chunk = match move (try reader.get(piece.kind, piece.root, piece.index)) {
+            chunk = match move (try reader.get(piece.kind, piece.root, index)) {
                 .Ok(found) => found,
                 .Err(_) => {
                     sv.commands.push(refusal(conn, stream, .ServerError, "it can't be read"))
-                    return .None
+                    return (sent, true)
                 }
             }
         }
         if move chunk is .Some(bytes) {
             if sent > 0 && sent + bytes.len() > BURST_BYTES {
-                sv.servings[i].kept = .Some(bytes)
+                if sv.kept() + bytes.len() <= MOST_SPARE_BYTES { sv.servings[i].kept = .Some(bytes) }
                 break
             }
             let digest = sv.station.era_at_slot(reader.slot_of(piece.root) ?? 0).digest
@@ -261,11 +316,24 @@ pub fn Server.go_on(mut sv: Server, i: u64, reader: storage.Reader, now: u64) ->
             sv.commands.push(.Respond { conn, stream, digest, ssz: bytes })
         }
         // Else it was too old in the meantime.
-        sv.servings[i].next += 1
+        sv.servings[i].go_past(index)
         sv.servings[i].is_paid = false
     }
     if sent > 0 { sv.servings[i].waits_since = .Some(now) }
-    .Some(sent)
+    (sent, false)
+}
+
+/// Goes on to the next chunk, which is another column or the next piece.
+priv fn Serving.go_past(mut one: Serving, index: u64) {
+    let _ = one.pieces[one.next].columns.clear(index)
+    if one.pieces[one.next].columns.is_empty() { one.next += 1 }
+}
+
+/// How many bytes were read already for the next time.
+priv fn Server.kept(sv: Server) -> u64 {
+    let bytes: u64 = 0
+    for one in sv.servings { if one.kept is .Some(chunk) { bytes += chunk.len() } }
+    bytes
 }
 
 /// When a peer may have the next chunk.

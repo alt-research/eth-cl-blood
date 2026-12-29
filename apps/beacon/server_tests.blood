@@ -310,3 +310,93 @@ test "blocks of any size get to a slow peer, also right after small ones" {
         for i in 0..12 { assert cable.chunks[i] == 100 + i }
     }
 }
+
+/// Connections of peers, each at its own place.
+priv fn some_conns(count: u64) -> Option<Vec<libp2p.node.Conn>> needs { secp256k1.Native } {
+    let .Some(host) = move test_host(9, spec.Spec.mainnet(.Fulu), []) else { return .None }
+    let conns: Vec<libp2p.node.Conn> = []
+    for _ in 0..count { conns.push(host.dial(libp2p.Multiaddr.from_tcp(std.sys.SocketAddr.localhost(9000)), .None, [1; 32], 0)) }
+    .Some(conns)
+}
+
+/// The peers that got something, or were refused, in one step.
+priv fn served(mut sv: Server, conns: [libp2p.node.Conn]) -> (Vec<u64>, Vec<u64>) {
+    let (sent, refused): (Vec<u64>, Vec<u64>) = ([], [])
+    for command in std.mem.take(mut sv.commands) {
+        for i in 0..conns.len() {
+            match command {
+                .Respond { conn, .. } => if conn == conns[i] { sent.push(i) },
+                .Refuse { conn, .. } => if conn == conns[i] { refused.push(i) },
+                _ => {}
+            }
+        }
+    }
+    (sent, refused)
+}
+
+test "a few peers with many requests leave room and turns for others" {
+    provide { bls.Blst, secp256k1.Native, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let w = World.new(.Electra)
+        defer World.release(move w)
+        let store = heavy_store([HEAVIEST])?
+        defer storage.Store.close(move store)
+        let station = station_of(w, 0)
+        let view = heavy_view(w)?
+        let .Some(conns) = some_conns(60) else { fail std.NotFound {} }
+        let sv = Server.new(station, 100)
+        let root = root_at(100).to_vec()
+        // Forty have as many requests open as a peer may have, and then twenty others ask for something once.
+        for stream in 0..14u32 { for i in 0..40u64 { sv.hear(.Asked { conn: conns[i], stream, protocol: .BlocksByRoot, ssz: root.clone() }, store.reader, view, 0) } }
+        let (_, refused) = served(mut sv, conns)
+        std.r#test.assert_msg(sv.servings.len() == MOST_ANSWERS && refused.len() == 40 * 14 - MOST_ANSWERS, "${sv.servings.len()} open, ${refused.len()} refused")
+        for i in 40..60u64 { sv.hear(.Asked { conn: conns[i], stream: 1, protocol: .BlocksByRoot, ssz: root.clone() }, store.reader, view, 0) }
+        let (_, refused) = served(mut sv, conns)
+        assert refused.len() == 20 && refused.all({ i => i < 40 }) && sv.servings.len() == MOST_ANSWERS
+        // Whoever has as many as others takes nobody's place.
+        sv.hear(.Asked { conn: conns[0], stream: 99, protocol: .BlocksByRoot, ssz: root.clone() }, store.reader, view, 0)
+        assert served(mut sv, conns).1 == [0]
+        // Each step has room for three blocks. All sixty get one before anybody gets a second one.
+        let order: Vec<u64> = []
+        while order.len() < 60 {
+            let _ = sv.work(store.reader, 0)
+            let (sent, _) = served(mut sv, conns)
+            assert sent.len() == 3
+            for i in sent { order.push(i) }
+        }
+        order.sort_u64()
+        for i in 0..60u64 { assert order[i] == i }
+    }
+}
+
+test "an answer with many columns takes up little" {
+    provide { bls.Blst, secp256k1.Native, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        let w = World.new(.Fulu)
+        defer World.release(move w)
+        let _ = std.sim.Disk.run(.Reset)?
+        let store = storage.Store.open("/disk", [7; 32], storage.Windows { blocks: 1000, columns: 1000, states: 1000 })?
+        defer storage.Store.close(move store)
+        let noise: Vec<u8> = Vec.filled(200, 1)
+        for slot in 100u64..228 {
+            let items: Vec<storage.Item> = [storage.Item.block(root_at(slot), heavy_block(noise, slot))?]
+            for index in 0..128u64 { items.push(storage.Item.of(.Column, root_at(slot), slot, index, [slot.to_u8(), 0, index.to_u8()])) }
+            let _ = store.put(items)?
+        }
+        store.finalize(227, root_at(227), [])?
+        let view = heavy_view(w)?
+        let .Some(conns) = some_conns(1) else { fail std.NotFound {} }
+        let sv = Server.new(station_of(w, 0), 100)
+        let range: Vec<u8> = []
+        for number in [100u64, 128] { push_u64(mut range, number) }
+        for byte in [20u8, 0, 0, 0] { range.push(byte) }
+        // The last one first, and one of them twice.
+        for column in 0..127u64 { push_u64(mut range, 127 - column) }
+        push_u64(mut range, 5)
+        sv.hear(.Asked { conn: conns[0], stream: 1, protocol: .ColumnsByRange, ssz: range }, store.reader, view, 0)
+        assert sv.servings.len() == 1 && sv.servings[0].pieces.len() == 128 && sv.servings[0].pieces[0].columns.count_ones() == 127
+        let _ = sv.work(store.reader, 0)
+        let indices: Vec<u8> = []
+        for command in sv.commands { if command is .Respond { ssz, .. } { if ssz[0] == 100 { indices.push(ssz[2]) } } }
+        assert indices.len() == 127
+        for i in 0..127u64 { assert indices[i].to_u64() == i + 1 }
+    }
+}
