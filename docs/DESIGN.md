@@ -560,7 +560,7 @@ In the 61 minutes above, what was in use went up and down between 109 and 142 Mi
 | Votes, signatures and blocks that are handed in | The chain, as with messages of peers: they go through the same checks. The one who asks hears whether it was taken, known, refused or not usable yet |
 | A block to sign | The `Kitchen` |
 
-From a third of a slot before each slot on, the kitchen moves the head's state on to it. If the proposer is one that has said who gets its fees, it has the execution client build. When the validator asks, only the votes have to be chosen and the payload has to be fetched. If the head has changed since, it begins again. The client gets at least half a second, or a twentieth of a slot if slots are short.
+From a third of a slot before each slot on, the kitchen moves the head's state on to it. If the proposer is one that has said who gets its fees, it has the execution client build. When the validator asks, only the votes have to be chosen and the payload has to be fetched. If the head has changed since, it begins again. The client gets at least half a second, or a twentieth of a slot if slots are short. Once the kitchen works for the next slot, a request for the current one is refused: its block would come too late, and the next one would lose its payload.
 
 A signed block goes to the chain first. It is published as soon as the checks for gossip are done, and its columns follow, since they take longer to make. With `broadcast_validation=consensus`, nothing goes out before the block is in the chain. The answer is 202 if a block went out and this node can't use it.
 
@@ -1085,6 +1085,8 @@ The builder specs have 19 examples, each in SSZ and JSON. Answers read from both
 **Nobody waits for the slow one.** Each kind of duty has a task of its own, and each node two. A question goes to the best node. The next one is asked too once it has failed, or after 400 ms, and for blocks after 1.5 s. The first answer that passes the checks counts. What was signed goes to all nodes at the same time.
 
 **Duties that come late.** Who proposes in an epoch is only fixed ahead from Fulu on, and the first payload committees of Gloas are drawn when it begins. So the first slot of an epoch may be there before anybody can say who has to do something in it. Whoever does duties of that kind waits until it's known, or until the slot is over, and what may be due at once is asked for first. If a new head changes who proposes in the slot that is running, the new proposer still gets their turn. What nobody can know yet isn't asked for. The slot 0 has the block that the chain began with, so nobody proposes there.
+
+**Duties that change.** A node says with each new head which blocks decide about this epoch and the next. If an answer hangs on another block, it is asked for again: that happens after a fork of the chain, and also when a node has given it before it had the last blocks. From Fulu on, the proposers hang on the same block as the votes. Only the second version of the API names that block with them, and it is used from Gloas on. Before, the proposers are asked for again whenever the votes are.
 
 **When no blocks come.** A head a few slots old is no fault of the node if no other one knows of a newer block. If validators stopped then, no block would ever come again. So a node that lags behind another one is asked after it, and one that is more than 8 slots behind the clock is asked only if there is no better one. A node that still has to catch up refuses by itself.
 
