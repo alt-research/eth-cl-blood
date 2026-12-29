@@ -1,0 +1,269 @@
+/// Final blocks on disk of which less than half of the columns are here, so nothing can be made of these: what the chain
+/// has fetched from other nodes for them.
+///
+/// Such blocks come about if a node is told to keep more columns than before, or if some of its files are gone or damaged.
+/// The task that makes columns looks for them, a few at a time from the newest to the oldest whose columns others have to
+/// keep. The chain tells the front of them (`filling.blood`), which asks other nodes. What comes goes back to that task: it
+/// has the disk with the blocks and the numbers for proofs, and it is alone on one thread, so new blocks don't wait for this.
+/// Only what belongs to the block and is right goes to the disk, and to nobody else.
+///
+/// If half of the columns are here in the end, the rest is made of these (`gaps.blood`). Blocks for which nobody had enough
+/// come once more after one, two, four and eight epochs. After that only a new start looks at them again. Nothing of all this
+/// is on disk but the columns themselves, so a start begins anew with what is still missing.
+namespace beacon
+
+/// How many blocks are looked for at once, and how many bytes their missing columns may have together. One always fits.
+priv const MOST_SOUGHT: u64 = 8
+priv const MOST_SOUGHT_BYTES: u64 = 16 << 20
+/// How many slots the task goes through before it looks whether there is something newer to do.
+priv const SLOTS_AT_ONCE: u64 = 64
+/// How often blocks come again that nobody had enough for.
+priv const MOST_ROUNDS: u64 = 4
+/// The longest pause after blocks for which nothing came, in slots.
+priv const LONGEST_PAUSE: u64 = 8
+
+/// A final block that lacks columns.
+@derive(Copy, Eq)
+pub struct Sought {
+    root: [u8; 32]
+    slot: u64
+    blobs: u64
+    /// All that are on disk, and those of the node's own that aren't.
+    here: std.BitSet128
+    missing: std.BitSet128
+}
+
+/// What the task shall look for.
+pub struct Seek {
+    wanted: std.BitSet128
+    /// The first slot whose columns others have to keep.
+    oldest: u64
+    /// Slots whose blocks may have half of their columns now.
+    ripe: Vec<u64>
+    /// Whether to begin with the newest block once more.
+    is_anew: bool
+}
+
+/// Columns that one peer has sent, with the roots of their blocks.
+pub struct Haul {
+    /// How the front calls the request.
+    number: u64
+    columns: Vec<([u8; 32], types.DataColumnSidecar)>
+}
+
+/// Right columns of a block.
+pub struct Found {
+    root: [u8; 32]
+    slot: u64
+    columns: Vec<MadeColumn>
+}
+
+/// What the task says of a haul.
+pub struct Sifted {
+    number: u64
+    right: Vec<Found>
+    /// Whether some weren't.
+    has_wrong: bool
+}
+
+/// What came of the blocks that the front has asked for.
+pub struct Filled {
+    /// The slots of blocks of which half is here now, but not all.
+    ripe: Vec<u64>
+    /// How many blocks have less than that.
+    lost: u64
+    /// How many blocks have got something, and how many columns came for them.
+    blocks: u64
+    columns: u64
+}
+
+/// How far the chain is with this.
+priv struct Refill {
+    /// Whether the task is looking for blocks, or the front has some.
+    is_out: bool = false
+    due_ms: u64 = 0
+    pause: u64 = 1
+    ripe: Vec<u64> = []
+    /// What waits for the task, and whether it has something of that. The front asks for no more than has room here.
+    hauls: Vec<Haul> = []
+    is_sifting: bool = false
+    /// How many blocks nobody had enough for since the last round began, how many rounds there were, and when the next one begins.
+    lost: u64 = 0
+    rounds: u64 = 0
+    round_ms: Option<u64> = .None
+}
+
+/// How long a column is in SSZ at most.
+priv fn largest_column(blobs: u64) -> u64 { 1024 + blobs * (2048 + 48 + 48) }
+
+// ── The chain ──
+
+/// Whether there is time for final blocks: while the node catches up, all else goes first. And what is still on its way to the
+/// disk isn't missing.
+pub fn Desk.has_time_for_past(d: Desk) -> bool {
+    d.mill.repairing is .None && d.head.slot.saturating_add(d.network.slots_per_epoch) >= d.slot && d.writes_done >= d.writes_out
+}
+
+/// Has the task check what a peer has sent.
+pub fn Desk.begin_sift(mut d: Desk) -> bool {
+    if d.mill.refill.is_sifting || d.mill.repairing is .Some(_) { return false }
+    let .Some(haul) = d.mill.refill.hauls.try_remove(0) else { return false }
+    d.mill.refill.is_sifting = true
+    d.out.jobs.push(.Sift(haul))
+    true
+}
+
+/// Has the task look for the next blocks that others have to help with.
+pub fn Desk.begin_seek(mut d: Desk) -> bool {
+    if d.mill.refill.is_out || d.now_ms < d.mill.refill.due_ms || d.fork_of(d.slot) < .Fulu || !d.has_time_for_past() { return false }
+    let is_anew = d.mill.refill.round_ms is .Some(due) && d.now_ms >= due
+    if is_anew {
+        d.mill.refill.round_ms = .None
+        d.mill.refill.rounds += 1
+        d.mill.refill.lost = 0
+    }
+    d.mill.refill.is_out = true
+    let ripe = std.mem.take(mut d.mill.refill.ripe)
+    d.out.jobs.push(.Seek(Seek { wanted: d.columns, oldest: storage.Keep.required(d.network, d.slot).columns, ripe, is_anew }))
+    true
+}
+
+/// Takes the blocks that the task has found. `is_all` says that there are no more.
+pub fn Desk.take_sought(mut d: Desk, move blocks: Vec<Sought>, is_all: bool) {
+    d.mill.look_ms = 0
+    if !blocks.is_empty() { return d.say(.Sought { blocks }) }
+    d.mill.refill.is_out = false
+    if !is_all { return }
+    d.mill.refill.due_ms = d.now_ms + d.network.slot_duration_ms
+    if d.mill.refill.lost == 0 || d.mill.refill.rounds >= MOST_ROUNDS || d.mill.refill.round_ms is .Some(_) { return }
+    d.mill.refill.round_ms = .Some(d.now_ms + (d.network.slots_per_epoch * d.network.slot_duration_ms << d.mill.refill.rounds))
+}
+
+pub fn Desk.take_haul(mut d: Desk, move haul: Haul) {
+    d.mill.look_ms = 0
+    d.mill.refill.hauls.push(haul)
+}
+
+/// Puts what was right on disk, and tells the front what that was.
+pub fn Desk.take_sifted(mut d: Desk, move sifted: Sifted) {
+    let Sifted { number, right, has_wrong } = move sifted
+    d.mill.look_ms = 0
+    d.mill.refill.is_sifting = false
+    let items: Vec<storage.Item> = []
+    let taken: Vec<([u8; 32], std.BitSet128)> = []
+    for found in move right {
+        let indices = std.BitSet128.empty()
+        for column in move found.columns {
+            if !d.columns.get(column.index) { continue }
+            let _ = indices.set(column.index)
+            items.push(storage.Item.of(.Column, found.root, found.slot, column.index, column.bytes))
+        }
+        taken.push((found.root, indices))
+    }
+    d.mill.counts.fetched_columns += items.len()
+    if !items.is_empty() {
+        d.write(.Items(items))
+        d.out.is_new = true
+    }
+    d.say(.Sifted { number, taken, has_wrong })
+}
+
+/// Hears that the front is done with the last blocks. If nothing at all came for them, the next ones wait longer each time.
+pub fn Desk.take_filled_up(mut d: Desk, move filled: Filled) {
+    let Filled { ripe, lost, blocks, columns } = move filled
+    d.mill.look_ms = 0
+    d.mill.refill.is_out = false
+    d.mill.refill.lost += lost
+    d.mill.counts.lost_blocks += lost
+    if !ripe.is_empty() { d.mill.gaps_ms = 0 }
+    d.mill.refill.ripe = ripe
+    if columns > 0 {
+        d.mill.refill.pause = 1
+        d.out.lines.push("got $columns columns of $blocks final blocks from others${if lost > 0 { ", and $lost still have too few" } else { "" }}")
+    } else {
+        d.mill.refill.due_ms = d.now_ms + d.mill.refill.pause * d.network.slot_duration_ms
+        d.mill.refill.pause = std.num.min<u64>(2 * d.mill.refill.pause, LONGEST_PAUSE)
+    }
+}
+
+// ── The task ──
+
+/// The next final blocks that have less than half of the columns and lack some of the wanted ones, the newest first. Also
+/// whether there was nothing more to look at. If blocks have none at all, only they themselves say whether they should.
+pub fn Walk.next_short(mut walk: Walk, reader: storage.Reader, network: spec.Spec, wanted: std.BitSet128, oldest: u64) -> (Vec<Sought>, bool) needs { std.sys.Fs } {
+    walk.widen(reader, oldest)
+    let damaged = reader.damaged()
+    let found: Vec<Sought> = []
+    let bytes: u64 = 0
+    for _ in 0..SLOTS_AT_ONCE {
+        let .Some((first, slot)) = walk.left.try_pop() else { return (found, true) }
+        let low = std.num.max<u64>(first, oldest)
+        if slot < low { continue }
+        if slot > low { walk.left.push((low, slot - 1)) }
+        for root in reader.roots_at(slot) {
+            let .Some(one) = sought_at(reader, network, root, slot, wanted, damaged) else { continue }
+            let size = one.missing.count_ones() * largest_column(one.blobs)
+            if !found.is_empty() && bytes + size > MOST_SOUGHT_BYTES {
+                walk.left.push((slot, slot))
+                return (found, false)
+            }
+            bytes += size
+            found.push(one)
+        }
+        if found.len() >= MOST_SOUGHT { break }
+    }
+    (found, false)
+}
+
+/// A block if it should have more columns than can be made of those that are here.
+priv fn sought_at(reader: storage.Reader, network: spec.Spec, root: [u8; 32], slot: u64, wanted: std.BitSet128, damaged: Vec<(storage.Kind, [u8; 32], u64)>) -> Option<Sought> needs { std.sys.Fs } {
+    let fork = network.fork_at(slot / network.slots_per_epoch)
+    if fork < .Fulu { return .None }
+    let here = std.BitSet128.empty()
+    for index in reader.indices(.Column, root) { if !damaged.contains((storage.Kind.Column, root, index)) { let _ = here.set(index) } }
+    let missing = wanted.difference(here)
+    // A node that keeps less than half of them makes none for final blocks.
+    if missing.is_empty() || here.count_ones() >= HALF && wanted.count_ones() >= HALF { return .None }
+    // If a payload never came, its columns needn't have come either.
+    if fork >= .Gloas && here.is_empty() && reader.indices(.Envelope, root).is_empty() { return .None }
+    let read: Result<Option<types.SignedBeaconBlock>, storage.Trouble> = try reader.read<types.SignedBeaconBlock>(network, .Block, root, 0)
+    let .Ok(.Some(signed)) = read else { return .None }
+    let blobs = commitments_in(signed.message, fork).len()
+    if blobs == 0 { return .None }
+    .Some(Sought { root, slot, blobs, here, missing })
+}
+
+/// Which columns of a haul belong to their blocks on disk and are right.
+priv fn sift(setup: kzg.Setup, reader: storage.Reader, network: spec.Spec, move haul: Haul) -> Sifted needs { kzg.Ckzg, std.sys.Fs } {
+    let Haul { number, columns } = move haul
+    let sifted = Sifted { number, right: [], has_wrong: false }
+    let left = move columns
+    while !left.is_empty() {
+        let root = left[0].0
+        let own: Vec<types.DataColumnSidecar> = []
+        let rest: Vec<([u8; 32], types.DataColumnSidecar)> = []
+        for (its, column) in move left { if its == root { own.push(column) } else { rest.push((its, column)) } }
+        left = move rest
+        let read: Result<Option<types.SignedBeaconBlock>, storage.Trouble> = try reader.read<types.SignedBeaconBlock>(network, .Block, root, 0)
+        // Without the block nobody can say whether they are right.
+        let .Ok(.Some(signed)) = read else { continue }
+        let slot = signed.message.slot
+        let s = network.at(network.fork_at(slot / network.slots_per_epoch))
+        let commitments = commitments_in(signed.message, s.fork).to_owned()
+        let count = own.len()
+        own.retain { column => is_of_block(s, signed, column) && sidecars.is_column_whole(s, column, commitments) }
+        let are_right = which_columns_are_proved(setup, own, commitments)
+        let good: Vec<MadeColumn> = []
+        for i in 0..own.len() { if are_right[i] { good.push(MadeColumn { index: own[i].index, bytes: ssz.encode(own[i], s) }) } }
+        if good.len() < count { sifted.has_wrong = true }
+        if !good.is_empty() { sifted.right.push(Found { root, slot, columns: good }) }
+    }
+    sifted
+}
+
+/// Whether a column that names a block is one of it. Until Gloas it has the block's header with the signature, which isn't in
+/// the root, and a proof that its commitments are in the block.
+priv fn is_of_block(s: spec.Spec, signed: types.SignedBeaconBlock, column: types.DataColumnSidecar) -> bool {
+    if s.has(.Gloas) { return column.slot == signed.message.slot }
+    column.signed_block_header.signature == signed.signature && sidecars.is_column_included(s, column)
+}

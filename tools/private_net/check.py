@@ -349,6 +349,9 @@ class Watch:
                 print(f"  it asked its execution client {made['beacon_engine_getBlobsV2_requests_total']} times for blobs and got them {made['beacon_engine_getBlobsV2_responses_total']} times,"
                       f" which gave {made['beacon_columns_from_blobs_total']} columns; it made {made['beacon_data_availability_reconstructed_columns_total']} from others in"
                       f" {made['beacon_reconstructions_total']} times and {made['beacon_reconstruction_milliseconds_total']} ms, and sent {made['beacon_made_columns_sent_total']} of all these")
+                # Older programs don't say this.
+                if made.get("beacon_final_columns_fetched_total", "0") != "0":
+                    print(f"  others gave it {made['beacon_final_columns_fetched_total']} columns of final blocks")
 
 
 def net_keys(node):

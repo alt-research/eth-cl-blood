@@ -23,6 +23,12 @@ pub enum Temper {
     Short
     /// The same, but some of its answers have nothing at all.
     Empty
+    /// It says that it has a block of now, which nobody has made, and that all slots before are empty.
+    Boasts
+    /// It says the same, and is always too busy to give any.
+    Stalls
+    /// It says the same, and that it has nothing from before.
+    Hides
     /// It has no room.
     Full
 }
@@ -34,6 +40,8 @@ pub struct Model {
     /// How often it was dialed, and what it was told as a goodbye.
     dials: u64
     farewells: u64
+    /// The last block that it has. It gets each one when its slot begins.
+    height: u64
 }
 
 pub struct Crowd {
@@ -48,11 +56,20 @@ pub struct Crowd {
     payloads: Vec<u64>
     /// The blocks that the chain has got, in this order.
     got: Vec<[u8; 32]>
+    /// What was asked of whom, and when.
+    asks: Vec<(u64, u64, libp2p.reqresp.Protocol)>
     /// How many answers ended too early.
     shorted: u64
     most_peers: u64
     most_asked: u64
     disconnects: u64
+    /// Columns that all have who answer, by the roots of their blocks, and who was asked for how many, and when.
+    shelf: Vec<([u8; 32], types.DataColumnSidecar)>
+    calls: Vec<(u64, u64, u64)>
+    /// Whether requests for columns get no answer at all.
+    is_deaf: bool
+    /// What the front has said to the chain.
+    told: Vec<Answer>
     /// What the front has said.
     lines: Vec<str>
 }
@@ -76,9 +93,9 @@ pub fn Crowd.new(station: Station, tempers: [Temper], wall: u64) -> Option<Crowd
     let models: Vec<Model> = []
     for i in 0..tempers.len() {
         let known = known_with(i.to_u8() + 1, station.era(station.epoch_of(station.slot_at(wall))).digest, station.columns)
-        models.push(Model { temper: tempers[i], known, conn: .None, dials: 0, farewells: 0 })
+        models.push(Model { temper: tempers[i], known, conn: .None, dials: 0, farewells: 0, height: std.u64.MAX })
     }
-    .Some(Crowd { host, models, clock: 1_000, wall, coming: [], payloads: [], got: [], shorted: 0, most_peers: 0, most_asked: 0, disconnects: 0, lines: [] })
+    .Some(Crowd { host, models, clock: 1_000, wall, coming: [], payloads: [], got: [], asks: [], shorted: 0, most_peers: 0, most_asked: 0, disconnects: 0, shelf: [], calls: [], is_deaf: false, told: [], lines: [] })
 }
 
 pub fn Crowd.with(crowd: Crowd, conn: libp2p.node.Conn) -> Option<u64> { crowd.models.find_index() { model => model.conn == .Some(conn) } }
@@ -97,6 +114,13 @@ pub fn Crowd.connect(mut crowd: Crowd, i: u64, is_dialed: bool) -> libp2p.node.C
     conn
 }
 
+/// The last block that a peer has by now.
+pub fn Crowd.height_of(crowd: Crowd, w: World, i: u64) -> u64 {
+    let last = std.num.min<u64>(crowd.models[i].height, w.made.len_linear() - 1)
+    while last > 0 && w.time_of(w.made[last].slot, 0) > crowd.wall { last -= 1 }
+    last
+}
+
 /// What a peer answers, as chunks and an end.
 pub fn Crowd.reply(mut crowd: Crowd, w: World, f: Front, i: u64, request: u64, ask: libp2p.node.Ask) {
     let .Some(conn) = crowd.models[i].conn else { return }
@@ -104,11 +128,13 @@ pub fn Crowd.reply(mut crowd: Crowd, w: World, f: Front, i: u64, request: u64, a
     let digest = f.station.era(f.now_epoch()).digest
     let s = w.network
     let chunks: Vec<Vec<u8>> = []
-    let last = w.made.len_linear() - 1
+    let last = crowd.height_of(w, i)
+    let slot = f.station.slot_at(crowd.wall)
+    let is_liar = temper is .Boasts | .Stalls | .Hides
     match ask.protocol {
         .StatusV2 => chunks.push(ssz.encode(libp2p.reqresp.StatusV2 {
-            fork_digest: if temper == .Elsewhere { [9, 9, 9, 9] } else { digest }, finalized_root: ssz.ZERO_ROOT, finalized_epoch: 0, head_root: w.made[last].root
-            head_slot: w.made[last].slot, earliest_available_slot: 0
+            fork_digest: if temper == .Elsewhere { [9, 9, 9, 9] } else { digest }, finalized_root: ssz.ZERO_ROOT, finalized_epoch: 0, head_root: if is_liar { [77; 32] } else { w.made[last].root }
+            head_slot: if is_liar { slot } else { w.made[last].slot }, earliest_available_slot: if temper == .Hides { slot } else { 0 }
         }, s)),
         .MetaDataV4 | .MetaDataV3 | .MetaDataV2 => chunks.push(f.station.metadata(ask.protocol, f.now_epoch(), 7, 0)),
         .Ping => chunks.push([7, 0, 0, 0, 0, 0, 0, 0]),
@@ -139,6 +165,11 @@ pub fn Crowd.reply(mut crowd: Crowd, w: World, f: Front, i: u64, request: u64, a
                 chunks.push(ssz.encode(envelope, w.rules_at(w.made[k].slot)))
             } }
         },
+        .ColumnsByRoot => {
+            chunks = crowd.columns_for(w, ask.ssz, temper)
+            crowd.calls.push((i, crowd.clock, asked_columns(ask.ssz).len()))
+            if crowd.is_deaf { return }
+        }
         _ => {}
     }
     if ask.protocol == .BlocksByRange && (temper == .Short || temper == .Empty) {
@@ -147,6 +178,12 @@ pub fn Crowd.reply(mut crowd: Crowd, w: World, f: Front, i: u64, request: u64, a
         chunks.truncate(most)
     }
     let is_of_blocks = ask.protocol is .BlocksByRange | .BlocksByRoot
+    if is_liar && is_of_blocks { chunks.clear() }
+    if temper == .Stalls && is_of_blocks {
+        crowd.later(30, .Chunk { conn, request, chunk: .Error { code: .RateLimited, message: [] } })
+        crowd.later(30, .Answered { conn, request })
+        return
+    }
     if temper == .Refuses && is_of_blocks {
         crowd.later(30, .Chunk { conn, request, chunk: .Error { code: .ServerError, message: [] } })
         crowd.later(30, .Answered { conn, request })
@@ -161,6 +198,7 @@ pub fn Crowd.reply(mut crowd: Crowd, w: World, f: Front, i: u64, request: u64, a
 pub fn Crowd.obey(mut crowd: Crowd, w: World, mut f: Front) -> str needs { secp256k1.Native } {
     let out = std.mem.replace(mut f.out, FrontOut.new())
     for line in out.lines { crowd.lines.push(line.clone()) }
+    crowd.told.append_move(std.mem.take(mut out.answers))
     for command in out.commands {
         match command {
             .Dial { id, .. } => {
@@ -175,6 +213,7 @@ pub fn Crowd.obey(mut crowd: Crowd, w: World, mut f: Front) -> str needs { secp2
             }
             .Ask { conn, request, asks } => {
                 let .Some(i) = crowd.with(conn) else { continue }
+                if !asks.is_empty() { crowd.asks.push((crowd.clock, i, asks[0].protocol)) }
                 match crowd.models[i].temper {
                     .Silent => crowd.later(10_000, .Failed { conn, request, failure: .TooSlow }),
                     .Mute => {}
@@ -293,6 +332,7 @@ priv fn meet_everybody(seed: u64) needs { bls.Blst, secp256k1.Native, std.r#test
             .Away => std.r#test.assert_msg(model.dials >= 2 && model.dials <= 4, "seed $seed: one that is away was dialed ${model.dials} times"),
             // Each of them was called once and is left alone for longer than this test.
             .Silent | .Mute | .Garbage | .Elsewhere | .Full => std.r#test.assert_msg(!is_here && model.dials == 1, "seed $seed: ${model.temper} was dialed ${model.dials} times, is here: $is_here"),
+            .Boasts | .Stalls | .Hides => {}
             .Wrong | .Refuses => std.r#test.assert_msg(model.dials <= 1, "seed $seed: ${model.temper} was dialed ${model.dials} times"),
         }
     }

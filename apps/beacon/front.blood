@@ -9,6 +9,10 @@ namespace beacon
 /// How often a peer is asked for its status and is pinged, in milliseconds.
 priv const STATUS_MS: u64 = 60_000
 priv const PING_MS: u64 = 25_000
+/// The same while the head is late and nobody has said why: a peer is asked again after so long at the soonest, and so many
+/// of them at a time. Others answer five in 15 seconds.
+priv const SOON_STATUS_MS: u64 = 5_000
+priv const STATUSES_AT_ONCE: u64 = 4
 /// How long a peer has to say its status after the connection is ready.
 priv const GREETING_MS: u64 = 15_000
 /// How long this side waits for the status of a peer that dialed, before it asks itself.
@@ -77,6 +81,8 @@ priv enum Purpose {
     Goodbye
     /// The search wants it.
     Search
+    /// Final blocks lack it.
+    Fill
 }
 
 /// A request that isn't answered yet.
@@ -113,6 +119,8 @@ pub struct FrontOut {
     pub news: Vec<News>
     pub parts: Vec<Part>
     pub errands: Vec<Errand>
+    /// What the front has found out for the chain.
+    pub answers: Vec<Answer>
     /// Whether to look for other nodes.
     pub is_looking: bool
     /// The epoch that the node's record shall be about from now on.
@@ -122,7 +130,7 @@ pub struct FrontOut {
     pub lines: Vec<str>
 }
 
-pub fn FrontOut.new() -> FrontOut { FrontOut { commands: [], news: [], parts: [], errands: [], is_looking: false, record_epoch: .None, gives_back: false, lines: [] } }
+pub fn FrontOut.new() -> FrontOut { FrontOut { commands: [], news: [], parts: [], errands: [], answers: [], is_looking: false, record_epoch: .None, gives_back: false, lines: [] } }
 
 pub struct Front {
     pub station: Station
@@ -140,6 +148,8 @@ pub struct Front {
     /// What is followed now.
     topics: Vec<([u8; 4], libp2p.gossip.Topic)>
     search: sync.Sync<Load>
+    /// The final blocks that lack columns.
+    filling: Filling
     kept: Vec<Kept>
     parts: Vec<Part>
     /// How many parts the chain has.
@@ -174,11 +184,21 @@ pub struct Front {
     wanted_parts: Vec<u64>
     /// Whether the node has had all that its peers have. If all of them go, nobody says that there is more.
     was_synced: bool
+    late: Late
     /// What the hall was told last: the slot, how many peers there were, and the node's record.
     shown: (u64, u64, str)
     /// The last slot in which free memory was given back.
     tidied: u64
     pub out: FrontOut
+}
+
+/// How peers are asked whether there is something newer than a head that is late.
+@derive(Copy)
+priv struct Late {
+    head: [u8; 32]
+    asked_at: u64
+    /// How long to wait after that.
+    pause: u64
 }
 
 /// How often things have happened.
@@ -244,9 +264,9 @@ pub fn Front.new(move station: Station, settings: FrontSettings, now: u64, wall:
     for _ in 0..MOST_PENDING { pending.push(Awaited { ticket: 0, id: libp2p.gossip.MessageId { bytes: [0; 20] }, contact: 0 }) }
     Front {
         own: settings.own, target: settings.target, peers: [], asked: [], numbers: 0
-        book: Book.new(std.crypto.SipKey.from_bytes(half)), pending: move pending, tickets: 0, topics: [], search: move search, kept: [], parts: [], parts_out: 0
+        book: Book.new(std.crypto.SipKey.from_bytes(half)), pending: move pending, tickets: 0, topics: [], search: move search, filling: Filling {}, kept: [], parts: [], parts_out: 0
         head: (settings.view.head, settings.view.head_slot), is_optimistic: settings.view.is_optimistic, finalized: settings.view.finalized
-        first_slot: std.num.min<u64>(settings.first_slot, first.slot), search_slot: first.slot, slot, epoch: .None, now, wall, looked_at: .None, sequence: 1, counts: Counts {}, passage: .None, payload_passage: .None, vouched: .None, about_peers: Few.new("peers and what they have sent", LINES_OF_PEERS), wanted_votes: [], wanted_parts: [], was_synced: false, shown: (0, std.u64.MAX, ""), tidied: slot, out: FrontOut.new(), station
+        first_slot: std.num.min<u64>(settings.first_slot, first.slot), search_slot: first.slot, slot, epoch: .None, now, wall, looked_at: .None, sequence: 1, counts: Counts {}, passage: .None, payload_passage: .None, vouched: .None, about_peers: Few.new("peers and what they have sent", LINES_OF_PEERS), wanted_votes: [], wanted_parts: [], was_synced: false, late: Late { head: ssz.ZERO_ROOT, asked_at: 0, pause: SOON_STATUS_MS }, shown: (0, std.u64.MAX, ""), tidied: slot, out: FrontOut.new(), station
     }
 }
 
@@ -589,6 +609,7 @@ pub fn Front.take_chunk(mut f: Front, request: u64, chunk: libp2p.reqresp.Chunk)
         .Error { code, .. } => { f.asked[at].code = .Some(code) }
         .Data { digest, ssz: bytes } => {
             if f.asked[at].purpose == .Search { return f.take_found(at, digest, bytes) }
+            if f.asked[at].purpose == .Fill { return f.take_filling(at, digest, bytes) }
             let .Some(i) = f.at_number(f.asked[at].contact) else { return }
             match f.asked[at].purpose {
                 .Status => f.learn(i, bytes),
@@ -605,6 +626,7 @@ pub fn Front.end_answer(mut f: Front, request: u64, failure: Option<libp2p.node.
     let ended = f.asked.try_remove(at)
     let .Some(asked) = ended else { return }
     if asked.purpose == .Search { return f.end_found(asked, failure) }
+    if asked.purpose == .Fill { return f.end_filling(asked, end_of(failure, asked.code)) }
     let .Some(i) = f.at_number(asked.contact) else { return }
     if asked.purpose == .Goodbye {
         f.command(.Disconnect(f.peers[i].conn))
@@ -633,6 +655,7 @@ pub fn Front.tick(mut f: Front, now: u64, wall: u64) {
     f.visit_peers()
     f.dial_some()
     f.go_on()
+    f.fill_up()
     f.tidy()
 }
 
@@ -684,7 +707,46 @@ pub fn Front.visit_peers(mut f: Front) {
         }
         i += 1
     }
+    f.ask_about_late_head()
     if f.peer_count() > f.most_peers() { f.send_one_away() }
+}
+
+/// Whether two slots in a row have no block here, and half of the second is over.
+pub fn Front.is_head_late(f: Front) -> bool {
+    let length = f.station.network.slot_duration_ms
+    let since = f.wall.saturating_sub(f.station.genesis_ms) % length
+    f.slot.saturating_sub(f.head.1) >= (if since >= length / 2 { 2 } else { 3 })
+}
+
+/// Asks a few peers for their status before it is due if the head is late. New blocks mostly come by themselves, but if they
+/// don't, only a status says that there are any. If those peers have nothing newer either, the next ones are asked later and
+/// later, and in the end nobody is before it is due. So a chain that stands still for all costs a few questions more.
+pub fn Front.ask_about_late_head(mut f: Front) {
+    // While the search goes forward, it knows of something newer.
+    if !f.is_head_late() || !f.report().is_synced { return }
+    if f.late.head != f.head.0 { f.late = Late { head: f.head.0, pause: SOON_STATUS_MS, ..f.late } }
+    if f.late.pause > STATUS_MS || f.now < f.late.asked_at + f.late.pause { return }
+    let count: u64 = 0
+    while count < STATUSES_AT_ONCE && f.longest_unasked() is .Some(i) {
+        f.ask_status(i)
+        count += 1
+    }
+    if count == 0 { return }
+    f.late.asked_at = f.now
+    f.late.pause = std.num.max<u64>(2 * f.late.pause, f.station.network.slot_duration_ms)
+}
+
+/// Of the peers that may be asked for their status again, the one whose last one is the oldest.
+priv fn Front.longest_unasked(f: Front) -> Option<u64> {
+    let first: Option<u64> = .None
+    for i in 0..f.peers.len() {
+        let peer = f.peers[i]
+        if !peer.is_ready || peer.left_at is .Some(_) || peer.status is .None || f.now < peer.status_at + SOON_STATUS_MS { continue }
+        if first is .Some(other) && f.peers[other].status_at <= peer.status_at { continue }
+        if f.asked.any({ asked => asked.contact == peer.number && asked.purpose == .Status }) { continue }
+        first = .Some(i)
+    }
+    first
 }
 
 /// Of the peers that nobody would miss, the one goes that came last.
