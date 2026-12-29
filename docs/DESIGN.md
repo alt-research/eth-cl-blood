@@ -699,6 +699,20 @@ If nobody has the columns that this node keeps, but others together have half of
 
 `--backfill false` turns this off. Then the node says that it has blocks from its start on, or from where it had got to.
 
+**In a private network** with columns and the forks to Gloas and Heze, a node started from another one's checkpoint and got everything back to genesis. A folder that an earlier version had made went on, too: for all 344 slots, both nodes gave the same blocks, headers, roots, payloads and blobs in the API. Another node was killed twelve times with SIGKILL before it had everything. It went on from its record, and ended with the same 200 blocks, headers, roots and blobs. After twelve quick starts from one address, though, the others let the node in again only after more than a minute.
+
+**On Hoodi**, on December 29, 2026, two nodes started at the same moment beside each other for 15 minutes, each with six threads at a low priority and no execution client. Only one of them got older blocks:
+
+| | with older blocks | without |
+|---|---|---|
+| Older slots that came after the head was there | 19,456 in 13 minutes, about 25 in a second | |
+| From the arrival of a new block to the event that names it as the head, 66 blocks: median / nine in ten / most | 19 / 23 / 34 ms | 17 / 24 / 36 ms |
+| Most memory | 1.59 GB | 1.60 GB |
+| CPU time | 834 s | 422 s |
+| On disk | 3.1 GB | 0.25 GB |
+
+Of 32 slots spread over the first 5,800 of them, a public node had the same roots in 30, and the other two were empty for both. At this pace and size, all blocks that Hoodi's nodes keep would take about half a day. The blocks and payloads would need some 16 GB, and the columns of the last 18 days, as many as a node keeps by default, another 17 GB. These are estimates from this run, which covered not quite three days. Mainnet hasn't been measured.
+
 #### Around a fork
 
 Peers join the topics of a fork an epoch before it, and each of them says that only once. Two mistakes with that cost blocks in the private network, and both are fixed:
