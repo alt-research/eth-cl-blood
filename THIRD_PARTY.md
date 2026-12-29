@@ -49,9 +49,10 @@ The notice for the settings of Hoodi:
 > CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 > DEALINGS IN THE SOFTWARE.
 
-The Free Software Foundation counts all licenses in this table as
+The Free Software Foundation lists MIT (as Expat), the 3-clause BSD license, Apache-2.0 and a license of Unicode as
 [compatible with version 3 of the GPL](https://www.gnu.org/licenses/license-list.html). For Apache-2.0 that holds
-for version 3 and not for version 2.
+for version 3 and not for version 2. The list names neither the notice of FDLIBM, which allows all use as long as it is
+kept, nor the newer text Unicode-3.0, which is as permissive as MIT.
 
 ## The rules
 
