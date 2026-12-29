@@ -1,0 +1,245 @@
+/// What waits because fork choice has dropped a state that it needs, and who makes such states again.
+///
+/// While nothing is final, fork choice keeps only the states of the newest blocks and a few older ones
+/// (`fork_choice.Store.rest`). Whatever needs another one fails with `fork_choice.RESTING`, which says
+/// nothing about the message: nobody loses score for it. The desk puts it aside, `Desk.next_revival` gives
+/// the work to a task beside the chain, and once that comes back with `Desk.take_revival`, all that was put
+/// aside has another try. What waits here has limits, by peer, too, and fork choice has some for how many
+/// states others may ask for in an epoch.
+namespace beacon
+
+/// The most blocks that wait for a state, those from one peer, and the payloads.
+priv const MOST_ASLEEP: u64 = 32
+priv const MOST_ASLEEP_OF_PEER: u64 = 8
+
+/// The most votes and other small messages that wait for a state, and those from one peer.
+priv const MOST_RESTING: u64 = 2048
+priv const MOST_RESTING_BYTES: u64 = 8 << 20
+priv const MOST_RESTING_OF_PEER: u64 = 256
+/// The most groups of votes whose signatures were checked, and slashings.
+priv const MOST_RESTING_GROUPS: u64 = 512
+priv const MOST_RESTING_SLASHINGS: u64 = 16
+
+/// How many states are made at once. The second one is only for what the chain needs itself, such as the
+/// state of the head: that doesn't wait for what others have asked for.
+priv const MOST_REVIVALS: u64 = 2
+
+priv struct Sleepers {
+    /// Grows when what waits may have another try: a state came back, or a new epoch began, in which fork
+    /// choice makes others.
+    wakes: u64
+    /// Whether a state couldn't be made. Then the next slot is another chance.
+    has_failed: bool
+    /// How many states are being made.
+    revivals: u64
+    /// How many were made since the start.
+    total: u64
+    /// How many were made in this epoch, and from how many blocks.
+    made: u64
+    blocks: u64
+    votes: Vec<Letter>
+    groups: Vec<Group>
+    slashings: Vec<types.AttesterSlashing>
+    /// A final checkpoint whose state shall go to disk.
+    checkpoint: Option<types.Checkpoint>
+    /// Whether fork choice still has what the last final block has made needless.
+    is_unpruned: bool
+    /// Whether the work ahead of time for the next slot or epoch found no state.
+    is_unprepared: bool
+    /// For which head, how many blocks and which wake states were dropped last.
+    dropped: Option<([u8; 32], u64, u64)>
+}
+
+pub fn Sleepers.new() -> Sleepers {
+    Sleepers { wakes: 0, has_failed: false, revivals: 0, total: 0, made: 0, blocks: 0, votes: [], groups: [], slashings: [], checkpoint: .None, is_unpruned: false, is_unprepared: false, dropped: .None }
+}
+
+// ── What stays, and what comes back ──
+
+/// Lets fork choice drop the states that nobody needs for this head.
+pub fn Desk.drop_states(mut d: Desk, node: fork_choice.Node) {
+    let now = (d.store.blocks[node.place].root, d.store.blocks.len(), d.sleepers.wakes)
+    if d.sleepers.dropped == .Some(now) { return }
+    d.sleepers.dropped = .Some(now)
+    d.store.rest(node, d.most_states)
+}
+
+/// Whether the last eighth of a slot has begun, as in `Front.tidy`.
+priv fn Desk.is_slot_ending(d: Desk) -> bool {
+    let length = d.network.slot_duration_ms
+    d.store.time_ms.saturating_sub(d.store.genesis_time_ms) % length >= length - length / 8
+}
+
+/// The next state that has to be made, if there is one and not too many are under way. Each comes back
+/// with `take_revival`.
+pub fn Desk.next_revival(mut d: Desk) -> Option<fork_choice.Revival> {
+    if d.sleepers.revivals >= MOST_REVIVALS { return .None }
+    match move d.store.next_own_revival() {
+        .Some(own) => {
+            d.sleepers.revivals += 1
+            return .Some(move own)
+        }
+        .None => {}
+    }
+    // What others wish for can also wait for the next slot: free memory goes back to the system at the end of each.
+    if d.sleepers.revivals > 0 || d.is_slot_ending() { return .None }
+    match move d.store.next_revival() {
+        .Some(other) => {
+            d.sleepers.revivals += 1
+            .Some(move other)
+        }
+        .None => .None,
+    }
+}
+
+/// Takes a state that was made, or the reason why it couldn't be.
+pub fn Desk.take_revival(mut d: Desk, move revival: fork_choice.Revival) needs { bls.Blst } {
+    d.sleepers.revivals -= 1
+    let blocks = revival.len()
+    let name = revival.name()
+    let why = d.store.finish_revival(move revival)
+    if why != "" {
+        d.sleepers.has_failed = true
+        d.out.lines.push("a state can't be made again, $name: $why")
+        return
+    }
+    d.sleepers.total += 1
+    d.sleepers.made += 1
+    d.sleepers.blocks += blocks
+    d.wake()
+}
+
+/// Gives all that waits another try.
+pub fn Desk.wake(mut d: Desk) needs { bls.Blst } {
+    d.sleepers.wakes += 1
+    d.sleepers.has_failed = false
+    d.is_moved = true
+    if std.mem.take(mut d.sleepers.is_unprepared) {
+        d.prepared = .None
+        d.learned = .None
+    }
+    d.out.is_new = true
+    d.free_votes.append_move(std.mem.take(mut d.sleepers.votes))
+    d.count_groups(std.mem.take(mut d.sleepers.groups))
+    for slashing in move std.mem.take(mut d.sleepers.slashings) { d.on_slashing(slashing) }
+    if d.sleepers.is_unpruned { d.forget_final() }
+    if std.mem.take(mut d.sleepers.checkpoint) is .Some(checkpoint) { d.out.states.push(checkpoint) }
+}
+
+/// Whether something that found no state at some wake still has to wait.
+pub fn Desk.is_asleep(d: Desk, slept: Option<u64>) -> bool { slept == .Some(d.sleepers.wakes) }
+
+/// Whether nobody makes what is asleep now, since others have asked for too many states in this epoch.
+pub fn Desk.is_hopeless(d: Desk) -> bool { !d.store.awaits_revival() }
+
+/// A line about the states that were made in an epoch.
+pub fn Desk.tell_revivals(mut d: Desk, epoch: u64) {
+    if d.sleepers.made > 0 { d.out.lines.push("in epoch $epoch, ${d.sleepers.made} old states were made again, from ${d.sleepers.blocks} blocks") }
+    d.sleepers.made = 0
+    d.sleepers.blocks = 0
+}
+
+// ── What waits ──
+
+/// Puts a block aside whose parent's state isn't there, if there is room for one more like it.
+pub fn Desk.put_aside(mut d: Desk, move held: Held) {
+    held.slept = .Some(d.sleepers.wakes)
+    if !held.is_quiet {
+        let proposer = held.signed.message.proposer_index
+        let all: u64 = 0
+        let of_peer: u64 = 0
+        let of_proposer: u64 = 0
+        for one in d.blocks {
+            if one.slept is .None { continue }
+            all += 1
+            if one.peer == held.peer { of_peer += 1 }
+            if one.origin == .Gossip && one.signed.message.proposer_index == proposer { of_proposer += 1 }
+        }
+        let is_full = all >= MOST_ASLEEP || held.peer != 0 && of_peer >= MOST_ASLEEP_OF_PEER || held.origin == .Gossip && of_proposer >= MOST_STRANGE_OF_ONE
+        if is_full {
+            d.reply(held.ticket, .Unready("its parent's state has to be made again first"))
+            d.say(.Lost { root: held.root })
+            return
+        }
+    }
+    d.hold(move held, .State)
+}
+
+/// The same for a payload whose block has no state.
+pub fn Desk.put_payload_aside(mut d: Desk, move held: HeldPayload) {
+    held.slept = .Some(d.sleepers.wakes)
+    let twins = d.payloads.count { one => one.root == held.root }
+    let of_peer = d.payloads.count { one => one.slept is .Some(_) && one.peer == held.peer }
+    let is_full = twins >= MOST_PAYLOADS_OF_ONE || held.peer != 0 && of_peer >= MOST_ASLEEP_OF_PEER
+    if !held.is_quiet && is_full {
+        d.reply(held.ticket, .Unready("its block's state has to be made again first"))
+        d.say(.Lost { root: held.root })
+        return
+    }
+    d.hold_payload(move held)
+}
+
+/// The same for a vote or another small message. The network doesn't wait for a word on it: a state takes
+/// longer than others remember messages.
+pub fn Desk.put_vote_aside(mut d: Desk, move letter: Letter) {
+    d.note(letter.news.message, "waited for a state")
+    d.judge(letter.news.ticket, letter.is_judged, .Ignore)
+    letter.is_judged = true
+    let peer = letter.news.peer
+    let bytes = letter.news.size
+    let of_peer: u64 = 0
+    for one in d.sleepers.votes {
+        bytes += one.news.size
+        if one.news.peer == peer { of_peer += 1 }
+    }
+    if d.sleepers.votes.len() >= MOST_RESTING || bytes > MOST_RESTING_BYTES || peer != 0 && of_peer >= MOST_RESTING_OF_PEER {
+        d.note(letter.news.message, "dropped because too many wait for a state")
+        return
+    }
+    d.sleepers.votes.push(move letter)
+}
+
+// ── Who makes them ──
+
+/// The block with a root, from the disk.
+priv fn block_on_disk(reader: storage.Reader, network: spec.Spec, root: [u8; 32]) -> Option<types.SignedBeaconBlock> needs { std.sys.Fs } {
+    let slot = reader.slot_of(root) ?? return .None
+    let s = network.at(network.fork_at(slot / network.slots_per_epoch))
+    let read: Result<Option<types.SignedBeaconBlock>, storage.Trouble> = try reader.read<types.SignedBeaconBlock>(s, .Block, root, 0)
+    if move read is .Ok(.Some(signed)) { .Some(move signed) } else { .None }
+}
+
+/// The task: makes states until there are no more to make. Once the chain is to stop, it gives up what it has.
+priv fn run_revivals(work: std.sync.Channel<fork_choice.Revival>, done: std.sync.Channel<fork_choice.Revival>, reader: storage.Reader, network: spec.Spec, inbox: Inbox)
+    needs { std.sys.Fs, bls.Blst, std.tasks.Tasks } {
+    loop {
+        let .Ok(revival) = try work.recv() else { return }
+        revival.run_while({ root => block_on_disk(reader, network, root) }) { !inbox.is_stopping() }
+        // There is room for all that are under way, and the chain takes them back before it ends.
+        give<fork_choice.Revival>(done, move revival) { move back => fork_choice.Revival.release(move back) }
+        inbox.ring()
+    }
+}
+
+/// Makes all states at once that a store waits for, before the chain has tasks. Gives their number.
+priv fn revive_all(mut store: fork_choice.Store, reader: storage.Reader, network: spec.Spec) -> u64 needs { std.sys.Fs, bls.Blst, std.tasks.Tasks } {
+    let count: u64 = 0
+    loop {
+        let .Some(revival) = move store.next_revival() else { return count }
+        revival.run_parallel() { root => block_on_disk(reader, network, root) }
+        if store.finish_revival(move revival) == "" { count += 1 }
+    }
+}
+
+/// Does something with a store, and again if a state had to be made for it.
+priv fn insist_on(mut store: fork_choice.Store, reader: storage.Reader, network: spec.Spec, act: |mut fork_choice.Store| -> Result<(), transition.Invalid>) -> Result<(), transition.Invalid>
+    needs { std.sys.Fs, bls.Blst, std.tasks.Tasks } {
+    let outcome = act(mut store)
+    // One thing can need the states of several blocks.
+    for _ in 0..4 {
+        let is_resting = outcome is .Err(transition.Invalid { why }) && why == fork_choice.RESTING
+        if !is_resting || revive_all(mut store, reader, network) == 0 { break }
+        outcome = act(mut store)
+    }
+    outcome
+}
