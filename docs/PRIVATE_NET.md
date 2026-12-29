@@ -35,10 +35,11 @@ This takes about two and a half minutes with slots of 2 s and epochs of 8 slots:
 | `--electra`, `--fulu`, `--gloas`, `--heze`, `--izar EPOCH` | When the forks come, or `never`. Electra and Fulu are there from the start, and the others don't come, if nothing is said. `--izar` needs `--heze 0` |
 | `--validators 32,32` | How many each node has |
 | `--slot-ms 2000`, `--preset minimal` | The length of a slot, at least 1000, and `minimal` or `mainnet` |
-| `--port 21000` | The first of 20 ports. Each node has six: JSON-RPC, Engine API, Beacon API, TCP, discovery, QUIC |
+| `--port 21000` | The first of 20 ports. Each node has six: JSON-RPC, Engine API, Beacon API, TCP, discovery, QUIC. With `--stall`, it has two more |
 | `--epochs 6` | How many epochs are counted |
 | `--away 3-4` | Node 2 is stopped in these epochs and then comes back |
 | `--crash 2-4` | Node 2's validator client is killed in every second slot of these epochs and started again |
+| `--stall good,late/honest` | Each beacon node gets a stand-in for a relay and a builder, which does this in one slot after another, over and over. Before the stroke is what it does with a question for a bid, and after it what it does with a signed block |
 
 A few that were run with nodes of eth-cl-rattle v0.5.2, all with 100 % of the blocks and votes:
 
@@ -68,6 +69,40 @@ private_net.py run NEW-FOLDER --gloas 0 --heze 0 --izar 0 --epochs 7 --slot-ms 3
 ```
 
 From Izar on, validators sign with post-quantum keys, and only those stay that registered one before. So `genesis network` makes a second key for each of them beside the first one, as `pq-NAME.json` with its two caches, and the first state has the registrations as if they had come in requests. The keys are small, with 4,096 signatures and secrets for 65,536 slots. A validator client signs only with keys whose leaves it counts: before it starts, it imports `signed.json` and `leaves.json`, which say that nothing is signed yet. Then the tool also looks in all blocks for a leaf that signed twice. With `--crash FIRST-LAST` it kills node 2's validator client in every second slot of these epochs, at any moment, and starts it again. Those epochs and the one after don't count, but their leaves do.
+
+## With builders
+
+```sh
+private_net.py run NEW-FOLDER --nodes blood/blood/eth-rattle,blood/blood/eth-rattle --slot-ms 3000 --fulu 2 --gloas 4 --heze 9 --epochs 12 \
+    --stall good,late,empty,good,broken,forged,elsewhere,good,mad,blobs
+```
+
+`apps/stall` stands in for a relay until Fulu, and for a builder from Gloas on. Each beacon node has one of its own as `--builder`, and `apps/validator` names it as a builder for Gloas. The validator client of eth-cl-rattle v0.5.2 can't do that, so it sells blocks only until Fulu.
+
+It has no payloads of its own. So it also stands between the beacon node and its execution client and hands all calls on. When the node orders a payload, it first orders the same one for itself, with its fees for the address `0x5a5a…5a`. By that address its payloads can be told apart in the chain. It also sends a transaction in each slot, since nobody buys an empty payload. From Gloas on, it needs a deposit: `genesis state FOLDER BLOCK.json 6000` puts one into the first state, for the key with the secret 6000. The upgrade to Gloas makes it a builder, and once that is final, it can bid.
+
+| A question for a bid | |
+|---|---|
+| `good` | It sells the payload |
+| `empty`, `broken` | It says that it has none, or 500 |
+| `late` | It answers after three seconds |
+| `forged` | The signature is of something else |
+| `elsewhere` | The payload builds on another one |
+| `mad` | Three words instead of a bid |
+| `blobs` | It names more blobs than the header counts, or than a block may have |
+| `phantom` | It names a blob that the payload doesn't have, and the header counts it too |
+
+| A signed block | |
+|---|---|
+| `honest` | It gives the payload, or publishes it |
+| `refuses` | 400 |
+| `keeps` | It takes the block and does nothing |
+
+At the end, the tool says how many blocks have a payload of the stall, and for how many it had a good one. All is well only if there is one at all, and if no block took a bid that anybody could have known to be bad.
+
+None of the bad answers costs a block. `phantom`, `refuses` and `keeps` do until Fulu: they come after the signature, and from then on there can be no other block of the slot. From Gloas on, they cost the payload.
+
+With the command above, all 96 blocks of the counted epochs came, with all votes, and 24 of them had a payload of the stall. Half of the blocks came within 19 ms of the slot's start and nine of ten within 28 ms. Those that waited for a slow answer took 412 to 515 ms, since a sixth of the slot is all that a builder gets. With `rattle/rattle/eth-rattle` as the first node, slots of 6 s and `--fulu 2 --gloas 4 --epochs 7`, all 56 came too. With `good/keeps` in Gloas and Heze, all 64 blocks came, but 12 of the 79 in the chain have no payload. With a relay that kept every seventh payload in Electra and Fulu, 5 of 64 blocks were lost. In the slots after each one, the node made its own.
 
 ## What it checks
 
@@ -106,6 +141,6 @@ In between, an execution client has to start with `genesis.json`, and `BLOCK.jso
 - If eth-cl-rattle has ordered no payload before the slot, it does so then. That is too late if half a second is more than a sixth of the slot, so with slots of 3 s or less such a block is always missed. It orders all blocks early whose validators it knows.
 - eth-cl-rattle v0.5.2 forgets validators of `apps/validator` some epochs after Gloas, and then orders nothing early. With slots of 2 s, blocks are missed and the check says so.
 - Both nodes are on one machine, with no delay between them.
-- The chain has no transactions and no blobs, and nobody deposits, exits or is slashed.
+- The chain has no transactions but the one per slot that comes with `--stall`, and no blobs, and nobody deposits, exits or is slashed.
 - With 32 validators each, finality needs both nodes. eth-cl-rattle makes no blocks without another node.
 - eth-blood runs no Amsterdam yet, so it can't be used from Gloas on.
