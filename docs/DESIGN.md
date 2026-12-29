@@ -954,7 +954,6 @@ An address is one of IPv4, or the first 64 bits of one of IPv6. A network is the
 | Packets | 50 in a second, 100 at once | those beyond 8,192 addresses share 500 in a second | dropped before they are decrypted |
 | Sessions, challenges, questions of ours | 16 questions for an address, 8 for a node | 1,000, 1,024 and 256 | the oldest goes |
 | Table | 2 of a network in a bucket, 10 in all | 26 in each of 256 buckets | not taken |
-| Peers that are asked for their status early, if the head is late | 4 at once, at least 5 s after their last one, and four rounds for each head |
 | Nodes that are remembered | 8 at an address, 64 in a network | 4,096 | first one goes that is only known by name, then one that has answered, then one that was a peer |
 | **Gossip** | | | |
 | Messages without a verdict | a quarter | 4,096, 128 MiB; votes leave a quarter of the places and half of the bytes to others | not taken |
