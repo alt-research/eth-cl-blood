@@ -1,0 +1,438 @@
+/// Final blocks that lack columns: when the node looks for them, in which order, and what it does with what it makes.
+namespace beacon
+
+/// What came of the time that the chain gave to final blocks.
+priv fn past(yield: Yield) -> Answer { .Batch(Batch { root: [9; 32], slot: 3, route: .Past, yield }) }
+
+test "final blocks get their time only while the node isn't behind, and once all is on disk" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            // Nobody can make anything of less than half.
+            for (count, times) in [(4u64, 0u64), (63, 0), (64, 1)] {
+                let stage = keen_stage(fork, set_of(numbers(0, count)), 8, 1)?
+                defer Stage.release(move stage)
+                assert stage.play() == "" && stage.after(3000) == ""
+                std.r#test.assert_eq_str("$fork with $count columns", "${stage.crew.gaps}", "$times")
+            }
+            // The head is nine slots behind, and an epoch has eight.
+            let stage = keen_stage(fork, set_of(numbers(0, 128)), 9, 2)?
+            defer Stage.release(move stage)
+            stage.d.mill.is_asking = false
+            std.r#test.assert_eq_str("$fork", "${stage.play()}, ${stage.after(3000)}, ${stage.crew.gaps}, head ${stage.d.head.slot} of ${stage.d.slot}", ", , 0, head 0 of 9")
+            stage.crew.has_disk = true
+            for i in 1..2 {
+                let _ = stage.block(i, .Asked)
+                let _ = stage.payload(i, .Asked)
+                let _ = stage.some_columns(i, numbers(0, 128), .Asked)
+            }
+            let _ = stage.play()
+            let writes = stage.d.writes_out - stage.d.writes_done
+            std.r#test.assert_eq_str("$fork, $writes writes", "${stage.is_known(1)}, ${writes > 1}, ${stage.crew.gaps}", "true, true, 0")
+            // What isn't on disk yet would be missing there.
+            stage.crew.has_disk = false
+            stage.crew.answers.push(.Stored { writes: writes - 1 })
+            let _ = stage.play()
+            assert stage.crew.gaps == 0
+            stage.crew.answers.push(.Stored { writes: 1 })
+            assert stage.play() == "" && stage.crew.gaps == 1
+        }
+    }
+}
+
+test "final blocks come one after the other, those of fork choice first, and after the last one there is a rest" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let stage = keen_stage(fork, set_of(numbers(0, 128)), 10, 3)?
+            defer Stage.release(move stage)
+            stage.d.mill.is_asking = false
+            for i in 1u64..4 {
+                let _ = stage.block(i, .Asked)
+                let _ = stage.payload(i, .Asked)
+                let _ = stage.some_columns(i, numbers(0, 128), .Asked)
+            }
+            assert stage.play() == "" && stage.after(1000) == "" && stage.crew.gaps == 1
+            // The next one comes at once, whatever became of the last.
+            let count: u64 = 1
+            for yield in [Yield.Made, .Lacking, .Later, .Made] {
+                stage.crew.answers.push(past(yield))
+                count += 1
+                assert stage.play() == ""
+                std.r#test.assert_eq_str("$fork after $yield", "${stage.crew.gaps}", "$count")
+            }
+            // If there is none, the question comes again after a slot.
+            stage.crew.answers.push(past(.Nothing))
+            let begun = stage.crew.now_ms
+            assert stage.play() == "" && stage.crew.gaps == count
+            let slot_ms = stage.w.network.slot_duration_ms
+            assert stage.d.mill.gaps_ms == begun + slot_ms
+            stage.crew.now_ms = begun + slot_ms - 300
+            assert stage.play() == "" && stage.crew.gaps == count
+            assert stage.after(300) == "" && stage.crew.gaps == count + 1
+
+            // A new block doesn't wait for the old one that is being worked on.
+            assert stage.go_to(12) == ""
+            let _ = stage.block(4, .Gossip)
+            let _ = stage.payload(4, .Asked)
+            let _ = stage.some_columns(4, odd_ones(), .Asked)
+            assert stage.play() == "" && stage.after(1500) == ""
+            assert stage.crew.repairs.len() == 1 && stage.crew.gaps == count + 1
+            stage.crew.answers.push(past(.Later))
+            assert stage.play() == "" && stage.after(3000) == ""
+            assert stage.crew.gaps == count + 1
+            stage.hand_in(4, .Half, .Made, even_ones())
+            assert stage.play() == "" && stage.crew.gaps == count + 2
+        }
+    }
+}
+
+test "what is made for a final block goes to the disk and to nobody else" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let stage = keen_stage(fork, set_of(numbers(0, 100)), 8, 4)?
+            defer Stage.release(move stage)
+            assert stage.play() == ""
+            let root: [u8; 32] = [9; 32]
+            let columns = [MadeColumn { index, bytes: [index.to_u8(), 1, 2] } for index in [70u64, 99, 100]]
+            stage.crew.answers.push(.Batch(Batch { root, slot: 7, route: .Past, yield: .Made, columns, time_ms: 5 }))
+            for _ in 0..4 { assert stage.after(300) == "" }
+            let written: Vec<(u64, u64)> = []
+            for write in stage.crew.writes { if write is .Items(items) { for item in items { if item.root == root && item.kind == .Column && item.bytes[1] == 1 { written.push((item.slot, item.index)) } } } }
+            // One that the node doesn't keep isn't kept.
+            assert written == [(7, 70), (7, 99)]
+            assert stage.sent().is_empty() && stage.d.mill.unsent.is_empty() && !stage.crew.events.any({ event => event is .ColumnAdded { .. } })
+            assert stage.d.sides_of(root) is .None
+            let counts = stage.d.mill.counts
+            assert counts.gaps == 1 && counts.repairs == 1 && counts.repaired_columns == 2 && counts.repair_ms == 5
+            stage.crew.answers.push(past(.Lacking))
+            assert stage.play() == "" && stage.crew.lines.any({ line => line.contains("the columns that slot 3 lacks can't be made") })
+            assert stage.d.mill.counts.gaps == 1 && stage.d.mill.counts.repairs == 1
+        }
+    }
+}
+
+/// A chain of 30 blocks, of which only some have a blob. The block of slot 16 gets final in it.
+priv fn finite_world(fork: spec.Fork, with_blobs: Vec<u64>) -> World needs { bls.Blst } fails { transition.Invalid } {
+    let w = World.new(fork)
+    errdefer World.release(move w)
+    let last: u64 = 0
+    for slot in 8u64..38 { last = w.grow(last, slot, 1, Wish { blobs: if with_blobs.contains(slot) { 1 } else { 0 }, ..plain_wish() })? }
+    move w
+}
+
+priv fn finite_stage(fork: spec.Fork, with_blobs: Vec<u64>) -> Stage needs { bls.Blst } fails { transition.Invalid } {
+    let w = finite_world(fork, with_blobs)?
+    errdefer World.release(move w)
+    let d = new_desk(w, Settings { columns: set_of(numbers(0, 128)), ..test_settings(w) })?
+    let crew = Crew.new(5, w.time_of(12, 100))
+    crew.is_helpful = false
+    Stage { w: move w, d: move d, inbox: Inbox.new(), crew, has_strange_journal: false }
+}
+
+test "columns that are made while their block becomes final still go to the disk" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let stage = finite_stage(fork, [10, 12])?
+            defer Stage.release(move stage)
+            stage.d.mill.is_asking = false
+            for i in 1u64..31 {
+                if i == 6 {
+                    // The newer one of the two is being worked on.
+                    assert stage.play() == "" && stage.after(1500) == ""
+                    assert stage.crew.repairs.len() == 1 && stage.crew.repairs[0].slot == 12
+                    assert stage.go_to(38) == ""
+                }
+                let _ = stage.block(i, .Asked)
+                let _ = stage.payload(i, .Asked)
+                if stage.w.made[i].columns.len() > 0 { for column in columns_of(stage.w.rules_at(i + 7), stage.w.made[i].signed, stage.w.made[i].root, 1, odd_ones()) { let _ = stage.crew.send(.Asked, .Column { column: column.clone(), subnet: column.index }) } }
+            }
+            std.r#test.assert_eq_str("$fork", stage.play(), "")
+            assert stage.d.store.finalized.epoch == 2 && !stage.is_known(5) && stage.d.sides_of(stage.w.made[5].root) is .None
+            let made = stage.w.made[5]
+            let columns = in_ssz(columns_of(stage.w.rules_at(12), made.signed, made.root, 1, even_ones()), stage.w.rules_at(12))
+            stage.crew.answers.push(.Batch(Batch { root: made.root, slot: 12, route: .Half, yield: .Made, columns, time_ms: 5 }))
+            for _ in 0..4 { assert stage.after(300) == "" }
+            assert stage.written(5).count_ones() == 128 && stage.sent().is_empty()
+            // The other one lost its turn, so only the disk knows what it lacks. The task is asked to look there.
+            assert stage.crew.repairs.len() == 1 && stage.written(3).count_ones() == 64 && stage.crew.gaps == 1
+            // What the execution client gives for a block that is gone isn't kept: nobody knows whether that block was right.
+            let other: [u8; 32] = [8; 32]
+            stage.crew.answers.push(.Batch(Batch { root: other, slot: 37, route: .Pool, yield: .Made, columns: [MadeColumn { index: 1, bytes: [1, 2, 3] }], time_ms: 5 }))
+            assert stage.play() == ""
+            assert !stage.crew.writes.any({ write => write is .Items(items) && items.any({ item => item.root == other }) })
+        }
+    }
+}
+
+// ── The walk ──
+
+/// Puts blocks on disk, one for each slot, with so many columns of a few bytes.
+priv fn put_plain(mut store: storage.Store, first: u64, counts: Vec<u64>) needs { std.sys.Fs } fails { storage.Trouble } {
+    let items: Vec<storage.Item> = []
+    for i in 0..counts.len() {
+        let slot = first + i
+        items.push(storage.Item { kind: .Block, slot, root: root_at(slot), index: 0, parent: root_at(slot.saturating_sub(1)), bytes: [1, 2, 3] })
+        for index in 0..counts[i] { items.push(storage.Item.of(.Column, root_at(slot), slot, index, [index.to_u8()])) }
+    }
+    let _ = store.put(items)?
+}
+
+/// The slots of the next blocks of a walk.
+priv fn steps_of(mut walk: Walk, reader: storage.Reader, network: spec.Spec, most: u64) -> Vec<u64> {
+    let slots: Vec<u64> = []
+    for _ in 0..most {
+        let .Some(gap) = walk.next_gap(reader, network, set_of(numbers(0, 128))) else { break }
+        slots.push(gap.slot)
+    }
+    slots
+}
+
+test "the walk begins with the newest final block, gives each one once, and takes what became final since first" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let network = test_network(.Gloas)
+        let store = storage.Store.open("/walk", [7; 32], storage.Windows { blocks: 16, columns: 4, states: 64 })?
+        defer storage.Store.close(move store)
+        let walk = Walk {}
+        assert steps_of(mut walk, store.reader, network, 9).is_empty()
+        put_plain(mut store, 0, [64, 128, 70, 0, 63, 127, 64, 128, 90, 64, 64, 64, 1, 100, 64, 128, 64, 128, 128, 65, 64])?
+        store.finalize(11, root_at(11), [])?
+        assert steps_of(mut walk, store.reader, network, 4) == [11, 10, 9, 8]
+        store.finalize(14, root_at(14), [])?
+        assert steps_of(mut walk, store.reader, network, 1) == [14]
+        store.finalize(16, root_at(16), [])?
+        assert steps_of(mut walk, store.reader, network, 4) == [16, 13, 6, 5]
+        assert steps_of(mut walk, store.reader, network, 9) == [2, 0]
+        // None of them was mended, and none comes again.
+        assert steps_of(mut walk, store.reader, network, 9).is_empty() && walk.left.is_empty()
+        store.finalize(20, root_at(20), [])?
+        assert steps_of(mut walk, store.reader, network, 9) == [20, 19]
+        assert steps_of(mut walk, store.reader, network, 9).is_empty()
+
+        // Nobody has to keep columns of more than one epoch before the final one, so the oldest here is slot 8.
+        let short = network.clone()
+        short.min_epochs_for_data_column_sidecars_requests = 1
+        let other = Walk { seen: .Some(13), left: [(0, 3), (2, 7), (6, 13)] }
+        assert steps_of(mut other, store.reader, short, 9) == [20, 19, 16, 14, 13, 11, 10, 9, 8]
+        assert other.left.is_empty()
+        // A new start begins anew.
+        assert steps_of(mut Walk {}, store.reader, network, 99) == [20, 19, 16, 14, 13, 11, 10, 9, 8, 6, 5, 2, 0]
+    }
+}
+
+// ── The task ──
+
+/// Puts a block with some of its columns on disk.
+priv fn put_sample(mut store: storage.Store, one: Sample, parent: [u8; 32], indices: Vec<u64>) needs { std.sys.Fs } fails { storage.Trouble } {
+    let items = column_items(one, indices)
+    items.push(storage.Item { kind: .Block, slot: one.place.slot, root: one.place.root, index: 0, parent, bytes: ssz.encode(one.signed, one.s) })
+    let _ = store.put(items)?
+}
+
+/// Gives the task something to do, and waits for what comes of it.
+priv fn ask_mender(jobs: std.sync.Channel<MillJob>, inbox: Inbox, move job: MillJob) -> Batch needs { std.sys.Clock, std.tasks.Tasks } {
+    let _ = jobs.send(move job)
+    next_batch(inbox)
+}
+
+priv fn next_batch(inbox: Inbox) -> Batch needs { std.sys.Clock, std.tasks.Tasks } {
+    let begun = clock_ms()
+    while clock_ms() - begun < LONGEST_RUN_MS {
+        if only_batch(move inbox.answers()) is .Some(batch) { return batch }
+        nap(2)
+    }
+    Batch { root: [0; 32], slot: 0, route: .Pool, yield: .Unknown }
+}
+
+/// The columns of a batch if they have the cells of the block, and else what is wrong.
+priv fn cells_in(batch: Batch, one: Sample) -> str {
+    let indices: Vec<str> = []
+    for column in batch.columns {
+        let .Ok(made) = try ssz.Ssz.read<types.DataColumnSidecar>(one.s, column.bytes) else { return "column ${column.index} can't be read" }
+        let right = one.columns[column.index].column.items
+        if made.index != column.index || made.column.items.len() != right.len() { return "column ${column.index} is wrong" }
+        for i in 0..right.len() { if made.column.items[i].items != right[i].items { return "column ${column.index} is wrong" } }
+        indices.push("${column.index}")
+    }
+    std.text.join(indices, " ")
+}
+
+test "the task mends one final block after the other, passes those by that can't be mended, and gives way to a newer one" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live, bls.Blst, kzg.Ckzg, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let setup = kzg.Setup.load(0)?
+        defer kzg.Setup.free(move setup)
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let network = test_network(fork)
+            let folder = std.r#test.TempDir.with_prefix("gaps")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let path = folder.join("node")?
+            let store = storage.Store.open(path, [7; 32], storage.Windows {})?
+            defer storage.Store.close(move store)
+
+            // The first record in the file is of a column that gets damaged.
+            let slots: Vec<(u64, u64)> = [(9, 6), (10, 1), (11, 2), (12, 1), (13, 1)]
+            let all: Vec<Sample> = []
+            for (slot, count) in slots { all.push(sample_of(setup, network, slot, count)?) }
+            for item in all[3].columns[0].column.items { assert item.items.len() == 2048 }
+            // Numbers that are too large are no cells.
+            all[2].columns[70].column.items[1].items = Vec.filled(2048, 0xff)
+            put_sample(mut store, all[3], all[2].place.root, numbers(0, 100))?
+            put_sample(mut store, all[0], [0; 32], odd_ones())?
+            put_sample(mut store, all[1], all[0].place.root, numbers(0, 63))?
+            put_sample(mut store, all[2], all[1].place.root, numbers(64, 128))?
+            put_sample(mut store, all[4], all[3].place.root, numbers(64, 128))?
+            store.finalize(12, all[3].place.root, [])?
+            let file = "$path/columns/000000000000-000001.log"
+            let bytes = std.sys.Fs.read(file)?
+            bytes[600] = bytes[600] ^ 1
+            std.sys.Fs.write(file, bytes)?
+
+            let reader = store.reader.share()
+            defer storage.Reader.release(move reader)
+            let jobs = std.sync.Channel.new<MillJob>(2)
+            defer std.sync.Channel.release<MillJob>(move jobs)
+            let inbox = Inbox.new()
+            defer Inbox.release(move inbox)
+            let every = set_of(numbers(0, 128))
+            scope {
+                let task = fork { run_repairs(jobs, reader, network, inbox) }
+                // Slot 13 isn't final. Column 0 of slot 12 was fine for all that were asked before it was read.
+                let first = ask_mender(jobs, inbox, .Gap(every))
+                std.r#test.assert_eq_str("$fork", "${first.route} ${first.yield} ${first.slot} ${cells_in(first, all[3])}", "Route.Past Yield.Made 12 0 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127")
+                let second = ask_mender(jobs, inbox, .Gap(every))
+                std.r#test.assert_eq_str("$fork", "${second.route} ${second.yield} ${second.slot} ${second.columns.len()}", "Route.Past Yield.Lacking 11 0")
+
+                // Slot 10 has too few. Slot 9 has six blobs, so a newer block comes while it is being worked on.
+                let _ = jobs.send(.Gap(every))
+                while jobs.len() > 0 { nap(1) }
+                nap(300)
+                let _ = jobs.send(.Repair(Repair { root: all[4].place.root, slot: 13, wanted: set_of([5]), is_urgent: true }))
+                let third = next_batch(inbox)
+                std.r#test.assert_eq_str("$fork", "${third.route} ${third.yield} ${third.slot} ${third.columns.len()}", "Route.Past Yield.Later 9 0")
+                let fourth = next_batch(inbox)
+                std.r#test.assert_eq_str("$fork", "${fourth.route} ${fourth.yield} ${fourth.slot} ${cells_in(fourth, all[4])}", "Route.Half Yield.Made 13 5")
+                let fifth = ask_mender(jobs, inbox, .Gap(every))
+                // What was done before isn't done again.
+                std.r#test.assert_eq_str("$fork", "${fifth.route} ${fifth.yield} ${fifth.slot} ${third.blobs + fifth.blobs}", "Route.Past Yield.Made 9 6")
+                assert set_of([column.index for column in fifth.columns]) == set_of(even_ones()) && !cells_in(fifth, all[0]).contains("wrong") && fifth.time_ms > third.time_ms
+                let last = ask_mender(jobs, inbox, .Gap(every))
+                std.r#test.assert_eq_str("$fork", "${last.route} ${last.yield}", "Route.Past Yield.Nothing")
+                jobs.close()
+                std.tasks.Task.join_ok(move task)
+            }
+        }
+    }
+}
+
+test "a final block that had to wait goes on where it was" {
+    provide { bls.Blst, kzg.Ckzg, std.tasks.Tasks.Deterministic } {
+        let setup = kzg.Setup.load(0)?
+        defer kzg.Setup.free(move setup)
+        let one = sample_of(setup, test_network(.Gloas), 9, 3)?
+        let known: Vec<types.DataColumnSidecar> = [one.columns[index].clone() for index in odd_ones()]
+        let right: Vec<kzg.CellsAndProofs> = [kzg.compute_cells_and_kzg_proofs(setup, blob)? for blob in one.blobs]
+        // The first blob is marked, so it shows if it is worked out once more.
+        let done = right[2].clone()
+        let half = Half { root: one.place.root, slot: 9, wanted: set_of([0]), known, whole: [done.clone()] }
+        let jobs = std.sync.Channel.new<MillJob>(2)
+        defer std.sync.Channel.release<MillJob>(move jobs)
+        let inbox = Inbox.new()
+        defer Inbox.release(move inbox)
+        let _ = jobs.send(.Gap(set_of([0])))
+        assert half.work_on(setup, 1, jobs, inbox) && half.whole.len() == 1
+        let _ = jobs.recv()?
+        let broken = half.clone()
+        broken.known[5].column.items[2].items = Vec.filled(2048, 0xff)
+        let other = half.clone()
+        assert half.work_on(setup, 1, jobs, inbox)
+        assert half.whole.len() == 3 && half.whole[0] == done && half.whole[1] == right[1] && half.whole[2] == right[2]
+        // The same with several at a time, and with what isn't the cells of a blob.
+        assert !broken.work_on(setup, 1, jobs, inbox) && broken.whole.len() == 2
+        inbox.stop()
+        assert other.work_on(setup, 2, jobs, inbox) && other.whole.len() == 1
+    }
+}
+
+// ── The whole chain ──
+
+/// Runs a chain that keeps these columns, in the slot after its last block. It gets these blocks with some of their columns,
+/// and ends once some blocks have so many columns on disk and one is final there. What it made, and what is wrong.
+priv fn run_on(folder: str, w: World, columns: std.BitSet128, given: [Parcel], roots: Vec<[u8; 32]>, wanted: u64) -> (str, MillCounts, Vec<u64>)
+    needs { Execution, bls.Blst, kzg.Ckzg, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let sent: Vec<u64> = []
+    let counts = MillCounts {}
+    let anchor = Anchor { state: share_state(w.made[0].state), block: w.made[0].signed.clone() }
+    let .Ok(pair) = move (try Chain.open(folder, Settings { columns, ..test_settings(w) }, .Some(move anchor), [3; 32])) else { return ("the chain can't be opened", counts, sent) }
+    let (chain, _) = move pair
+    chain.ahead_ms.store(w.time_of(38, 100).to_i64() - std.sys.Clock.wall().ns / 1_000_000, .Relaxed)
+    let why = ""
+    let begun = clock_ms()
+    scope {
+        let run = fork { chain.run() }
+        for one in given {
+            insist(chain, .Block(one.signed.clone()))
+            if one.envelope is .Some(envelope) { insist(chain, .Envelope(envelope.clone())) }
+            for column in one.columns { insist(chain, .Column { column: column.clone(), subnet: column.index }) }
+        }
+        loop {
+            if chain.outbox.next(5) is .Some(events) { for event in events { if event is .ColumnMade { slot, .. } { if !sent.contains(slot) { sent.push(slot) } } } }
+            let found: Vec<u64> = [chain.reader.indices(.Column, root).len() for root in roots]
+            let is_final = chain.reader.report().finalized is .Some((slot, _)) && slot == 16
+            if is_final && found.all({ count => count == wanted }) { break }
+            if clock_ms() - begun > LONGEST_RUN_MS {
+                why = "is final: $is_final, columns: $found"
+                break
+            }
+        }
+        // Whoever watches the node may see the last one a moment later.
+        for _ in 0u64..200 {
+            counts = chain.board.view().mill
+            if counts.repaired_columns >= roots.len() * (128 - HALF) { break }
+            nap(5)
+        }
+        chain.stop()
+        if std.tasks.Task.join_ok(move run) is .Some(trouble) { why = trouble }
+    }
+    Chain.close(move chain)
+    (why, counts, sent)
+}
+
+/// The blocks of a world, those with a blob with these columns.
+priv fn with_some(w: World, indices: Vec<u64>) -> Vec<Parcel> {
+    let all = w.parcels()
+    for one in mut all {
+        if one.columns.is_empty() { continue }
+        one.columns = columns_of(w.rules_at(one.signed.message.slot), one.signed, one.root, 1, indices)
+    }
+    all
+}
+
+test "a chain with all its tasks fills the gaps of final blocks, whether they got final before their turn or it was stopped" {
+    provide {
+        bls.Blst, kzg.Ckzg, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks
+    } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let w = finite_world(fork, [10, 12, 15, 30])?
+            defer World.release(move w)
+            let folder = std.r#test.TempDir.with_prefix("gaps")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let client = Shared.new_mutex(a_client(.Well, 4))
+            defer Shared.release_mutex(move client)
+            Shared.with_mutex(client) { mut one => one.slow_ms = 5 }
+            let given = with_some(w, even_ones())
+            let old: Vec<[u8; 32]> = [given[slot - 8].root for slot in [10u64, 12, 15]]
+            let every = set_of(numbers(0, 128))
+            // All blocks come at once, so most are final before anybody would have made their columns.
+            let (at_once, _, sent) = provide { Moody(client) } { run_on(folder.join("one")?, w, every, given, old, 128) }
+            std.r#test.assert_eq_str("$fork, at once", at_once, "")
+            assert sent.all { slot => slot > 16 }
+
+            // A node that has kept half of them is told to keep all, and only its disk knows what it lacks.
+            let (before, first, _) = provide { Moody(client) } { run_on(folder.join("two")?, w, set_of(even_ones()), given, old, 64) }
+            std.r#test.assert_eq_str("$fork, before", before, "")
+            assert first.repairs == 0
+            let (after, second, sent) = provide { Moody(client) } { run_on(folder.join("two")?, w, every, [], old, 128) }
+            std.r#test.assert_eq_str("$fork, after", after, "")
+            std.r#test.assert_eq_str("$fork", "${second.gaps} blocks", "3 blocks")
+            assert sent.all { slot => slot > 16 }
+        }
+    }
+}

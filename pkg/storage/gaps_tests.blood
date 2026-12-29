@@ -1,0 +1,170 @@
+/// Tests of the walk that looks for final blocks of which some columns are missing.
+namespace storage
+
+/// Files with the columns of four slots and the blocks of eight.
+priv fn open_wide(folder: str) -> Store needs { std.sys.Fs } fails { Trouble } {
+    provide { std.sys.Random.Fixed } { Store.open(folder, TEST_NETWORK, Windows { blocks: 8, columns: 4 })? }
+}
+
+priv fn every_column() -> std.BitSet128 { std.BitSet128.from_bits(~0u64, ~0u64) }
+
+/// A block with some columns.
+priv fn with_columns(slot: u64, branch: u8, indices: Vec<u64>) -> Vec<Item> {
+    let items = [test_block(slot, branch)]
+    for index in indices { items.push(test_part(.Column, slot, branch, index)) }
+    items
+}
+
+priv fn upto(end: u64) -> Vec<u64> { [i for i in 0..end] }
+
+/// The whole walk: the slot of each gap with the number of its columns that are missing. No step may go further than one file.
+priv fn walk_down(reader: Reader, from: u64, to: u64, wanted: std.BitSet128, least: u64) -> str {
+    let found: Vec<str> = []
+    let slot = std.num.min<u64>(from, if reader.report().finalized is .Some((final_slot, _)) { final_slot } else { 0 })
+    let width: u64 = Shared.with_mutex(reader.shared) { mut ix => ix.windows.columns }
+    for _ in 0u64..1000 {
+        let (gap, next) = reader.next_gap(slot, to, wanted, least)
+        if gap is .Some(one) {
+            if one.root != test_root(one.slot, 0) { return "slot ${one.slot} has another block" }
+            found.push("${one.slot}:${one.missing.count_ones()}")
+        }
+        let .Some(after) = next else { return std.text.join(found, " ") }
+        if after >= slot { return "it doesn't go down from slot $slot" }
+        if gap is .Some(one) { if one.slot != after + 1 { return "it goes on at $after after slot ${one.slot}" } }
+        // The slots in between are of one file.
+        if slot / width - after / width > 1 { return "it goes from slot $slot to $after at once" }
+        slot = after
+    }
+    "it never ends"
+}
+
+/// The same from what a reader says of each block.
+priv fn look_down(reader: Reader, from: u64, to: u64, wanted: std.BitSet128, least: u64) -> str {
+    let report = reader.report()
+    let .Some((final_slot, _)) = report.finalized else { return "" }
+    let bad = reader.damaged()
+    let found: Vec<str> = []
+    let low = std.num.max<u64>(to, report.first_slot)
+    let slot = std.num.min<u64>(from, final_slot) + 1
+    while slot > low {
+        slot -= 1
+        // At the first slot of the chain there may still be a block that lost.
+        for root in reader.roots_at(slot) {
+            if root != test_root(slot, 0) { continue }
+            let have = std.BitSet128.empty()
+            for index in reader.indices(.Column, root) { if !bad.contains((Kind.Column, root, index)) { let _ = have.set(index) } }
+            let missing = wanted.difference(have)
+            if have.count_ones() >= least && !missing.is_empty() { found.push("$slot:${missing.count_ones()}") }
+        }
+    }
+    std.text.join(found, " ")
+}
+
+test "the walk finds final blocks that lack columns, in logs, in packs and in both" {
+    provide { std.sys.MemFs } {
+        let store = open_wide("/s")?
+        defer Store.close(move store)
+        let all = every_column()
+        let counts: Vec<u64> = [128, 64, 63, 0, 127, 128, 100, 1, 70, 128, 128, 128, 90, 64, 80, 128]
+        for slot in 0..counts.len() { store.put(with_columns(slot, 0, upto(counts[slot])))? }
+        // One that lost has enough columns, too, and one that isn't final yet isn't looked at.
+        store.put(with_columns(6, 1, upto(65)))?
+        assert walk_down(store.reader, 1000, 0, all, 64) == ""
+        store.finalize(13, test_root(13, 0), [])?
+        let expected = "13:64 12:38 8:58 6:28 4:1 1:64"
+        std.r#test.assert_eq_str("in logs", walk_down(store.reader, 1000, 0, all, 64), expected)
+        store.tidy(KEEP_ALL)?
+        store.tidy(KEEP_ALL)?
+        assert names_in("/s/columns")? == "000000000000-000002.pack 000000000004-000002.pack 000000000008-000002.pack 000000000012-000001.log"
+        std.r#test.assert_eq_str("in packs", walk_down(store.reader, 1000, 0, all, 64), expected)
+        // Only from here to there, only what is wanted, and only with so many.
+        std.r#test.assert_eq_str("from 12", walk_down(store.reader, 12, 0, all, 64), "12:38 8:58 6:28 4:1 1:64")
+        std.r#test.assert_eq_str("from 11 to 6", walk_down(store.reader, 11, 6, all, 64), "8:58 6:28")
+        std.r#test.assert_eq_str("from 5 to 6", walk_down(store.reader, 5, 6, all, 64), "")
+        std.r#test.assert_eq_str("without the last", walk_down(store.reader, 1000, 0, std.BitSet128.from_bits(~0u64, ~0u64 >> 1), 64), "13:63 12:37 8:57 6:27 1:63")
+        std.r#test.assert_eq_str("the first 64", walk_down(store.reader, 1000, 0, std.BitSet128.from_bits(~0u64, 0), 64), "")
+        std.r#test.assert_eq_str("with 63", walk_down(store.reader, 1000, 0, all, 63), "13:64 12:38 8:58 6:28 4:1 2:65 1:64")
+
+        // What comes for them later is in a log beside the pack.
+        let late: Vec<Item> = [test_part(.Column, 8, 0, index) for index in 70u64..128]
+        late.push(test_part(.Column, 2, 0, 100))
+        for index in 100u64..110 { late.push(test_part(.Column, 6, 0, index)) }
+        assert store.put(late)? == 69
+        assert names_in("/s/columns")?.starts_with("000000000000-000002.pack 000000000000-000003.log 000000000004-000002.pack 000000000004-000003.log 000000000008-000002.pack 000000000008-000003.log")
+        std.r#test.assert_eq_str("in both", walk_down(store.reader, 1000, 0, all, 64), "13:64 12:38 6:18 4:1 2:64 1:64")
+        store.tidy(KEEP_ALL)?
+        store.tidy(KEEP_ALL)?
+        // A file that was packed before is written again as a whole, so that is done with one each time, the newest first.
+        assert names_in("/s/columns")? == "000000000000-000002.pack 000000000000-000003.log 000000000004-000002.pack 000000000004-000003.log 000000000008-000004.pack 000000000012-000001.log"
+        std.r#test.assert_eq_str("one packed again", walk_down(store.reader, 1000, 0, all, 64), "13:64 12:38 6:18 4:1 2:64 1:64")
+        store.tidy(KEEP_ALL)?
+        assert names_in("/s/columns")? == "000000000000-000002.pack 000000000000-000003.log 000000000004-000004.pack 000000000008-000004.pack 000000000012-000001.log"
+        store.tidy(KEEP_ALL)?
+        assert names_in("/s/columns")? == "000000000000-000004.pack 000000000004-000004.pack 000000000008-000004.pack 000000000012-000001.log"
+        std.r#test.assert_eq_str("packed again", walk_down(store.reader, 1000, 0, all, 64), "13:64 12:38 6:18 4:1 2:64 1:64")
+        // What is too old isn't looked at.
+        store.tidy(Keep { blocks: 0, blobs: 0, columns: 6, states: 0 })?
+        std.r#test.assert_eq_str("from 6 on", walk_down(store.reader, 1000, 0, all, 64), "13:64 12:38 6:18")
+    }
+}
+
+test "the walk counts a damaged column as missing" {
+    provide { std.sys.MemFs } {
+        let store = open_wide("/s")?
+        defer Store.close(move store)
+        for slot in 0u64..5 { store.put(with_columns(slot, 0, upto(if slot == 2 { 128 } else { 65 })))? }
+        store.finalize(4, test_root(4, 0), [])?
+        store.tidy(KEEP_ALL)?
+        store.tidy(KEEP_ALL)?
+        assert names_in("/s/columns")? == "000000000000-000002.pack 000000000004-000001.log"
+        let all = every_column()
+        assert walk_down(store.reader, 1000, 0, all, 64) == "4:63 3:63 1:63 0:63"
+        // A pack whose records are zeros, but whose index is whole.
+        let path = "/s/columns/000000000000-000002.pack"
+        let bytes = std.sys.Fs.read(path)?
+        for i in HEADER_SIZE..HEADER_SIZE + (bytes.len() - HEADER_SIZE) * 3 / 4 { bytes[i] = 0 }
+        std.sys.Fs.write(path, bytes)?
+        for index in 0u64..3 { assert (try store.reader.get(.Column, test_root(2, 0), index)) is .Err(.Damaged { .. }) }
+        for index in 0u64..2 { assert (try store.reader.get(.Column, test_root(1, 0), index)) is .Err(.Damaged { .. }) }
+        // One has too few for the others now.
+        std.r#test.assert_eq_str("damaged", walk_down(store.reader, 1000, 0, all, 64), "4:63 3:63 2:3 0:63")
+        assert store.put([test_part(.Column, 2, 0, 1)])? == 1
+        std.r#test.assert_eq_str("one is stored again", walk_down(store.reader, 1000, 0, all, 64), "4:63 3:63 2:2 0:63")
+    }
+}
+
+test "the walk says the same as a look at each block, whatever was stored, packed and opened again" {
+    provide { std.sys.MemFs } {
+        for seed in 1u64..13 {
+            let dice = seed.wrapping_mul(0x9e3779b97f4a7c15)
+            let final_slot: u64 = 0
+            for life in 0u64..5 {
+                let store = open_wide("/s$seed")?
+                defer Store.close(move store)
+                // What the last tidying says is too old may still be there, in a file with newer slots.
+                let kept: u64 = 0
+                if life == 0 { for slot in 0u64..40 { store.put([test_block(slot, 0), test_block(slot, 1)])? } }
+                for step in 0u64..14 {
+                    dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                    let (what, slot, count) = ((dice >> 40) % 9, (dice >> 33) % 40, (dice >> 20) % 128)
+                    if what < 6 {
+                        let first = (dice >> 48) % 64
+                        let branch: u8 = if (dice >> 55) % 4 == 0 { 1 } else { 0 }
+                        let _ = store.put([test_part(.Column, slot, branch, (first + i) % 128) for i in 0..count + 1])?
+                    } else if what == 6 && final_slot < 35 {
+                        final_slot += 1 + slot % 5
+                        store.finalize(final_slot, test_root(final_slot, 0), [])?
+                    } else {
+                        kept = final_slot.saturating_sub(18)
+                        store.tidy(Keep { blocks: 0, blobs: 0, columns: kept, states: 0 })?
+                    }
+                    for (from, to, least) in [(1000u64, 0u64, 64u64), (slot, 0, 64), (1000, slot, 1), (30, 9, 100)] {
+                        let truth = look_down(store.reader, from, std.num.max<u64>(to, kept), every_column(), least)
+                        let words = "seed $seed, life $life, step $step: from $from to $to with $least"
+                        std.r#test.assert_eq_str(words, walk_down(store.reader, from, to, every_column(), least), truth)
+                    }
+                }
+            }
+        }
+    }
+}

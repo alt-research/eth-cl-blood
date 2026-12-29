@@ -121,6 +121,8 @@ private_net.py run NEW-FOLDER --nodes rattle/rattle/eth-rattle,blood/blood/eth-r
 private_net.py run NEW-FOLDER --nodes rattle/rattle/eth-rattle,blood/blood/eth-rattle --epochs 10 --away 3-4 --gloas 2 --heze 6 --blobs 3,1,6
 private_net.py run NEW-FOLDER --nodes blood/blood/eth-rattle,blood/blood/eth-rattle --epochs 7 --gloas 2 --heze 5 --blobs 3,1,6 \
     --beacon-options "1:--withhold-columns 64" --beacon-options "2:--disable-get-blobs true"    # node 2 has to make the rest
+private_net.py run NEW-FOLDER --nodes blood/blood/eth-rattle,blood/blood/eth-rattle --validators 48,16 --epochs 14 --away 3-8 --gloas 2 --heze 6 --blobs 3,1,6 \
+    --beacon-options "1:--withhold-columns 64" --beacon-options "2:--disable-get-blobs true"    # and here many blocks are final by then
 ```
 
 `stall blobs FOLDER --rpc URL,URL` sends them. An account of the first block pays for it, `0xa65b…6a0f`, whose key is the Keccak hash of words that are in `apps/stall/blobs.blood`. The numbers in the blobs come from a hash, so nobody has to keep them. It makes the transactions as they are since Osaka, with a proof for each cell, and sends them to both execution clients, since these aren't connected with each other. It begins with Fulu: before that, blobs go around in another form, and the beacon node of this repository can't hand on blocks of its own with blobs then.
@@ -128,6 +130,8 @@ private_net.py run NEW-FOLDER --nodes blood/blood/eth-rattle,blood/blood/eth-rat
 At the end, the tool counts the blobs in the blocks. Of each block it asks both beacon nodes for all columns that they have, and for its blobs. The columns have to be the same on both nodes, and the blobs have to be the ones that were sent, byte by byte: the sender's log has a hash of each. All is well only if every fork since Fulu had blobs, and if both nodes have as many columns of every block as they should. Of a node of this repository, it also says how it got its columns.
 
 In the first run above, 63 of 72 blocks had 210 blobs. In the second, the node in Blood was away for two epochs. It then made 416 columns of 7 blocks itself, and had all columns of all 70 blocks at the end. In the third, node 1 kept the first 64 columns of its blocks to itself, and node 2 made them all: 1,856 columns of 30 blocks, in 0.4 to 0.8 s for each block, but 3.1 s for the first one, since the numbers for it had to be loaded. All blocks and votes came in time in all three. With `--beacon-options "2:--custody-group-count 8"`, node 2 had its 8 columns of each block, which are too few for the blobs. A network that went from Heze to Izar with `--slot-ms 3000 --gloas 0 --heze 0 --izar 1 --epochs 5 --blobs 3,1,6` had 131 blobs in 40 blocks of Izar, and nothing was missing there either.
+
+In the fourth, node 2 is away for six epochs while the chain goes on and stays final. When it comes back, node 1 has only half of the columns for it of the 35 to 39 blocks that it missed. Before December 29, 2026 it kept 25 to 30 of them so, in each of three runs. Now it makes the rest of these once the head is reached: 36 to 41 s of work on one thread, beside the new blocks. In three runs at the same time as the others, nothing was missing at the end. All blocks and votes came in time in all six, and the median for a new block was 5 to 6 ms with and without the gaps. If node 2 was stopped once more in the middle of catching up, it had kept 24 of 109 blocks with half of their columns before that day, and none after it.
 
 ## What it checks
 

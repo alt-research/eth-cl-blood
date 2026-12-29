@@ -620,7 +620,29 @@ In slots of 12 s, the wait is 0.8 to 1.2 s. Then the work begins, which `speed c
 
 Other tasks hardly noticed. One that checked signatures beside it needed 1.3 to 1.7 ms for one instead of 1.2 to 1.4, and 14 to 21 ms for 128 on all threads instead of 9 to 14 (medians). The chain's own task only hands out the work and takes what comes of it. In a private network with slots of 2 s, one of two nodes gave only half of the columns of its blocks. The other one made the rest of 30 blocks, 1,856 columns in 18.5 s of work, and all blocks and votes came in time.
 
-What is left: a column that comes before its block doesn't ask the client yet, only the block does. `engine_getBlobsV3`, which can also give some of the blobs, isn't used. If a block is final before the repair of its columns had its turn, what it lacks stays missing on this node, so a node that catches up with thousands of blocks won't make the gaps of all of them. Blocks before Fulu have no columns, so all this begins there.
+What is left: a column that comes before its block doesn't ask the client yet, only the block does. `engine_getBlobsV3`, which can also give some of the blobs, isn't used. Blocks before Fulu have no columns, so all this begins there.
+
+#### Gaps of final blocks
+
+Fork choice forgets a block once a later one is final. A node that catches up gets thousands of blocks in a few minutes, and most of them are final before the repair of their columns has its turn. If it is stopped, it forgets what it wanted to repair as well. Until December 29, 2026 these blocks kept their gaps for good, and so did a node whose folder was made with fewer columns.
+
+The disk knows what is missing. So the task for repairs also goes down the final chain (`apps/beacon/gaps.blood`), from its newest block to the oldest whose columns are kept, and makes what a block lacks if it has 64 columns. The walk begins anew with each start of the node. After that, only what has become final since is looked at, before the rest of the older ones. Each block has one attempt in each walk. So one that can't be made whole, because its columns aren't the cells of blobs, is named in the log and passed by.
+
+`Reader.next_gap` finds the blocks. It reads nothing from the disk: which columns a block has is in the index of a pack, or in memory for what came later. A block without columns either has no blobs or lacks them all, and then there is nothing to make them of. With each call it looks at the slots of one file at most, since it holds up all who read meanwhile. A walk over 4,096 blocks without gaps takes 64 calls. In files that aren't packed yet, that is 3 to 4 ms in all and 0.08 ms for the longest call. In packs it is 0.12 ms.
+
+All else goes first:
+
+- The chain asks for the next block only while its head is less than an epoch behind, no block in fork choice waits for a repair, and the disk has written all that it was given.
+- One block at a time, one blob at a time, on one thread. A block of 6 blobs takes 2.4 s then, one of 21 blobs 8.4 s and one of 72 blobs 30 s. If a newer block needs columns meanwhile, the old one waits after the blob that is being worked on, and then goes on where it was.
+- What was made goes to the disk only. It isn't sent on, since others ignore columns of final slots there. Peers can ask for it as for any other column.
+
+A column that is found damaged when it is read counts as missing, so it is made again, and with it the file can be packed.
+
+A folder in which every block has only half of the columns takes long: the blocks of a day, with 21 blobs each, keep one thread busy for 17 hours. That is so if a node that had kept 64 columns is told to keep all. Blocks with fewer than 64 have to come from others, and nobody asks for them yet.
+
+What was made late goes into a new log beside the pack of its slots. Then both become one new pack, which writes the whole file again, however little came. With six blobs in each block, a file has 99 MiB. The repairs of a file come one right after another, so its log rests only when they are done: 20 gaps in one file cost one new pack, 15 MiB that were made and 99 MiB that are written. A gap in each of seven files costs seven. All at once, they took 3.2 s on a network disk for 695 MiB, and nothing else can be stored meanwhile. So only one pack is written again with each tidying, which comes with each new finality, and that takes 0.45 s here (`speed gaps`).
+
+`beacon_final_blocks_repaired_total` counts these blocks. `beacon_reconstructed_blobs_total` counts all blobs that were worked out, so together with the milliseconds it says how long one takes.
 
 #### Around a fork
 
@@ -950,6 +972,7 @@ An address is one of IPv4, or the first 64 bits of one of IPv6. A network is the
 | Payloads that wait | 2 for a block | 64, 128 MiB | |
 | Columns that wait for a block | whoever has the most gives one up | 512, 128 for a block, 64 MiB, 64 blocks | |
 | Columns that the node makes | nothing: it asks and works only for blocks that are in the chain or lack only their columns | 3 questions and 3 repairs for a block, one block at a time for each, on at most 8 threads and half of all. 64 MiB wait to be sent | the block keeps its gaps |
+| Final blocks that lack columns | nothing: only the disk says which | one block and one blob at a time, on one thread, and one attempt for each after a start. One that waits for a newer block keeps what is done, 28 MiB for 72 blobs | the block keeps its gaps until the next start |
 | Votes that wait, and those whose verdict is open | 256 open ones | 4,096 and 1,024 | `Ignore` |
 | Blocks that votes ask for | 4, one of which is always possible | 64 in a slot | not looked for |
 | What waits for a state that has to be made again | 8 blocks, 8 payloads, 256 votes | 32 blocks, 2,048 votes, 8 MiB of them, and the states that [fork choice makes again](#states-that-rest) in an epoch | the last one goes of whoever has most of them |
@@ -1484,6 +1507,8 @@ All but `Node` and `Service` are values that get bytes and the time and give byt
 **One connection for each peer.** If two nodes dial each other at the same time, both keep the one that was dialed by the node with the smaller name. So they agree without a word. A peer that comes a second time in the same direction is turned away, unless it comes over QUIC and was there over TCP.
 
 **Gossip.** Peers get scores with the formulas that Lighthouse has published and Teku uses too. Unlike in Teku, it costs nothing here if a peer delivers too few messages, since wrong numbers for that would punish good peers. Once a minute a mesh for blocks, payloads or columns swaps its slowest peer if that is 40 ms slower than the quickest, as in libp2p-rattle.
+
+Who leaves a topic asks not to be grafted there for ten seconds, and each graft before that costs points. That word comes right after the one that the peer doesn't follow the topic any more, so by then it's out of the mesh. Until December 29, 2026 this node took it as meaningless in that case and grafted too early. With slots of 12 s, hardly any topic is followed again so soon. With slots of 2 s, validators change their vote topics in each slot, and after 20 slots two nodes had lost so many points with each other that all meshes between them ended for a minute. If one was started again in that minute, it grafted about 290 topics, of which it couldn't know that. Then the other one didn't listen to it for almost a minute, and it made blocks for a chain of its own. Now the rest counts in any case. This side also waits a heartbeat longer than it was told, since the other one has noted the rest later. Rust-libp2p does both.
 
 Times, each the best of five, from six runs on an AMD EPYC 7B12 with 32 threads (`speed libp2p`, lowest priority). Other programs made a load of 15, so the runs differ much:
 

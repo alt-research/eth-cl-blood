@@ -1,0 +1,87 @@
+/// Final blocks on disk that lack some of the node's columns, though they have half of all.
+///
+/// Fork choice has the columns made that its blocks lack, but it forgets a block once a later one is final. If its turn
+/// hadn't come by then, because the node was catching up or was stopped, the gap would stay. So the task that makes
+/// columns also goes down the final chain, from its newest block to the oldest whose columns are kept. What is missing
+/// is taken from the disk itself. A walk begins with each start of the node, and later goes on with what has become final.
+/// Each block gets one attempt in it, so one that can't be made whole is passed by.
+///
+/// The chain only says when there is time for the next block: while the node isn't behind, nothing newer needs
+/// columns, and the disk has all that it was given. What is made goes to the disk and to nobody else.
+namespace beacon
+
+/// The slots of final blocks that nobody has looked at since the start.
+pub struct Walk {
+    /// The newest final slot that is known.
+    seen: Option<u64> = .None
+    /// The first and the last slot of each stretch, the oldest stretch first.
+    left: Vec<(u64, u64)> = []
+}
+
+/// The next block to work on. Newer ones come first, so what has become final since goes before the rest.
+pub fn Walk.next_gap(mut walk: Walk, reader: storage.Reader, network: spec.Spec, wanted: std.BitSet128) -> Option<storage.Gap> {
+    let .Some((final_slot, _)) = reader.report().finalized else { return .None }
+    let oldest = storage.Keep.required(network, final_slot).columns
+    let first: u64 = if walk.seen is .Some(seen) { seen + 1 } else { 0 }
+    if final_slot >= first {
+        walk.left.retain { stretch => stretch.1 >= oldest }
+        walk.left.push((first, final_slot))
+        walk.seen = .Some(final_slot)
+    }
+    while walk.left.try_pop() is .Some((from, to)) {
+        let (gap, next) = reader.next_gap(to, std.num.max<u64>(from, oldest), wanted, HALF)
+        if next is .Some(slot) { walk.left.push((from, slot)) }
+        if gap is .Some(_) { return gap }
+    }
+    .None
+}
+
+/// Has the task go on with the next final block that lacks columns, if there is time for that.
+pub fn Desk.begin_gap(mut d: Desk) -> bool {
+    if d.mill.is_filling || d.mill.repairing is .Some(_) || d.now_ms < d.mill.gaps_ms { return false }
+    // With less than half of the columns nothing can be made.
+    if d.columns.count_ones() < HALF { return false }
+    // While the node catches up, all else goes first. And what is still on its way to the disk isn't missing.
+    let is_near = d.head.slot.saturating_add(d.network.slots_per_epoch) >= d.slot
+    if !is_near || d.writes_done < d.writes_out { return false }
+    d.mill.is_filling = true
+    d.out.gap = .Some(d.columns)
+    true
+}
+
+/// Takes what came of that.
+pub fn Desk.take_filled(mut d: Desk, move batch: Batch) {
+    let Batch { root, slot, yield, columns, time_ms, .. } = move batch
+    match yield {
+        .Made => {
+            d.mill.counts.gaps += 1
+            d.keep_past(root, slot, columns, time_ms)
+        }
+        .Lacking => d.out.lines.push("the columns that slot $slot lacks can't be made from those on disk"),
+        // Newer columns are made first. After that, this block goes on where it was.
+        .Later => {}
+        .Unknown | .Nothing => { d.mill.gaps_ms = d.now_ms + d.network.slot_duration_ms }
+    }
+}
+
+/// Puts made columns of a block that fork choice has forgotten on disk. The store leaves them out if the block has lost.
+pub fn Desk.keep_past(mut d: Desk, root: [u8; 32], slot: u64, move columns: Vec<MadeColumn>, time_ms: u64) {
+    let items: Vec<storage.Item> = []
+    for column in move columns { if d.columns.get(column.index) { items.push(storage.Item.of(.Column, root, slot, column.index, column.bytes)) } }
+    d.mill.counts.repairs += 1
+    d.mill.counts.repaired_columns += items.len()
+    d.mill.counts.repair_ms += time_ms
+    if items.is_empty() { return }
+    d.out.lines.push("made ${items.len()} columns of slot $slot, which is final, from half of them in $time_ms ms")
+    d.write(.Items(items))
+    d.out.is_new = true
+}
+
+/// The next final block that lacks columns, with half of those that it has.
+priv fn next_half(mut walk: Walk, reader: storage.Reader, network: spec.Spec, wanted: std.BitSet128) -> Option<Half> needs { std.sys.Fs } {
+    let .Some(gap) = walk.next_gap(reader, network, wanted) else { return .None }
+    let known = half_on_disk(reader, network.at(network.fork_at(gap.slot / network.slots_per_epoch)), gap.root)
+    // Those that were found damaged just now are missing, too.
+    let (again, _) = reader.next_gap(gap.slot, gap.slot, wanted, HALF)
+    .Some(Half { root: gap.root, slot: gap.slot, wanted: (again ?? gap).missing, known })
+}

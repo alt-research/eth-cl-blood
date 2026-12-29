@@ -3,7 +3,7 @@
 /// A node that keeps many columns doesn't have to get all of them from others. If its execution client has the blobs
 /// of a new block in its pool, with their proofs, only the cells are missing, and that takes 4 ms for each blob. Else
 /// any 64 columns are enough to work out all others, but then their proofs have to be made anew, and that takes a third
-/// of a second for each blob. `Desk.step_mill` says for which blocks, one at a time.
+/// of a second for each blob. `Desk.step_mill` says for which blocks, one at a time. Final blocks are in `gaps.blood`.
 namespace beacon
 
 /// How columns of this node's own came about.
@@ -13,6 +13,8 @@ priv enum Route {
     Pool
     /// From half of the block's columns.
     Half
+    /// The same for a final block that fork choice has forgotten.
+    Past
 }
 
 /// What became of an attempt to make some.
@@ -23,6 +25,10 @@ priv enum Yield {
     Lacking
     /// The execution client doesn't know the question.
     Unknown
+    /// Something newer has to be done first.
+    Later
+    /// No final block lacks columns that can be made.
+    Nothing
 }
 
 /// The blobs of a block that the execution client may have.
@@ -44,6 +50,14 @@ priv struct Repair {
     is_urgent: bool
 }
 
+/// What the task that works columns out has to do.
+priv enum MillJob {
+    /// A block in fork choice.
+    Repair(Repair)
+    /// The next final block that lacks some of these columns.
+    Gap(std.BitSet128)
+}
+
 /// A column in SSZ, as it goes to the disk and to the network.
 priv struct MadeColumn {
     index: u64
@@ -59,6 +73,8 @@ priv struct Batch {
     route: Route
     yield: Yield
     columns: Vec<MadeColumn> = []
+    /// How many blobs were worked out this time.
+    blobs: u64 = 0
     time_ms: u64 = 0
 }
 
@@ -116,32 +132,72 @@ priv fn columns_of_blobs(setup: kzg.Setup, s: spec.Spec, job: Fetch, blobs: Vec<
     produce.columns_in(frame ?? return .None, whole, job.wanted)
 }
 
+/// A block whose columns are being worked out from half of them.
+pub struct Half {
+    root: [u8; 32]
+    slot: u64
+    wanted: std.BitSet128
+    /// 64 columns in ascending order, or nothing if there aren't so many. All have been checked before they were written.
+    known: Vec<types.DataColumnSidecar>
+    /// The blobs that are done.
+    whole: Vec<kzg.CellsAndProofs> = []
+    /// How long that took.
+    time_ms: u64 = 0
+}
+
 /// The task: works columns out until there is nothing more to do. The numbers for that are only loaded once it is needed.
-priv fn run_repairs(jobs: std.sync.Channel<Repair>, reader: storage.Reader, network: spec.Spec, inbox: Inbox) needs { kzg.Ckzg, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+/// A final block waits while there is a newer one to work on, and then goes on where it was.
+priv fn run_repairs(jobs: std.sync.Channel<MillJob>, reader: storage.Reader, network: spec.Spec, inbox: Inbox) needs { kzg.Ckzg, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     // At most one.
     let setups: Vec<kzg.Setup> = Vec.new_linear()
+    let walk = Walk {}
+    // The final block that isn't done yet, if there is one.
+    let past: Vec<Half> = []
     loop {
-        let .Ok(job) = try jobs.recv() else { break }
+        let .Ok(asked) = try jobs.recv() else { break }
         let begun = std.sys.Clock.now()
-        let batch = Batch { root: job.root, slot: job.slot, route: .Half, yield: .Lacking }
-        let s = network.at(network.fork_at(job.slot / network.slots_per_epoch))
-        let known = half_on_disk(reader, s, job.root)
-        if known.len() == BLOB_CELLS {
+        let (half, route, threads): (Half, Route, u64) = match asked {
+            .Repair(job) => {
+                let known = half_on_disk(reader, network.at(network.fork_at(job.slot / network.slots_per_epoch)), job.root)
+                (Half { root: job.root, slot: job.slot, wanted: job.wanted, known }, .Half, lanes(job.is_urgent))
+            }
+            .Gap(wanted) => {
+                let next: Option<Half> = if jobs.len() > 0 { .None } else if past.try_pop() is .Some(half) { .Some(half) } else { next_half(mut walk, reader, network, wanted) }
+                let .Some(half) = next else {
+                    inbox.answer(.Batch(Batch { root: [0; 32], slot: 0, route: .Past, yield: if jobs.len() > 0 { .Later } else { .Nothing } }))
+                    continue
+                }
+                (half, .Past, lanes(false))
+            }
+        }
+        let batch = Batch { root: half.root, slot: half.slot, route, yield: .Lacking }
+        let s = network.at(network.fork_at(half.slot / network.slots_per_epoch))
+        let must_wait = false
+        if half.known.len() == BLOB_CELLS {
             if !load_setup(mut setups, inbox) { break }
-            if columns_of_half(setups[0], known, job, inbox) is .Some(columns) {
+            let done = half.whole.len()
+            let are_blobs = half.work_on(setups[0], threads, jobs, inbox)
+            batch.blobs = half.whole.len() - done
+            if half.whole.len() < half.known[0].column.items.len() {
+                must_wait = are_blobs && route == .Past
+                if must_wait { batch.yield = .Later }
+            } else if produce.columns_in(half.known[0], half.whole, half.wanted) is .Some(columns) {
                 batch.yield = .Made
-                batch.proposer = known[0].signed_block_header.message.proposer_index
+                batch.proposer = half.known[0].signed_block_header.message.proposer_index
                 batch.columns = in_ssz(columns, s)
             }
         }
-        batch.time_ms = (std.sys.Clock.now() - begun) / 1_000_000
+        batch.time_ms = half.time_ms + (std.sys.Clock.now() - begun) / 1_000_000
+        if must_wait {
+            half.time_ms = batch.time_ms
+            past.push(move half)
+        }
         inbox.answer(.Batch(batch))
     }
     std.Vec.drain_with(move setups) { move setup => kzg.Setup.free(move setup) }
 }
 
-/// Half of a block's columns, if so many are on disk. More of them only make the work longer. All have been checked before
-/// they were written.
+/// Half of a block's columns, if so many are on disk. More of them only make the work longer.
 priv fn half_on_disk(reader: storage.Reader, s: spec.Spec, root: [u8; 32]) -> Vec<types.DataColumnSidecar> needs { std.sys.Fs } {
     let indices = reader.indices(.Column, root)
     for index in indices {
@@ -152,16 +208,18 @@ priv fn half_on_disk(reader: storage.Reader, s: spec.Spec, root: [u8; 32]) -> Ve
     []
 }
 
-/// The wanted columns of a block, from half of all in ascending order. Nothing if they aren't the cells of blobs, or if the
-/// chain ends meanwhile: this may take many seconds.
-priv fn columns_of_half(setup: kzg.Setup, known: Vec<types.DataColumnSidecar>, job: Repair, inbox: Inbox) -> Option<Vec<types.DataColumnSidecar>> needs { kzg.Ckzg, std.tasks.Tasks } {
-    let indices: Vec<u64> = [column.index for column in known]
-    let made = std.tasks.for_n_bounded(known[0].column.items.len(), lanes(job.is_urgent)) { i =>
-        if inbox.is_stopping() { Option.None } else { whole_blob(setup, known, indices, i) }
+/// Works out one blob after the other, or a few at a time, until all are done, a newer block comes, or the chain ends: all
+/// of them may take many seconds. The answer is whether what is known are cells of blobs.
+pub fn Half.work_on(mut half: Half, setup: kzg.Setup, threads: u64, jobs: std.sync.Channel<MillJob>, inbox: Inbox) -> bool needs { kzg.Ckzg, std.tasks.Tasks } {
+    let indices: Vec<u64> = [column.index for column in half.known]
+    let count = half.known[0].column.items.len()
+    while half.whole.len() < count && !inbox.is_stopping() && jobs.len() == 0 {
+        let first = half.whole.len()
+        let known = half.known
+        let made = std.tasks.for_n_bounded(std.num.min<u64>(threads, count - first), threads) { i => whole_blob(setup, known, indices, first + i) }
+        for one in move made { half.whole.push(move one ?? return false) }
     }
-    let whole: Vec<kzg.CellsAndProofs> = Vec.with_capacity(made.len())
-    for one in move made { whole.push(move one ?? return .None) }
-    produce.columns_in(known[0], whole, job.wanted)
+    true
 }
 
 priv fn whole_blob(setup: kzg.Setup, known: Vec<types.DataColumnSidecar>, indices: Vec<u64>, i: u64) -> Option<kzg.CellsAndProofs> needs { kzg.Ckzg } {

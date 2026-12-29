@@ -198,6 +198,59 @@ priv fn indices_of(ix: Index, kind: Kind, root: [u8; 32]) -> Vec<u64> {
     [index for index in 0..INDICES if find_spot(ix, kind, root, index).is_some()]
 }
 
+/// A final block of which some columns are missing.
+@derive(Copy, Eq)
+pub struct Gap {
+    pub root: [u8; 32]
+    pub slot: u64
+    /// Those of the wanted columns that aren't there, or were found damaged.
+    pub missing: std.BitSet128
+}
+
+/// The final block of a slot that has columns, and which of them can be read, as far as that is known.
+priv fn final_columns(ix: Index, slot: u64) -> Option<([u8; 32], std.BitSet128)> {
+    let found: Option<([u8; 32], std.BitSet128)> = .None
+    if ix.shelves[place_of(.Column)].get_view(start_of(ix.windows, .Column, slot)) is .Some(shelf) {
+        if shelf.pack is .Some(pack) {
+            if group_at(pack, slot) is .Some(group) { found = .Some((group.root, std.BitSet128.from_bits(group.bits[0], group.bits[1]))) }
+        }
+    }
+    if ix.at_slot.get_view(slot) is .Some(some) {
+        for root in some {
+            let .Some(hot) = ix.hot.get_view(key(root)) else { continue }
+            if !hot.is_final { continue }
+            let have = if found is .Some((other, packed)) && other == root { packed } else { std.BitSet128.empty() }
+            for part in hot.parts { if part.kind == .Column { let _ = have.set(part.index) } }
+            if !have.is_empty() { found = .Some((root, have)) }
+        }
+    }
+    let .Some((root, have)) = found else { return .None }
+    for hole in ix.holes { if hole.kind == .Column && hole.root == root { let _ = have.clear(hole.index) } }
+    .Some((root, have))
+}
+
+/// Looks for the newest final block, from a slot down to another, that has at least `least` columns but not all of the
+/// wanted ones. It ends with the slots of one file, and says where to go on if there are more.
+priv fn next_gap(ix: Index, from: u64, to: u64, wanted: std.BitSet128, least: u64) -> (Option<Gap>, Option<u64>) {
+    let .Some((final_slot, _)) = ix.finalized else { return (.None, .None) }
+    // Before the first block of the chain nobody knows what is final, and what is too old isn't kept.
+    let low = std.num.max<u64>(std.num.max<u64>(to, ix.low), ix.oldest[place_of(.Column)])
+    let high = std.num.min<u64>(from, final_slot)
+    if high < low { return (.None, .None) }
+    let start = start_of(ix.windows, .Column, high)
+    let last = std.num.max<u64>(start, low)
+    if ix.shelves[place_of(.Column)].contains(start) {
+        for i in 0..high - last + 1 {
+            let slot = high - i
+            let .Some((root, have)) = final_columns(ix, slot) else { continue }
+            let missing = wanted.difference(have)
+            if missing.is_empty() || have.count_ones() < least { continue }
+            return (.Some(Gap { root, slot, missing }), if slot > low { .Some(slot - 1) } else { .None })
+        }
+    }
+    (.None, if last > low { .Some(last - 1) } else { .None })
+}
+
 /// Whether a value should be stored: it is new, recent enough, and its block can still be final.
 priv fn wants(ix: Index, kind: Kind, slot: u64, root: [u8; 32], index: u64) -> bool {
     if slot < ix.oldest[place_of(kind)] { return false }
@@ -388,17 +441,24 @@ priv fn outdated(ix: Index, kind: Kind) -> Vec<u64> {
 
 /// The windows of a kind that can be packed: all of it is final, no log was written to since the
 /// last time this was asked, and nothing in it is known to be damaged or unknown to be final.
+///
+/// A window that has a pack already is written once more as a whole, however little came late. When a node fills the gaps of
+/// old blocks, that can be so for many windows at a time, and nothing else can be written meanwhile. So there is only one of
+/// these each time, the newest, and the others have both files until their turn comes.
 priv fn finished(mut ix: Index, kind: Kind) -> Vec<u64> {
     let ready: Vec<u64> = []
     let .Some((final_slot, _)) = ix.finalized else { return ready }
     let width = width_of(ix.windows, kind)
+    let again: Option<u64> = .None
     for start in ix.shelves[place_of(kind)].keys() {
         if start + width > final_slot + 1 { continue }
         let is_quiet = true
         let has_logs = false
         let is_linked = true
+        let has_pack = false
         let _ = ix.shelves[place_of(kind)].modify(start) { mut shelf =>
             has_logs = shelf.log.is_some() || shelf.others.len() > 0
+            has_pack = shelf.pack.is_some()
             if shelf.log is .Some(log) {
                 is_quiet = log.is_quiet
                 shelf.log = .Some(Log { is_quiet: true, ..log })
@@ -415,8 +475,10 @@ priv fn finished(mut ix: Index, kind: Kind) -> Vec<u64> {
         for hole in ix.holes {
             if hole.kind == kind && start_of(ix.windows, kind, slot_of(ix, hole.root) ?? 0) == start { is_known = false }
         }
-        if is_known { ready.push(start) }
+        if !is_known { continue }
+        if !has_pack { ready.push(start) } else if start >= (again ?? 0) { again = .Some(start) }
     }
+    if again is .Some(start) { ready.push(start) }
     ready
 }
 
