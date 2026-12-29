@@ -64,10 +64,12 @@ priv struct Contact {
     limiter: libp2p.reqresp.Limiter
     /// When it was told goodbye.
     left_at: Option<u64>
+    /// The last fault that isn't of the search.
+    trouble: str
 }
 
 /// What a request is for.
-@derive(Copy, Eq)
+@derive(Copy, Eq, Show)
 priv enum Purpose {
     Status
     MetaData
@@ -115,10 +117,12 @@ pub struct FrontOut {
     pub is_looking: bool
     /// The epoch that the node's record shall be about from now on.
     pub record_epoch: Option<u64>
+    /// Whether to give free memory back.
+    pub gives_back: bool
     pub lines: Vec<str>
 }
 
-pub fn FrontOut.new() -> FrontOut { FrontOut { commands: [], news: [], parts: [], errands: [], is_looking: false, record_epoch: .None, lines: [] } }
+pub fn FrontOut.new() -> FrontOut { FrontOut { commands: [], news: [], parts: [], errands: [], is_looking: false, record_epoch: .None, gives_back: false, lines: [] } }
 
 pub struct Front {
     pub station: Station
@@ -159,6 +163,11 @@ pub struct Front {
     counts: Counts
     /// The last block that came through the network.
     passage: Option<Passage>
+    /// The last payload that came through the network apart from its block, and after how many milliseconds the
+    /// execution client said that it is valid. That can be before the payload is in the chain, which also
+    /// waits for the columns.
+    payload_passage: Option<Passage>
+    vouched: Option<(u64, u64)>
     /// The subnets of votes and the parts of the sync committee that validators of this node need.
     wanted_votes: Vec<u64>
     wanted_parts: Vec<u64>
@@ -166,6 +175,8 @@ pub struct Front {
     was_synced: bool
     /// What the hall was told last: the slot, how many peers there were, and the node's record.
     shown: (u64, u64, str)
+    /// The last slot in which free memory was given back.
+    tidied: u64
     pub out: FrontOut
 }
 
@@ -181,7 +192,7 @@ pub struct Counts {
     pub misses: u64 = 0
 }
 
-/// How a block came: its slot, when that was after the start of the slot, and how long it took until it
+/// How a block or a payload came: its slot, when that was after the start of the slot, and how long it took until it
 /// was in the chain, in milliseconds.
 @derive(Copy)
 pub struct Passage {
@@ -234,7 +245,7 @@ pub fn Front.new(move station: Station, settings: FrontSettings, now: u64, wall:
         own: settings.own, target: settings.target, peers: [], asked: [], numbers: 0
         book: Book.new(std.crypto.SipKey.from_bytes(half)), pending: move pending, tickets: 0, topics: [], search: move search, kept: [], parts: [], parts_out: 0
         head: (settings.view.head, settings.view.head_slot), is_optimistic: settings.view.is_optimistic, finalized: settings.view.finalized
-        first_slot: std.num.min<u64>(settings.first_slot, first.slot), search_slot: first.slot, slot, epoch: .None, now, wall, looked_at: .None, sequence: 1, counts: Counts {}, passage: .None, wanted_votes: [], wanted_parts: [], was_synced: false, shown: (0, std.u64.MAX, ""), out: FrontOut.new(), station
+        first_slot: std.num.min<u64>(settings.first_slot, first.slot), search_slot: first.slot, slot, epoch: .None, now, wall, looked_at: .None, sequence: 1, counts: Counts {}, passage: .None, payload_passage: .None, vouched: .None, wanted_votes: [], wanted_parts: [], was_synced: false, shown: (0, std.u64.MAX, ""), tidied: slot, out: FrontOut.new(), station
     }
 }
 
@@ -354,7 +365,10 @@ pub fn Front.hear(mut f: Front, move event: libp2p.node.Event) needs { secp256k1
         .Asked { conn, stream, protocol, ssz } => f.answer(conn, stream, protocol, ssz),
         .Taken { conn, stream } => f.out.errands.push(.Room { conn, stream }),
         .Dropped { conn, stream } => f.out.errands.push(.Over { conn, stream }),
-        .AskedBadly { conn, .. } => if f.at(conn) is .Some(i) { f.search.on_fault(f.peers[i].number, .Wrong, f.wall) },
+        .AskedBadly { conn, protocol, why } => if f.at(conn) is .Some(i) {
+            // Teku and others end a stream like that when they have given up. As Lighthouse sees it, that may be a bad connection.
+            f.blame(i, if why == .Truncated { sync.Fault.Slow } else { .Wrong }, "a request that is wrong: $protocol, $why")
+        },
         .Chunk { request, chunk, .. } => f.take_chunk(request, chunk),
         .Answered { request, .. } => f.end_answer(request, .None),
         .Failed { request, failure, .. } => f.end_answer(request, .Some(failure)),
@@ -372,7 +386,7 @@ pub fn Front.meet(mut f: Front, conn: libp2p.node.Conn, id: Option<libp2p.PeerId
     let number = f.next_number()
     f.peers.push(Contact {
         number, conn, id, node: .None, is_dialed, is_ready: false, since: f.now, agent: "", address: "", groups: 0, columns: std.BitSet128.empty(), votes: 0
-        sequence: .None, status: .None, status_at: 0, ping_at: 0, limiter: libp2p.reqresp.Limiter.new(SMALL_SHARES), left_at: .None
+        sequence: .None, status: .None, status_at: 0, ping_at: 0, limiter: libp2p.reqresp.Limiter.new(SMALL_SHARES), left_at: .None, trouble: ""
     })
 }
 
@@ -492,7 +506,7 @@ pub fn Front.judge_peer(mut f: Front, i: u64) {
 /// there is one.
 pub fn Front.learn_metadata(mut f: Front, i: u64, bytes: [u8]) {
     let votes = (f.rules().attestation_subnet_count + 7) / 8
-    if bytes.len() < 8 + votes || votes > 8 { return f.search.on_fault(f.peers[i].number, .Useless, f.wall) }
+    if bytes.len() < 8 + votes || votes > 8 { return f.blame(i, .Useless, "metadata that is too short") }
     f.peers[i].sequence = .Some(std.bytes.load_u64_le(bytes, 0))
     let bits: u64 = 0
     for k in 0..votes { bits |= bytes[8 + k].to_u64() << (8 * k) }
@@ -560,6 +574,12 @@ pub fn Front.hear_goodbye(mut f: Front, i: u64, code: u64) {
     }
 }
 
+/// Notes a fault that isn't of the search. `what` is for the log.
+pub fn Front.blame(mut f: Front, i: u64, fault: sync.Fault, what: str) {
+    f.peers[i].trouble = what.clone()
+    f.search.on_fault(f.peers[i].number, fault, f.wall)
+}
+
 // ── Answers to this side's requests ──
 
 pub fn Front.take_chunk(mut f: Front, request: u64, chunk: libp2p.reqresp.Chunk) {
@@ -592,7 +612,8 @@ pub fn Front.end_answer(mut f: Front, request: u64, failure: Option<libp2p.node.
     if failure is .None && asked.code is .None { return }
     // Without a status there is nothing to do with a peer.
     if asked.purpose == .Status && f.peers[i].status is .None { return f.leave(i, libp2p.reqresp.FAULT, REST_FULL_MS) }
-    f.search.on_fault(f.peers[i].number, .Slow, f.wall)
+    let why = if failure is .Some(one) { "$one" } else if asked.code is .Some(code) { "$code" } else { "" }
+    f.blame(i, .Slow, "${asked.purpose}: $why")
 }
 
 // ── Time ──
@@ -609,6 +630,18 @@ pub fn Front.tick(mut f: Front, now: u64, wall: u64) {
     f.visit_peers()
     f.dial_some()
     f.go_on()
+    f.tidy()
+}
+
+/// Has free memory given back once a slot, in its last eighth: after the votes on payloads, which are due at three quarters,
+/// and after the next epoch's state, which is made from then on. The allocator would keep what a busy moment has
+/// needed, and the pieces between.
+pub fn Front.tidy(mut f: Front) {
+    let length = f.station.network.slot_duration_ms
+    let since = f.wall.saturating_sub(f.station.genesis_ms) % length
+    if f.slot == f.tidied || since < length - length / 8 { return }
+    f.tidied = f.slot
+    f.out.gives_back = true
 }
 
 pub fn Front.begin_epoch(mut f: Front, epoch: u64) {
