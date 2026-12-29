@@ -102,6 +102,14 @@ It has no payloads of its own. So it also stands between the beacon node and its
 
 At the end, the tool says how many blocks have a payload of the stall, and for how many it had a good one. All is well only if there is one at all, and if no block took a bid that anybody could have known to be bad.
 
+With `--blobs`, it sells payloads with blobs, too. In Fulu it publishes them with the block. From Gloas on it gives them to its node together with the payload, since that node only knows the blobs of its own payloads:
+
+```sh
+private_net.py run NEW-FOLDER --nodes blood/blood/eth-rattle,blood/blood/eth-rattle --slot-ms 3000 --gloas 2 --heze 6 --epochs 8 --stall good --blobs 3,1,6
+```
+
+All 64 blocks had blobs there, 211 in all, and 48 of them had a payload of the stall. All blocks, votes and payloads came, and both nodes had all columns. The first try lost a payload in every slot right after one that the stall had sold: the bid is paid with a withdrawal in the next payload, and the stall's own order had its address there, too, not only for the fees. Nobody had seen that before, since the good offers never came one after another.
+
 None of the bad answers costs a block. `phantom`, `refuses` and `keeps` do until Fulu: they come after the signature, and from then on there can be no other block of the slot. From Gloas on, they cost the payload.
 
 With the command above, all 96 blocks of the counted epochs came, with all votes, and 24 of them had a payload of the stall. Half of the blocks came within 19 ms of the slot's start and nine of ten within 28 ms. Those that waited for a slow answer took 412 to 515 ms, since a sixth of the slot is all that a builder gets. With `rattle/rattle/eth-rattle` as the first node, slots of 6 s and `--fulu 2 --gloas 4 --epochs 7`, all 56 came too. With `good/keeps` in Gloas and Heze, all 64 blocks came, but 12 of the 79 in the chain have no payload. With a relay that kept every seventh payload in Electra and Fulu, 5 of 64 blocks were lost. In the slots after each one, the node made its own.
