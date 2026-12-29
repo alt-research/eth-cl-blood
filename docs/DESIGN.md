@@ -824,7 +824,7 @@ Like `engine`, most of it has no connection: requests and answers are bytes, and
 
 A builder offers the header of a payload. The proposer signs a block with that header, and then the builder gives the payload, or publishes the block itself from Fulu on.
 
-`check_bid` compares all of the header that the state decides: the parent, the randomness, the time, the number, the withdrawals and the gas limit. Then come the number of blobs, the value and the signature. An empty payload is refused, since it would only take the slot away. `blind` runs the transition with a payload that has all that this looks at, puts the header in its place, and so gets the state's root without the payload.
+`check_bid` compares all of the header that the state decides: the parent, the randomness, the time, the number, the withdrawals and the gas limit. Then come the number of blobs, for which the header has to have the gas, the value and the signature. An empty payload is refused, since it would only take the slot away. `blind` runs the transition with a payload that has all that this looks at, puts the header in its place, and so gets the state's root without the payload.
 
 After the signature there is no way back. The builder can publish the block at any time, so a second one for the slot could be slashed. `Promises` remembers what was signed, and `reveal` sends the same block again until the builder takes it or the time is over. If the payload doesn't come, the slot is lost, and `Grudges` keeps the builder away from the next slots.
 
@@ -838,6 +838,22 @@ A bid is part of the chain. `find_direct_bids` asks all builders that the propos
 
 `breaks` says when nobody should be asked: after more than 3 slots in a row without a payload, or more than a quarter of the last slots, or if the chain hasn't been final for more than 3 epochs. The number of slots that it looks at is random for each node, between one and two epochs, so a builder can't know when it may miss the next one.
 
+### In the node
+
+`apps/beacon` has this in three files: `market.blood` with what the node remembers of builders, `blinded.blood` for blocks until Fulu, and `bidding.blood` for those from Gloas on. `--builder URL` names a relay, or MEV-Boost in front of some. Without it, nobody is asked until Fulu. From Gloas on, validator clients name the builders, and the option isn't needed.
+
+**The own payload always comes too.** While the kitchen chooses the votes and fetches the own payload, a task of its own asks the builders. They have a sixth of the slot, at most 950 ms (a relay) or 500 ms (builders from Gloas on), and nobody is asked if less than that is left. So the slowest builder costs the block that time and nothing else. If the own payload doesn't come, a good bid is taken, whatever it pays. If a block with a bid can't be made, the own payload is taken. Without the proposer's reveal nobody could sign the block, so nobody is asked for it. No builder is asked either while `breaks` holds, or if it has kept a payload lately, or if the proposer hasn't registered.
+
+**Registrations** are taken from validators that the head's state knows, that haven't left, and that signed them. Those that are wrong get a 400 with their numbers, and the others count all the same. The relay hears of each once per epoch, and at once if something changed.
+
+**A signed blinded block** is checked first: the proposer, the signature, and that it's the first one of its slot. From then on, the node makes and publishes no other block for the slot, also after an error. Until Electra, the relay gives the payload, and the block goes the way of all others. From Fulu on, the relay publishes it. The node waits up to two seconds until it has the block itself, and answers 202 if it hasn't. If the slot ends without the block, the relay isn't asked for as many slots as an epoch has.
+
+**From Gloas on**, bids come by gossip and from the builders that the proposer names. All are counted together, and a bid by gossip wins if two are worth the same, since everybody could see that one. The signed block goes out by gossip and also to its builder, by a task for which nobody waits. If the payload doesn't come, neither the builder nor its address is asked for as long. A block without its payload still counts, so what is lost is the payment and not the block.
+
+**Private addresses.** Validator clients name builders by URL, and whoever can use the API can be a validator client. So the node connects to addresses of its own machine or network only with `--allow-private-builder-urls true`. The relay comes from the node's user and may be anywhere.
+
+**What nobody can prevent.** Up to Fulu, a relay can sell a payload, have the block signed, and then keep it. The slot is lost, since a second block could cost the validator its stake. All that a header shows is checked before, so a relay can't do that by mistake as easily: for instance, blobs that the header doesn't count can't be sold.
+
 ### Time
 
 A request's time covers the connection, the head and the whole body, so a builder that sends one byte at a time gains nothing. All requests are under way together. The last 100 ms are kept for the checks, or a silent builder could use up the time of the others. Once the time is over, no further check begins.
@@ -847,6 +863,8 @@ Blood's HTTP client looks up names before a request's time starts. A slow name s
 ### Tests
 
 The builder specs have 19 examples, each in SSZ and JSON. Answers read from both are the same value, and requests come out as in the examples. A whole block goes from the bid to the state after it, in all forks from Bellatrix to Fulu, and direct bids that are taken also pass the transition in Gloas and Heze. Small builders on this machine are silent, send one byte at a time, flood, break off, redirect, or answer with something else. With eight of them at once, five of which misbehave, both good bids were found after half a second, which is the limit. Of 101 mistakes made on purpose, one at a time, each is noticed by a test.
+
+`apps/stall` is a relay and a builder that can be bad in the ways that come to mind. A node with a made-up chain sells blocks to it over real connections: in Electra and Fulu blinded ones, and in Gloas and Heze those that the validator names it for. One slot after another, its bids are missing, late, forged, for another block, too low, or with blobs that nobody has, and the block comes each time with the own payload. Then a good bid is taken, a payload is kept, a relay says that it can't bid, and four slots stay empty, after which nobody is asked. In private networks it stands beside each node: [PRIVATE_NET.md](PRIVATE_NET.md#with-builders).
 
 ## The validator client
 
@@ -878,7 +896,7 @@ Fee recipients and the like are on disk before they count, and the nodes hear of
 
 Making a key of full size takes hours, and on a small machine days, so `make-key` writes down each finished piece and goes on after a crash. `make-registration` makes the bytes for the contract with which a validator says ahead of Izar which key it will have. `validator run` says long before Izar how many post-quantum keys there are. Both kinds of keys lie in the same folder. Which one signs hangs on the slot's fork alone, so a validator whose new key isn't here does nothing from Izar on. There are no aggregates and no sync committee then, and every validator votes in each slot that its duty names, with a signature of its own.
 
-Who proposes in Izar's first epoch is only known when it begins, since only registered validators go on. The state of the slot before still has the old keys. So the program asks for its validators in that epoch's own state until it finds them, and sends the fee recipients again. What a block reveals in place of the RANDAO signature is a part of a second tree (`pkg/vrf`), which takes a good part of a second to work out. It's done in the slot before, or the node would have no time left for a payload.
+Who proposes in Izar's first epoch is only known when it begins, since only registered validators go on. The state of the slot before still has the old keys. So the program asks for its validators in that epoch's own state until it finds them, and sends the fee recipients again. What a block reveals in place of the RANDAO signature is a part of a second tree (`pkg/vrf`), which takes a good part of a second to work out. It's done in the slot before, or the node would have no time left for a payload. For Izar's first slot nobody knows the proposer that early, but what a key reveals depends only on the slot. So in the four epochs before, each of our keys works out what it would reveal there, in the first half of each slot until all are done. That stays in memory. In a private network with slots of 2 s, on a machine with little else to do, that first block came 126 to 154 ms after its slot began in five runs, and 105 to 262 ms without this.
 
 Whatever isn't slashable but takes a leaf is signed once and kept. If no node takes a proposer's preferences, the same signature is sent again.
 

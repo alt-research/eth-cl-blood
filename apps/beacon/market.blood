@@ -1,0 +1,521 @@
+/// What the node knows of builders: the relay that its user has named, which bids for blocks until Fulu, and
+/// the builders that proposers name themselves, which bid from Gloas on.
+///
+/// None of them may cost a block. The node's own payload is fetched while they are asked, nobody waits for
+/// them longer than a limit says, and whoever has kept a payload isn't asked for some time.
+namespace beacon
+
+/// A question for a bid takes at most one part in so many of a slot, and ends that far into the slot.
+priv const BID_PART: u64 = 6
+/// How many validators can say through this node what they want of a relay.
+priv const MOST_REGISTERED: u64 = 65_536
+/// How many blocks with a builder's payload are remembered until it's known what came of them.
+priv const MOST_DEALS: u64 = 16
+/// How many hosts of builders the node looks up, and how often: those that weren't found, and the others.
+priv const MOST_HOSTS: u64 = 64
+priv const MISSING_AGAIN_MS: u64 = 10_000
+priv const FOUND_AGAIN_MS: u64 = 300_000
+/// How many signed blocks may wait to be handed to their builders.
+priv const MOST_LETTERS: u64 = 16
+
+/// A block that this node has made with a builder's payload.
+pub struct Deal {
+    slot: u64
+    root: [u8; 32]
+    /// Who has the payload, as `Grudges` calls them: an address, or the number of a builder whose bid came through
+    /// the network.
+    builders: Vec<str>
+    /// The builder that gets the signed block, from Gloas on, if this node has asked it.
+    url: Option<str>
+    /// How the relay has written its bid.
+    form: builder_link.Form
+    /// Whether the proposer has signed the block. From then on its builder owes the payload.
+    is_signed: bool
+}
+
+/// The host of a builder.
+priv struct Host {
+    address: builder_link.Address
+    is_found: bool
+    /// When it was looked up last, on a clock that never jumps.
+    looked_ms: Option<u64>
+}
+
+priv struct Ledger {
+    registry: builder_link.Registry
+    /// The registrations of this epoch that the relay doesn't have yet.
+    due: Vec<types.SignedValidatorRegistration>
+    due_epoch: u64
+    promises: builder_link.Promises
+    grudges: builder_link.Grudges
+    deals: Vec<Deal>
+    hosts: Vec<Host>
+}
+
+pub struct Market {
+    /// The relay, or MEV-Boost in front of some. Without one, all payloads until Fulu are the node's own.
+    pub relay: Option<builder_link.Address>
+    /// Whether builders that validator clients name may be in this machine or its network.
+    pub takes_private: bool
+    limits: builder_link.Limits
+    /// The addresses of all hosts that were found.
+    names: http.HostCache
+    ledger: Shared<Mutex<Ledger>>
+    /// Finds validators by their keys.
+    finder: Shared<Mutex<transition.Context>>
+    letters: std.sync.Channel<builder_link.Call>
+    /// Whether the relay said lately that it can bid.
+    is_relay_up: Atomic<bool>
+    /// How many clients are telling builders what proposers want.
+    batches: Atomic<u64>
+}
+
+priv fn sip_key(secret: [u8; 32], number: u8) -> std.crypto.SipKey {
+    let half: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut half, ssz.hash_pair(secret, [number; 32])[..16])
+    std.crypto.SipKey.from_bytes(half)
+}
+
+/// `secret` is random.
+pub fn Market.new(network: spec.Spec, secret: [u8; 32]) -> Market {
+    let ledger = Ledger {
+        registry: builder_link.Registry.new(sip_key(secret, 11), MOST_REGISTERED), due: [], due_epoch: 0, promises: builder_link.Promises.new()
+        grudges: builder_link.Grudges.new(network.slots_per_epoch), deals: [], hosts: []
+    }
+    Market {
+        relay: .None, takes_private: false, limits: builder_link.Limits.of(network, std.bytes.load_u64_le(ssz.hash_pair(secret, [12; 32]), 0))
+        names: http.HostCache.with_key(sip_key(secret, 13), builder_link.names_config()), ledger: Shared.new_mutex(move ledger)
+        finder: Shared.new_mutex(transition.Context.new(sip_key(secret, 14))), letters: std.sync.Channel.new<builder_link.Call>(MOST_LETTERS)
+        is_relay_up: Atomic.new(false), batches: Atomic.new(0)
+    }
+}
+
+pub fn Market.release(move market: Market) {
+    let Market { names, ledger, finder, letters, .. } = move market
+    names.release()
+    Shared.release_mutex(move ledger)
+    Shared.release_mutex(move finder)
+    letters.close()
+    std.sync.Channel.release<builder_link.Call>(move letters)
+}
+
+// ── Whether to ask ──
+
+/// What came of the slots before that of a new block, the newest first, in the chain that it builds on. `payload`
+/// is the one that it goes on from.
+pub fn slots_before(view: View, slot: u64, parent: [u8; 32], payload: [u8; 32], count: u64) -> Vec<builder_link.Slot> {
+    let all: Vec<builder_link.Slot> = []
+    let at = view.find(parent)
+    let goes_on_from = payload
+    let next = slot
+    while next > 0 && all.len() < count {
+        let .Some(i) = at else { break }
+        next -= 1
+        let place = view.places[i]
+        if place.slot < next {
+            all.push(.Missed)
+            continue
+        }
+        all.push(if place.has_envelope && place.payload != goes_on_from { .Withheld } else { .Filled })
+        goes_on_from = place.parent_payload
+        at = view.find(place.parent)
+    }
+    all
+}
+
+/// Why no builder's payload is taken for a block, if none is.
+priv fn why_no_builder(chain: Chain, hall: Hall, slot: u64, base: Base) -> Option<str> {
+    let view = chain.board.view()
+    let recent = slots_before(view, slot, base.root, base.payload, hall.market.limits.window)
+    builder_link.breaks(hall.market.limits, recent, hall.station.epoch_of(slot).saturating_sub(view.finalized.epoch))
+}
+
+/// How many milliseconds are left for a question about the block of a slot, but no more than `most`.
+priv fn time_for_bid(chain: Chain, hall: Hall, slot: u64, most: u64) -> u64 needs { std.sys.Clock } {
+    let part = hall.station.network.slot_duration_ms / BID_PART
+    std.num.min<u64>((hall.station.start_ms(slot) + part).saturating_sub(chain.now_ms()), std.num.min<u64>(most, part))
+}
+
+/// The time in so many milliseconds, since 1970. The chain's clock can be another one in tests.
+priv fn wall_after(time_ms: u64) -> u64 needs { std.sys.Clock } { std.num.max<i64>(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64().saturating_add(time_ms) }
+
+/// Whether a builder may be asked, as far as it has given the payloads of its blocks.
+pub fn Market.trusts(market: Market, builder: str, slot: u64) -> bool { Shared.with_mutex(market.ledger) { mut all => all.grudges.allows(builder, slot) } }
+
+/// How a builder is called whose bid came through the network.
+priv fn builder_name(index: u64) -> str { "builder $index" }
+
+// ── Blocks that take a builder's payload ──
+
+pub fn Market.note_deal(market: Market, move deal: Deal) {
+    Shared.with_mutex(market.ledger) { mut all =>
+        if all.deals.any({ one => one.slot == deal.slot && one.root == deal.root }) { return }
+        if all.deals.len() >= MOST_DEALS { let _ = all.deals.try_remove(0) }
+        all.deals.push(move deal)
+    }
+}
+
+pub fn Market.find_deal(market: Market, root: [u8; 32]) -> Option<Deal> {
+    Shared.with_mutex(market.ledger) { mut all =>
+        for deal in all.deals { if deal.root == root { return .Some(deal.clone()) } }
+        .None
+    }
+}
+
+/// Notes that a proposer has signed a block. If it takes a builder's payload, that one owes it now.
+pub fn Market.note_signed(market: Market, root: [u8; 32]) {
+    Shared.with_mutex(market.ledger) { mut all => for i in 0..all.deals.len() { if all.deals[i].root == root { all.deals[i].is_signed = true } } }
+}
+
+/// Notes that a builder has kept the payload of a signed block.
+pub fn Market.blame(market: Market, builder: str, slot: u64) { Shared.with_mutex(market.ledger) { mut all => all.grudges.note(builder, slot) } }
+
+/// Whether a block may leave this node: the relay may have published the blinded one of the same slot that its
+/// proposer has signed.
+pub fn Market.may_publish(market: Market, slot: u64, root: [u8; 32]) -> bool { Shared.with_mutex(market.ledger) { mut all => all.promises.allows(slot, root) } }
+
+/// Notes a signed blinded block. False if another one of the slot was signed before.
+pub fn Market.promise(market: Market, slot: u64, root: [u8; 32]) -> bool {
+    Shared.with_mutex(market.ledger) { mut all =>
+        if !all.promises.allows(slot, root) { return false }
+        all.promises.note(slot, root)
+        true
+    }
+}
+
+/// Whether a block of a slot can still be made, though nobody knows its root yet.
+pub fn Market.is_open(market: Market, slot: u64) -> bool { market.may_publish(slot, ssz.ZERO_ROOT) }
+
+/// Looks at blocks whose slot is over. A builder that should have published one, or the payload of one, and
+/// hasn't done it so far, isn't asked for some time. Gives a line about each.
+priv fn settle_deals(chain: Chain, hall: Hall, now_ms: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    if !Shared.with_mutex(hall.market.ledger, { mut all => all.deals.any { one => hall.station.start_ms(one.slot + 1) <= now_ms } }) { return lines }
+    let view = chain.board.view()
+    Shared.with_mutex(hall.market.ledger) { mut all =>
+        for deal in std.mem.take(mut all.deals) {
+            if hall.station.start_ms(deal.slot + 1) > now_ms {
+                all.deals.push(deal.clone())
+                continue
+            }
+            if !deal.is_signed { continue }
+            let kept = match view.find(deal.root) {
+                .Some(i) => view.places[i].has_envelope && !view.places[i].has_payload && view.places[i].seen_ms == 0,
+                // From Gloas on, the block doesn't come from the builder.
+                .None => hall.station.era_at_slot(deal.slot).fork < .Gloas,
+            }
+            if !kept { continue }
+            for builder in deal.builders { all.grudges.note(builder, deal.slot) }
+            lines.push("slot ${deal.slot}: a builder has kept the payload of a signed block, and isn't asked for some time")
+        }
+    }
+    lines
+}
+
+// ── Hosts ──
+
+/// Has the host of a builder looked up, if that isn't done.
+pub fn Market.want_host(market: Market, address: builder_link.Address) {
+    Shared.with_mutex(market.ledger) { mut all =>
+        if all.hosts.any({ one => one.address.host == address.host }) { return }
+        // The relay is the first one, and stays.
+        if all.hosts.len() >= MOST_HOSTS { let _ = all.hosts.try_remove(1) }
+        all.hosts.push(Host { address: address.clone(), is_found: false, looked_ms: .None })
+    }
+}
+
+/// Whether the host of a builder was found.
+pub fn Market.knows_host(market: Market, address: builder_link.Address) -> bool {
+    Shared.with_mutex(market.ledger) { mut all => all.hosts.any { one => one.is_found && one.address.host == address.host } }
+}
+
+/// The task that looks up the hosts of builders. A name server can take many seconds, so nobody waits for it.
+priv fn run_names(hall: Hall) needs { http.HostLookup, std.sys.Clock, std.tasks.Tasks } {
+    if hall.market.relay is .Some(relay) { hall.market.want_host(relay) }
+    while !hall.is_over.load(.Acquire) {
+        if (try std.tasks.sleep(std.time.millis(LOOK_AGAIN_MS.to_i64()))) is .Err(_) { return }
+        let now = std.sys.Clock.now() / 1_000_000
+        let due: Vec<builder_link.Address> = Shared.with_mutex(hall.market.ledger) { mut all =>
+            let due: Vec<builder_link.Address> = []
+            for one in all.hosts {
+                let rest = if one.is_found { FOUND_AGAIN_MS } else { MISSING_AGAIN_MS }
+                if one.looked_ms is .Some(before) && now < before + rest { continue }
+                due.push(one.address.clone())
+            }
+            due
+        }
+        for address in due {
+            if hall.is_over.load(.Acquire) { return }
+            let is_found = builder_link.look_up(hall.market.names, [address.clone()]).is_empty()
+            let done = std.sys.Clock.now() / 1_000_000
+            Shared.with_mutex(hall.market.ledger) { mut all =>
+                for i in 0..all.hosts.len() {
+                    if all.hosts[i].address.host != address.host { continue }
+                    all.hosts[i].looked_ms = .Some(done)
+                    // What was found once still counts.
+                    all.hosts[i].is_found = all.hosts[i].is_found || is_found
+                }
+            }
+        }
+    }
+}
+
+// ── What validators tell the relay ──
+
+/// How far ahead the time of a registration may be, in seconds, as the builder specs have it.
+priv const MOST_AHEAD_S: u64 = 10
+/// How many registrations go to the relay at once.
+priv const REGISTERED_AT_ONCE: u64 = 1_000
+
+/// Takes what validators want of builders, for the relay to hear soon. Those that nobody can check yet are left out,
+/// and wrong ones make this fail once the others are taken.
+priv fn take_registrations(chain: Chain, hall: Hall, move given: Vec<types.SignedValidatorRegistration>) needs { bls.Blst, std.sys.Clock, std.sys.Random } fails { web.Refusal } {
+    // Without a relay nobody has to hear of them.
+    if hall.market.relay is .None { return }
+    let now_ms = chain.now_ms()
+    let epoch = hall.station.epoch_of(hall.station.slot_at(now_ms))
+    let s = hall.station.rules_of(hall.station.era(epoch).fork)
+    if s.has(.Gloas) { return }
+    let state = move head_state(chain)?
+    defer ssz.Live.release(move state)
+    let keys: Vec<[u8; 48]> = [one.message.pubkey for one in given]
+    let is_known: Vec<bool> = Shared.with_mutex(hall.market.finder) { mut c =>
+        c.look_for(state, s, keys)
+        let is_known: Vec<bool> = []
+        for key in keys { is_known.push(if c.find_validator(state, s, key) is .Some(i) { state.validators.with(i) { one => one.exit_epoch > epoch } } else { false }) }
+        is_known
+    }
+    let is_old: Vec<bool> = Shared.with_mutex(hall.market.ledger) { mut all => [all.registry.knows(one) for one in given] }
+    let good: Vec<types.SignedValidatorRegistration> = []
+    let unsure: Vec<types.SignedValidatorRegistration> = []
+    let early: u64 = 0
+    for i in 0..given.len() {
+        if !is_known[i] { continue }
+        if given[i].message.timestamp > now_ms / 1_000 + MOST_AHEAD_S {
+            early += 1
+            continue
+        }
+        if is_old[i] { good.push(given[i]) } else { unsure.push(given[i]) }
+    }
+    let count = unsure.len()
+    let signed = keep_signed_registrations(unsure, s)?
+    let wrong_ones = count - signed.len()
+    for one in signed { good.push(one) }
+    Shared.with_mutex(hall.market.ledger) { mut all =>
+        if all.due_epoch != epoch {
+            // Whoever still wants something of builders says so again in each epoch.
+            all.due = []
+            all.due_epoch = epoch
+            all.registry.forget_before(epoch.saturating_sub(2))
+        }
+        for one in all.registry.take(epoch, good) { all.due.push(one) }
+    }
+    if wrong_ones > 0 { fail wrong("$wrong_ones of ${given.len()} registrations aren't signed by their validators") }
+    if early > 0 { fail wrong("$early of ${given.len()} registrations are from the future") }
+}
+
+/// Those that their validators have signed.
+priv fn keep_signed_registrations(move all: Vec<types.SignedValidatorRegistration>, s: spec.Spec) -> Vec<types.SignedValidatorRegistration>
+    needs { bls.Blst, std.sys.Random } fails { web.Refusal } {
+    let sets: Vec<bls.SignatureSet> = []
+    for one in all {
+        let (.Some(key), .Some(signature)) = (bls.PublicKey.read(one.message.pubkey), bls.Signature.read(one.signature)) else { break }
+        sets.push(bls.SignatureSet { key, message: builder_link.builder_root(one.message, s), signature })
+    }
+    let seed: [u8; 32] = try { new_seed()? } catch { transition.Invalid { why } => fail failed(why.clone()) }
+    // Nearly always all are right, and then one check does.
+    if sets.len() == all.len() && bls.verify_batch(sets, seed) { return all }
+    all.retain { one => builder_link.is_registration_signed(one, s) }
+    all
+}
+
+/// Hands registrations to the relay. What it doesn't get goes to it later, unless it refuses them. Gives a line
+/// if something is wrong.
+priv fn send_registrations(market: Market, s: spec.Spec) -> Option<str> needs { Relay } {
+    loop {
+        let part: Vec<types.SignedValidatorRegistration> = Shared.with_mutex(market.ledger) { mut all =>
+            let count = std.num.min<u64>(all.due.len(), REGISTERED_AT_ONCE)
+            let part = all.due[all.due.len() - count..].to_vec()
+            all.due.truncate(all.due.len() - count)
+            part
+        }
+        if part.is_empty() { return .None }
+        let done: Result<(), builder_link.Trouble> = try Relay.register(s, part)
+        let .Err(trouble) = done else { continue }
+        if trouble is .Refused { status, .. } && status >= 400 && status < 500 && status != 408 && status != 429 {
+            return .Some("the relay refuses ${part.len()} registrations: ${words_of_trouble(trouble)}")
+        }
+        Shared.with_mutex(market.ledger) { mut all => for one in part { all.due.push(one) } }
+        market.is_relay_up.store(false, .Release)
+        return .Some("the relay doesn't take registrations: ${words_of_trouble(trouble)}")
+    }
+}
+
+/// The task that asks the relay how it is, hands it what validators want, and looks at what came of blocks with a
+/// builder's payload.
+priv fn run_broker(chain: Chain, hall: Hall) needs { Relay, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let asked: Option<u64> = .None
+    let was_up: Option<bool> = .None
+    let half = hall.station.network.slot_duration_ms / 2
+    while !hall.is_over.load(.Acquire) {
+        if (try std.tasks.sleep(std.time.millis(LOOK_AGAIN_MS.to_i64()))) is .Err(_) { return }
+        let now = chain.now_ms()
+        for line in settle_deals(chain, hall, now) { say(line) }
+        let .Some(relay) = hall.market.relay else { continue }
+        // In the middle of a slot, nobody else needs an answer of the relay.
+        let slot = hall.station.slot_at(now + half)
+        let s = hall.station.rules_of(hall.station.era_at_slot(slot).fork)
+        if s.has(.Gloas) {
+            hall.market.is_relay_up.store(false, .Release)
+            continue
+        }
+        if asked != .Some(slot) {
+            asked = .Some(slot)
+            let state: Result<(), builder_link.Trouble> = try Relay.status()
+            let is_up = state is .Ok(_)
+            hall.market.is_relay_up.store(is_up, .Release)
+            if was_up != .Some(is_up) {
+                say(match state {
+                    .Ok(_) => "the relay ${relay.host} can bid for blocks",
+                    .Err(trouble) => "the relay ${relay.host} can't bid for blocks: ${words_of_trouble(trouble)}",
+                })
+                was_up = .Some(is_up)
+            }
+        }
+        if !hall.market.is_relay_up.load(.Acquire) { continue }
+        if send_registrations(hall.market, s) is .Some(line) { say(line) }
+    }
+}
+
+// ── The way to builders ──
+
+/// The relay that the user has named.
+pub shareable service Relay {
+    /// Whether it can bid.
+    fn status() fails { builder_link.Trouble }
+
+    fn register(s: spec.Spec, signed: Vec<types.SignedValidatorRegistration>) fails { builder_link.Trouble }
+
+    fn find_bid(s: spec.Spec, slot: u64, wanted: builder_link.Wanted, until_ms: u64) -> builder_link.GoodBid fails { builder_link.NoBid }
+
+    fn reveal(s: spec.Spec, signed: types.SignedBlindedBeaconBlock, form: builder_link.Form, until_ms: u64) -> builder_link.Outcome fails { builder_link.Trouble }
+}
+
+priv fn nobody() -> builder_link.Trouble { builder_link.Trouble.Away { why: "there is none" } }
+
+/// It can be on this machine, as MEV-Boost mostly is.
+priv layer RelayAt(relay: Option<builder_link.Address>): Relay needs { http.Client, std.sys.Clock, bls.Blst } {
+    fn status() fails { builder_link.Trouble } {
+        let .Some(address) = relay else { fail nobody() }
+        builder_link.read_done(builder_link.send(builder_link.ask_status(address))?)?
+    }
+
+    fn register(s: spec.Spec, signed: Vec<types.SignedValidatorRegistration>) fails { builder_link.Trouble } {
+        let .Some(address) = relay else { fail nobody() }
+        for call in builder_link.register(address, s, signed) { builder_link.read_done(builder_link.send(call)?)? }
+    }
+
+    fn find_bid(s: spec.Spec, slot: u64, wanted: builder_link.Wanted, until_ms: u64) -> builder_link.GoodBid fails { builder_link.NoBid } {
+        let .Some(address) = relay else { fail .Nothing }
+        builder_link.find_bid(address, s, slot, wanted, until_ms)?
+    }
+
+    fn reveal(s: spec.Spec, signed: types.SignedBlindedBeaconBlock, form: builder_link.Form, until_ms: u64) -> builder_link.Outcome fails { builder_link.Trouble } {
+        let .Some(address) = relay else { fail nobody() }
+        builder_link.reveal(address, s, signed, form, until_ms)?
+    }
+}
+
+/// Builders that proposers name.
+pub shareable service Builders {
+    fn send(calls: Vec<builder_link.Call>) -> Vec<Result<builder_link.Answer, builder_link.Trouble>>
+
+    /// Asks for bids and checks them. `state` is as `builder_link.check_direct_bid` wants it, and `seed` is random.
+    fn find_bids(
+        state: types.BeaconState, s: spec.Spec, seed: [u8; 32], question: builder_link.Question, entries: Vec<types.BuilderEntry>, grudges: builder_link.Grudges, until_ms: u64
+    ) -> builder_link.DirectBids
+}
+
+priv layer BuildersOutside: Builders needs { http.Client, std.sys.Clock, bls.Blst } {
+    fn send(calls: Vec<builder_link.Call>) -> Vec<Result<builder_link.Answer, builder_link.Trouble>> { builder_link.send_all(calls) }
+
+    fn find_bids(
+        state: types.BeaconState, s: spec.Spec, seed: [u8; 32], question: builder_link.Question, entries: Vec<types.BuilderEntry>, grudges: builder_link.Grudges, until_ms: u64
+    ) -> builder_link.DirectBids {
+        let c = transition.Context.new(sip_key(seed, 1))
+        c.start()
+        builder_link.find_direct_bids(state, s, mut c, seed, question, entries, grudges, until_ms)
+    }
+}
+
+/// The tasks that talk to builders. Each has connections of its own, so that none waits for another.
+@derive(Copy, Eq)
+priv enum Role {
+    Api
+    Broker
+    Letters
+}
+
+priv fn run_role(role: Role, doors: Doors, chain: Chain, hall: Hall, service: libp2p.node.Service)
+    needs {
+        Execution, bls.Blst, kzg.Ckzg, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks
+    } {
+    provide { http.LiteralLookup } {
+        provide { http.HostLookup.FromCache(hall.market.names), http.Client.Reactor(builder_link.client_config(true)) } {
+            provide { RelayAt(hall.market.relay.clone()) } {
+                provide { http.Client.Reactor(builder_link.client_config(hall.market.takes_private)) } {
+                    provide { BuildersOutside } {
+                        match role {
+                            .Api => run_api(doors, chain, hall, service),
+                            .Broker => run_broker(chain, hall),
+                            .Letters => run_letters(hall),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The task that hands signed blocks to the builders whose bids are in them.
+priv fn run_letters(hall: Hall) needs { Builders, std.sys.Stdio } {
+    loop {
+        let .Ok(first) = hall.market.letters.recv_timeout(LOOK_AGAIN_MS * 1_000_000) else {
+            if hall.is_over.load(.Acquire) { return }
+            continue
+        }
+        let calls: Vec<builder_link.Call> = [first]
+        while hall.market.letters.try_recv() is .Ok(more) { calls.push(more) }
+        for answer in Builders.send(calls) {
+            let taken: Result<(), builder_link.Trouble> = match answer {
+                .Ok(one) => try builder_link.read_done(one),
+                .Err(trouble) => .Err(trouble.clone()),
+            }
+            say(match taken {
+                .Ok(_) => "a builder has the signed block that takes its bid",
+                .Err(trouble) => "a builder didn't take the signed block with its bid: ${words_of_trouble(trouble)}",
+            })
+        }
+    }
+}
+
+// ── Words ──
+
+priv fn words_of_trouble(trouble: builder_link.Trouble) -> str {
+    match trouble {
+        .TooLate => "it took too long",
+        .TooLong { limit } => "its answer has more than $limit bytes",
+        .Away { why } => why.clone(),
+        .Refused { status, words } => if words == "" { "it says $status" } else { "it says $status, $words" },
+        .Strange { why } => why.clone(),
+    }
+}
+
+priv fn words_of_no_bid(reason: builder_link.NoBid) -> str {
+    match reason {
+        .Nothing => "it has none",
+        .Trouble { trouble } => words_of_trouble(trouble),
+        .Unfit { why } => why.clone(),
+        .TooLate => "it was too late to ask",
+    }
+}
