@@ -1,0 +1,796 @@
+/// Final blocks that lack more columns than can be made from the others, so they have to come from other nodes.
+namespace beacon
+
+// ── Two whole nodes ──
+
+/// Runs two nodes that have the same chain on disk, until the second one has so many columns of some blocks. How many it has
+/// in the end, and what went wrong.
+priv fn run_two(folders: (str, str), w: World, setups: (Setup, Setup), roots: Vec<[u8; 32]>, wanted: u64, most_ms: u64) -> (Vec<u64>, str)
+    needs {
+        bls.Blst, kzg.Ckzg, secp256k1.Native, libp2p.quic.Engine, libp2p.node.Ends, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio
+        std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, Execution
+    } {
+    let now_ms = w.time_of(38, 100)
+    let .Some(old) = move open_local(folders.0, w, setups.0, now_ms) else { return ([], "the first chain can't be opened") }
+    defer Chain.close(move old)
+    let .Some(new) = move open_local(folders.1, w, setups.1, now_ms) else { return ([], "the second chain can't be opened") }
+    defer Chain.close(move new)
+    let (first, second) = (Signs.new(), Signs.new())
+    defer Signs.release(move first)
+    defer Signs.release(move second)
+    let found: Vec<u64> = []
+    let trouble = ""
+    scope {
+        let one = fork { try run_node(old, setups.0, first) }
+        let known: Vec<discv5.Record> = []
+        if (try discv5.Record.from_text(wait_for_record(first))) is .Ok(record) { known.push(record.clone()) }
+        let setup = Setup { trusted: known, ..setups.1.clone() }
+        let other = fork { try run_node(new, setup, second) }
+        let begun = clock_ms()
+        loop {
+            found = [new.reader.indices(.Column, root).len() for root in roots]
+            if found.all({ count => count >= wanted }) || clock_ms() - begun > most_ms { break }
+            nap(20)
+        }
+        first.stop.store(true, .Release)
+        second.stop.store(true, .Release)
+        let ends = [trouble_at_end(std.tasks.Task.join_ok(move one), 0), trouble_at_end(std.tasks.Task.join_ok(move other), 0)]
+        trouble = "${ends[0]}${ends[1]}"
+    }
+    (found, trouble)
+}
+
+@timeout(ms: 180_000)
+test "a node that is told to keep all columns gets those of its final blocks from another one" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, bls.Blst, kzg.Ckzg, Nobody, libp2p.node.Ends, libp2p.ngtcp2.Live, secp256k1.Native } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let w = finite_world(fork, [10, 12, 15, 30])?
+            defer World.release(move w)
+            let folder = std.r#test.TempDir.with_prefix("refill")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let every = numbers(0, 128)
+            let given = with_some(w, every)
+            let old: Vec<[u8; 32]> = [given[slot - 8].root for slot in [10u64, 12, 15]]
+            let whole = Setup { groups: 128, ..local_setup(w, 1, true) }
+            let few = local_setup(w, 2, true)
+            let own = needed_columns(w.network, few.name, few.groups)
+            let count = own.count_ones()
+            std.r#test.assert_msg(count < HALF, "$count columns")
+            let (first, _, _) = run_on(folder.join("one")?, w, set_of(every), given, old, 128)
+            std.r#test.assert_eq_str("$fork, the first", first, "")
+            let kept: Vec<u64> = []
+            own.for_each_set() { index => kept.push(index) }
+            let (second, _, _) = run_on(folder.join("two")?, w, own, with_some(w, kept), old, count)
+            std.r#test.assert_eq_str("$fork, the second", second, "")
+            // Now it is told to keep all, and only others have them.
+            let (found, trouble) = run_two((folder.join("one")?, folder.join("two")?), w, (whole, Setup { groups: 128, ..few }), old, 128, 25_000)
+            std.r#test.assert_eq_str("$fork", "$found $trouble", "[128, 128, 128] ")
+        }
+    }
+}
+
+@timeout(ms: 180_000)
+test "a node that is stopped while it gets old columns goes on with what is still missing" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, bls.Blst, kzg.Ckzg, Nobody, libp2p.node.Ends, libp2p.ngtcp2.Live, secp256k1.Native } {
+        let slots: Vec<u64> = [9, 10, 11, 12, 13, 14, 15, 16]
+        let w = finite_world(.Gloas, slots)?
+        defer World.release(move w)
+        let folder = std.r#test.TempDir.with_prefix("refill")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let every = numbers(0, 128)
+        let given = with_some(w, every)
+        let old: Vec<[u8; 32]> = [given[slot - 8].root for slot in slots]
+        let whole = Setup { groups: 128, ..local_setup(w, 1, true) }
+        let few = Setup { groups: 128, ..local_setup(w, 2, true) }
+        let (first, _, _) = run_on(folder.join("one")?, w, set_of(every), given, old, 128)
+        std.r#test.assert_eq_str("the first", first, "")
+        let (second, _, _) = run_on(folder.join("two")?, w, set_of(numbers(0, 9)), with_some(w, numbers(0, 9)), old, 9)
+        std.r#test.assert_eq_str("the second", second, "")
+        // It ends as soon as something has come. How much that is depends on the machine.
+        let (some, trouble) = run_two((folder.join("one")?, folder.join("two")?), w, (whole.clone(), few.clone()), old, 10, 25_000)
+        std.r#test.assert_eq_str("$some", "${some.all({ count => count >= 10 })} $trouble", "true ")
+        let (found, again) = run_two((folder.join("one")?, folder.join("two")?), w, (whole, few), old, 128, 25_000)
+        std.r#test.assert_eq_str("after $some", "$found $again", "[128, 128, 128, 128, 128, 128, 128, 128] ")
+    }
+}
+
+// ── The front, among peers ──
+
+/// The columns that a request by roots wants.
+priv fn asked_columns(bytes: Vec<u8>) -> Vec<([u8; 32], u64)> {
+    let all: Vec<([u8; 32], u64)> = []
+    if bytes.len() < 4 { return all }
+    let place: fn([u8], u64) -> u64 = { bytes, i => std.bytes.load_u32_le(bytes, i).to_u64() }
+    let count = place(bytes, 0) / 4
+    for i in 0..count {
+        let from = place(bytes, 4 * i)
+        let to = if i + 1 < count { place(bytes, 4 * i + 4) } else { bytes.len() }
+        let root: [u8; 32] = [0; 32]
+        let _ = std.slice.copy_bytes(mut root, bytes[from..from + 32])
+        for at in 0..(to - from - 36) / 8 { all.push((root, std.bytes.load_u64_le(bytes, from + 36 + 8 * at))) }
+    }
+    all
+}
+
+/// What a peer has of them. A wrong one gives the next column in place of each.
+pub fn Crowd.columns_for(crowd: Crowd, w: World, bytes: Vec<u8>, temper: Temper) -> Vec<Vec<u8>> {
+    let chunks: Vec<Vec<u8>> = []
+    for (root, index) in asked_columns(bytes) {
+        if temper == .Empty || temper == .Short && index % 2 == 0 { continue }
+        let which = if temper == .Wrong { (index + 1) % 128 } else { index }
+        for (its, column) in crowd.shelf { if its == root && column.index == which { chunks.push(ssz.encode(column, w.network.at(w.network.fork_at(1)))) } }
+    }
+    chunks
+}
+
+/// A chain without blobs that all of these peers have.
+priv fn bare_world(fork: spec.Fork) -> World needs { bls.Blst } fails { transition.Invalid } {
+    let w = World.new(fork)
+    errdefer World.release(move w)
+    let _ = w.grow(0, 8, 8, plain_wish())?
+    move w
+}
+
+/// A node that has the chain of its peers. Each of them keeps some columns.
+priv fn meet_keepers(w: World, own: std.BitSet128, keeps: Vec<std.BitSet128>) -> (Crowd, Front) needs { bls.Blst, secp256k1.Native } fails { transition.Invalid, std.NotFound } {
+    let wall = w.time_of(16, 100)
+    let station = station_of(w, wall)
+    station.columns = own
+    let .Some(crowd) = Crowd.new(station, [Temper.Good for _ in keeps], wall) else { fail std.NotFound {} }
+    let .Some(f) = new_front(w, crowd, station, 10)? else { fail std.NotFound {} }
+    if crowd.pass(w, mut f, 4_000) != "" || !f.search.report().is_synced || f.head.1 != 15 { fail std.NotFound {} }
+    for i in 0..keeps.len() {
+        let .Some(conn) = crowd.models[i].conn else { fail std.NotFound {} }
+        let .Some(at) = f.at(conn) else { fail std.NotFound {} }
+        f.peers[at].columns = keeps[i]
+    }
+    (crowd, f)
+}
+
+/// A block that isn't in any chain. Peers have all of its columns.
+pub fn Crowd.shelve(mut crowd: Crowd, w: World, slot: u64, blobs: u64, here: std.BitSet128, wanted: std.BitSet128) -> Sought {
+    let s = w.rules_at(slot)
+    let signed = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+    signed.message.slot = slot
+    signed.message.body.graffiti = [blobs.to_u8(); 32]
+    if !s.has(.Gloas) { signed.message.body.blob_kzg_commitments.items = Vec.filled(blobs, ZERO_POINT) }
+    let root = ssz.Ssz.root(signed.message, s)
+    for column in columns_of(s, signed, root, blobs, numbers(0, 128)) { crowd.shelf.push((root, column.clone())) }
+    Sought { root, slot, blobs, here, missing: wanted.difference(here) }
+}
+
+/// Lets time pass until the front is done with its blocks, and is the chain for it. `is_right` says which columns are.
+pub fn Crowd.fill(mut crowd: Crowd, w: World, mut f: Front, most_ms: u64, is_right: |u64| -> bool) -> (Option<Filled>, str) needs { secp256k1.Native } {
+    let end = crowd.clock + most_ms
+    while crowd.clock < end {
+        // New blocks come all the time.
+        f.head = (f.head.0, std.num.max<u64>(f.head.1, f.slot))
+        let trouble = crowd.pass(w, mut f, 10)
+        if trouble != "" { return (.None, trouble) }
+        let bytes: u64 = 0
+        for fill in f.filling.fills { bytes += fill.most_bytes }
+        if f.filling.fills.len() > 4 || bytes > 16 << 20 || f.filling.fills.any({ fill => fill.most_bytes > 4 << 20 }) { return (.None, "too much at a time") }
+        for i in 0..f.peers.len() { if f.filling.fills.count({ fill => fill.contact == f.peers[i].number }) > 1 { return (.None, "two requests to a peer") } }
+        for answer in move std.mem.take(mut crowd.told) {
+            match move answer {
+                .FilledUp(filled) => return (.Some(filled), ""),
+                .Haul(haul) => {
+                    let taken: Vec<([u8; 32], std.BitSet128)> = []
+                    let has_wrong = false
+                    for (root, column) in haul.columns { if is_right(column.index) { taken.push((root, set_of([column.index]))) } else { has_wrong = true } }
+                    f.learn_of_chain(.Sifted { number: haul.number, taken, has_wrong })
+                }
+                _ => {}
+            }
+        }
+    }
+    (.None, "it takes too long")
+}
+
+/// What came of it in one line: which slots are ripe, how many blocks are lost, how many have got something, and how much.
+priv fn sum_of(filled: Option<Filled>, trouble: str) -> str {
+    let .Some(all) = filled else { return trouble.clone() }
+    "ripe ${all.ripe}, lost ${all.lost}, blocks ${all.blocks}, columns ${all.columns}"
+}
+
+test "each peer is asked for columns that it keeps, and for no more than half of all needs" {
+    provide { bls.Blst, secp256k1.Native } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let w = bare_world(fork)?
+            defer World.release(move w)
+            let every = set_of(numbers(0, 128))
+            let keeps: Vec<std.BitSet128> = [set_of(numbers(0, 32)), set_of(numbers(32, 64)), set_of(numbers(64, 96))]
+            let (crowd, f) = meet_keepers(w, every, keeps)?
+            let blocks: Vec<Sought> = [crowd.shelve(w, 9, 2, set_of(numbers(0, 10)), every), crowd.shelve(w, 8, 1, std.BitSet128.empty(), every)]
+            f.learn_of_chain(.Sought { blocks })
+            let (filled, trouble) = crowd.fill(w, mut f, 60_000) { _ => true }
+            std.r#test.assert_eq_str("$fork", sum_of(filled, trouble), "ripe [9, 8], lost 0, blocks 2, columns 118")
+            let sum: u64 = 0
+            for (_, _, count) in crowd.calls { sum += count }
+            assert sum == 118
+            assert f.filling.blocks.is_empty() && f.filling.fills.is_empty()
+
+            // A node that keeps few can't make any, so it needs all of its own. The one that was asked for the least comes first.
+            f.station.columns = set_of([3, 40, 70, 71])
+            crowd.calls = []
+            f.learn_of_chain(.Sought { blocks: [crowd.shelve(w, 10, 3, set_of([40]), f.station.columns)] })
+            let (few, why) = crowd.fill(w, mut f, 60_000) { _ => true }
+            std.r#test.assert_eq_str("$fork", sum_of(few, why), "ripe [], lost 0, blocks 1, columns 3")
+            assert crowd.calls.len() == 2
+        }
+    }
+}
+
+test "a block that nobody has is given up after each peer was asked once, and nobody is blamed" {
+    provide { bls.Blst, secp256k1.Native } {
+        let w = bare_world(.Gloas)?
+        defer World.release(move w)
+        let every = set_of(numbers(0, 128))
+        let (crowd, f) = meet_keepers(w, every, [every, every, set_of(numbers(0, 70))])?
+        for i in 0..3 { crowd.models[i].temper = .Empty }
+        let sought = crowd.shelve(w, 9, 2, std.BitSet128.empty(), every)
+        f.learn_of_chain(.Sought { blocks: [sought] })
+        let (filled, trouble) = crowd.fill(w, mut f, 60_000) { _ => true }
+        std.r#test.assert_eq_str("nobody", sum_of(filled, trouble), "ripe [], lost 1, blocks 0, columns 0")
+        // Each request is for half, and so the first two get two each.
+        std.r#test.assert_eq_str("calls", "${[(crowd.calls.count { call => call.0 == i }) for i in 0u64..3]}", "[2, 2, 2]")
+        for (_, _, count) in crowd.calls { assert count <= 64 }
+        assert f.peer_count() == 3 && f.peers.all({ peer => peer.trouble == "" })
+
+        // Peers that have half of what they should are of use.
+        for i in 0..3 { crowd.models[i].temper = .Short }
+        f.learn_of_chain(.Sought { blocks: [sought] })
+        let (some, why) = crowd.fill(w, mut f, 60_000) { _ => true }
+        std.r#test.assert_eq_str("half", sum_of(some, why), "ripe [9], lost 0, blocks 1, columns 64")
+
+        // Those who don't have so old blocks aren't asked at all.
+        crowd.calls = []
+        for i in 0..3 { if f.peers[i].status is .Some(status) { f.peers[i].status = .Some(libp2p.reqresp.StatusV2 { earliest_available_slot: 10, ..status }) } }
+        f.learn_of_chain(.Sought { blocks: [sought] })
+        let (none, last) = crowd.fill(w, mut f, 40_000) { _ => true }
+        std.r#test.assert_eq_str("too old", sum_of(none, last), "ripe [], lost 1, blocks 0, columns 0")
+        assert crowd.calls.is_empty()
+    }
+}
+
+test "a peer that sends wrong columns is blamed, and others give the right ones" {
+    provide { bls.Blst, secp256k1.Native } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            for (temper, trouble) in [(Temper.Wrong, "for a column that nobody asked for"), (.Garbage, "for a column that can't be read"), (.Good, "for wrong columns of a final block")] {
+                let w = bare_world(fork)?
+                defer World.release(move w)
+                let every = set_of(numbers(0, 128))
+                let (crowd, f) = meet_keepers(w, every, [every, every])?
+                crowd.models[0].temper = temper
+                // The chain says that the first haul is wrong if the front can't see it.
+                let is_first = temper == .Good
+                f.learn_of_chain(.Sought { blocks: [crowd.shelve(w, 9, 2, std.BitSet128.empty(), every)] })
+                let .Some(conn) = crowd.models[0].conn else { fail std.NotFound {} }
+                let .Some(at) = f.at(conn) else { fail std.NotFound {} }
+                let bad = f.peers[at].number
+                let limit: u64 = if is_first { 64 } else { 128 }
+                if is_first {
+                    // Columns from the middle on are wrong, and only the bad one gives those.
+                    f.peers[at].columns = set_of(numbers(60, 128))
+                    for i in 0..2 { if i != at { f.peers[i].columns = set_of(numbers(0, 64)) } }
+                }
+                let (filled, why) = crowd.fill(w, mut f, 60_000) { index => index < limit }
+                std.r#test.assert_eq_str("$fork $temper", sum_of(filled, why), "ripe [9], lost 0, blocks 1, columns 64")
+                let .Some(still) = f.at_number(bad) else { continue }
+                std.r#test.assert_eq_str("$fork $temper", f.peers[still].trouble, trouble)
+                for i in 0..f.peers.len() { if i != still { assert f.peers[i].trouble == "" } }
+            }
+        }
+    }
+}
+
+test "nobody can send more bytes than the columns that were asked for have" {
+    provide { bls.Blst, secp256k1.Native } {
+        let w = bare_world(.Gloas)?
+        defer World.release(move w)
+        let every = set_of(numbers(0, 128))
+        let (crowd, f) = meet_keepers(w, every, [every])?
+        // The block has one blob, and these columns are of forty.
+        let sought = Sought { blobs: 1, ..crowd.shelve(w, 9, 40, std.BitSet128.empty(), set_of([1, 2])) }
+        f.learn_of_chain(.Sought { blocks: [sought] })
+        let (filled, trouble) = crowd.fill(w, mut f, 40_000) { _ => true }
+        std.r#test.assert_eq_str("large", sum_of(filled, trouble), "ripe [], lost 1, blocks 0, columns 0")
+        std.r#test.assert_eq_str("large", f.peers[0].trouble, "for more bytes than columns have")
+    }
+}
+
+test "a peer that sends wrong columns again and again has to go" {
+    provide { bls.Blst, secp256k1.Native } {
+        let w = bare_world(.Gloas)?
+        defer World.release(move w)
+        let every = set_of(numbers(0, 128))
+        let (crowd, f) = meet_keepers(w, every, [every])?
+        crowd.models[0].temper = .Wrong
+        let sought = crowd.shelve(w, 9, 2, std.BitSet128.empty(), every)
+        f.learn_of_chain(.Sought { blocks: [sought] })
+        let (filled, trouble) = crowd.fill(w, mut f, 60_000) { _ => true }
+        // Without any peer the block waits.
+        std.r#test.assert_eq_str("${crowd.calls.len()} requests", sum_of(filled, trouble), "it takes too long")
+        assert crowd.models[0].farewells == 1 && crowd.lines.any({ line => line.contains("for its faults") })
+        assert crowd.calls.len() == 2 && f.peer_count() == 0 && f.filling.blocks.len() == 1
+    }
+}
+
+test "nothing is asked for final blocks while the node is behind, and what was asked is stopped" {
+    provide { bls.Blst, secp256k1.Native } {
+        let w = bare_world(.Gloas)?
+        defer World.release(move w)
+        let every = set_of(numbers(0, 128))
+        let (crowd, f) = meet_keepers(w, every, [every, every])?
+        let head = f.head
+        f.head = (head.0, 0)
+        f.learn_of_chain(.Sought { blocks: [crowd.shelve(w, 9, 2, std.BitSet128.empty(), every)] })
+        assert crowd.pass(w, mut f, 60_000) == "" && crowd.calls.is_empty() && crowd.told.is_empty()
+        // Now it has caught up. The requests are on their way, and then a newer block is missing.
+        f.head = (head.0, f.slot)
+        for i in 0..2 { crowd.models[i].temper = .Mute }
+        let begun = crowd.clock
+        while f.filling.fills.is_empty() && crowd.clock < begun + 20_000 { assert crowd.pass(w, mut f, 10) == "" }
+        assert f.filling.fills.len() == 1
+        let number = f.filling.fills[0].number
+        f.head = (head.0, 0)
+        f.tick(crowd.clock + 50, crowd.wall + 50)
+        assert f.filling.fills.is_empty() && !f.asked.any({ asked => asked.number == number })
+        assert f.out.commands.any({ command => command is .Cancel { request, .. } && request == number })
+        // That counted for nothing, so the same peers are asked again.
+        for i in 0..2 { crowd.models[i].temper = .Good }
+        f.head = (head.0, f.slot)
+        let (filled, trouble) = crowd.fill(w, mut f, 60_000) { _ => true }
+        std.r#test.assert_eq_str("later", sum_of(filled, trouble), "ripe [9], lost 0, blocks 1, columns 64")
+        assert f.peers.all({ peer => peer.trouble == "" })
+    }
+}
+
+test "requests for final blocks begin late in a slot, and make way for those of the search" {
+    provide { bls.Blst, secp256k1.Native } {
+        let w = bare_world(.Gloas)?
+        defer World.release(move w)
+        let every = set_of(numbers(0, 128))
+        let (crowd, f) = meet_keepers(w, every, [every])?
+        let slot_ms = w.network.slot_duration_ms
+        // To the beginning of a slot.
+        let left = slot_ms - (crowd.wall - w.time_of(0, 0)) % slot_ms
+        assert crowd.pass(w, mut f, left) == ""
+        f.learn_of_chain(.Sought { blocks: [crowd.shelve(w, 9, 2, std.BitSet128.empty(), every)] })
+        crowd.models[0].temper = .Mute
+        f.head = (f.head.0, f.slot)
+        assert crowd.pass(w, mut f, slot_ms * 2 / 5 - 20) == "" && f.filling.fills.is_empty()
+        assert crowd.pass(w, mut f, 80) == "" && f.filling.fills.len() == 1
+        let number = f.filling.fills[0].number
+        let contact = f.peers[0].number
+        f.ask_for(sync.Request { id: 999, peer: contact, kind: .ColumnRoots, from: 0, count: 0, columns: std.BitSet128.empty(), wanted: [sync.Wanted { root: [7; 32], columns: set_of([1]) }], most_bytes: 1000 })
+        assert f.filling.fills.is_empty() && f.out.commands.any({ command => command is .Cancel { request, .. } && request == number })
+        // It isn't asked while that goes on.
+        assert crowd.pass(w, mut f, 1_000) == "" && f.filling.fills.is_empty()
+        f.asked.retain { asked => asked.search != 999 }
+        assert crowd.pass(w, mut f, 60) == "" && f.filling.fills.len() == 1
+    }
+}
+
+test "large blocks are asked for in pieces, and a peer that never answers is left out after three times" {
+    provide { bls.Blst, secp256k1.Native } {
+        let w = bare_world(.Gloas)?
+        defer World.release(move w)
+        let every = set_of(numbers(0, 128))
+        let (crowd, f) = meet_keepers(w, every, [every, every, every, every, every, every])?
+        // Only the sizes count, so nobody has these.
+        let blocks: Vec<Sought> = [Sought { root: made_up(3, slot), slot, blobs: 60, here: std.BitSet128.empty(), missing: every } for slot in 8u64..16]
+        for i in 0..6 { crowd.models[i].temper = .Empty }
+        f.learn_of_chain(.Sought { blocks: blocks.clone() })
+        let (filled, trouble) = crowd.fill(w, mut f, 600_000) { _ => true }
+        std.r#test.assert_eq_str("large", sum_of(filled, trouble), "ripe [], lost 8, blocks 0, columns 0")
+        // 32 columns of this size fit in one request.
+        for (_, _, count) in crowd.calls { assert count <= 32 && count > 0 }
+        std.r#test.assert_eq_str("each peer", "${[(crowd.calls.count { call => call.0 == i }) for i in 0u64..6]}", "[32, 32, 32, 32, 32, 32]")
+
+        // With only two of them, there are two requests at a time.
+        let kept: Vec<std.BitSet128> = [peer.columns for peer in f.peers]
+        for i in 2..6 { f.peers[i].columns = std.BitSet128.empty() }
+        crowd.calls = []
+        f.learn_of_chain(.Sought { blocks: blocks.clone() })
+        let (two, trouble_of_two) = crowd.fill(w, mut f, 600_000) { _ => true }
+        std.r#test.assert_eq_str("two peers", sum_of(two, trouble_of_two), "ripe [], lost 8, blocks 0, columns 0")
+        assert crowd.calls.len() == 64
+        for i in 2..6 { f.peers[i].columns = kept[i] }
+
+
+        crowd.is_deaf = true
+        crowd.calls = []
+        f.learn_of_chain(.Sought { blocks: [crowd.shelve(w, 9, 2, std.BitSet128.empty(), every)] })
+        let begun = crowd.clock
+        let (none, why) = crowd.fill(w, mut f, 900_000) { _ => true }
+        std.r#test.assert_eq_str("mute", sum_of(none, why), "ripe [], lost 1, blocks 0, columns 0")
+        std.r#test.assert_msg(crowd.clock - begun >= 90_000 && crowd.clock - begun < 700_000, "${crowd.clock - begun} ms")
+    }
+}
+
+test "a block waits a moment for a peer that keeps its columns" {
+    provide { bls.Blst, secp256k1.Native } {
+        let w = bare_world(.Gloas)?
+        defer World.release(move w)
+        let every = set_of(numbers(0, 128))
+        let (crowd, f) = meet_keepers(w, every, [std.BitSet128.empty()])?
+        f.learn_of_chain(.Sought { blocks: [crowd.shelve(w, 9, 2, std.BitSet128.empty(), every)] })
+        assert crowd.pass(w, mut f, 2 * w.network.slot_duration_ms - 200) == "" && crowd.told.is_empty()
+        f.peers[0].columns = every
+        let (filled, trouble) = crowd.fill(w, mut f, 30_000) { _ => true }
+        std.r#test.assert_eq_str("later", sum_of(filled, trouble), "ripe [9], lost 0, blocks 1, columns 64")
+    }
+}
+
+test "a peer that leaves in the middle of an answer holds nothing up" {
+    provide { bls.Blst, secp256k1.Native } {
+        let w = bare_world(.Gloas)?
+        defer World.release(move w)
+        let every = set_of(numbers(0, 128))
+        let (crowd, f) = meet_keepers(w, every, [every, every])?
+        for i in 0..2 { crowd.models[i].temper = .Mute }
+        f.learn_of_chain(.Sought { blocks: [crowd.shelve(w, 9, 2, std.BitSet128.empty(), every)] })
+        let begun = crowd.clock
+        while f.filling.fills.is_empty() && crowd.clock < begun + 20_000 { assert crowd.pass(w, mut f, 10) == "" }
+        assert f.filling.fills.len() == 1
+        for i in 0..2 { crowd.models[i].temper = .Good }
+        let .Some(at) = f.at_number(f.filling.fills[0].contact) else { fail std.NotFound {} }
+        crowd.later(10, .Disconnected { conn: f.peers[at].conn, why: .Ended })
+        let (filled, trouble) = crowd.fill(w, mut f, 40_000) { _ => true }
+        std.r#test.assert_eq_str("left", sum_of(filled, trouble), "ripe [9], lost 0, blocks 1, columns 64")
+        assert crowd.clock - begun < 25_000
+    }
+}
+
+// ── The chain ──
+
+/// How often the chain has looked for blocks, and whether it began anew the last time.
+priv fn seeks_of(stage: Stage) -> (u64, bool) {
+    let (count, is_anew) = (0u64, false)
+    for job in stage.crew.jobs { if job is .Seek(seek) {
+        count += 1
+        is_anew = seek.is_anew
+    } }
+    (count, is_anew)
+}
+
+test "the chain only looks for blocks to be filled while it isn't behind and all is on disk" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            // Also with few columns.
+            for count in [4u64, 128] {
+                let stage = keen_stage(fork, set_of(numbers(0, count)), 8, 1)?
+                defer Stage.release(move stage)
+                assert stage.play() == "" && stage.after(3000) == ""
+                std.r#test.assert_eq_str("$fork with $count columns", "${seeks_of(stage)}", "(1, false)")
+                for job in stage.crew.jobs { if job is .Seek(seek) { assert seek.wanted.count_ones() == count && seek.oldest == 0 && seek.ripe.is_empty() } }
+            }
+            let stage = keen_stage(fork, set_of(numbers(0, 128)), 9, 2)?
+            defer Stage.release(move stage)
+            stage.d.mill.is_asking = false
+            let _ = stage.play()
+            let _ = stage.after(3000)
+            assert seeks_of(stage).0 == 0
+            stage.crew.has_disk = true
+            for i in 1..2 {
+                let _ = stage.block(i, .Asked)
+                let _ = stage.payload(i, .Asked)
+                let _ = stage.some_columns(i, numbers(0, 128), .Asked)
+            }
+            let _ = stage.play()
+            let writes = stage.d.writes_out - stage.d.writes_done
+            assert writes > 0 && seeks_of(stage).0 == 0
+            stage.crew.has_disk = false
+            stage.crew.answers.push(.Stored { writes })
+            assert stage.play() == "" && stage.after(300) == "" && seeks_of(stage).0 == 1
+        }
+        // Before Fulu there are no columns.
+        let stage = keen_stage(.Electra, set_of(numbers(0, 128)), 8, 3)?
+        defer Stage.release(move stage)
+        assert stage.play() == "" && stage.after(3000) == "" && stage.crew.jobs.is_empty()
+    }
+}
+
+test "blocks that nobody has wait longer each time, and come again a few times" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        let stage = keen_stage(.Gloas, set_of(numbers(0, 4)), 14, 1)?
+        defer Stage.release(move stage)
+        stage.d.mill.is_asking = false
+        for i in 1u64..7 {
+            let _ = stage.block(i, .Asked)
+            // One after the other, since nobody would bring again what came too early.
+            assert stage.play() == ""
+            let _ = stage.payload(i, .Asked)
+            assert stage.play() == ""
+            let _ = stage.some_columns(i, numbers(0, 4), .Asked)
+            assert stage.play() == ""
+        }
+        assert stage.play() == "" && stage.after(300) == "" && stage.d.head.slot == 13
+        let slot_ms = stage.w.network.slot_duration_ms
+        let one = Sought { root: [9; 32], slot: 3, blobs: 2, here: std.BitSet128.empty(), missing: set_of(numbers(0, 128)) }
+        let count: u64 = 1
+        for pause in [1u64, 2, 4, 8, 8] {
+            assert seeks_of(stage).0 == count
+            stage.crew.answers.push(.Sought { blocks: [one], is_all: false })
+            assert stage.play() == "" && stage.crew.events.any({ event => event is .Sought { blocks } && blocks == [one] })
+            // No other ones while the front has these.
+            assert stage.after(300) == "" && seeks_of(stage).0 == count
+            stage.crew.answers.push(.FilledUp(Filled { ripe: [], lost: 1, blocks: 0, columns: 0 }))
+            let begun = stage.crew.now_ms
+            assert stage.play() == ""
+            std.r#test.assert_eq_str("$pause", "${stage.d.mill.refill.due_ms - begun}", "${pause * slot_ms}")
+            // The head stays near, however long this takes.
+            stage.d.mill.refill.due_ms = stage.crew.now_ms
+            assert stage.after(300) == ""
+            count += 1
+        }
+        // Something came, so the next ones come at once.
+        stage.crew.answers.push(.FilledUp(Filled { ripe: [5], lost: 1, blocks: 2, columns: 70 }))
+        assert stage.play() == "" && stage.after(300) == "" && seeks_of(stage).0 == count + 1
+        assert stage.d.mill.refill.pause == 1 && stage.crew.lines.contains("got 70 columns of 2 final blocks from others, and 1 still have too few")
+        let has_ripe = false
+        for job in stage.crew.jobs { if job is .Seek(seek) { has_ripe = seek.ripe == [5] } }
+        assert has_ripe && stage.d.mill.counts.lost_blocks == 6
+        // That was all. A new round begins after one epoch, then two, four and eight, and no more.
+        for epochs in [1u64, 2, 4, 8, 0] {
+            stage.crew.answers.push(.Sought { blocks: [], is_all: true })
+            let begun = stage.crew.now_ms
+            assert stage.play() == ""
+            assert stage.d.mill.refill.due_ms == begun + slot_ms
+            let want: Option<u64> = if epochs == 0 { .None } else { .Some(begun + epochs * 8 * slot_ms) }
+            std.r#test.assert_eq_str("$epochs", "${stage.d.mill.refill.round_ms}", "$want")
+            if want is .None { break }
+            // Until then it only looks at what gets final.
+            stage.d.mill.refill.due_ms = 0
+            let _ = stage.after(300)
+            assert !seeks_of(stage).1
+            stage.crew.answers.push(.Sought { blocks: [], is_all: true })
+            assert stage.play() == ""
+            stage.d.mill.refill.due_ms = 0
+            stage.d.mill.refill.round_ms = .Some(stage.crew.now_ms)
+            assert stage.after(300) == "" && seeks_of(stage).1
+            stage.crew.answers.push(.FilledUp(Filled { ripe: [], lost: 1, blocks: 0, columns: 0 }))
+            assert stage.play() == ""
+            stage.d.mill.refill.due_ms = 0
+            assert stage.after(300) == ""
+        }
+    }
+}
+
+test "right columns from others go to the disk and to nobody else, one haul at a time" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let stage = keen_stage(fork, set_of(numbers(0, 100)), 8, 4)?
+            defer Stage.release(move stage)
+            assert stage.play() == ""
+            let root: [u8; 32] = [9; 32]
+            stage.crew.answers.push(.Haul(Haul { number: 1, columns: [] }))
+            stage.crew.answers.push(.Haul(Haul { number: 2, columns: [] }))
+            for _ in 0..3 { assert stage.after(300) == "" }
+            assert stage.crew.jobs.count({ job => job is .Sift(_) }) == 1
+            let columns = [MadeColumn { index, bytes: [index.to_u8(), 1, 2] } for index in [70u64, 99, 100]]
+            stage.crew.answers.push(.Sifted(Sifted { number: 1, right: [Found { root, slot: 7, columns }], has_wrong: true }))
+            for _ in 0..3 { assert stage.after(300) == "" }
+            assert stage.crew.jobs.count({ job => job is .Sift(_) }) == 2
+            let written: Vec<(u64, u64)> = []
+            for write in stage.crew.writes { if write is .Items(items) { for item in items { if item.root == root && item.kind == .Column { written.push((item.slot, item.index)) } } } }
+            assert written == [(7, 70), (7, 99)]
+            assert stage.sent().is_empty() && !stage.crew.events.any({ event => event is .ColumnAdded { .. } }) && stage.d.sides_of(root) is .None
+            assert stage.crew.events.any({ event => event is .Sifted { number, taken, has_wrong } && number == 1 && has_wrong && taken == [(root, set_of([70, 99]))] })
+            assert stage.d.mill.counts.fetched_columns == 2
+        }
+    }
+}
+
+// ── The task ──
+
+/// Gives the task something to do, and waits for what comes of it.
+priv fn ask_seeker(jobs: std.sync.Channel<MillJob>, inbox: Inbox, move job: MillJob) -> Vec<Answer> needs { std.sys.Clock, std.tasks.Tasks } {
+    let _ = jobs.send(move job)
+    let begun = clock_ms()
+    while clock_ms() - begun < LONGEST_RUN_MS {
+        let answers = inbox.answers()
+        if !answers.is_empty() { return answers }
+        nap(2)
+    }
+    []
+}
+
+priv fn seek_job(wanted: std.BitSet128, oldest: u64, is_anew: bool) -> MillJob { .Seek(Seek { wanted, oldest, ripe: [], is_anew }) }
+
+priv fn sift_job(columns: Vec<([u8; 32], types.DataColumnSidecar)>) -> MillJob { .Sift(Haul { number: 7, columns: columns.clone() }) }
+
+/// A block with blobs and all columns, which also have the right proofs.
+priv fn proved_sample(setup: kzg.Setup, network: spec.Spec, slot: u64, count: u64) -> Sample needs { kzg.Ckzg } fails { kzg.Error } {
+    let one = sample_of(setup, network, slot, count)?
+    for b in 0..count {
+        let proofs = kzg.compute_cells_and_kzg_proofs(setup, one.blobs[b])?.proofs
+        for index in 0..one.columns.len() { one.columns[index].kzg_proofs.items[b] = proofs[index] }
+    }
+    one
+}
+
+/// The slots of the blocks that the task has found, with how many of their columns are here and missing.
+priv fn found_in(answers: Vec<Answer>) -> str {
+    for answer in answers { if answer is .Sought { blocks, is_all } { return "${[(one.slot, one.blobs, one.here.count_ones(), one.missing.count_ones()) for one in blocks]} $is_all" } }
+    "nothing"
+}
+
+/// Which columns of a haul were right.
+priv fn sifted_in(answers: Vec<Answer>) -> str {
+    for answer in answers {
+        if answer is .Sifted(sifted) {
+            let all: Vec<str> = []
+            for found in sifted.right { for column in found.columns { all.push("${found.slot}:${column.index}") } }
+            return "${std.text.join(all, " ")} ${sifted.has_wrong}"
+        }
+    }
+    "nothing"
+}
+
+/// A column with something changed in it.
+priv fn changed(column: types.DataColumnSidecar, change: |mut types.DataColumnSidecar| -> ()) -> types.DataColumnSidecar {
+    let other = column.clone()
+    change(mut other)
+    other
+}
+
+test "the task finds the final blocks that need others, and lets only right columns of these blocks pass" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live, bls.Blst, kzg.Ckzg, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let setup = kzg.Setup.load(0)?
+        defer kzg.Setup.free(move setup)
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let network = test_network(fork)
+            let folder = std.r#test.TempDir.with_prefix("refill")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let store = storage.Store.open(folder.join("node")?, [7; 32], storage.Windows {})?
+            defer storage.Store.close(move store)
+            // Slot 9 has no columns, slot 10 a few, slot 11 enough, slot 12 no blobs, slot 13 no columns and from Gloas on no payload,
+            // and slot 15 isn't final.
+            let all: Vec<Sample> = []
+            for (slot, count) in [(9u64, 2u64), (10, 1), (11, 1), (12, 0), (13, 1), (14, 1), (15, 1)] { all.push(if slot < 11 { proved_sample(setup, network, slot, count)? } else { sample_of(setup, network, slot, count)? }) }
+            let have: Vec<Vec<u64>> = [[], [5, 6], numbers(0, 64), [], [], numbers(64, 127), []]
+            for i in 0..all.len() {
+                put_sample(mut store, all[i], if i == 0 { [0; 32] } else { all[i - 1].place.root }, have[i])?
+                if i != 4 { let _ = store.put([storage.Item.of(.Envelope, all[i].place.root, all[i].place.slot, 0, [1, 2, 3])])? }
+            }
+            store.finalize(14, all[5].place.root, [])?
+            let reader = store.reader.share()
+            defer storage.Reader.release(move reader)
+            let jobs = std.sync.Channel.new<MillJob>(4)
+            defer std.sync.Channel.release<MillJob>(move jobs)
+            let inbox = Inbox.new()
+            defer Inbox.release(move inbox)
+            let every = set_of(numbers(0, 128))
+            scope {
+                let task = fork { run_repairs(jobs, reader, network, inbox) }
+                let lone = if fork == .Fulu { "(13, 1, 0, 128), " } else { "" }
+                std.r#test.assert_eq_str("$fork", found_in(ask_seeker(jobs, inbox, seek_job(every, 0, false))), "[(14, 1, 63, 65), $lone(10, 1, 2, 126), (9, 2, 0, 128)] true")
+                std.r#test.assert_eq_str("$fork, once more", found_in(ask_seeker(jobs, inbox, seek_job(every, 0, false))), "[] true")
+                std.r#test.assert_eq_str("$fork, anew", found_in(ask_seeker(jobs, inbox, seek_job(every, 10, true))), "[(14, 1, 63, 65), $lone(10, 1, 2, 126)] true")
+                // One that keeps few lacks its own, also if others are there.
+                std.r#test.assert_eq_str("$fork, few", found_in(ask_seeker(jobs, inbox, seek_job(set_of([5, 63, 64]), 10, true))), "[(14, 1, 63, 2), ${if fork == .Fulu { "(13, 1, 0, 3), " } else { "" }}(11, 1, 64, 1), (10, 1, 2, 2)] true")
+
+                let (one, two) = (all[0].clone(), all[1].clone())
+                let right: Vec<([u8; 32], types.DataColumnSidecar)> = [(one.place.root, one.columns[3].clone()), (two.place.root, two.columns[4].clone()), (one.place.root, one.columns[127].clone())]
+                std.r#test.assert_eq_str("$fork", sifted_in(ask_seeker(jobs, inbox, sift_job(right))), "9:3 9:127 10:4 false")
+                let bad: Vec<(str, types.DataColumnSidecar)> = [
+                    ("a cell", changed(one.columns[8]) { mut c => c.column.items[1].items[70] ^= 1 }), ("the index", changed(one.columns[8]) { mut c => c.index = 9 })
+                    ("a large index", changed(one.columns[8]) { mut c => c.index = std.u64.MAX }), ("a proof", changed(one.columns[8]) { mut c => c.kzg_proofs.items[0] = c.kzg_proofs.items[1] })
+                    ("one blob less", changed(one.columns[8]) { mut c =>
+                        let _ = c.column.items.try_pop()
+                        let _ = c.kzg_proofs.items.try_pop()
+                    }), ("another block", two.columns[8].clone())
+                ]
+                if fork == .Fulu {
+                    bad.push(("the signature", changed(one.columns[8]) { mut c => c.signed_block_header.signature[5] ^= 1 }))
+                    bad.push(("the branch", changed(one.columns[8]) { mut c => c.kzg_commitments_inclusion_proof.items[0][0] ^= 1 }))
+                } else { bad.push(("the slot", changed(one.columns[8]) { mut c => c.slot = 10 })) }
+                for (name, column) in bad {
+                    std.r#test.assert_eq_str("$fork, $name", sifted_in(ask_seeker(jobs, inbox, sift_job([(one.place.root, one.columns[3].clone()), (one.place.root, column.clone())]))), "9:3 true")
+                }
+                // Nobody is blamed if the block isn't here.
+                std.r#test.assert_eq_str("$fork, no block", sifted_in(ask_seeker(jobs, inbox, sift_job([([8; 32], one.columns[3].clone())]))), " false")
+                jobs.close()
+                std.tasks.Task.join_ok(move task)
+            }
+        }
+    }
+}
+
+test "a block of which a column turns out to be damaged gets others, and then the rest is made" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live, bls.Blst, kzg.Ckzg, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let setup = kzg.Setup.load(0)?
+        defer kzg.Setup.free(move setup)
+        let network = test_network(.Gloas)
+        let folder = std.r#test.TempDir.with_prefix("refill")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("node")?
+        let store = storage.Store.open(path, [7; 32], storage.Windows {})?
+        defer storage.Store.close(move store)
+        let one = proved_sample(setup, network, 9, 1)?
+        put_sample(mut store, one, [0; 32], numbers(0, 64))?
+        store.finalize(9, one.place.root, [])?
+        let file = "$path/columns/000000000000-000001.log"
+        let bytes = std.sys.Fs.read(file)?
+        bytes[600] = bytes[600] ^ 1
+        std.sys.Fs.write(file, bytes)?
+        let reader = store.reader.share()
+        defer storage.Reader.release(move reader)
+        let jobs = std.sync.Channel.new<MillJob>(4)
+        defer std.sync.Channel.release<MillJob>(move jobs)
+        let inbox = Inbox.new()
+        defer Inbox.release(move inbox)
+        let every = set_of(numbers(0, 128))
+        scope {
+            let task = fork { run_repairs(jobs, reader, network, inbox) }
+            assert found_in(ask_seeker(jobs, inbox, seek_job(every, 0, false))) == "[] true"
+            let first = ask_mender(jobs, inbox, .Gap(every))
+            std.r#test.assert_eq_str("first", "${first.yield} ${first.slot}", "Yield.Lacking 9")
+            assert found_in(ask_seeker(jobs, inbox, seek_job(every, 0, false))) == "[(9, 1, 63, 65)] true"
+            // One that came makes it half again. The walk only looks once more because it is told so.
+            assert (try store.put(column_items(one, [100]))) is .Ok(_)
+            assert ask_mender(jobs, inbox, .Gap(every)).yield == .Nothing
+            assert found_in(ask_seeker(jobs, inbox, .Seek(Seek { wanted: every, oldest: 0, ripe: [9], is_anew: false }))) == "[] true"
+            let last = ask_mender(jobs, inbox, .Gap(every))
+            std.r#test.assert_eq_str("last", "${last.yield} ${last.slot} ${last.columns.len()} ${cells_in(last, one).contains("wrong")}", "Yield.Made 9 64 false")
+            jobs.close()
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+}
+
+test "the task finds only so much at a time, and a new start begins with what is missing then" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, bls.Blst, kzg.Ckzg } {
+        let network = test_network(.Fulu)
+        let store = storage.Store.open("/seek", [7; 32], storage.Windows { blocks: 32, columns: 16, states: 64 })?
+        defer storage.Store.close(move store)
+        let last: [u8; 32] = [0; 32]
+        let items: Vec<storage.Item> = []
+        let roots: Vec<[u8; 32]> = []
+        for slot in 8u64..200 {
+            // Only every tenth has blobs, and two have very many.
+            let s = network.at(.Fulu)
+            let signed = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+            signed.message.slot = slot
+            if slot % 10 == 0 { signed.message.body.blob_kzg_commitments.items = Vec.filled(if slot == 190 || slot == 180 { 60 } else { 2 }, ZERO_POINT) }
+            let root = ssz.Ssz.root(signed.message, s)
+            items.push(storage.Item { kind: .Block, slot, root, index: 0, parent: last, bytes: ssz.encode(signed, s) })
+            last = root
+            roots.push(root)
+        }
+        let _ = store.put(items)?
+        store.finalize(199, last, [])?
+        let every = set_of(numbers(0, 128))
+        let walk = Walk {}
+        let slots_of: fn(Vec<Sought>) -> Vec<u64> = { blocks => [one.slot for one in blocks] }
+        let (first, is_all) = walk.next_short(store.reader, network, every, 0)
+        assert slots_of(first) == [190] && !is_all
+        let (second, _) = walk.next_short(store.reader, network, every, 0)
+        assert slots_of(second) == [180]
+        let count = first.len() + second.len()
+        for _ in 0..9 {
+            let (more, is_over) = walk.next_short(store.reader, network, every, 0)
+            assert more.len() <= 8
+            count += more.len()
+            if is_over { break }
+        }
+        assert count == 19
+        // Half of the oldest one is here now, and all of the next one.
+        let some: Vec<storage.Item> = []
+        for index in 0u64..128 {
+            if index < 64 { some.push(storage.Item.of(.Column, roots[2], 10, index, [1])) }
+            some.push(storage.Item.of(.Column, roots[12], 20, index, [1]))
+        }
+        let _ = store.put(some)?
+        let again = Walk {}
+        let left: Vec<u64> = []
+        for _ in 0..12 {
+            let (more, is_over) = again.next_short(store.reader, network, every, 0)
+            for one in more { left.push(one.slot) }
+            if is_over { break }
+        }
+        assert left == [190, 180, 170, 160, 150, 140, 130, 120, 110, 100, 90, 80, 70, 60, 50, 40, 30]
+    }
+}

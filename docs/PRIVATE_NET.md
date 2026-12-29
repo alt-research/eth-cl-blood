@@ -38,6 +38,7 @@ This takes about two and a half minutes with slots of 2 s and epochs of 8 slots:
 | `--port 21000` | The first of 20 ports. Each node has six: JSON-RPC, Engine API, Beacon API, TCP, discovery, QUIC. It has three more, for `--stall` and for the metrics |
 | `--epochs 6` | How many epochs are counted |
 | `--away 3-4` | Node 2 is stopped in these epochs and then comes back |
+| `--back-options "--NAME VALUE"` | With `--away`: the beacon node of node 2 comes back with these options in place of those that it had from `--beacon-options` |
 | `--crash 2-4` | Node 2's validator client is killed in every second slot of these epochs and started again |
 | `--stall good,late/honest` | Each beacon node gets a stand-in for a relay and a builder, which does this in one slot after another, over and over. Before the stroke is what it does with a question for a bid, and after it what it does with a signed block |
 | `--blobs 3,1,6` | A transaction in each slot from Fulu on, with so many blobs in one after another, over and over, at most 6. `--blobs 3,6/2` sends two in a slot. Then both beacon nodes keep all 128 columns, unless their options say otherwise |
@@ -123,6 +124,8 @@ private_net.py run NEW-FOLDER --nodes blood/blood/eth-rattle,blood/blood/eth-rat
     --beacon-options "1:--withhold-columns 64" --beacon-options "2:--disable-get-blobs true"    # node 2 has to make the rest
 private_net.py run NEW-FOLDER --nodes blood/blood/eth-rattle,blood/blood/eth-rattle --validators 48,16 --epochs 14 --away 3-8 --gloas 2 --heze 6 --blobs 3,1,6 \
     --beacon-options "1:--withhold-columns 64" --beacon-options "2:--disable-get-blobs true"    # and here many blocks are final by then
+private_net.py run NEW-FOLDER --nodes blood/blood/eth-rattle,blood/blood/eth-rattle --validators 48,16 --epochs 12 --away 5-5 --gloas 2 --heze 6 --blobs 3,1,6 \
+    --beacon-options "2:--custody-group-count 8" --back-options "--custody-group-count 128"    # it needs the columns of old blocks
 ```
 
 `stall blobs FOLDER --rpc URL,URL` sends them. An account of the first block pays for it, `0xa65b…6a0f`, whose key is the Keccak hash of words that are in `apps/stall/blobs.blood`. The numbers in the blobs come from a hash, so nobody has to keep them. It makes the transactions as they are since Osaka, with a proof for each cell, and sends them to both execution clients, since these aren't connected with each other. It begins with Fulu: before that, blobs go around in another form, and the beacon node of this repository can't hand on blocks of its own with blobs then.
@@ -132,6 +135,7 @@ At the end, the tool counts the blobs in the blocks. Of each block it asks both 
 In the first run above, 63 of 72 blocks had 210 blobs. In the second, the node in Blood was away for two epochs. It then made 416 columns of 7 blocks itself, and had all columns of all 70 blocks at the end. In the third, node 1 kept the first 64 columns of its blocks to itself, and node 2 made them all: 1,856 columns of 30 blocks, in 0.4 to 0.8 s for each block, but 3.1 s for the first one, since the numbers for it had to be loaded. All blocks and votes came in time in all three. With `--beacon-options "2:--custody-group-count 8"`, node 2 had its 8 columns of each block, which are too few for the blobs. A network that went from Heze to Izar with `--slot-ms 3000 --gloas 0 --heze 0 --izar 1 --epochs 5 --blobs 3,1,6` had 131 blobs in 40 blocks of Izar, and nothing was missing there either.
 
 In the fourth, node 2 is away for six epochs while the chain goes on and stays final. When it comes back, node 1 has only half of the columns for it of the 35 to 39 blocks that it missed. Before December 29, 2026 it kept 25 to 30 of them so, in each of three runs. Now it makes the rest of these once the head is reached: 36 to 41 s of work on one thread, beside the new blocks. In three runs at the same time as the others, nothing was missing at the end. All blocks and votes came in time in all six, and the median for a new block was 5 to 6 ms with and without the gaps. If node 2 was stopped once more in the middle of catching up, it had kept 24 of 109 blocks with half of their columns before that day, and none after it.
+In the fifth, node 2 keeps 8 columns, is away for an epoch, and is then told to keep all. Before December 29, 2026 it still had 8 columns of the 32 final blocks since epoch 1 at the end, in each of three runs. Now nothing is missing, in three runs as well: it got 56 columns of each of 39 final blocks from node 1, 2,184 in all, within five slots of 2 s, and made the other 64 of each. That took 53 to 55 s of work on one thread and was done 29 to 30 slots after the first columns came. All blocks and votes came in time in all six, and the median for a new block was 6 to 7 ms. With eth-cl-rattle v0.5.2 as node 1, it was the same in two runs before and two after.
 
 ## What it checks
 
