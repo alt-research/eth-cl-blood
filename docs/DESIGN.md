@@ -348,6 +348,18 @@ A block or payload goes to the execution client as soon as its signature and has
 
 Payloads are asked about one after the other. Of the choices of a head only the newest is sent. If a call fails, it is tried again after 0.25 seconds, then twice as long up to 8 seconds. That is never a verdict. Once the client answers again, it gets the last 64 optimistic payloads of the head's chain again, the oldest first.
 
+### The safe block
+
+The execution client hears of three blocks: the head, the final one and a safe one. For that, the specs ask for the block that the [fast confirmation rule](#fast-confirmation) has confirmed. Clients differ in this: Nimbus and ethlambda do it by default, five others only if the user wants it, and else they name the justified block (Prysm the one that would be justified by now). Here it is on, and `--fast-confirmation false` turns it off. Then the justified block is the safe one, as before.
+
+The chain's task runs the rule once in each slot, after the votes of the last slot are counted. It has to be done before attesters vote, since only votes of past slots may count. If the task has blocks to add until then, this slot goes without it: nothing waits for the rule, and the block that was confirmed before stays. What the rule needs is made ahead of time, in pieces of about 10 ms, in the last quarter of a slot and only while nothing else is to do.
+
+- The event `fast_confirmation` says once in a slot which block is confirmed, if anybody listens to `/eth/v1/events`. The execution client gets a new safe block with the next choice of a head, or by itself if only the safe block has changed.
+- The safe block is always in the chain of the head that is sent with it, since execution clients refuse others. If the confirmed one is on another branch, or no longer known, the final one takes its place.
+- If the head is more than an epoch behind the clock, only what is final is safe.
+- The root of the confirmed block is on disk. After a start, the node goes on from there if the head still builds on it and less than two epochs have passed.
+- `CONFIRMATION_BYZANTINE_THRESHOLD`, the part of the balance that is taken for dishonest, comes from the network's settings. More than 100 percent is refused. The specs allow 25 at most, so the node notes it if there is more.
+
 ### What is on disk, and how a node starts again
 
 The chain writes a journal: each block, payload and verdict with the time at which it counted, and the votes and slashings from the network that did. It is one of the store's named values. So it is replaced as a whole, after the blocks that it names are on disk. When something is final, the journal loses what is older, together with the new final checkpoint. Votes that a block brings again are dropped, too. If only votes are new, it is written every 2 seconds at most.
@@ -499,6 +511,24 @@ The chain's news go through one more task, the keeper: it puts votes and other m
 What clients of the API can ask for has its limits. Fee recipients and subnets count only for validators that the head's state has. A list of validators names each one once, however often a request repeats it. The sync committee is put in order once per request, not looked through for each signature. A block can be asked for from half a second before its slot on, and only with the proposer's reveal or with the words that skip it. From Gloas on, validators name who gets their fees only in their signed preferences, so those count as well once they were checked: else payloads would be ordered only when the block is asked for, which cost 100 ms per block in the private network.
 
 A node that has had all that its peers have, and then loses all of them, goes on answering its validators. Nobody says then that there is more, and a network in which every node waited for the others would stand still.
+
+#### Blobs from columns
+
+Since Fulu, nobody sends blobs as such, and a node keeps columns: one cell of each blob in each of 128 columns. The first 64 cells are the blob, and any 64 are enough to get the others back. So `/eth/v1/beacon/blobs/BLOCK` answers as long as the node has any 64 of the block's columns. With the first 64 it only puts the cells together. With others it works out the missing ones, without the proofs that the network needs, since those take most of the time.
+
+`versioned_hashes` asks for single blobs. They come in the order of the block, each once, and a hash that isn't the block's is left out. Only blobs that are asked for are worked out, one after the other, so that a proposer who needs the same numbers waits for one blob at most.
+
+| | Answer |
+|---|---|
+| The block has no blobs, or none of these | 200 with an empty list |
+| Fewer than 64 columns are here | 404. It says how many there are, and which option makes the node keep more |
+| The columns are older than what nodes keep, or the block is from before Fulu | 404 with these words. From before Fulu, this node keeps no blobs |
+| The block's payload hasn't come, from Gloas on | 404 with these words |
+| The block is from before Deneb | 400 |
+
+A column on disk that is damaged, or isn't the one that its name says, counts as missing. If the block has just come and its columns are still on their way to the disk, the request waits for them for half a second at most.
+
+The older `/eth/v1/beacon/blob_sidecars/BLOCK` isn't in the specs any more, but rollups and explorers still ask for it. It gives the same blobs with a proof for each, which is made for the answer. From Gloas on, it is 400 and names the other request: the commitments are in the bid there, and the sidecar has no place for a proof of that.
 
 #### Around a fork
 
@@ -862,6 +892,8 @@ The builder specs have 19 examples, each in SSZ and JSON. Answers read from both
 
 **Doppelgangers.** With `--doppelganger-detection`, a key signs nothing until the network was silent about it for the whole epoch after the one in which the program began. Only an answer of a node counts for that. If somebody else is heard of, the program ends, whichever of its keys it is.
 
+Nobody can sign with a post-quantum key before Izar, but as soon as it begins, two programs with the same key would. That is worse than with the old keys: a leaf that signs two different things gives the key away. So with this option, the post-quantum keys of a program that is there before Izar wait again when it begins, until the network was silent about them for Izar's first epoch. That epoch counts already, since the program can't have signed in it, so they begin at the end of the second one. Until December 29, 2026 they signed at once. If all validators of a network had the option, it would have no blocks in that time. Two programs with the same keys that both wait begin together, and neither notices the other. If they have the same old keys, too, the one that came later has noticed that before.
+
 **Leaving.** `validator exit` lets named validators leave: all of them or none. It asks the chain first whether each may go: active for long enough, not slashed, not leaving already, and since Electra without a withdrawal that waits. Then it says who leaves which network, and signs only if the user types `Exit my validator`, or has said `--yes` for a script. All nodes that are up to date have to agree on the network, since an exit that was signed for another one would be good there. The epoch in the exit is that of the node's head, and from Deneb on its version is Capella's for good. It waits until the exits are in the chain, and says when each validator may be withdrawn. The program that does their duties can go on meanwhile, and has to until they have left.
 
 **Keys that come and go.** With `--http`, `validator run` has the [key manager API](https://ethereum.github.io/keymanager-APIs/): keystores with what they have signed, a fee recipient, gas limit and graffiti for each key, and exits that are signed and given back, but not sent. There are no remote keys. It listens on 127.0.0.1 unless `--http-address` says otherwise, and has no TLS. A request needs the token from `DATA/api-token.txt`, which is made at the first start and which nobody but the user may read. It also has to call the server by a name of its own, so a web page can't get at it by a name that leads here. Until both are right, nothing else of a request is looked at, and its body isn't even read.
@@ -1128,7 +1160,7 @@ The client keeps one connection and has limits of the same kind. It asks again o
 
 ## The Beacon API
 
-`beacon_api` answers 98 kinds of requests of the [Beacon API](https://github.com/ethereum/beacon-APIs). It doesn't know where a node has its blocks and states. What it asks is in three services: `Chain` for blocks, states and the node itself, `Work` for whatever validators ask for and hand in, and `Records` for what explorers and light clients want. A node can start with `Chain` alone: the others have layers without anything, which answer 501.
+`beacon_api` answers 99 kinds of requests of the [Beacon API](https://github.com/ethereum/beacon-APIs). It doesn't know where a node has its blocks and states. What it asks is in three services: `Chain` for blocks, states and the node itself, `Work` for whatever validators ask for and hand in, and `Records` for what explorers and light clients want. A node can start with `Chain` alone: the others have layers without anything, which answer 501.
 
 The JSON of every container comes from the same derive as its SSZ. Fields, their order and the forks they belong to are written once. Two marks are for names or numbers that the API has in another way than the specs. Numbers are text in this JSON, and the reader takes nothing else.
 
@@ -1349,13 +1381,13 @@ The tests use a made-up router on 127.0.0.1, which speaks UPnP or NAT-PMP, has p
 
 ## Fast confirmation
 
-A block is final after two epochs. The fast confirmation rule says after about a slot which block can no longer be replaced. It holds if votes arrive within their slot and at most a quarter of the balance is dishonest. The execution client gets the answer as its safe block.
+A block is final after two epochs. The fast confirmation rule says after about a slot which block can no longer be replaced. It holds if votes arrive within their slot and no more of the balance is dishonest than the network's settings say, which is a quarter. The execution client gets the answer as its [safe block](#the-safe-block).
 
-**One pass over the votes.** The specs go through committees, and through all votes, again for each block and each question. But a validator has one last vote, and it attests at most twice in the slots that matter, which are those of the last slot's epoch and of the epoch before. So one pass over the validators makes all the sums: the votes for each block, the balance of all who attest from a slot on until now, that of the slots that stayed empty before a block, and the votes for the current target. Whoever attests twice is counted in the later slot, so that the sums of ranges are right for every range that ends now. After that, each block takes a few additions. There are at most three sets of balances: those of the two checkpoints, and those of the head.
+**No pass over the validators in most slots.** The specs go through committees, and through all votes, again for each block and each question. But fork choice has the votes for each block already, weighed with the same checkpoint. And a validator attests once in an epoch, so at most twice in the slots that matter, which are those of the last slot's epoch and of the epoch before. A table with a row for each slot of one epoch and a column for each slot of the other says how much balance has which pair of seats. Whoever attests twice counts in the later slot as soon as that is over. So the sums of all ranges come from that table, which stays the same for an epoch: how much could vote against a block, and how much attests in the slots that stayed empty before it. Validators that are known for two votes at once are few, and are looked at one by one. So are the votes of single slots, but only after an empty slot, and for the target of an epoch that has just started. There are at most three sets of balances: those of the two checkpoints, and those of the head.
 
 If a block's parent is from before these two epochs, everyone's balance counts as what could vote against it. Before Izar that is what the specs say too, since such a range has a whole epoch in it. From Izar on it makes the rule a little more careful.
 
-**What stays between slots.** The balances at a checkpoint, and the slot in which each validator attests, one byte for each epoch. They only change with the epoch, the branch, or a slashing in the head's chain.
+**What stays between slots.** The balances at a checkpoint, the slot in which each validator attests, and the table of both. They only change with the epoch, the branch, or a slashing in the head's chain. `prepare` makes one of them at each call, so that a node can do it ahead of time and stop between any two.
 
 **Where a node isn't like the specs' examples.**
 
