@@ -1,19 +1,22 @@
-/// The fast confirmation rule with a million validators, slot after slot as in a node.
+/// The fast confirmation rule with as many validators as mainnet will have, slot after slot as in a node.
 namespace speed
 
 /// Three epochs. The rule has blocks of two to look at from the second one on.
 priv const CONFIRMED_SLOTS: u64 = 96
 
-/// How long one call took, for each kind of slot.
+/// How long the calls took, for each kind of slot, and each piece of the work ahead of them.
 priv struct RuleTimes {
     first: Vec<u64>
     second: Vec<u64>
     others: Vec<u64>
+    /// Those after a slot without a block.
+    empty: Vec<u64>
+    pieces: Vec<u64>
 }
 
 /// A state at the start of an epoch, in which nothing is withdrawn.
-priv fn state_to_confirm(s: spec.Spec, body: types.BeaconBlockBody) -> types.BeaconState fails { transition.Invalid } {
-    let state = transition.large_state(s, 1_000_000)
+priv fn state_to_confirm(s: spec.Spec, count: u64, body: types.BeaconBlockBody) -> types.BeaconState fails { transition.Invalid } {
+    let state = transition.large_state(s, count)
     state.slot += 1
     let validators = state.validators.to_vec()
     for i in 0..validators.len() {
@@ -106,8 +109,12 @@ priv fn block_to_confirm(store: fork_choice.Store, parent: u64, slot: u64, votes
     signed
 }
 
-/// Lets a chain grow in which everyone votes, and calls the rule in each slot.
-priv fn run_rule(mut store: fork_choice.Store, s: spec.Spec, mut times: RuleTimes) needs { bls.Blst } fails { transition.Invalid } {
+/// One of so many slots has no block, and none of these starts an epoch.
+priv const EMPTY_EVERY: u64 = 16
+
+/// Lets a chain grow in which everyone votes, and calls the rule in each slot. Between two of them it does
+/// what a node does ahead of time.
+priv fn run_rule(mut store: fork_choice.Store, s: spec.Spec, mut times: RuleTimes) needs { bls.Blst, std.tasks.Tasks } fails { transition.Invalid } {
     let rule = fast_confirmation.FastConfirmation.new(store)
     let start = store.blocks[0].slot
     let votes: Vec<types.Attestation> = []
@@ -118,22 +125,36 @@ priv fn run_rule(mut store: fork_choice.Store, s: spec.Spec, mut times: RuleTime
         // A node knows its head already when it calls the rule.
         let _ = store.head()?
         let before = std.perf.now_ns()
-        rule.on_slot(mut store)?
+        rule.on_slot_parallel(mut store)?
         let time = std.perf.now_ns() - before
-        transition.check(rule.confirmed_root == store.blocks[tip].root, "a block isn't confirmed")?
-        if slot > start + s.slots_per_epoch {
+        // The first block after an empty slot has half of the votes that count for its place, which isn't enough yet.
+        let is_early = slot % EMPTY_EVERY == 11
+        transition.check(is_early || rule.confirmed_root == store.blocks[tip].root, "slot $slot: a block isn't confirmed")?
+        let is_counted = slot > start + s.slots_per_epoch
+        if is_counted {
             match slot % s.slots_per_epoch {
                 0 => times.first.push(time),
                 1 => times.second.push(time),
-                _ => times.others.push(time),
+                _ => if slot % EMPTY_EVERY == 10 { times.empty.push(time) } else { times.others.push(time) },
             }
         }
-        let signed = block_to_confirm(store, tip, slot, votes)?
-        if move store.begin_block(signed, true)? is .Some(begun) { store.finish_block(signed, move begun, .Valid)? }
-        tip = store.blocks.len() - 1
+        if slot % EMPTY_EVERY != 9 {
+            let signed = block_to_confirm(store, tip, slot, votes)?
+            if move store.begin_block(signed, true)? is .Some(begun) { store.finish_block(signed, move begun, .Valid)? }
+            tip = store.blocks.len() - 1
+        }
+        if (slot + 1) % s.slots_per_epoch == 0 { store.prepare_epoch_parallel()? }
+        let _ = store.head()?
+        loop {
+            let begun = std.perf.now_ns()
+            if !rule.prepare(mut store) { break }
+            if is_counted { times.pieces.push(std.perf.now_ns() - begun) }
+        }
         votes = votes_of_all(mut store, tip, slot)?
     }
 }
+
+priv fn longest_of(times: Vec<u64>) -> u64 { times.fold(0) { most, one => std.num.max<u64>(most, one) } }
 
 priv fn middle_of(times: Vec<u64>) -> u64 {
     let sorted = times.clone()
@@ -141,15 +162,15 @@ priv fn middle_of(times: Vec<u64>) -> u64 {
     if sorted.is_empty() { 0 } else { sorted[sorted.len() / 2] }
 }
 
-/// `speed confirmation`
-pub fn time_confirmation() needs { std.sys.Stdio, bls.Blst } fails { std.sys.IoError } {
+/// `speed confirmation [VALIDATORS]`
+pub fn time_confirmation(count: u64) needs { std.sys.Stdio, bls.Blst, std.tasks.Tasks } fails { std.sys.IoError } {
     let s = spec.Spec.mainnet(.Fulu)
     for fork in spec.FORKS { if s.has(fork) { s.epochs[fork.index()] = 0 } }
     s.checks_signatures = false
-    let times = RuleTimes { first: [], second: [], others: [] }
+    let times = RuleTimes { first: [], second: [], others: [], empty: [], pieces: [] }
     let block = ssz.Ssz.zero<types.BeaconBlock>(s)
     let wrong: Option<str> = try {
-        let state = state_to_confirm(s, block.body)?
+        let state = state_to_confirm(s, count, block.body)?
         block.slot = state.slot
         block.state_root = ssz.Live.root(mut state, s)
         let store = fork_choice.Store.new(s, move state, block, [5; 32])?
@@ -157,8 +178,13 @@ pub fn time_confirmation() needs { std.sys.Stdio, bls.Blst } fails { std.sys.IoE
         store.release()
         wrong
     } catch { transition.Invalid { why } => .Some(why) }
+    std.sys.Stdio.write_out("$count validators, ${std.tasks.Tasks.width()} threads\n")?
     say("the fast confirmation rule: a slot in the middle of an epoch", middle_of(times.others))?
+    say("  the longest of these", longest_of(times.others))?
+    say("  after a slot without a block", middle_of(times.empty))?
     say("  the first slot of an epoch", middle_of(times.first))?
     say("  the one after it", middle_of(times.second))?
+    say("  a piece of the work ahead (${times.pieces.len()} in two epochs)", middle_of(times.pieces))?
+    say("  the longest one", longest_of(times.pieces))?
     if wrong is .Some(why) { std.sys.Stdio.write_out("WRONG: $why\n")? }
 }

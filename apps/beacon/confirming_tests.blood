@@ -1,0 +1,288 @@
+/// Which block the execution client hears of as the safe one, slot after slot.
+namespace beacon
+
+/// A chain in which all vote, and a desk that hears of each block in its slot and of the votes for it just
+/// before the next one.
+linear struct Steady {
+    w: World
+    d: Desk
+    inbox: Inbox
+    crew: Crew
+    last: u64
+}
+
+fn Steady.new(fork: spec.Fork, settings: |World| -> Settings) -> Steady needs { bls.Blst } fails { transition.Invalid } {
+    let w = World.new(fork)
+    let d = match move (try new_desk(w, settings(w))) {
+        .Ok(desk) => move desk,
+        .Err(error) => {
+            World.release(move w)
+            fail error
+        }
+    }
+    Steady { w: move w, d: move d, inbox: Inbox.new(), crew: Crew.new(3, 0), last: 0 }
+}
+
+fn Steady.release(move one: Steady) {
+    let Steady { w, d, inbox, .. } = move one
+    Desk.release(move d)
+    Inbox.release(move inbox)
+    World.release(move w)
+}
+
+/// The start of a slot, and `ms` more: the votes of the last slot are there, and the block isn't yet.
+fn Steady.begin(mut one: Steady, slot: u64, ms: u64, has_votes: bool) needs { bls.Blst, std.tasks.Tasks } fails { transition.Invalid } {
+    one.crew.now_ms = one.w.time_of(slot, ms)
+    one.d.tick(one.crew.now_ms)
+    if has_votes && slot > 8 {
+        let is_full = one.w.fork_of(slot - 1) >= .Gloas && one.w.made[one.last].slot < slot - 1
+        for vote in one.w.all_votes(one.last, slot - 1, is_full)? { one.d.store.on_checked_attestation(vote)? }
+        one.d.is_moved = true
+    }
+    let trouble = one.crew.play(one.w, mut one.d, one.inbox)
+    transition.check(trouble == "", trouble)?
+}
+
+/// The block of a slot comes.
+fn Steady.add(mut one: Steady, slot: u64) needs { bls.Blst, std.tasks.Tasks } fails { transition.Invalid } {
+    let is_full = one.w.fork_of(slot - 1) >= .Gloas && one.w.made[one.last].slot < slot - 1
+    let votes: Vec<types.Attestation> = if slot > 8 { one.w.all_votes(one.last, slot - 1, is_full)? } else { [] }
+    one.last = one.w.build(one.last, slot, Wish { votes, ..plain_wish() })?
+    let made = one.w.made[one.last].signed.clone()
+    let envelope = one.w.made[one.last].envelope.clone()
+    let _ = one.crew.send(.Asked, .Block(made))
+    if envelope is .Some(signed) { let _ = one.crew.send(.Asked, .Envelope(signed)) }
+    let trouble = one.crew.play(one.w, mut one.d, one.inbox)
+    transition.check(trouble == "", trouble)?
+}
+
+/// Which block's payload the execution client heard of as the safe one. All payloads differ.
+fn Steady.safe(one: Steady) -> Option<u64> {
+    if one.crew.choices.is_empty() { return .None }
+    let choice = one.crew.choices[one.crew.choices.len() - 1].clone()
+    for i in 0..one.w.made.len_linear() {
+        let hash = if one.w.made[i].envelope is .Some(_) { one.w.made[i].signed.message.body.signed_execution_payload_bid.message.parent_block_hash } else { one.w.made[i].hash }
+        if hash == choice.forkchoice.safe { return .Some(i) }
+    }
+    .None
+}
+
+/// All that was said to be confirmed: the block, its slot, and when.
+fn Steady.confirmed(one: Steady) -> Vec<(u64, u64, u64)> {
+    let all: Vec<(u64, u64, u64)> = []
+    for event in one.crew.events {
+        if event is .Confirmed { root, slot, now } {
+            for i in 0..one.w.made.len_linear() { if one.w.made[i].root == root { all.push((i, slot, now)) } }
+        }
+    }
+    all
+}
+
+fn Steady.newest(one: Steady) -> Option<(u64, u64, u64)> {
+    let all = one.confirmed()
+    if all.is_empty() { .None } else { .Some(all[all.len() - 1]) }
+}
+
+/// As if the rule had confirmed a block.
+fn Steady.confirm(mut one: Steady, root: [u8; 32]) {
+    let .Some(rule) = std.mem.replace(mut one.d.confirming.rule, .None) else { return }
+    rule.confirmed_root = root
+    one.d.confirming.rule = .Some(move rule)
+}
+
+/// The first slot of the first epoch in which blocks are confirmed as they come: before, the node only knows
+/// the start of the network, and nothing of it is justified.
+const WARM: u64 = 24
+
+fn grow_to(mut one: Steady, slot: u64) needs { bls.Blst, std.tasks.Tasks } fails { transition.Invalid } {
+    for next in one.w.made[one.last].slot + (if one.last == 0 { 8u64 } else { 1u64 })..slot + 1 {
+        one.begin(next, 0, true)?
+        one.add(next)?
+    }
+}
+
+fn check_steady(fork: spec.Fork) -> str needs { bls.Blst, std.tasks.Tasks } fails { transition.Invalid } {
+    let one = Steady.new(fork, test_settings)?
+    defer Steady.release(move one)
+    grow_to(mut one, WARM - 1)?
+    for slot in WARM..WARM + 17 {
+        let told = one.crew.choices.len()
+        one.begin(slot, 0, true)?
+        // The block of the last slot has all votes now.
+        if one.safe() != .Some(one.last) { return "slot $slot: block ${one.safe()} is safe, not ${one.last}: ${one.newest()} ${one.crew.lines}" }
+        if one.crew.choices.len() > told + 2 { return "slot $slot: the client heard of ${one.crew.choices.len() - told} heads" }
+        if one.newest() != .Some((one.last, slot - 1, slot)) { return "slot $slot: listeners heard ${one.newest()}" }
+        let count = one.confirmed().count { news => news.2 == slot }
+        if count != 1 { return "slot $slot: listeners heard $count times" }
+        // Nothing more happens in this slot, whatever comes.
+        let base = one.d.base(slot)
+        if base is .Some(found) && found.forkchoice.safe != one.crew.choices[one.crew.choices.len() - 1].forkchoice.safe { return "slot $slot: another block is safe for a new payload" }
+        one.add(slot)?
+        if one.safe() != .Some(one.last - 1) || one.confirmed().count({ news => news.2 == slot }) != 1 { return "slot $slot: the new block changes what is safe" }
+        // Late in the slot, the next one is prepared.
+        one.begin(slot, 4600, false)?
+        if one.confirmed().count({ news => news.2 == slot }) != 1 { return "slot $slot: the rule ran again" }
+    }
+    ""
+}
+
+test "the block of the last slot is the safe one in the next, and listeners hear of it" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Electra, .Gloas] {
+            let wrong = check_steady(fork)?
+            std.r#test.assert_msg(wrong == "", "$fork: $wrong")
+        }
+    }
+}
+
+test "without the rule, the justified block is the safe one" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        let one = Steady.new(.Electra) { w => Settings { confirms: false, ..test_settings(w) } }?
+        defer Steady.release(move one)
+        grow_to(mut one, WARM + 9)?
+        one.begin(WARM + 10, 0, true)?
+        let justified = one.d.store.find(one.d.store.justified.root) ?? 0
+        assert one.d.store.justified.epoch == 3 && one.crew.choices[one.crew.choices.len() - 1].forkchoice.safe == one.d.store.blocks[justified].block_hash
+        assert one.confirmed().is_empty()
+        assert !one.d.values_to_save().any({ value => value.0 == CONFIRMED })
+    }
+}
+
+test "the rule runs before attesters vote or not at all" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        // A slot has 6 s here. Attesters vote after a third of it, and from Gloas on after a quarter.
+        for (fork, due) in [(spec.Fork.Electra, 2000u64), (.Gloas, 1500)] {
+            let one = Steady.new(fork, test_settings)?
+            defer Steady.release(move one)
+            grow_to(mut one, WARM + 1)?
+            one.begin(WARM + 2, due - 1, true)?
+            assert one.safe() == .Some(one.last)
+            one.add(WARM + 2)?
+            let before = one.last - 1
+            one.begin(WARM + 3, due, true)?
+            assert one.safe() == .Some(before) && one.newest() == .Some((before, WARM + 1, WARM + 2))
+            one.add(WARM + 3)?
+            // Later in the slot, nothing makes up for it. In the next one, all is well again.
+            one.begin(WARM + 3, 4600, false)?
+            assert one.safe() == .Some(before)
+            one.begin(WARM + 4, 0, true)?
+            assert one.safe() == .Some(one.last)
+        }
+    }
+}
+
+test "far behind, only what is final is safe" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        // With each slot, and after a pause of an epoch.
+        for is_steady in [true, false] {
+            let one = Steady.new(.Electra, test_settings)?
+            defer Steady.release(move one)
+            grow_to(mut one, WARM + 17)?
+            let head = WARM + 17
+            one.begin(head + 1, 0, true)?
+            assert one.safe() == .Some(one.last)
+            let heard = one.confirmed().len()
+            if is_steady {
+                // An epoch without blocks is still looked at.
+                one.begin(head + 8, 0, false)?
+                assert one.confirmed().len() == heard + 1
+                heard += 1
+            }
+            one.begin(head + 9, 0, false)?
+            let last = one.d.store.find(one.d.store.finalized.root) ?? 0
+            assert one.confirmed().len() == heard && one.d.store.finalized.epoch > 1
+            assert one.crew.choices[one.crew.choices.len() - 1].forkchoice.safe == one.d.store.blocks[last].block_hash
+        }
+    }
+}
+
+test "a safe block that the head isn't built on isn't one" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        let one = Steady.new(.Electra, test_settings)?
+        defer Steady.release(move one)
+        grow_to(mut one, WARM + 11)?
+        let parent = one.w.made[one.last].parent
+        let beside = one.w.build(parent, WARM + 12, Wish { mark: 7, ..plain_wish() })?
+        let last = one.d.store.finalized.root
+        let _ = one.crew.send(.Asked, .Block(one.w.made[beside].signed.clone()))
+        one.begin(WARM + 12, 3000, true)?
+        let head = one.d.store.find(one.d.head.root) ?? 0
+        let side = one.d.store.find(one.w.made[beside].root) ?? 0
+        assert one.d.safe_root(head) != last && head != side && side != 0
+        // The block before is in both chains, but the last one is only in the head's.
+        one.confirm(one.d.head.root)
+        assert one.d.safe_root(head) == one.d.head.root && one.d.safe_root(side) == last
+        one.confirm([9; 32])
+        assert one.d.safe_root(head) == last
+        // Older than what is final. Such blocks are only there until the final one has its state.
+        let newer = one.d.store.checkpoint_block(head, one.d.store.finalized.epoch + 1) ?? 0
+        one.confirm(one.d.store.blocks[1].root)
+        assert newer > 1 && one.d.safe_root(head) == one.d.store.blocks[1].root
+        one.d.store.finalized = types.Checkpoint { epoch: one.d.store.finalized.epoch + 1, root: one.d.store.blocks[newer].root }
+        assert one.d.safe_root(head) == one.d.store.blocks[newer].root
+    }
+}
+
+/// Another desk that gets all blocks of a chain at once, and knows from the disk what was confirmed.
+fn start_again(one: Steady, folder: str, slot: u64, kept: Vec<u8>) -> (Option<[u8; 32]>, [u8; 32])
+    needs { bls.Blst, std.tasks.Tasks, std.sys.Fs, std.sys.Random } fails { transition.Invalid, storage.Trouble } {
+    let disk = storage.Store.open(folder, [1; 32], WINDOWS)?
+    defer storage.Store.close(move disk)
+    disk.set([(CONFIRMED, kept.clone())])?
+    let d = new_desk(one.w, test_settings(one.w))?
+    defer Desk.release(move d)
+    d.know_confirmed(disk.reader)
+    let known = d.confirming.before
+    let inbox = Inbox.new()
+    defer Inbox.release(move inbox)
+    let crew = Crew.new(5, one.w.time_of(slot, 0))
+    for i in 1..one.w.made.len_linear() { let _ = crew.send(.Asked, .Block(one.w.made[i].signed.clone())) }
+    // The blocks come before the rule runs.
+    crew.now_ms = one.w.time_of(slot - 1, 4000)
+    let trouble = crew.play(one.w, mut d, inbox)
+    transition.check(trouble == "", trouble)?
+    crew.now_ms = one.w.time_of(slot, 0)
+    let next = crew.play(one.w, mut d, inbox)
+    transition.check(next == "", next)?
+    let head = d.store.find(d.head.root) ?? 0
+    (known, d.safe_root(head))
+}
+
+test "after a restart, the block that was confirmed before still is" {
+    provide { std.sys.MemFs, std.sys.Random.Live, bls.Blst, std.tasks.Tasks.Deterministic } {
+        let one = Steady.new(.Electra, test_settings)?
+        defer Steady.release(move one)
+        // In the middle of an epoch, the rule alone could only confirm what is final.
+        grow_to(mut one, WARM + 11)?
+        let root = one.w.made[one.last - 1].root
+        assert one.d.values_to_save().any({ value => value.0 == CONFIRMED && value.1 == root[..].to_vec() })
+        let last = one.d.store.finalized.root
+        assert start_again(one, "/a", WARM + 12, [])? == (.None, last)
+        assert start_again(one, "/b", WARM + 12, root[..].to_vec())? == (.Some(root), root)
+        // A block that nobody knows, and something that isn't a root.
+        assert start_again(one, "/c", WARM + 12, Vec.filled(32, 7u8))?.1 == last
+        assert start_again(one, "/d", WARM + 12, Vec.filled(31, 7u8))? == (.None, last)
+    }
+}
+
+test "the rule has another try in its slot once a state is there that it needs" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        let one = Steady.new(.Electra, test_settings)?
+        defer Steady.release(move one)
+        grow_to(mut one, WARM + 3)?
+        one.begin(WARM + 4, 0, true)?
+        let heard = one.confirmed().len()
+        let root = one.w.made[one.last].root
+        one.d.confirming.before = .Some(root)
+        one.d.note_confirmed(root, .Err(transition.Invalid { why: fork_choice.RESTING }))
+        assert !one.d.step_confirming() && one.d.confirming.before == .Some(root) && one.d.out.lines.is_empty()
+        one.d.wake()
+        assert one.d.step_confirming() && one.d.confirming.has_run && one.d.confirming.before == .None
+        one.begin(WARM + 4, 10, false)?
+        assert one.confirmed().len() == heard + 1 && one.newest() == .Some((one.last, WARM + 3, WARM + 4))
+        // Any other trouble is told once, and is over with this slot.
+        one.d.confirming.before = .Some(root)
+        for _ in 0..2 { one.d.note_confirmed(root, .Err(transition.Invalid { why: "something else" })) }
+        assert !one.d.step_confirming() && one.d.confirming.before == .None && one.d.out.lines.len() == 1
+    }
+}

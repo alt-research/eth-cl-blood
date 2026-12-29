@@ -1,0 +1,192 @@
+/// Blobs from the columns on a node's disk.
+namespace beacon
+
+/// A blob that is like no other: numbers that are small enough.
+priv fn noisy_blob(seed: u8) -> Vec<u8> {
+    let blob: Vec<u8> = []
+    let hash = std.crypto.sha256([seed])
+    while blob.len() < kzg.BYTES_PER_BLOB {
+        hash = std.crypto.sha256(hash)
+        let number = hash
+        number[0] = number[0] >> 2
+        blob.push_bytes(number)
+    }
+    blob
+}
+
+/// A block with blobs, and all of its columns.
+priv struct Sample {
+    s: spec.Spec
+    signed: types.SignedBeaconBlock
+    place: beacon_api.BlockPlace
+    blobs: Vec<Vec<u8>>
+    commitments: Vec<[u8; 48]>
+    columns: Vec<types.DataColumnSidecar>
+}
+
+/// `count` blobs in a block, where the second one is there once more in the end.
+priv fn sample_of(setup: kzg.Setup, network: spec.Spec, slot: u64, count: u64) -> Sample needs { kzg.Ckzg } fails { kzg.Error } {
+    let s = network.at(network.fork_at(slot / network.slots_per_epoch))
+    let blobs: Vec<Vec<u8>> = []
+    let commitments: Vec<[u8; 48]> = []
+    let cells: Vec<kzg.Cells> = []
+    let proofs: Vec<[u8; 48]> = []
+    for i in 0..count {
+        blobs.push(noisy_blob((if i > 1 && i + 1 == count { 1 } else { i }).to_u8()))
+        commitments.push(kzg.blob_to_kzg_commitment(setup, blobs[i])?)
+        cells.push(kzg.compute_cells(setup, blobs[i])?)
+        for _ in 0..kzg.CELLS_PER_EXT_BLOB { proofs.push(ZERO_POINT) }
+    }
+    let signed = ssz.Ssz.zero<types.SignedBeaconBlock>(s)
+    signed.message.slot = slot
+    signed.message.body.graffiti = [count.to_u8(); 32]
+    if s.has(.Gloas) { signed.message.body.signed_execution_payload_bid.message.blob_kzg_commitments.items = commitments.clone() } else { signed.message.body.blob_kzg_commitments.items = commitments.clone() }
+    let root = ssz.Ssz.root(signed.message, s)
+    let columns = if s.has(.Gloas) { produce.payload_column_sidecars(slot, root, cells, proofs, s) } else { produce.column_sidecars(signed, cells, proofs, s) }
+    Sample { s: s.clone(), signed, place: beacon_api.BlockPlace { root, slot, is_canonical: true, is_finalized: false, is_optimistic: false }, blobs, commitments, columns: columns ?? [] }
+}
+
+/// Puts some things on the disk of a chain that isn't running.
+priv fn save_items(chain: Chain, items: Vec<storage.Item>) needs { std.sys.Fs } fails { storage.Trouble, std.NotFound } {
+    let .Ok(disk) = move chain.disk.try_recv() else { fail std.NotFound {} }
+    let saved = try disk.put(items)
+    give<storage.Store>(chain.disk, move disk) { move back => storage.Store.close(move back) }
+    let _ = saved?
+}
+
+priv fn block_item(one: Sample) -> storage.Item fails { storage.Trouble } { storage.Item.block(one.place.root, ssz.encode(one.signed, one.s))? }
+
+priv fn column_items(one: Sample, indices: Vec<u64>) -> Vec<storage.Item> {
+    [storage.Item.of(.Column, one.place.root, one.place.slot, index, ssz.encode(one.columns[index], one.s)) for index in indices]
+}
+
+/// The status and the reason of a refusal.
+priv fn refusal_of<T>(move answer: Result<T, web.Refusal>) -> (u64, str) {
+    match move answer {
+        .Ok(_) => (200, ""),
+        .Err(web.Refusal { status, why }) => (status, why.clone()),
+    }
+}
+
+/// A chain that only has the first block of a network and doesn't run, with all that the API knows of it.
+priv linear struct Quiet {
+    network: spec.Spec
+    chain: Chain
+    hall: Hall
+}
+
+priv fn Quiet.open(fork: spec.Fork) -> Quiet needs { bls.Blst, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { std.NotFound } {
+    let w = World.new(fork)
+    defer World.release(move w)
+    let anchor = Anchor { state: share_state(w.made[0].state), block: w.made[0].signed.clone() }
+    let .Ok(pair) = move (try Chain.open("/node", test_settings(w), .Some(move anchor), [3; 32])) else { fail std.NotFound {} }
+    let (chain, _) = move pair
+    chain.ahead_ms.store(w.time_of(30, 100).to_i64() - std.sys.Clock.wall().ns / 1_000_000, .Relaxed)
+    let hall = Hall.new(Station.new(w.network, w.time_of(0, 0), [9; 32], [5; 32], 0), true, chain, [1; 32])
+    Quiet { network: w.network.clone(), chain: move chain, hall: move hall }
+}
+
+priv fn Quiet.close(move quiet: Quiet) needs { kzg.Ckzg, std.sys.Fs } {
+    let Quiet { chain, hall, .. } = move quiet
+    Hall.release(move hall)
+    Chain.close(move chain)
+}
+
+test "blobs come from any half of the columns, all of them or those that are asked for" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, bls.Blst, kzg.Ckzg, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let quiet = move Quiet.open(fork)?
+            defer Quiet.close(move quiet)
+            let network = quiet.network
+            need_setup(quiet.hall)?
+            let one = Shared.with_mutex(quiet.hall.setups) { mut all => try sample_of(all[0], network, 9, 4) }?
+            let hashes: Vec<[u8; 32]> = [transition.kzg_commitment_to_versioned_hash(commitment) for commitment in one.commitments]
+            assert refusal_of(try blobs_of(quiet.chain, quiet.hall, one.place, [])) == (404, "Block not found")
+            // 63 of all sides.
+            let some: Vec<u64> = [i for i in 0u64..128 if i % 2 == 1 && i != 77]
+            let items = column_items(one, some)
+            items.push(block_item(one)?)
+            save_items(quiet.chain, items)?
+            let (status, why) = refusal_of(try blobs_of(quiet.chain, quiet.hall, one.place, []))
+            assert status == 404 && why.contains("63 of the block's 128 columns")
+            // One that isn't what its name says doesn't count.
+            save_items(quiet.chain, [storage.Item.of(.Column, one.place.root, 9, 80, ssz.encode(one.columns[82], one.s))])?
+            assert refusal_of(try blobs_of(quiet.chain, quiet.hall, one.place, [])).1.contains("63 of")
+            save_items(quiet.chain, column_items(one, [126]))?
+            assert blobs_of(quiet.chain, quiet.hall, one.place, [])? == one.blobs
+            // In the order of the block, each once, and the first one of two that are the same.
+            assert blobs_of(quiet.chain, quiet.hall, one.place, [hashes[2], hashes[1], [7; 32], hashes[2]])? == [one.blobs[1].clone(), one.blobs[2].clone()]
+            assert blobs_of(quiet.chain, quiet.hall, one.place, [[7; 32]])?.is_empty()
+            // The first half needs nothing worked out.
+            save_items(quiet.chain, column_items(one, [i for i in 0u64..64 if i % 2 == 0]))?
+            assert blobs_of(quiet.chain, quiet.hall, one.place, [])? == one.blobs
+
+            let proved = try blob_sidecars_of(quiet.chain, quiet.hall, one.place, [3, 1])
+            if fork == .Gloas {
+                assert refusal_of(move proved).0 == 400
+            } else {
+                let sidecars = proved?
+                assert sidecars.len() == 2 && sidecars[0].index == 1 && sidecars[1].index == 3
+                for sidecar in sidecars {
+                    assert sidecar.blob.items == one.blobs[sidecar.index] && sidecar.kzg_commitment == one.commitments[sidecar.index]
+                    let is_proved = Shared.with_mutex(quiet.hall.setups) { mut all => try kzg.verify_blob_kzg_proof(all[0], sidecar.blob.items, sidecar.kzg_commitment, sidecar.kzg_proof) }?
+                    assert is_proved
+                }
+                assert blob_sidecars_of(quiet.chain, quiet.hall, one.place, [])?.len() == 4 && blob_sidecars_of(quiet.chain, quiet.hall, one.place, [4])?.is_empty()
+                assert refusal_of(try blob_sidecars_of(quiet.chain, quiet.hall, one.place, [network.max_blob_commitments_per_block])).0 == 400
+            }
+        }
+    }
+}
+
+test "a node says why it has no blobs" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, bls.Blst, kzg.Ckzg, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Capella, .Electra, .Fulu, .Gloas] {
+            let quiet = move Quiet.open(fork)?
+            defer Quiet.close(move quiet)
+            let network = quiet.network
+            need_setup(quiet.hall)?
+            let setups = quiet.hall.setups
+            let one = Shared.with_mutex(setups) { mut all => try sample_of(all[0], network, 9, 2) }?
+            let none = Shared.with_mutex(setups) { mut all => try sample_of(all[0], network, 10, 0) }?
+            save_items(quiet.chain, [block_item(one)?, block_item(none)?])?
+            let (status, why) = refusal_of(try blobs_of(quiet.chain, quiet.hall, one.place, []))
+            let (expected, words) = match fork {
+                .Capella => (400u64, "no blobs before Deneb"),
+                .Electra => (404u64, "no blobs from before Fulu"),
+                _ => (404u64, "has 0 of the block's 128 columns"),
+            }
+            assert status == expected && why.contains(words)
+            if fork < .Deneb { continue }
+            // Without blobs, there is nothing to have.
+            assert blobs_of(quiet.chain, quiet.hall, none.place, [])?.is_empty()
+            assert refusal_of(try blobs_of(quiet.chain, quiet.hall, beacon_api.BlockPlace { root: [1; 32], slot: 0, ..one.place }, [])).0 == 400
+            if fork < .Fulu { continue }
+            // Long after it, the columns are gone everywhere.
+            let kept = network.min_epochs_for_data_column_sidecars_requests
+            let slot_ms = network.slot_duration_ms
+            quiet.chain.ahead_ms.store((quiet.hall.station.genesis_ms + (kept + 3) * network.slots_per_epoch * slot_ms).to_i64() - std.sys.Clock.wall().ns / 1_000_000, .Relaxed)
+            assert refusal_of(try blobs_of(quiet.chain, quiet.hall, one.place, [])) == (404, "the block's blobs are gone: nodes keep them for $kept epochs")
+        }
+    }
+}
+
+test "only the columns of a block that has just come are waited for" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, bls.Blst, kzg.Ckzg, std.tasks.Tasks.Deterministic } {
+        let quiet = move Quiet.open(.Fulu)?
+        defer Quiet.close(move quiet)
+        let network = quiet.network.clone()
+        let few = quiet.hall.station.clone()
+        let all = Station.new(network, few.genesis_ms, few.validators_root, few.node, network.number_of_custody_groups)
+        assert few.columns.count_ones() < BLOB_CELLS && all.columns.count_ones() == 128
+        let known = quiet.chain.board.view().head
+        Shared.with_mutex(quiet.chain.board.shared) { mut shelf => shelf.view.slot = 3 }
+        for (station, root, slot, waits) in [(all.clone(), known, 2u64, true), (all.clone(), known, 1, false), (all, [8; 32], 2, false), (few, known, 2, false)] {
+            quiet.hall.station = station.clone()
+            let from = std.sys.Clock.now()
+            let place = beacon_api.BlockPlace { root, slot, is_canonical: true, is_finalized: false, is_optimistic: false }
+            assert columns_soon(quiet.chain, quiet.hall, place).is_empty()
+            assert (std.sys.Clock.now() - from >= DISK_MS * 1_000_000) == waits
+        }
+    }
+}

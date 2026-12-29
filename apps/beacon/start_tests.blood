@@ -1,0 +1,146 @@
+/// A start from a folder that isn't quite as the node has left it.
+namespace beacon
+
+/// Fills a folder with the life of a node, as far as it goes until a slot.
+priv fn fill_folder(w: World, last: u64, to: u64) -> Head needs { bls.Blst, std.sim.Disk, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.r#test.Asserts } fails { transition.Invalid, std.sys.IoError } {
+    let _ = std.sim.Disk.run(.Reset)?
+    let safe = Safe { blocks: [], payloads: [], final_epoch: 0 }
+    let life = live(w, last, 3, 8, to, mut safe)?
+    std.r#test.assert_eq_str("the first life", life.end, "")
+    life.head
+}
+
+/// Opens the folder without a chain, for changes that no node makes.
+priv fn open_disk(w: World) -> storage.Store needs { std.sys.Fs, std.sys.Random } fails { storage.Trouble } { storage.Store.open("/node", name_of(w.network), WINDOWS)? }
+
+/// Starts from the folder: the head's root and the lines for whoever runs the node, or why it can't start.
+priv fn begin_again(w: World) -> Result<([u8; 32], Vec<str>), str> needs { bls.Blst, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let opened = match move (try open_folder("/node", test_settings(w), .None, [1; 32])) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(why_of(error)),
+    }
+    let Opened { disk, desk, lines, .. } = move opened
+    let head = desk.head.root
+    storage.Store.close(move disk)
+    Desk.release(move desk)
+    .Ok((head, lines))
+}
+
+/// The state after each block of a store, by its root, and the head.
+priv fn states_in(mut store: fork_choice.Store) -> (Vec<([u8; 32], [u8; 32])>, [u8; 32]) needs { bls.Blst } fails { transition.Invalid } {
+    let all: Vec<([u8; 32], [u8; 32])> = []
+    for place in 1..store.blocks.len() {
+        let state = move share_state(store.state(place))
+        all.push((store.blocks[place].root, ssz.Live.root(mut state, store.rules_of(store.blocks[place].fork))))
+        ssz.Live.release(move state)
+    }
+    let head = store.head()?.place
+    (all, store.blocks[head].root)
+}
+
+test "a start gets the same states without working out their roots" {
+    provide { bls.Blst, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Electra, .Gloas] {
+            let (w, last) = long_world(fork, 44)?
+            defer World.release(move w)
+            let _ = fill_folder(w, last, 45)?
+            let disk = move open_disk(w)?
+            defer storage.Store.close(move disk)
+            let .Some((slot, root)) = disk.reader.report().finalized else { fail std.NotFound {} }
+            let firsts = first_states(disk.reader, slot)
+            assert firsts.len() >= 2 && firsts[0].saved.slot > firsts[1].saved.slot
+            let found: Vec<(Vec<([u8; 32], [u8; 32])>, [u8; 32])> = []
+            for care in [Care.Quick, .Full] {
+                let way = Way { care, believes_payloads: false, most_states: 1000 }
+                let .Ok(restored) = move (try restore_from(disk.reader, w.network, way, firsts[1], slot, root, [9; 32])) else { fail std.NotFound {} }
+                let Restored { store, lines, .. } = move restored
+                assert lines.is_empty() && store.blocks.len() > 12
+                let roots: Vec<([u8; 32], [u8; 32])> = [(block.root, block.state_root) for block in store.blocks[1..]]
+                let states = try states_in(mut store)
+                fork_choice.Store.release(move store)
+                found.push(states?)
+                assert found[found.len() - 1].0 == roots
+            }
+            assert found[0] == found[1]
+        }
+    }
+}
+
+test "if other states come out than before, a start works out all roots, and leaves out what is wrong" {
+    provide { bls.Blst, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Electra, .Gloas] {
+            let (w, last) = long_world(fork, 44)?
+            defer World.release(move w)
+            let head = fill_folder(w, last, 45)?
+            assert begin_again(w) == .Ok((head.root, []))
+            // A block that leads to another state than it says, as one that an older version took for right.
+            let s = w.rules_at(w.made[last].slot)
+            let wrong = w.made[last].signed.clone()
+            wrong.message.state_root = [6; 32]
+            let root = ssz.Ssz.root(wrong.message, s)
+            let slot = wrong.message.slot
+            {
+                let disk = move open_disk(w)?
+                defer storage.Store.close(move disk)
+                let (journal, was) = read_journal(disk.reader.value(JOURNAL) ?? [])?
+                // One has the bytes of another block.
+                let other = storage.Item.block([5; 32], ssz.encode(w.made[last].signed, s))?
+                let _ = disk.put([storage.Item.block(root, ssz.encode(wrong, s))?, other])?
+                journal.add(w.time_of(slot, 500), .Block { root: [5; 32], slot })
+                journal.add(w.time_of(slot, 500), .Block { root, slot })
+                disk.set([(JOURNAL, journal.encode(was))])?
+            }
+            let .Ok((found, lines)) = begin_again(w) else { fail std.NotFound {} }
+            let text = std.text.join(lines, "; ")
+            std.r#test.assert_msg(found == head.root && lines.len() == 2, "$fork: $text")
+            assert lines[0].contains("all is worked out again: the state after block ${short(root)} is another one")
+            std.r#test.assert_eq_str("$fork", lines[1], "2 entries of the journal couldn't be used again: the block of slot $slot isn't the one that it was")
+        }
+    }
+}
+
+test "a start takes an older state if the newest one can't be used" {
+    provide { bls.Blst, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Electra, .Gloas] {
+            for is_whole in [true, false] {
+                let (w, last) = long_world(fork, 44)?
+                defer World.release(move w)
+                let head = fill_folder(w, last, 45)?
+                let slot: u64 = 0
+                {
+                    let disk = move open_disk(w)?
+                    defer storage.Store.close(move disk)
+                    let .Some((final_slot, _)) = disk.reader.report().finalized else { fail std.NotFound {} }
+                    let newest = first_states(disk.reader, final_slot)[0].saved
+                    slot = newest.slot
+                    if is_whole {
+                        // A state without any damage that isn't the one that its name says.
+                        let place: u64 = 0
+                        for i in 0..last + 1 { if w.made[i].root == newest.block { place = i } }
+                        slot += 1
+                        let state = move w.state_at(place, slot)?
+                        let written: Result<Option<storage.Draft>, storage.Trouble> = try disk.reader.write_state(w.rules_at(slot), newest.block, [7; 32], state)
+                        ssz.Live.release(move state)
+                        let .Some(draft) = move written? else { fail std.NotFound {} }
+                        let _ = disk.put_state(move draft)?
+                        assert first_states(disk.reader, final_slot)[0].saved.root == [7; 32]
+                    } else {
+                        for entry in std.sys.Fs.list("/node/states")? {
+                            if !entry.name.contains(std.enc.hex_str(newest.root)) { continue }
+                            let path = "/node/states/${entry.name}"
+                            let bytes = std.sys.Fs.read(path)?
+                            bytes[bytes.len() / 2] ^= 16
+                            std.sys.Fs.write(path, bytes)?
+                        }
+                    }
+                }
+                let answer = begin_again(w)
+                let .Ok((found, lines)) = answer else {
+                    std.r#test.assert_eq_str("$fork, $is_whole", if answer is .Err(why) { why.clone() } else { "" }, "")
+                    return
+                }
+                std.r#test.assert_msg(found == head.root && lines.len() == 1 && lines[0].starts_with("the state of slot $slot can't be used, so an older one is taken: "), "$fork: ${std.text.join(lines, "; ")}")
+            }
+        }
+    }
+}
