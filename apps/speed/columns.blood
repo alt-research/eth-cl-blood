@@ -1,0 +1,105 @@
+/// Times and memory of working out the other half of a block's columns, and how that holds up other work.
+namespace speed
+
+/// What another task saw while the columns were worked out: how long one signature took each time, and 128 on all threads.
+priv struct Glimpses {
+    ones: Vec<u64> = []
+    many: Vec<u64> = []
+    most_memory: u64 = 0
+}
+
+/// Checks signatures again and again, with a pause as long as the chain's task makes one, until `is_over` or for so many seconds.
+priv fn look_on(sets: Vec<bls.SignatureSet>, is_over: Atomic<bool>, seconds: u64) -> Glimpses needs { bls.Blst, std.tasks.Tasks, std.sys.Clock } {
+    let seen = Glimpses {}
+    let begun = std.perf.now_ns()
+    loop {
+        let start = std.perf.now_ns()
+        let _ = bls.verify(sets[0].key, sets[0].message, sets[0].signature).black_box()
+        let middle = std.perf.now_ns()
+        let _ = bls.verify_batch_parallel(sets, [9u8; 32]).black_box()
+        seen.ones.push(middle - start)
+        seen.many.push(std.perf.now_ns() - middle)
+        seen.most_memory = std.num.max<u64>(seen.most_memory, std.perf.rss_bytes() ?? 0)
+        if is_over.load(.Relaxed) || std.perf.now_ns() - begun > seconds * 1_000_000_000 { return seen }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Half of all, and the longest, in tenths of a millisecond.
+priv fn spread(times: Vec<u64>) -> str {
+    let all = times.clone()
+    all.sort()
+    let (middle, last) = (all[all.len() / 2] / 100_000, all[all.len() - 1] / 100_000)
+    "${middle / 10}.${middle % 10} ms, at most ${last / 10}.${last % 10}"
+}
+
+/// `speed columns [BLOBS]`: 6, 21 and 72 blobs if nothing is said.
+priv fn time_columns(args: Vec<str>) needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, bls.Blst, kzg.Ckzg } fails { std.sys.IoError, kzg.Error } {
+    let s = spec.Spec.mainnet(.Gloas)
+    let counts: Vec<u64> = if args.len() > 1 { [(try std.num.parse_u64(args[1])).ok() ?? 6] } else { [6, 21, 72] }
+    let before = std.perf.rss_bytes() ?? 0
+    let setup = load_setup("load the setup", 0)?
+    defer setup.free()
+    std.sys.Stdio.write_out("threads: ${std.tasks.Tasks.width()}; the setup takes ${((std.perf.rss_bytes() ?? 0) - before) >> 20} MiB\n")?
+    let sets = some_sets(128)
+    let never = Atomic.new<bool>(false)
+    let alone = look_on(sets, never, 1)
+    std.sys.Stdio.write_out("alone: a signature ${spread(alone.ones)}; 128 on all threads ${spread(alone.many)}\n")?
+
+    let indices: Vec<u64> = [i for i in 64u64..128]
+    let wanted = std.BitSet128.empty()
+    for i in 0u64..64 { let _ = wanted.set(i) }
+    for count in counts {
+        // The cells that a node has, blob by blob, as it has them after it has read them from the disk.
+        let halves: Vec<kzg.Cells> = []
+        let right: Vec<Vec<u8>> = []
+        for seed in 0..count {
+            let cells = kzg.compute_cells(setup, some_blob(seed.to_u8()))?
+            let half = kzg.Cells.new()
+            for i in indices { half.push(cells.at(i))? }
+            halves.push(move half)
+            right.push(cells.at(5).to_vec())
+        }
+        for lanes in [1u64, std.num.max<u64>(std.num.min<u64>(std.tasks.Tasks.width() / 2, 8), 1)] {
+            let start_memory = std.perf.rss_bytes() ?? 0
+            let is_over = Atomic.new<bool>(false)
+            let (is_right, time, copying, seen) = scope {
+                let other = fork { look_on(sets, is_over, 1_000) }
+                let start = std.perf.now_ns()
+                let made: Vec<Result<kzg.CellsAndProofs, kzg.Error>> = std.tasks.for_n_bounded(count, lanes) { i => try kzg.recover_cells_and_kzg_proofs(setup, indices, halves[i]) }
+                let recovered = std.perf.now_ns()
+                let whole: Vec<kzg.CellsAndProofs> = []
+                for one in move made { if move one is .Ok(it) { whole.push(move it) } }
+                let columns = produce.columns_in(produce.payload_column_frame(5, [1; 32], s) ?? ssz.Ssz.zero<types.DataColumnSidecar>(s), whole, wanted) ?? []
+                let bytes: Vec<Vec<u8>> = [ssz.encode(column, s) for column in columns]
+                let end = std.perf.now_ns()
+                is_over.store(true, .Relaxed)
+                let is_right = bytes.len() == 64 && columns[5].column.items.len() == count
+                for i in 0..count { is_right = is_right && columns[5].column.items[i].items == right[i] }
+                (is_right, recovered - start, end - recovered, std.tasks.Task.join_ok(move other))
+            }
+            let note = if is_right { "" } else { " WRONG" }
+            std.sys.Stdio.write_out(
+                "$count blobs, $lanes at a time: ${time / 1_000_000} ms, and ${copying / 1_000_000} ms to put them into columns$note; memory ${(seen.most_memory - std.num.min<u64>(start_memory, seen.most_memory)) >> 20} MiB\n"
+            )?
+            std.sys.Stdio.write_out("  meanwhile: a signature ${spread(seen.ones)}; 128 on all threads ${spread(seen.many)}\n")?
+        }
+    }
+}
+
+/// Signatures of different keys on different messages.
+priv fn some_sets(count: u64) -> Vec<bls.SignatureSet> needs { bls.Blst } {
+    let sets: Vec<bls.SignatureSet> = []
+    for i in 0..count {
+        let secret: [u8; 32] = [0; 32]
+        secret[31] = (i & 255).to_u8()
+        secret[20] = 1
+        if move bls.SecretKey.read(secret) is .Some(key) {
+            let message: [u8; 32] = [7; 32]
+            message[0] = (i & 255).to_u8()
+            sets.push(bls.SignatureSet { key: key.public_key(), message, signature: key.sign(message) })
+            key.wipe()
+        }
+    }
+    sets
+}

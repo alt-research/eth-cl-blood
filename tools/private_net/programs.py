@@ -41,6 +41,7 @@ def rattle_beacon(net, node, files, friends):
             "--execution-endpoint", f"http://{HOST}:{node.proxy if net.stall else node.engine}", "--execution-jwt-secret", node.jwt]
     if net.stall:
         line += ["--builder", f"http://{HOST}:{node.shop}", "--allow-private-builder-urls"]
+    line += net.extras.get(str(node.number), [])
     return line + (["--bootnodes", ",".join(friends)] if friends else [])
 
 
@@ -49,10 +50,11 @@ def blood_beacon(net, node, files, friends):
     line = [files["blood-beacon"], "node", "--network", net.folder, "--data-dir", node.folder("beacon"),
             "--gossipsub-port", str(node.tcp), "--discovery.port", str(node.udp), "--quic-port", str(node.quic),
             "--listen-address", HOST, "--discovery.advertise-ip", HOST,
-            "--http-address", HOST, "--api-port", str(node.api),
+            "--http-address", HOST, "--api-port", str(node.api), "--metrics-port", str(node.metrics),
             "--execution-endpoint", f"http://{HOST}:{node.proxy if net.stall else node.engine}", "--execution-jwt-secret", node.jwt]
     if net.stall:
         line += ["--builder", f"http://{HOST}:{node.shop}", "--allow-private-builder-urls", "true"]
+    line += net.extras.get(str(node.number), [])
     return line + (["--bootnodes", ",".join(friends)] if friends else [])
 
 
@@ -65,6 +67,15 @@ def stall(net, node, files):
         json.dump({"builders": [{"url": f"http://{HOST}:{node.shop}", "max_execution_payment": 0}]}, file)
     return [files["stall"], net.folder, "--beacon", f"http://{HOST}:{node.api}", "--engine", f"http://{HOST}:{node.engine}", "--rpc", f"http://{HOST}:{node.rpc}",
             "--jwt", node.jwt, "--port", str(node.shop), "--engine-port", str(node.proxy), "--tricks", tricks, "--deeds", deeds or "honest"]
+
+
+# ── Who sends transactions with blobs, to all execution clients ──
+
+
+def blobs(net, files):
+    counts, _, at_once = net.blobs.partition("/")
+    return [files["stall"], "blobs", net.folder, "--rpc", ",".join(f"http://{HOST}:{node.rpc}" for node in net.nodes),
+            "--blobs", counts, "--at-once", at_once or "1"]
 
 
 # ── Validator clients ──

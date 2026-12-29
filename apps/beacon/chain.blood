@@ -30,6 +30,8 @@ pub struct Chain {
     priv desk: std.sync.Channel<Desk>
     priv disk: std.sync.Channel<storage.Store>
     priv checks: std.sync.Channel<Check>
+    priv fetches: std.sync.Channel<Fetch>
+    priv repairs: std.sync.Channel<Repair>
     priv saves: std.sync.Channel<Save>
     priv jobs: std.sync.Channel<StateJob>
     /// States to make again, and those that were made.
@@ -115,6 +117,8 @@ pub fn Chain.open(folder: str, settings: Settings, move anchor: Option<Anchor>, 
         desk: std.sync.Channel.new<Desk>(1)
         disk: std.sync.Channel.new<storage.Store>(1)
         checks: std.sync.Channel.new<Check>(MOST_CHECKS + 4)
+        fetches: std.sync.Channel.new<Fetch>(1)
+        repairs: std.sync.Channel.new<Repair>(1)
         saves: std.sync.Channel.new<Save>(SAVES_ROOM)
         jobs: std.sync.Channel.new<StateJob>(1)
         revivals: std.sync.Channel.new<fork_choice.Revival>(MOST_REVIVALS)
@@ -147,7 +151,7 @@ priv fn name_of(network: spec.Spec) -> [u8; 32] {
 
 /// Gives back all that a chain has. Nobody may use it any more.
 pub fn Chain.close(move chain: Chain) needs { std.sys.Fs } {
-    let Chain { inbox, outbox, board, replies, reader, office, desk, disk, checks, saves, jobs, revivals, revived, .. } = move chain
+    let Chain { inbox, outbox, board, replies, reader, office, desk, disk, checks, fetches, repairs, saves, jobs, revivals, revived, .. } = move chain
     std.sync.Channel.close_drain<Desk>(move desk) { move one => Desk.release(move one) }
     std.sync.Channel.close_drain<storage.Store>(move disk) { move one => storage.Store.close(move one) }
     std.sync.Channel.close_drain<Save>(move saves) { move one => drop_save(move one) }
@@ -155,6 +159,8 @@ pub fn Chain.close(move chain: Chain) needs { std.sys.Fs } {
     std.sync.Channel.close_drain<fork_choice.Revival>(move revivals) { move one => fork_choice.Revival.release(move one) }
     std.sync.Channel.close_drain<fork_choice.Revival>(move revived) { move one => fork_choice.Revival.release(move one) }
     std.sync.Channel.release<Check>(move checks)
+    std.sync.Channel.release<Fetch>(move fetches)
+    std.sync.Channel.release<Repair>(move repairs)
     Inbox.release(move inbox)
     Outbox.release(move outbox)
     Board.release(move board)
@@ -190,14 +196,20 @@ pub fn Chain.run(chain: Chain) -> Option<str>
         let writer = fork { run_writer(chain.jobs, chain.saves, chain.reader, chain.network, chain.inbox) }
         let first = fork { run_checks(chain.checks, chain.inbox) }
         let second = fork { run_checks(chain.checks, chain.inbox) }
+        let fetcher = fork { run_fetches(chain.fetches, chain.network, chain.inbox) }
+        let mender = fork { run_repairs(chain.repairs, chain.reader, chain.network, chain.inbox) }
         let reviver = fork { run_revivals(chain.revivals, chain.revived, chain.reader, chain.network, chain.inbox) }
         let other = fork { run_revivals(chain.revivals, chain.revived, chain.reader, chain.network, chain.inbox) }
         let trouble = chain.work()
         // Whoever makes something for another task ends before that one.
         chain.checks.close()
+        chain.fetches.close()
+        chain.repairs.close()
         chain.jobs.close()
         chain.office.close()
         std.tasks.Task.cancel(move office)
+        std.tasks.Task.cancel(move fetcher)
+        std.tasks.Task.join_ok(move mender)
         std.tasks.Task.join_ok(move first)
         std.tasks.Task.join_ok(move second)
         std.tasks.Task.join_ok(move reviver)
@@ -249,7 +261,7 @@ priv fn Chain.end_revivals(chain: Chain, mut desk: Desk) {
 
 /// Gives the others what a step has left for them.
 priv fn Chain.hand_out(chain: Chain, mut desk: Desk) needs { std.sys.Fs, std.sys.Stdio, bls.Blst } {
-    let Out { events, replies, questions, choice, checks, writes, states, again, is_new, lines } = std.mem.replace(mut desk.out, Out.new())
+    let Out { events, replies, questions, choice, checks, fetch, repair, writes, states, again, is_new, lines } = std.mem.replace(mut desk.out, Out.new())
     // Who judges a message waits for the answer, and all else takes longer.
     if is_new { chain.board.show(desk) }
     for (ticket, reply) in move replies { chain.replies.give(ticket, reply) }
@@ -259,6 +271,8 @@ priv fn Chain.hand_out(chain: Chain, mut desk: Desk) needs { std.sys.Fs, std.sys
     if choice is .Some(newest) { chain.office.choose(newest) }
     // There is room for all of them.
     for check in move checks { let _ = chain.checks.send(check) }
+    if fetch is .Some(job) { let _ = chain.fetches.send(job) }
+    if repair is .Some(job) { let _ = chain.repairs.send(job) }
     for write in move writes { put_save(chain.saves, .Write(write)) }
     for checkpoint in states {
         let .Some(job) = move desk.state_job(checkpoint) else { continue }
@@ -295,13 +309,15 @@ pub fn Desk.question_about(mut d: Desk, reader: storage.Reader, root: [u8; 32]) 
     .Some(Question { slot, hash, request: begun.request, size: 1 << 20, tries: 0 })
 }
 
-/// Finds out which columns are on disk for the blocks that may still get their payload.
+/// Finds out which columns are on disk. Without them, payloads that are still to come would wait for columns that are here,
+/// and nobody would know of which blocks some are missing.
 pub fn Desk.know_columns(mut d: Desk, reader: storage.Reader) {
     for i in 0..d.store.blocks.len() {
-        if d.store.blocks[i].payload != .Missing { continue }
         let root = d.store.blocks[i].root
+        let found = reader.indices(.Column, root)
+        if found.is_empty() && d.store.blocks[i].payload != .Missing { continue }
         let at = d.open_sides(root, d.store.blocks[i].slot)
-        for index in reader.indices(.Column, root) { let _ = d.sides[at].have.set(index) }
+        for index in found { let _ = d.sides[at].have.set(index) }
     }
 }
 

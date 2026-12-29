@@ -44,6 +44,10 @@ def read_line():
         parser.add_argument(f"--{fork}", default=default, metavar="EPOCH", help="(default: %(default)s)")
     parser.add_argument("--stall", metavar="TRICKS[/DEEDS]", help="each beacon node gets a stand-in for a relay and a builder, which does this in "
                         "one slot after another: good,late,forged/honest,keeps. See stall --help for all of them")
+    parser.add_argument("--blobs", metavar="COUNTS[/AT-ONCE]", help="in each slot, so many transactions with blobs are sent (1), and one after another has so "
+                        "many blobs, from 1 to 6: 3,1,6/2. Both nodes keep all columns then, unless --beacon-options says something else")
+    parser.add_argument("--beacon-options", action="append", default=[], metavar="NODE:OPTIONS", help="more options for the beacon node of one node: "
+                        "'2:--custody-group-count 8 --disable-get-blobs true'")
     parser.add_argument("--lead", type=int, default=20, help="seconds until the chain starts (default: %(default)s)")
     parser.add_argument("--epochs", type=int, default=6, help="how many epochs are counted, from the next one on (default: %(default)s)")
     parser.add_argument("--away", metavar="FIRST-LAST", help="run: node 2 is stopped in these epochs")
@@ -56,7 +60,7 @@ def find_programs(options, kinds):
     for pair in options.program:
         name, _, path = pair.partition("=")
         files[name] = path
-    needed = {"genesis", "stall"} if options.stall else {"genesis"}
+    needed = {"genesis", "stall"} if options.stall or options.blobs else {"genesis"}
     for kind in kinds:
         needed |= {f"{kind['beacon']}-beacon", f"{kind['validator']}-validator", kind["execution"]}
     for name in needed | {"trusted-setup"}:
@@ -81,9 +85,24 @@ def read_kinds(text):
     return kinds
 
 
+def read_extras(options, count):
+    """The options of each beacon node beside the usual ones."""
+    extras = {str(i + 1): [] for i in range(count)}
+    for pair in options.beacon_options:
+        number, _, words = pair.partition(":")
+        if number not in extras:
+            raise Trouble(f"{pair} doesn't begin with the number of a node")
+        extras[number] += words.split()
+    if options.blobs:
+        for words in extras.values():
+            if "--custody-group-count" not in words:
+                words += ["--custody-group-count", "128"]
+    return extras
+
+
 def make(options):
     kinds = read_kinds(options.nodes)
-    net = Network(options.folder, options.port, find_programs(options, kinds), kinds, stall=options.stall)
+    net = Network(options.folder, options.port, find_programs(options, kinds), kinds, stall=options.stall, blobs=options.blobs, extras=read_extras(options, len(kinds)))
     if os.path.exists(net.folder):
         raise Trouble(f"{net.folder} is there already")
     settings = ["--validators", options.validators, "--slot-ms", str(options.slot_ms), "--preset", options.preset]

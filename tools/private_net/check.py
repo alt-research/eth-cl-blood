@@ -4,6 +4,7 @@ It takes no node's word for its own work: votes and sync messages are counted fr
 blocks and the lists of who had to vote.
 """
 
+import hashlib
 import random
 import time
 
@@ -227,6 +228,9 @@ class Watch:
         self.report_payloads(blocks, begin, end, bad)
         if self.net.stall:
             self.report_stall(blocks, begin, end, bad)
+        if self.net.blobs:
+            # Also those from the time when a node was away: it has to fetch their columns.
+            self.report_blobs(blocks, begin, end, bad)
         return bad
 
     def report_heads(self, calm, bad):
@@ -282,8 +286,100 @@ class Watch:
         if "good" in tricks and not any(sold for sold, _ in counts.values()):
             bad.append("no block has a payload of the stall")
 
+    def report_blobs(self, blocks, begin, end, bad):
+        """What became of the blobs: whether blocks have them, and whether the nodes have the columns that they should and
+        give back what was sent. The blobs that were sent are known by their hashes."""
+        sent = {}
+        with open(self.net.nodes[0].file("blobs.log")) as file:
+            for line in file:
+                words = line.split()
+                if len(words) == 3 and words[0] == "blob":
+                    sent[words[1]] = words[2]
+        counts, wanted = {}, {}
+        for slot in sorted(blocks):
+            if not begin <= slot <= end:
+                continue
+            root, version, message, _ = blocks[slot]
+            hashes = blob_hashes(message)
+            count = counts.setdefault(version, [0, 0, 0])
+            count[0] += len(hashes)
+            count[1] += bool(hashes)
+            count[2] += 1
+            unknown = [one for one in hashes if one not in sent]
+            if unknown:
+                bad.append(f"slot {slot} has blobs that nobody has sent: {unknown}")
+            elif hashes and is_paid(blocks, slot):
+                wanted[slot] = (root, version, [sent[one] for one in hashes])
+        print("blobs in blocks: " + ", ".join(f"{version} {blobs} in {some} of {total}" for version, (blobs, some, total) in counts.items()))
+        for version, (blobs, _, _) in counts.items():
+            # Neither beacon node hands on blobs before Fulu, so none are sent.
+            if not blobs and version != "electra":
+                bad.append(f"no block of {version} has a blob")
+        seen = {}
+        for i, node in enumerate(self.net.nodes):
+            if i in self.away:
+                continue
+            groups = int(node.beacon("/eth/v1/node/identity")["data"]["metadata"].get("custody_group_count", 0))
+            lacking, wrong, other, least, asked = [], [], [], 128, 0
+            for slot, (root, version, hashes) in wanted.items():
+                if version != "electra":
+                    data = node.bytes(f"/eth/v1/debug/beacon/data_column_sidecars/{root}")
+                    columns = split_columns(data or b"")
+                    least = min(least, len(columns))
+                    if len(columns) < groups:
+                        lacking.append(slot)
+                    for index, column in columns.items():
+                        if seen.setdefault((slot, index), column) != column:
+                            other.append(f"{slot}/{index}")
+                    # Fewer aren't enough for the blobs.
+                    if len(columns) < 64:
+                        continue
+                asked += 1
+                answer = node.beacon(f"/eth/v1/beacon/blobs/{root}", timeout=30)
+                found = ["0x" + hashlib.sha256(bytes.fromhex(blob[2:])).hexdigest() for blob in (answer or {"data": []})["data"]]
+                if found != hashes:
+                    wrong.append(slot)
+            print(f"node {node.number} keeps {groups} columns, and has {least} or more of each block"
+                  + (f"; it gives back the blobs of {asked - len(wrong)} of {asked} blocks as they were sent" if asked else ", too few for the blobs"))
+            for what, slots in (("lacks columns of the blocks", lacking), ("doesn't give back the blobs of the blocks", wrong), ("has other columns than another node", other)):
+                if slots:
+                    bad.append(f"node {node.number} {what} {slots}")
+            if node.kinds["beacon"] == "blood":
+                made = dict(line.rsplit(" ", 1) for line in node.bytes("/metrics", "text/plain", node.metrics).decode().splitlines() if line and not line.startswith("#"))
+                print(f"  it asked its execution client {made['beacon_engine_getBlobsV2_requests_total']} times for blobs and got them {made['beacon_engine_getBlobsV2_responses_total']} times,"
+                      f" which gave {made['beacon_columns_from_blobs_total']} columns; it made {made['beacon_data_availability_reconstructed_columns_total']} from others in"
+                      f" {made['beacon_reconstructions_total']} times and {made['beacon_reconstruction_milliseconds_total']} ms, and sent {made['beacon_made_columns_sent_total']} of all these")
+
 
 def net_keys(node):
     import os
     # Those from Izar on are beside the others.
     return [name for name in os.listdir(node.file("keys")) if name.startswith("0x")]
+
+
+def blob_hashes(message):
+    """The hashes of a block's blobs, by which its transactions name them."""
+    body = message["body"]
+    commitments = body["signed_execution_payload_bid"]["message"]["blob_kzg_commitments"] if "signed_execution_payload_bid" in body else body["blob_kzg_commitments"]
+    return ["0x01" + hashlib.sha256(bytes.fromhex(one[2:])).hexdigest()[2:] for one in commitments]
+
+
+def is_paid(blocks, slot):
+    """Whether a block's payload is in the chain. From Gloas on, only the next block says so."""
+    body = blocks[slot][2]["body"]
+    if "signed_execution_payload_bid" not in body:
+        return True
+    later = [other for other in blocks if other > slot]
+    if not later:
+        return False
+    return blocks[min(later)][2]["body"]["signed_execution_payload_bid"]["message"]["parent_block_hash"] == body["signed_execution_payload_bid"]["message"]["block_hash"]
+
+
+def split_columns(data):
+    """The columns in a list in SSZ, by their indices, which come first in each of them."""
+    if not data:
+        return {}
+    count = int.from_bytes(data[:4], "little") // 4
+    starts = [int.from_bytes(data[4 * i:4 * i + 4], "little") for i in range(count)] + [len(data)]
+    parts = [data[starts[i]:starts[i + 1]] for i in range(count)]
+    return {int.from_bytes(part[:8], "little"): part for part in parts}

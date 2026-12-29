@@ -1,0 +1,666 @@
+/// The columns that a node makes itself: when it does that, for which blocks, what it sends, and that they are right.
+namespace beacon
+
+priv fn set_of(indices: Vec<u64>) -> std.BitSet128 {
+    let all = std.BitSet128.empty()
+    for index in indices { let _ = all.set(index) }
+    all
+}
+
+priv fn odd_ones() -> Vec<u64> { [i for i in 0u64..128 if i % 2 == 1] }
+
+priv fn even_ones() -> Vec<u64> { [i for i in 0u64..128 if i % 2 == 0] }
+
+/// A desk that needs these columns of each block, in the slot of block `i`. Nobody brings what it asks for.
+priv fn keen_stage(fork: spec.Fork, columns: std.BitSet128, slot: u64, seed: u64) -> Stage needs { bls.Blst } fails { transition.Invalid } {
+    let w = straight_world(fork)?
+    errdefer World.release(move w)
+    let d = new_desk(w, Settings { columns, ..test_settings(w) })?
+    let crew = Crew.new(seed, w.time_of(slot, 100))
+    crew.is_helpful = false
+    Stage { w: move w, d: move d, inbox: Inbox.new(), crew, has_strange_journal: false }
+}
+
+pub fn Stage.sides_with(stage: Stage, i: u64, indices: Vec<u64>) -> Vec<types.DataColumnSidecar> {
+    let made = stage.w.made[i]
+    columns_of(stage.w.rules_at(made.slot), made.signed, made.root, 2, indices)
+}
+
+/// Sends some columns of a block, and gives the ticket of the last one.
+pub fn Stage.some_columns(mut stage: Stage, i: u64, indices: Vec<u64>, origin: Origin) -> u64 {
+    let last: u64 = 0
+    for column in stage.sides_with(i, indices) { last = stage.crew.send(origin, .Column { column: column.clone(), subnet: column.index }) }
+    last
+}
+
+/// Says what came of an attempt to make some columns of a block.
+pub fn Stage.hand_in(mut stage: Stage, i: u64, route: Route, yield: Yield, indices: Vec<u64>) { stage.crew.answers.push(.Batch(stage.batch(i, route, yield, indices))) }
+
+pub fn Stage.batch(stage: Stage, i: u64, route: Route, yield: Yield, indices: Vec<u64>) -> Batch {
+    let made = stage.w.made[i]
+    let columns = in_ssz(stage.sides_with(i, indices), stage.w.rules_at(made.slot))
+    Batch { root: made.root, slot: made.slot, proposer: made.signed.message.proposer_index, route, yield, columns, time_ms: 5 }
+}
+
+/// Lets some time pass, and a quarter of a second more.
+pub fn Stage.after(mut stage: Stage, time_ms: u64) -> str needs { bls.Blst, std.tasks.Tasks } {
+    stage.crew.now_ms += time_ms
+    stage.play()
+}
+
+/// Whether a block is in the chain with its blobs.
+pub fn Stage.has_blobs(stage: Stage, i: u64) -> bool { stage.d.store.find(stage.w.made[i].root) is .Some(place) && stage.d.store.blocks[place].payload != .Missing }
+
+pub fn Stage.having(stage: Stage, i: u64) -> std.BitSet128 { if stage.d.sides_of(stage.w.made[i].root) is .Some(at) { stage.d.sides[at].have } else { std.BitSet128.empty() } }
+
+/// The columns that went to the network, in their order.
+pub fn Stage.sent(stage: Stage) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for event in stage.crew.events { if event is .ColumnMade { index, .. } { all.push(index) } }
+    all
+}
+
+/// The columns of a block that were given to the disk.
+pub fn Stage.written(stage: Stage, i: u64) -> std.BitSet128 {
+    let all = std.BitSet128.empty()
+    for write in stage.crew.writes {
+        let .Items(items) = write else { continue }
+        for item in items { if item.kind == .Column && item.root == stage.w.made[i].root { let _ = all.set(item.index) } }
+    }
+    all
+}
+
+test "half of the columns are enough for a block, and the node makes the others and sends them" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            for seed in 0..3 {
+                let stage = keen_stage(fork, set_of(numbers(0, 128)), 8, seed)?
+                defer Stage.release(move stage)
+                stage.d.mill.is_asking = false
+                let _ = stage.block(1, .Gossip)
+                let _ = stage.payload(1, .Asked)
+                let _ = stage.some_columns(1, [i for i in odd_ones() if i != 77], .Gossip)
+                std.r#test.assert_eq_str("$fork", stage.play(), "")
+                // With 63 it waits, and says what for, but makes nothing.
+                let has_said = stage.crew.needs.any { need => need is .Columns { .. } }
+                std.r#test.assert_eq_str("$fork, seed $seed: ${stage.crew.summary()}", "${stage.has_blobs(1)}, ${stage.having(1).count_ones()}, $has_said", "false, 63, true")
+                std.r#test.assert_eq_str("$fork", stage.after(2000), "")
+                assert !stage.has_blobs(1) && stage.crew.repairs.is_empty()
+
+                // With one more, nothing has to wait. The others may still come by themselves for a while.
+                let half_ms = stage.crew.now_ms
+                let _ = stage.some_columns(1, [77], .Gossip)
+                std.r#test.assert_eq_str("$fork", stage.play(), "")
+                assert stage.has_blobs(1) && stage.d.view().places[1].has_columns && stage.crew.repairs.is_empty()
+                let slot_ms = stage.w.network.slot_duration_ms
+                let at = stage.d.sides_of(stage.w.made[1].root) ?? 0
+                assert stage.d.sides[at].efforts.repair_ms is .Some(due) && due >= half_ms + slot_ms / 15 && due <= half_ms + slot_ms / 10
+                std.r#test.assert_eq_str("$fork", stage.after(slot_ms / 10), "")
+                assert stage.crew.repairs.len() == 1
+                let job = stage.crew.repairs[0]
+                assert job.root == stage.w.made[1].root && job.slot == 8 && job.wanted == set_of(even_ones()) && job.is_urgent
+                // It is only asked for once, however long it takes.
+                std.r#test.assert_eq_str("$fork", stage.after(3000), "")
+                assert stage.crew.repairs.len() == 1 && stage.sent().is_empty() && stage.written(1) == set_of(odd_ones())
+
+                stage.hand_in(1, .Half, .Made, even_ones())
+                std.r#test.assert_eq_str("$fork", stage.play(), "")
+                assert stage.having(1).count_ones() == 128 && stage.written(1).count_ones() == 128
+                assert stage.crew.events.count({ event => event is .ColumnAdded { .. } }) == 128
+                // They go out little by little. One that comes from the network meanwhile is passed on instead.
+                std.r#test.assert_eq_str("$fork, seed $seed", "${stage.sent().len()} sent, ${stage.d.mill.unsent.len()} to go", "16 sent, 48 to go")
+                let (next, other) = (stage.d.mill.unsent[0].column.index, stage.d.mill.unsent[1].column.index)
+                let right = stage.some_columns(1, [next], .Gossip)
+                let bad = stage.sides_with(1, [other])[0].clone()
+                bad.column.items[1].items[2] = 1
+                let wrong = stage.crew.send(.Gossip, .Column { column: bad, subnet: other })
+                let late = stage.some_columns(1, [stage.sent()[0]], .Gossip)
+                stage.crew.now_ms += 10
+                for _ in 0..4 {
+                    let is_there = stage.d.mill.unsent.len() > 0
+                    std.r#test.assert_eq_str("$fork", stage.play(), "")
+                    assert is_there || stage.sent().len() == 63
+                }
+                assert stage.crew.judgement(right) == .Some(.Accept) && stage.crew.judgement(wrong) == .Some(.Ignore) && stage.crew.judgement(late) == .Some(.Ignore)
+                let sent = stage.sent()
+                assert sent.len() == 63 && set_of(sent) == set_of([i for i in even_ones() if i != next])
+                assert stage.d.mill.unsent_bytes == 0 && stage.d.mill.counts.sent_columns == 63 && stage.d.mill.counts.repaired_columns == 64
+                // Nothing is missing now.
+                std.r#test.assert_eq_str("$fork", stage.after(6000), "")
+                assert stage.crew.repairs.len() == 1
+            }
+        }
+    }
+}
+
+test "a column that is being checked while the same one is made goes on by itself" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let stage = keen_stage(fork, set_of(numbers(0, 128)), 8, 1)?
+            defer Stage.release(move stage)
+            stage.d.mill.is_asking = false
+            let _ = stage.block(1, .Gossip)
+            let _ = stage.payload(1, .Asked)
+            let _ = stage.some_columns(1, odd_ones(), .Gossip)
+            std.r#test.assert_eq_str("$fork", stage.play(), "")
+            // One more is with the task that checks.
+            let ticket = stage.some_columns(1, [6], .Gossip)
+            let .Some(news) = stage.crew.news.try_pop() else { fail transition.Invalid { why: "nothing was sent" } }
+            assert stage.inbox.tell_at(move news, 0) == .Taken
+            let at = stage.d.sides_of(stage.w.made[1].root) ?? 0
+            for _ in 0..100 { if stage.d.sides[at].checking.is_empty() { let _ = stage.d.step(stage.inbox) } }
+            assert stage.d.sides[at].checking.get(6)
+            stage.d.take_batch(stage.batch(1, .Half, .Made, even_ones()))
+            assert stage.having(1).count_ones() == 128 && stage.d.mill.unsent.len() == 63
+            for _ in 0..5 { std.r#test.assert_eq_str("$fork", stage.play(), "") }
+            // The network passes it on, so this node doesn't have to send it.
+            assert stage.crew.judgement(ticket) == .Some(.Accept) && !stage.sent().contains(6) && stage.sent().len() == 63
+            assert stage.written(1).count_ones() == 128 && stage.crew.events.count({ event => event is .ColumnAdded { .. } }) == 128
+        }
+    }
+}
+
+test "a made column that the gate has seen isn't sent, and one that was sent is noted there" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let stage = keen_stage(fork, set_of(numbers(0, 128)), 8, 2)?
+            defer Stage.release(move stage)
+            stage.d.mill.is_asking = false
+            let _ = stage.block(1, .Gossip)
+            let _ = stage.payload(1, .Asked)
+            let _ = stage.some_columns(1, odd_ones(), .Gossip)
+            std.r#test.assert_eq_str("$fork", stage.play(), "")
+            stage.d.take_batch(stage.batch(1, .Half, .Made, even_ones()))
+            let (root, proposer) = (stage.w.made[1].root, stage.w.made[1].signed.message.proposer_index)
+            // In Fulu, that can also be one of another block of the same proposer.
+            assert stage.d.gate.own_column(stage.d.store, if fork == .Fulu { [9; 32] } else { root }, 8, proposer, 20)
+            for _ in 0..5 { std.r#test.assert_eq_str("$fork", stage.play(), "") }
+            assert !stage.sent().contains(20) && stage.sent().len() == 63 && stage.d.mill.unsent.is_empty()
+            for index in stage.sent() { assert !stage.d.gate.own_column(stage.d.store, root, 8, proposer, index) }
+        }
+    }
+}
+
+test "columns whose block isn't in the chain cause no work" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let stage = keen_stage(fork, set_of(numbers(0, 128)), 8, 2)?
+            defer Stage.release(move stage)
+            // All are right, and until Gloas they can even be checked without the block.
+            let _ = stage.some_columns(1, numbers(0, 100), .Gossip)
+            std.r#test.assert_eq_str("$fork", stage.play(), "")
+            std.r#test.assert_eq_str("$fork", stage.after(3000), "")
+            assert (stage.having(1).count_ones() == 100) == (fork == .Fulu)
+            assert stage.crew.repairs.is_empty() && stage.crew.fetches.is_empty()
+            // The same of a block that nobody will ever see.
+            for column in stage.sides_with(1, numbers(0, 100)) {
+                let one = column.clone()
+                if fork == .Fulu { one.signed_block_header.message.state_root = [3; 32] } else { one.beacon_block_root = [3; 32] }
+                let _ = stage.crew.send(.Gossip, .Column { column: one, subnet: column.index })
+            }
+            std.r#test.assert_eq_str("$fork", stage.play(), "")
+            std.r#test.assert_eq_str("$fork", stage.after(3000), "")
+            assert stage.crew.repairs.is_empty() && stage.crew.fetches.is_empty()
+            // Once the block is there, the rest is worth it.
+            let _ = stage.block(1, .Gossip)
+            std.r#test.assert_eq_str("$fork", stage.play(), "")
+            std.r#test.assert_eq_str("$fork", stage.after(1500), "")
+            assert stage.crew.fetches.len() + stage.crew.repairs.len() == 1
+        }
+    }
+}
+
+test "a block that the execution client has refused isn't worth any columns" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let stage = keen_stage(fork, set_of(numbers(0, 128)), 8, 3)?
+            defer Stage.release(move stage)
+            stage.d.mill.is_asking = false
+            let _ = stage.block(1, .Gossip)
+            let _ = stage.payload(1, .Asked)
+            let _ = stage.some_columns(1, odd_ones(), .Gossip)
+            std.r#test.assert_eq_str("$fork", stage.play(), "")
+            let place = stage.d.store.find(stage.w.made[1].root) ?? return assert false
+            if fork == .Fulu { stage.d.store.blocks[place].is_invalid = true } else { stage.d.store.blocks[place].payload = .Invalid }
+            for _ in 0..5 { std.r#test.assert_eq_str("$fork", stage.after(500), "") }
+            assert stage.having(1).count_ones() == 64 && stage.crew.repairs.is_empty()
+        }
+    }
+}
+
+test "columns are made for the newest block first, for one at a time, and not without end" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let stage = keen_stage(fork, set_of(numbers(0, 128)), 10, 3)?
+            defer Stage.release(move stage)
+            stage.d.mill.is_asking = false
+            for i in 1..4 {
+                let _ = stage.block(i, .Asked)
+                let _ = stage.payload(i, .Asked)
+                let _ = stage.some_columns(i, odd_ones(), .Asked)
+            }
+            std.r#test.assert_eq_str("$fork", stage.play(), "")
+            std.r#test.assert_eq_str("$fork", stage.after(1500), "")
+            assert stage.crew.repairs.len() == 1 && stage.crew.repairs[0].slot == 10
+            stage.hand_in(3, .Half, .Made, even_ones())
+            std.r#test.assert_eq_str("$fork", stage.play(), "")
+            assert stage.crew.repairs.len() == 2 && stage.crew.repairs[1].slot == 9
+            // What fails is tried again after a while, but others come first, and after three times it is over.
+            stage.hand_in(2, .Half, .Lacking, [])
+            std.r#test.assert_eq_str("$fork", stage.play(), "")
+            assert stage.crew.repairs.len() == 3 && stage.crew.repairs[2].slot == 8
+            stage.hand_in(1, .Half, .Made, even_ones())
+            std.r#test.assert_eq_str("$fork", stage.after(1000), "")
+            assert stage.crew.repairs.len() == 3
+            for turn in 0u64..5 {
+                std.r#test.assert_eq_str("$fork", stage.after(4000), "")
+                std.r#test.assert_eq_str("$fork", "${stage.crew.repairs.len()}", "${3 + std.num.min<u64>(turn + 1, 2)}")
+                if turn < 2 {
+                    assert stage.crew.repairs[3 + turn].slot == 9
+                    stage.hand_in(2, .Half, .Lacking, [])
+                    std.r#test.assert_eq_str("$fork", stage.play(), "")
+                }
+            }
+        }
+    }
+}
+
+test "a node with few columns takes any half from a search, and makes its own" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let own = set_of([3, 17, 64, 127])
+            let stage = keen_stage(fork, own, 20, 4)?
+            defer Stage.release(move stage)
+            let units: Vec<Unit> = []
+            for i in 1..4 {
+                let unit = stage.unit(i)
+                unit.columns = stage.sides_with(i, [index for index in numbers(20, 85) if index != 64])
+                units.push(unit)
+            }
+            let few = units[0].clone()
+            let _ = few.columns.try_remove(0)
+            std.r#test.assert_eq_str("$fork", stage.apply(1, [few]), "part 1: 0 done, something missing, 1 left")
+            std.r#test.assert_eq_str("$fork", stage.apply(2, units), "part 2: 3 done, no flaw, 0 left")
+            std.r#test.assert_eq_str("$fork", stage.after(1500), "")
+            // The execution client has nothing of old blocks, and nobody waits for these columns.
+            assert stage.crew.fetches.is_empty() && stage.crew.repairs.len() == 1
+            assert stage.crew.repairs[0].slot == 10 && stage.crew.repairs[0].wanted == own && !stage.crew.repairs[0].is_urgent
+            stage.hand_in(3, .Half, .Made, [3, 5, 17, 64, 127])
+            for _ in 0..4 { std.r#test.assert_eq_str("$fork", stage.play(), "") }
+            // They are too old for the network, and one that the node doesn't keep isn't kept.
+            assert stage.sent().is_empty() && own.difference(stage.written(3)).is_empty() && !stage.written(3).get(5)
+        }
+    }
+}
+
+test "the execution client is asked at once for the blobs of a new block, and that spares the wait for columns" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let stage = keen_stage(fork, set_of(numbers(0, 128)), 8, 5)?
+            defer Stage.release(move stage)
+            let _ = stage.block(1, .Gossip)
+            let _ = stage.payload(1, .Asked)
+            // Some come from the network before the answer.
+            let _ = stage.some_columns(1, numbers(0, 10), .Gossip)
+            std.r#test.assert_eq_str("$fork", stage.play(), "")
+            assert stage.crew.fetches.len() == 1 && !stage.has_blobs(1)
+            let job = stage.crew.fetches[0]
+            assert job.root == stage.w.made[1].root && job.slot == 8 && job.commitments.len() == 2 && job.signed.is_some() == (fork == .Fulu)
+            assert set_of(numbers(10, 128)).difference(job.wanted).is_empty()
+            stage.hand_in(1, .Pool, .Made, numbers(0, 128))
+            std.r#test.assert_eq_str("$fork", stage.play(), "")
+            assert stage.has_blobs(1) && stage.written(1).count_ones() == 128
+            for _ in 0..8 { std.r#test.assert_eq_str("$fork", stage.after(1000), "") }
+            // The others get what they may lack, and nothing is asked or made once more.
+            assert set_of(stage.sent()) == set_of(numbers(10, 128)) && stage.sent().len() == 118
+            assert stage.crew.fetches.len() == 1 && stage.crew.repairs.is_empty() && stage.d.mill.counts.finds == 1 && stage.d.mill.counts.found_columns == 118
+        }
+    }
+}
+
+test "the execution client isn't asked too often, nor for what it can't have" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let stage = keen_stage(fork, set_of(numbers(0, 128)), 8, 6)?
+            defer Stage.release(move stage)
+            let _ = stage.block(1, .Gossip)
+            std.r#test.assert_eq_str("$fork", stage.play(), "")
+            // It may get the transactions a moment later, so it is asked three times, with a second between.
+            for turn in 1u64..6 {
+                let count = std.num.min<u64>(turn, 3)
+                std.r#test.assert_eq_str("$fork", "${stage.crew.fetches.len()}", "$count")
+                if turn == count { stage.hand_in(1, .Pool, .Lacking, []) }
+                std.r#test.assert_eq_str("$fork", stage.after(250), "")
+                std.r#test.assert_eq_str("$fork", "${stage.crew.fetches.len()}", "$count")
+                std.r#test.assert_eq_str("$fork", stage.after(500), "")
+            }
+            // One that doesn't know the question isn't asked again for five minutes, whatever comes.
+            assert stage.go_to(9) == ""
+            let _ = stage.block(2, .Gossip)
+            let _ = stage.payload(1, .Asked)
+            stage.crew.is_helpful = true
+            std.r#test.assert_eq_str("$fork", stage.play(), "")
+            stage.crew.is_helpful = false
+            assert stage.crew.fetches.len() == 3
+        }
+    }
+}
+
+test "whether the execution client is asked depends on the block and on its last word" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            // Without the wish for it, nobody asks.
+            let stage = keen_stage(fork, set_of(numbers(0, 128)), 8, 7)?
+            defer Stage.release(move stage)
+            assert stage.d.mill.is_asking
+            stage.d.mill.is_asking = false
+            let _ = stage.block(1, .Gossip)
+            std.r#test.assert_eq_str("$fork", stage.play(), "")
+            assert stage.crew.fetches.is_empty()
+            let _ = stage.payload(1, .Asked)
+            let _ = stage.some_columns(1, numbers(0, 128), .Asked)
+            assert stage.go_to(9) == "" && stage.has_blobs(1)
+
+            // What this node has published has its columns with it, but a builder may have made the payload.
+            stage.d.mill.is_asking = true
+            let own = stage.w.made[2].signed.clone()
+            let begun = stage.crew.now_ms
+            let _ = stage.crew.send(.Own, .Block(own))
+            std.r#test.assert_eq_str("$fork", stage.play(), "")
+            assert stage.crew.fetches.is_empty()
+            let at = stage.d.sides_of(stage.w.made[2].root) ?? 0
+            assert stage.d.sides[at].efforts.fetch_ms == .Some(begun + OWN_COLUMNS_MS)
+            std.r#test.assert_eq_str("$fork", stage.after(1000), "")
+            assert stage.crew.fetches.len() == 1
+            // A client that doesn't know the question isn't asked again for a while.
+            stage.hand_in(2, .Pool, .Unknown, [])
+            let _ = stage.payload(2, .Asked)
+            let _ = stage.some_columns(2, numbers(0, 128), .Asked)
+            std.r#test.assert_eq_str("$fork", stage.play(), "")
+            assert stage.go_to(10) == "" && stage.has_blobs(2)
+            let _ = stage.block(3, .Gossip)
+            std.r#test.assert_eq_str("$fork", stage.play(), "")
+            std.r#test.assert_eq_str("$fork", stage.after(1500), "")
+            assert stage.crew.fetches.len() == 1 && stage.crew.lines.count({ line => line.contains("doesn't give blobs") }) == 1
+            assert stage.d.mill.rest_ms > stage.crew.now_ms + 290_000 && stage.d.mill.rest_ms <= stage.crew.now_ms + 300_000
+            stage.d.mill.rest_ms = stage.crew.now_ms
+            std.r#test.assert_eq_str("$fork", stage.play(), "")
+            assert stage.crew.fetches.len() == 2 && stage.crew.fetches[1].slot == 10
+        }
+    }
+}
+
+test "a node that starts again makes the columns that it lacks" {
+    provide { bls.Blst, kzg.Ckzg, std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let quiet = move Quiet.open(.Gloas)?
+        defer Quiet.close(move quiet)
+        let stage = keen_stage(.Gloas, set_of(numbers(0, 128)), 10, 8)?
+        defer Stage.release(move stage)
+        stage.d.mill.is_asking = false
+        for i in 1..3 {
+            let _ = stage.block(i, .Asked)
+            let _ = stage.payload(i, .Asked)
+            let _ = stage.some_columns(i, numbers(0, 128), .Asked)
+        }
+        assert stage.play() == ""
+        // As if it had been told of the blocks by its journal, and of the columns by its disk.
+        stage.d.sides.clear()
+        let items: Vec<storage.Item> = []
+        for column in in_ssz(stage.sides_with(2, numbers(30, 100)), stage.w.rules_at(9)) { items.push(storage.Item.of(.Column, stage.w.made[2].root, 9, column.index, column.bytes.clone())) }
+        save_items(quiet.chain, items)?
+        stage.d.know_columns(quiet.chain.reader)
+        assert stage.d.sides.len() == 1 && stage.having(2) == set_of(numbers(30, 100))
+        assert stage.after(1500) == "" && stage.after(1500) == ""
+        assert stage.crew.repairs.len() == 1 && stage.crew.repairs[0].root == stage.w.made[2].root && stage.crew.repairs[0].wanted.count_ones() == 58
+    }
+}
+
+
+test "made columns that wait to be sent or for their block have their bounds" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let stage = keen_stage(fork, set_of(numbers(0, 128)), 8, 9)?
+            defer Stage.release(move stage)
+            stage.d.mill.is_asking = false
+            let _ = stage.block(1, .Gossip)
+            let _ = stage.payload(1, .Asked)
+            let _ = stage.some_columns(1, numbers(0, 64), .Gossip)
+            std.r#test.assert_eq_str("$fork", stage.play(), "")
+            // More than fits into the queue for the network is still kept, but not all of it is sent.
+            let size: u64 = 3 << 19
+            let batch = stage.batch(1, .Half, .Made, [])
+            for index in 64u64..128 { batch.columns.push(MadeColumn { index, bytes: Vec.zeroed_u8(size) }) }
+            stage.d.take_batch(move batch)
+            assert stage.having(1).count_ones() == 128
+            assert stage.d.mill.unsent.len() == MOST_UNSENT_BYTES / size && stage.d.mill.unsent_bytes == stage.d.mill.unsent.len() * size
+            stage.d.mill.unsent.clear()
+            stage.d.mill.unsent_bytes = 0
+        }
+
+        // Until Gloas a block may wait for its columns only, and these are in memory then.
+        let stage = keen_stage(.Fulu, set_of(numbers(0, 128)), 8, 9)?
+        defer Stage.release(move stage)
+        stage.d.mill.is_asking = false
+        let _ = stage.block(1, .Gossip)
+        let _ = stage.some_columns(1, [0], .Gossip)
+        assert stage.play() == "" && !stage.has_blobs(1)
+        let other = stage.d.open_sides([9; 32], 8)
+        let little: u64 = 100_000
+        stage.d.sides[other].kept.push(MadeColumn { index: 0, bytes: Vec.zeroed_u8(MOST_KEPT_BYTES - stage.d.kept_bytes() - 2 * little) })
+        let batch = stage.batch(1, .Pool, .Made, [])
+        for index in 1u64..128 { batch.columns.push(MadeColumn { index, bytes: Vec.zeroed_u8(little) }) }
+        stage.d.take_batch(move batch)
+        assert stage.having(1).count_ones() == 3 && stage.d.kept_bytes() == MOST_KEPT_BYTES
+    }
+}
+
+test "who watches the node sees how it gets its columns" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        let stage = keen_stage(.Gloas, set_of(numbers(0, 128)), 8, 10)?
+        defer Stage.release(move stage)
+        stage.d.mill.counts = MillCounts { fetches: 11, finds: 12, found_columns: 13, repairs: 14, repaired_columns: 15, repair_ms: 16, sent_columns: 17 }
+        let text = metrics_text(stage.d.view(), [], 8)
+        for (name, value) in [
+            ("beacon_engine_getBlobsV2_requests_total", 11u64), ("beacon_engine_getBlobsV2_responses_total", 12), ("beacon_columns_from_blobs_total", 13), ("beacon_reconstructions_total", 14)
+            ("beacon_data_availability_reconstructed_columns_total", 15), ("beacon_reconstruction_milliseconds_total", 16), ("beacon_made_columns_sent_total", 17)
+        ] { std.r#test.assert_msg(text.contains("# TYPE $name counter\n$name $value\n"), "$name isn't $value") }
+    }
+}
+
+// ── The two tasks ──
+
+/// The blobs of an execution client.
+priv layer Pooled(hashes: Vec<[u8; 32]>, blobs: Vec<engine.PooledBlob>, mood: str): Execution {
+    fn judge(_s: spec.Spec, _request: types.NewPayloadRequest) -> engine.PayloadStatus fails { engine.Error } { fail engine.Error.TooLate }
+    fn choose(_s: spec.Spec, _choice: engine.Forkchoice) -> engine.PayloadStatus fails { engine.Error } { fail engine.Error.TooLate }
+    fn blobs(_s: spec.Spec, asked: Vec<[u8; 32]>) -> Option<Vec<engine.PooledBlob>> fails { engine.Error } {
+        match mood {
+            "away" => fail engine.Error.TooLate,
+            "old" => fail engine.Error.Refused { code: -32601, message: "Method not found" },
+            _ => {}
+        }
+        if asked != hashes || mood == "empty" { return .None }
+        .Some(blobs.clone())
+    }
+}
+
+/// What the task that asks the client says of a job.
+priv fn ask_pool_for(job: Fetch, network: spec.Spec, hashes: Vec<[u8; 32]>, blobs: Vec<engine.PooledBlob>, mood: str) -> Option<Batch> needs { kzg.Ckzg, std.sys.Clock, std.tasks.Tasks } {
+    let jobs = std.sync.Channel.new<Fetch>(1)
+    defer std.sync.Channel.release<Fetch>(move jobs)
+    let inbox = Inbox.new()
+    defer Inbox.release(move inbox)
+    let _ = jobs.send(job.clone())
+    jobs.close()
+    provide { Pooled(hashes, blobs, mood) } { run_fetches(jobs, network, inbox) }
+    only_batch(move inbox.answers())
+}
+
+/// What the task that works columns out says of a job.
+priv fn work_out(job: Repair, reader: storage.Reader, network: spec.Spec, is_ending: bool) -> Option<Batch> needs { kzg.Ckzg, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let jobs = std.sync.Channel.new<Repair>(1)
+    defer std.sync.Channel.release<Repair>(move jobs)
+    let inbox = Inbox.new()
+    defer Inbox.release(move inbox)
+    if is_ending { inbox.stop() }
+    let _ = jobs.send(job.clone())
+    jobs.close()
+    run_repairs(jobs, reader, network, inbox)
+    only_batch(move inbox.answers())
+}
+
+priv fn only_batch(move answers: Vec<Answer>) -> Option<Batch> {
+    if answers.len() != 1 { return .None }
+    for answer in move answers { if move answer is .Batch(batch) { return .Some(move batch) } }
+    .None
+}
+
+test "columns from half of the others and from the client's blobs are those of the block, with their proofs" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, bls.Blst, kzg.Ckzg, std.tasks.Tasks.Deterministic } {
+        let setup = kzg.Setup.load(0)?
+        defer kzg.Setup.free(move setup)
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let quiet = move Quiet.open(fork)?
+            defer Quiet.close(move quiet)
+            let network = quiet.network
+            let one = sample_of(setup, network, 9, 2)?
+            one.signed.message.proposer_index = 7
+            let truth: Vec<kzg.CellsAndProofs> = []
+            for blob in one.blobs { truth.push(kzg.compute_cells_and_kzg_proofs(setup, blob)?) }
+            let cells: Vec<kzg.Cells> = [part.cells.clone() for part in truth]
+            let proofs: Vec<[u8; 48]> = []
+            for part in truth { for proof in part.proofs { proofs.push(proof) } }
+            one.columns = (if fork == .Fulu { produce.column_sidecars(one.signed, cells, proofs, one.s) } else { produce.payload_column_sidecars(9, one.place.root, cells, proofs, one.s) }) ?? []
+            assert one.columns.len() == 128
+            let right: Vec<Vec<u8>> = [ssz.encode(column, one.s) for column in one.columns]
+
+            // From the client's pool.
+            let hashes: Vec<[u8; 32]> = [transition.kzg_commitment_to_versioned_hash(commitment) for commitment in one.commitments]
+            let pooled: Vec<engine.PooledBlob> = [engine.PooledBlob { blob: one.blobs[i].clone(), proofs: truth[i].proofs.clone() } for i in 0..2]
+            let signed: Option<types.SignedBeaconBlock> = if fork == .Fulu { .Some(one.signed.clone()) } else { .None }
+            let job = Fetch { root: one.place.root, slot: 9, signed, commitments: one.commitments.clone(), wanted: set_of([0, 5, 64, 127]) }
+            let .Some(found) = ask_pool_for(job, network, hashes, pooled, "") else { fail std.NotFound {} }
+            assert found.route == .Pool && found.yield == .Made && found.root == one.place.root && found.slot == 9 && found.proposer == (if fork == .Fulu { 7 } else { 0 })
+            assert found.columns.len() == 4
+            for column in found.columns { assert job.wanted.get(column.index) && column.bytes == right[column.index] }
+            for (mood, yield) in [("empty", Yield.Lacking), ("away", .Lacking), ("old", .Unknown)] {
+                let .Some(none) = ask_pool_for(job, network, hashes, pooled, mood) else { fail std.NotFound {} }
+                assert none.yield == yield && none.columns.is_empty()
+            }
+            // Numbers that are too large are no blob.
+            let bad: Vec<engine.PooledBlob> = [pooled[0].clone(), engine.PooledBlob { blob: Vec.filled(kzg.BYTES_PER_BLOB, 0xff), proofs: truth[1].proofs.clone() }]
+            assert columns_of_blobs(setup, one.s, job, bad) is .None
+
+            // Nor is one blob enough for a block with two.
+            assert columns_of_blobs(setup, one.s, job, [pooled[0].clone()]) is .None
+
+            // From the disk, with a few more than half.
+            let some: Vec<u64> = [i for i in 0u64..128 if i % 2 == 1]
+            save_items(quiet.chain, column_items(one, some[1..].to_vec()))?
+            let repair = Repair { root: one.place.root, slot: 9, wanted: set_of([0, 1, 5, 64, 126]), is_urgent: true }
+            let .Some(short) = work_out(repair, quiet.chain.reader, network, false) else { fail std.NotFound {} }
+            assert short.route == .Half && short.yield == .Lacking && short.columns.is_empty()
+            save_items(quiet.chain, column_items(one, [1, 2, 4]))?
+            let .Some(made) = work_out(repair, quiet.chain.reader, network, false) else { fail std.NotFound {} }
+            assert made.yield == .Made && made.columns.len() == 5 && made.proposer == (if fork == .Fulu { 7 } else { 0 })
+            for column in made.columns { assert repair.wanted.get(column.index) && column.bytes == right[column.index] }
+            // A node that ends doesn't finish the work first.
+            let .Some(stopped) = work_out(repair, quiet.chain.reader, network, true) else { fail std.NotFound {} }
+            assert stopped.yield == .Lacking && stopped.columns.is_empty()
+        }
+    }
+}
+
+// ── The whole chain ──
+
+/// What a chain with all its tasks got and did in one life.
+priv struct Harvest {
+    trouble: str
+    on_disk: u64 = 0
+    sent: std.BitSet128
+    has_payload: bool = false
+    is_repaired: bool = false
+}
+
+/// Opens a chain that needs all columns, gives it the only block of a world with some of its columns, and waits until so many
+/// are on its disk and so many went to the network.
+priv fn live_with(folder: str, w: World, is_new: bool, given: Vec<u64>, wanted: u64, sent: u64) -> Harvest needs { Execution, bls.Blst, kzg.Ckzg, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let harvest = Harvest { trouble: "", sent: std.BitSet128.empty() }
+    let anchor = Anchor { state: share_state(w.made[0].state), block: w.made[0].signed.clone() }
+    let opened = try Chain.open(folder, Settings { columns: set_of(numbers(0, 128)), ..test_settings(w) }, .Some(move anchor), [3; 32])
+    let .Ok(pair) = move opened else {
+        harvest.trouble = "the chain can't be opened"
+        return harvest
+    }
+    let (chain, _) = move pair
+    chain.ahead_ms.store(w.time_of(8, 100).to_i64() - std.sys.Clock.wall().ns / 1_000_000, .Relaxed)
+    let one = w.parcels()[0]
+    let columns = columns_of(w.rules_at(8), one.signed, one.root, 2, given)
+    let begun = clock_ms()
+    scope {
+        let run = fork { chain.run() }
+        if is_new {
+            insist(chain, .Block(one.signed.clone()))
+            if one.envelope is .Some(envelope) { insist(chain, .Envelope(envelope.clone())) }
+            for column in columns { insist(chain, .Column { column: column.clone(), subnet: column.index }) }
+        }
+        loop {
+            if chain.outbox.next(5) is .Some(events) { for event in events { if event is .ColumnMade { index, .. } { let _ = harvest.sent.set(index) } } }
+            harvest.on_disk = chain.reader.indices(.Column, one.root).len()
+            if harvest.on_disk >= wanted && harvest.sent.count_ones() >= sent { break }
+            if clock_ms() - begun > LONGEST_RUN_MS {
+                harvest.trouble = "${harvest.on_disk} columns are on the disk, and ${harvest.sent.count_ones()} were sent"
+                break
+            }
+        }
+        let view = chain.board.view()
+        harvest.has_payload = view.find(one.root) is .Some(i) && view.places[i].has_payload
+        harvest.is_repaired = view.mill.repaired_columns > 0
+        chain.stop()
+        if std.tasks.Task.join_ok(move run) is .Some(why) { harvest.trouble = why }
+    }
+    Chain.close(move chain)
+    harvest
+}
+
+test "a chain with all its tasks makes half of the columns, also if it was stopped before" {
+    provide {
+        bls.Blst, kzg.Ckzg, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks
+    } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let w = World.new(fork)
+            defer World.release(move w)
+            let _ = w.build(0, 8, Wish { blobs: 2, ..plain_wish() })?
+            let folder = std.r#test.TempDir.with_prefix("columns")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let client = Shared.new_mutex(a_client(.Well, 4))
+            defer Shared.release_mutex(move client)
+            Shared.with_mutex(client) { mut one => one.slow_ms = 5 }
+            let first = provide { Moody(client) } { live_with(folder.join("node")?, w, true, even_ones(), 64, 0) }
+            std.r#test.assert_eq_str("$fork", first.trouble, "")
+            assert first.has_payload
+            let second = provide { Moody(client) } { live_with(folder.join("node")?, w, false, [], 128, 64) }
+            std.r#test.assert_eq_str("$fork", second.trouble, "")
+            assert second.has_payload && second.is_repaired && second.sent == set_of(odd_ones())
+        }
+    }
+}
+
+test "a chain with all its tasks needs no columns from others if its execution client has the blobs" {
+    provide {
+        bls.Blst, kzg.Ckzg, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks
+    } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let w = World.new(fork)
+            defer World.release(move w)
+            let _ = w.build(0, 8, Wish { blobs: 2, ..plain_wish() })?
+            let folder = std.r#test.TempDir.with_prefix("columns")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let blob = engine.PooledBlob { blob: Vec.zeroed_u8(kzg.BYTES_PER_BLOB), proofs: Vec.filled(128, ZERO_POINT) }
+            let hash = transition.kzg_commitment_to_versioned_hash(ZERO_POINT)
+            let all = provide { Pooled([hash, hash], [blob.clone(), blob.clone()], "") } { live_with(folder.join("node")?, w, true, [], 128, 128) }
+            std.r#test.assert_eq_str("$fork", all.trouble, "")
+            assert all.has_payload && !all.is_repaired
+        }
+    }
+}
