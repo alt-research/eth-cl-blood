@@ -1,6 +1,17 @@
 /// The nodes that this one has heard of, and which of them to dial next.
 namespace beacon
 
+/// How sure it is that a node is there. Anybody can make up records, with any address.
+@derive(Copy, Eq, Ord, Show)
+pub enum Standing {
+    /// Somebody has named it.
+    Named
+    /// It has answered from the address in its record.
+    Answered
+    /// There was a connection with it.
+    Met
+}
+
 /// A node, as its record or a user names it.
 @derive(Copy)
 pub struct Known {
@@ -21,10 +32,15 @@ pub struct Known {
     /// How often in a row it couldn't be reached.
     priv misses: u64
     priv heard_at: u64
+    pub standing: Standing
 }
 
 /// The most nodes that are remembered.
 pub const MOST_KNOWN: u64 = 4096
+/// How many of them may be at one address of IPv4 or in one network of 2^64 of IPv6, and how many at 256 addresses that
+/// belong together, or 2^80 of IPv6. Networks without addresses of the internet have no such limit.
+pub const MOST_KNOWN_AT_ONE: u64 = 8
+pub const MOST_KNOWN_NEAR: u64 = 64
 /// How long a node is left alone after it couldn't be reached. It gets twice as long each time.
 priv const FIRST_REST_MS_OF_NODE: u64 = 30_000
 priv const MOST_MISSES: u64 = 8
@@ -56,7 +72,7 @@ pub fn read_known(record: discv5.Record, s: spec.Spec, digests: [[u8; 4]]) -> Op
     let key = record.key()
     .Some(Known {
         id: libp2p.PublicKey { bytes: key.write() }.peer_id(), tcp, quic, columns: node_columns(s, record.id().bytes, groups), votes, digest, next
-        sequence: record.sequence(), is_trusted: false, rests_until: 0, misses: 0, heard_at: 0
+        sequence: record.sequence(), is_trusted: false, rests_until: 0, misses: 0, heard_at: 0, standing: .Named
     })
 }
 
@@ -75,26 +91,47 @@ pub fn Book.add(mut book: Book, known: Known, now: u64) {
     if book.places.get_cloned(known.id) is .Some(place) {
         let old = book.list[place]
         if known.sequence < old.sequence && !known.is_trusted { return }
-        book.list[place] = Known { is_trusted: old.is_trusted || known.is_trusted, rests_until: old.rests_until, misses: old.misses, heard_at: now, ..known }
+        book.list[place] = Known { is_trusted: old.is_trusted || known.is_trusted, rests_until: old.rests_until, misses: old.misses, heard_at: now, standing: std.num.max<Standing>(old.standing, known.standing), ..known }
         return
     }
-    if book.list.len() >= MOST_KNOWN && !book.forget_one() { return }
+    if !book.has_room_near(known) || book.list.len() >= MOST_KNOWN && !book.forget_one(known, { _ => true }) { return }
     book.places.insert(known.id, book.list.len())
     book.list.push(Known { heard_at: now, ..known })
 }
 
-/// Makes room: the node goes that was away most often, and of those the one that was heard of first.
-priv fn Book.forget_one(mut book: Book) -> bool {
+/// Where a node is.
+priv fn Known.address(known: Known) -> std.sys.SocketAddr { known.quic ?? known.tcp ?? std.sys.SocketAddr.unspecified(0) }
+
+/// Makes room for a node among those that are close to it. Nobody has so many that all others would have to go.
+priv fn Book.has_room_near(mut book: Book, known: Known) -> bool {
+    let at = known.address()
+    if known.is_trusted || libp2p.is_private(at) { return true }
+    let (one, network) = (libp2p.Area.of_one(at), libp2p.Area.of_network(at))
+    let (same, near): (u64, u64) = (0, 0)
+    for other in book.list {
+        if libp2p.Area.of_network(other.address()) != network { continue }
+        near += 1
+        if libp2p.Area.of_one(other.address()) == one { same += 1 }
+    }
+    if same >= MOST_KNOWN_AT_ONE { return book.forget_one(known, { other => libp2p.Area.of_one(other.address()) == one }) }
+    if near >= MOST_KNOWN_NEAR { return book.forget_one(known, { other => libp2p.Area.of_network(other.address()) == network }) }
+    true
+}
+
+/// Makes room for a node, by forgetting one of some others: one that was only named, before those that have answered and
+/// those that were met. Of those that are equal it is the one that was away most often, and then the one that was heard
+/// of first. Not if all are surer than the new one.
+priv fn Book.forget_one(mut book: Book, new: Known, is_one: |Known| -> bool) -> bool {
     let worst: Option<u64> = .None
     for i in 0..book.list.len() {
-        if book.list[i].is_trusted { continue }
-        let .Some(other) = worst else {
-            worst = .Some(i)
-            continue
-        }
         let a = book.list[i]
-        let b = book.list[other]
-        if a.misses > b.misses || a.misses == b.misses && a.heard_at < b.heard_at { worst = .Some(i) }
+        if a.is_trusted || a.standing > new.standing && !new.is_trusted || !is_one(a) { continue }
+        if worst is .Some(other) {
+            let b = book.list[other]
+            let order = a.standing.cmp(b.standing)
+            if order == .Greater || order == .Equal && (a.misses < b.misses || a.misses == b.misses && a.heard_at >= b.heard_at) { continue }
+        }
+        worst = .Some(i)
     }
     let .Some(place) = worst else { return false }
     let _ = book.places.remove(book.list[place].id)
@@ -122,10 +159,15 @@ pub fn Book.miss(mut book: Book, id: libp2p.PeerId, now: u64) {
     let shift = if book.list[place].is_trusted { std.num.min<u64>(misses, 2) } else { misses }
     book.list[place].rests_until = now + (FIRST_REST_MS_OF_NODE << shift)
     book.list[place].misses = std.num.min<u64>(misses + 1, MOST_MISSES)
+    // It isn't there any more.
+    if misses + 1 >= MOST_MISSES { book.list[place].standing = .Named }
 }
 
+/// Notes that there is a connection with a node.
 pub fn Book.met(mut book: Book, id: libp2p.PeerId) {
-    if book.places.get_cloned(id) is .Some(place) { book.list[place].misses = 0 }
+    let .Some(place) = book.places.get_cloned(id) else { return }
+    book.list[place].misses = 0
+    book.list[place].standing = .Met
 }
 
 /// What this node is short of.
@@ -138,8 +180,9 @@ pub struct Wanting {
     pub digest: [u8; 4]
 }
 
-/// Picks nodes to dial, those that help most first, and has them rest, so that they aren't picked again
-/// at once. `is_taken` says whether there is a connection already.
+/// Picks nodes to dial, and has them rest, so that they aren't picked again at once. Every second one is one of those that
+/// are surely there, since whoever makes up nodes lets them have all that is wanted. Otherwise those come first that help
+/// most. `is_taken` says whether there is a connection already.
 pub fn Book.pick(mut book: Book, count: u64, wanting: Wanting, now: u64, is_taken: |libp2p.PeerId| -> bool) -> Vec<Known> {
     let picked: Vec<Known> = []
     while picked.len() < count {
@@ -149,7 +192,8 @@ pub fn Book.pick(mut book: Book, count: u64, wanting: Wanting, now: u64, is_take
             if known.rests_until > now || known.digest != wanting.digest && !known.is_trusted { continue }
             let help = known.columns.intersection(wanting.columns).count_ones() + 2 * (known.votes & wanting.votes).popcount()
             // Among equal ones, those come first that weren't away and that were heard of last.
-            let worth = (if known.is_trusted { 1u64 << 60 } else { 0 }) + (help << 8) + (MOST_MISSES - known.misses)
+            let is_sure = picked.len() % 2 == 0 && known.standing != .Named
+            let worth = (if known.is_trusted { 1u64 << 60 } else if is_sure { 1u64 << 59 } else { 0 }) + (help << 8) + (MOST_MISSES - known.misses)
             if best is .Some((_, most)) && most >= worth { continue }
             if is_taken(known.id) { continue }
             best = .Some((i, worth))

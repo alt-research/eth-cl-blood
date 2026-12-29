@@ -23,7 +23,7 @@ pub const LANES: [Lane; 8] = [.Own, .Blocks, .Envelopes, .Columns, .PayloadVotes
 pub struct Limit {
     pub messages: u64
     pub bytes: u64
-    /// What happens if it is full: the oldest message goes, or the new one is refused.
+    /// What whoever has the most in it loses if it is full: their oldest message, or the newest.
     pub loses_oldest: bool
 }
 
@@ -86,8 +86,20 @@ priv struct Letter {
     is_judged: bool
 }
 
-priv struct Line {
+/// What one sender has in a queue.
+priv struct Row {
+    from: u64
     letters: std.VecDeque<Letter>
+    bytes: u64
+}
+
+/// A queue. Those who send something have a row each, and are served in turn. So whoever sends very much waits for
+/// themselves, and not the others for them.
+priv struct Line {
+    rows: Vec<Row>
+    /// The row whose turn it is.
+    turn: u64
+    count: u64
     bytes: u64
     most: u64
     lost: u64
@@ -114,7 +126,7 @@ pub struct Inbox {
 
 pub fn Inbox.new() -> Inbox {
     let lines: Vec<Line> = []
-    for _ in LANES { lines.push(Line { letters: std.VecDeque.new(), bytes: 0, most: 0, lost: 0 }) }
+    for _ in LANES { lines.push(Line { rows: [], turn: 0, count: 0, bytes: 0, most: 0, lost: 0 }) }
     Inbox {
         shared: Shared.new_mutex(Lines { lines: move lines, parts: [], answers: [], lost: [], is_stopping: false })
         bell: std.sync.Channel.new<bool>(1)
@@ -141,25 +153,74 @@ pub fn Inbox.tell_at(inbox: Inbox, move news: News, came_ns: u64) -> Told {
 
 priv fn put_letter(mut all: Lines, lane: Lane, limit: Limit, move letter: Letter) -> Told {
     if all.is_stopping { return .Closed }
-    let line = lane.place()
+    let gone: Vec<u64> = []
+    let is_taken = all.lines[lane.place()].put(limit, letter, mut gone)
+    for ticket in gone { if all.lost.len() < MOST_LOST { all.lost.push(ticket) } }
+    if is_taken { .Taken } else { .Full }
+}
+
+/// What a row takes of a queue, by its messages and their bytes.
+priv fn Row.weight(row: Row, limit: Limit) -> u64 { row.letters.len() * (limit.bytes / limit.messages) + row.bytes }
+
+/// Adds a message. If there is no room, whoever has the most loses one: the oldest, or in a queue that keeps those the
+/// last one. Then the sender of a lost message hears of it by its ticket. Only if that is the sender of this message, too,
+/// may it be refused.
+priv fn Line.put(mut line: Line, limit: Limit, move letter: Letter, mut gone: Vec<u64>) -> bool {
+    let from = letter.news.peer
     let size = letter.news.size
-    if size > limit.bytes { return .Full }
-    if !limit.loses_oldest {
-        if all.lines[line].letters.len() >= limit.messages || all.lines[line].bytes + size > limit.bytes {
-            all.lines[line].lost += 1
-            return .Full
+    if size > limit.bytes { return false }
+    while line.count >= limit.messages || line.bytes + size > limit.bytes {
+        let (own, most, at) = (0u64, 0u64, 0u64)
+        for i in 0..line.rows.len() {
+            let weight = line.rows[i].weight(limit)
+            if line.rows[i].from == from { own = weight }
+            if weight > most || weight == most && line.rows[i].from == from {
+                most = weight
+                at = i
+            }
+        }
+        line.lost += 1
+        if own == most && !limit.loses_oldest { return false }
+        let old = if limit.loses_oldest { line.rows[at].letters.pop_front() } else { line.rows[at].letters.pop_back() }
+        let .Some(letter) = old else { return false }
+        line.take_out(at, letter)
+        if !letter.is_judged { gone.push(letter.news.ticket) }
+    }
+    let place = match line.rows.find_index({ row => row.from == from }) {
+        .Some(i) => i,
+        .None => {
+            line.rows.push(Row { from, letters: std.VecDeque.new(), bytes: 0 })
+            line.rows.len() - 1
         }
     }
-    while all.lines[line].letters.len() >= limit.messages || all.lines[line].bytes + size > limit.bytes {
-        let .Some(old) = all.lines[line].letters.pop_front() else { break }
-        all.lines[line].bytes -= old.news.size
-        if !old.is_judged && all.lost.len() < MOST_LOST { all.lost.push(old.news.ticket) }
-        all.lines[line].lost += 1
-    }
-    all.lines[line].bytes += size
-    all.lines[line].letters.push_back(move letter)
-    all.lines[line].most = std.num.max<u64>(all.lines[line].most, all.lines[line].letters.len())
-    .Taken
+    line.rows[place].bytes += size
+    line.rows[place].letters.push_back(move letter)
+    line.count += 1
+    line.bytes += size
+    line.most = std.num.max<u64>(line.most, line.count)
+    true
+}
+
+/// Counts a message that has left a row, which goes when it is empty.
+priv fn Line.take_out(mut line: Line, at: u64, letter: Letter) {
+    line.rows[at].bytes -= letter.news.size
+    line.bytes -= letter.news.size
+    line.count -= 1
+    if !line.rows[at].letters.is_empty() { return }
+    let _ = line.rows.try_remove(at)
+    if line.turn > at { line.turn -= 1 }
+}
+
+/// Takes the oldest message of the row whose turn it is.
+priv fn Line.next(mut line: Line) -> Option<Letter> {
+    if line.rows.is_empty() { return .None }
+    if line.turn >= line.rows.len() { line.turn = 0 }
+    let at = line.turn
+    let .Some(letter) = line.rows[at].letters.pop_front() else { return .None }
+    // If the row goes, the next one comes to its place.
+    line.turn = at + 1
+    line.take_out(at, letter)
+    .Some(letter)
 }
 
 priv fn Lane.place(lane: Lane) -> u64 {
@@ -212,14 +273,13 @@ pub fn Inbox.answers(inbox: Inbox) -> Vec<Answer> { Shared.with_mutex(inbox.shar
 /// The messages that were pushed out since the last call, by their tickets.
 pub fn Inbox.lost_tickets(inbox: Inbox) -> Vec<u64> { Shared.with_mutex(inbox.shared) { mut all => std.mem.take(mut all.lost) } }
 
-/// Takes the oldest messages of a queue, at most so many.
+/// Takes messages of a queue, at most so many: one of each sender in turn, and the oldest of each first.
 pub fn Inbox.take(inbox: Inbox, lane: Lane, most: u64) -> Vec<Letter> {
     let line = lane.place()
     Shared.with_mutex(inbox.shared) { mut all =>
         let found: Vec<Letter> = []
         while found.len() < most {
-            let .Some(letter) = all.lines[line].letters.pop_front() else { break }
-            all.lines[line].bytes -= letter.news.size
+            let .Some(letter) = all.lines[line].next() else { break }
             found.push(move letter)
         }
         found
@@ -232,7 +292,7 @@ pub fn Inbox.next_part(inbox: Inbox) -> Option<Part> { Shared.with_mutex(inbox.s
 pub fn Inbox.has_any(inbox: Inbox, lanes: [Lane]) -> bool {
     Shared.with_mutex(inbox.shared) { mut all =>
         let found = false
-        for lane in lanes { if !all.lines[lane.place()].letters.is_empty() { found = true } }
+        for lane in lanes { if all.lines[lane.place()].count > 0 { found = true } }
         found
     }
 }
@@ -247,7 +307,7 @@ pub fn Inbox.report(inbox: Inbox, lane: Lane) -> LaneReport {
     let line = lane.place()
     Shared.with_mutex(inbox.shared) { mut all =>
         let it = all.lines[line]
-        LaneReport { waiting: it.letters.len(), bytes: it.bytes, most: it.most, lost: it.lost }
+        LaneReport { waiting: it.count, bytes: it.bytes, most: it.most, lost: it.lost }
     }
 }
 

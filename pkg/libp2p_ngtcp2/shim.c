@@ -98,7 +98,7 @@ typedef struct {
     uint64_t handshake;
     uint64_t idle;
     uint64_t keep_alive;
-    uint64_t memory; /* How many bytes ngtcp2 may keep for a connection. */
+    uint64_t memory; /* How many bytes may be kept for a connection. */
     uint8_t secret[32];
 } lq_settings;
 
@@ -114,7 +114,7 @@ typedef struct {
     uint64_t streams; /* How many streams this side may open now. */
     uint64_t patience; /* The time after which a packet without an answer is sent again. */
     uint64_t code;    /* Why it has ended, as the frame says that closes it. */
-    uint64_t memory;  /* How many bytes ngtcp2 keeps for it. */
+    uint64_t memory;  /* How many bytes are kept for it. */
     uint32_t is_done; /* The handshake is done. */
     uint32_t is_libp2p; /* Both sides named the protocol libp2p. */
     uint32_t is_application; /* The code is one of libp2p's, not of QUIC's. */
@@ -358,9 +358,10 @@ typedef struct {
 } connection;
 
 /*
- * The memory of ngtcp2. The windows alone don't limit it: whoever leaves a gap behind each byte that
- * they send costs this side about 30 bytes for each byte of a window. If a connection has used up its
- * share, it ends.
+ * The memory of a connection. The windows alone don't limit what ngtcp2 keeps: whoever leaves a gap behind
+ * each byte that they send costs this side about 30 bytes for each byte of a window. If a connection has
+ * used up its share, it ends. What waits to be sent, or for the other side to say that it has it, counts
+ * too: whoever says so of all packets but the first keeps this side from freeing anything.
  */
 typedef struct {
     _Alignas(max_align_t) size_t size;
@@ -403,6 +404,19 @@ static void *other_memory(void *old, size_t size, void *user) {
     memcpy(new, old, before < size ? before : size);
     less_memory(old, user);
     return new;
+}
+
+/* How many more bytes of this side may be kept. A quarter of the share is left for ngtcp2, so that a stream
+ * has to wait then, and the connection goes on. None if a new piece isn't worth it. */
+static size_t room_left(const connection *c) {
+    size_t most = c->most_used - c->most_used / 4;
+    size_t left = c->used < most ? most - c->used : 0;
+    return left < sizeof(piece) + LEAST_PIECE ? 0 : left - sizeof(piece);
+}
+
+static void free_piece(connection *c, piece *old) {
+    c->used -= sizeof(piece) + old->room;
+    free(old);
 }
 
 static int add_event(connection *c, uint64_t kind, int64_t id, uint64_t value, uint64_t size) {
@@ -483,7 +497,7 @@ static void free_stream(connection *c, stream *s) {
     stop_stream(c, s);
     while (s->first != NULL) {
         piece *next = s->first->next;
-        free(s->first);
+        free_piece(c, s->first);
         s->first = next;
     }
     if (s->next != NULL) s->next->previous = s->previous;
@@ -564,14 +578,14 @@ static int on_data(ngtcp2_conn *quic, uint32_t flags, int64_t id, uint64_t offse
 }
 
 static int on_acked(ngtcp2_conn *quic, int64_t id, uint64_t offset, uint64_t size, void *user, void *of_stream) {
+    connection *c = user;
     stream *s = of_stream;
     (void)quic;
     (void)id;
-    (void)user;
     if (s == NULL) return 0;
     while (s->first != NULL && s->first->end <= offset + size) {
         piece *next = s->first->next;
-        free(s->first);
+        free_piece(c, s->first);
         s->first = next;
         if (next == NULL) s->last = NULL;
     }
@@ -997,12 +1011,16 @@ int64_t lq_open(connection *c) {
 }
 
 /* Copies bytes to the end of a stream, where they stay. Gives how many. */
-static size_t keep(stream *s, const uint8_t *bytes, size_t size) {
+static size_t keep(connection *c, stream *s, const uint8_t *bytes, size_t size) {
     piece *last = s->last;
     if (last == NULL || last->size == last->room) {
         size_t room = size < LEAST_PIECE ? LEAST_PIECE : size;
+        size_t left = room_left(c);
+        if (left == 0) return 0;
+        if (room > left) room = left;
         last = malloc(sizeof(piece) + room);
         if (last == NULL) return 0;
+        c->used += sizeof(piece) + room;
         last->next = NULL;
         last->end = s->pushed;
         last->size = 0;
@@ -1034,7 +1052,7 @@ int64_t lq_push(connection *c, int64_t id, const uint8_t *bytes, size_t size, ui
     fits = waiting >= MOST_AHEAD ? 0 : (size_t)(MOST_AHEAD - waiting);
     if (fits > size) fits = size;
     while (taken < fits) {
-        size_t more = keep(s, bytes + taken, fits - taken);
+        size_t more = keep(c, s, bytes + taken, fits - taken);
         if (more == 0) break;
         taken += more;
     }
@@ -1043,7 +1061,8 @@ int64_t lq_push(connection *c, int64_t id, const uint8_t *bytes, size_t size, ui
     return (int64_t)taken;
 }
 
-/* How many bytes of a stream are in no packet yet, and how many more the other side takes on it. */
+/* How many bytes of a stream are in no packet yet, and how many more may be sent on it now: what the other side
+ * takes, or nothing if there is no room to keep them. */
 uint64_t lq_waiting(connection *c, int64_t id, uint64_t *room) {
     stream *s = ngtcp2_conn_get_stream_user_data2(c->quic, id);
     uint64_t all;
@@ -1052,6 +1071,7 @@ uint64_t lq_waiting(connection *c, int64_t id, uint64_t *room) {
     *room = ngtcp2_conn_get_max_stream_data_left2(c->quic, id);
     all = ngtcp2_conn_get_max_data_left2(c->quic);
     if (all < *room) *room = all;
+    if (room_left(c) == 0) *room = 0;
     return s->pushed - s->sent;
 }
 

@@ -1,0 +1,148 @@
+/// How often others may call. Each call costs this side a handshake, whatever comes of it, so whoever calls
+/// again and again could keep the node busy with nothing else.
+///
+/// The numbers for one address are those of go-libp2p.
+namespace libp2p
+
+/// `burst` at once, and one more each `every` milliseconds.
+@derive(Copy)
+pub struct Rate {
+    pub every: u64
+    pub burst: u64
+}
+
+/// Counts something at `now` if there is room for it. `free_at` is when the whole burst is free again.
+pub fn Rate.takes(rate: Rate, mut free_at: u64, now: u64) -> bool {
+    let next = std.num.max<u64>(free_at, now) + rate.every
+    if next - now > rate.burst * rate.every { return false }
+    free_at = next
+    true
+}
+
+@derive(Copy)
+pub struct CallLimits {
+    /// For one address of IPv4, or one network of 2^64 addresses of IPv6.
+    pub of_one: Rate = Rate { every: 5_000, burst: 16 }
+    /// For 256 addresses of IPv4 that belong together, or 2^80 of IPv6.
+    pub of_network: Rate = Rate { every: 500, burst: 64 }
+    /// For everybody together.
+    pub of_all: Rate = Rate { every: 20, burst: 128 }
+    /// So many of the last burst are only for those who haven't called lately.
+    pub kept: u64 = 32
+    /// Whether programs on this machine only have the limit for all.
+    pub trusts_loopback: bool = true
+}
+
+/// Addresses that may belong to one user.
+@derive(Copy, Eq)
+pub struct Area {
+    priv bytes: [u8; 8]
+    /// How many of the bytes count, and whether they are of IPv6.
+    priv size: u8
+    priv is_v6: bool
+}
+
+impl std.SipHash for Area {
+    fn sip_hash(area: Self, key: std.crypto.SipKey) -> u64 {
+        let text: [u8; 10] = [0; 10]
+        let _ = std.slice.copy_bytes(mut text, area.bytes)
+        text[8] = area.size
+        text[9] = if area.is_v6 { 1 } else { 0 }
+        key.hash13(text)
+    }
+}
+
+priv fn area(bytes: [u8], is_v6: bool) -> Area {
+    let all: [u8; 8] = [0; 8]
+    let _ = std.slice.copy_bytes(mut all, bytes)
+    Area { bytes: all, size: bytes.len().to_u8(), is_v6 }
+}
+
+/// The address of IPv4 in one of IPv6, as a socket that takes both gives it.
+priv fn mapped(ip: std.sys.Ipv6Addr) -> Option<[u8; 4]> {
+    let bytes = ip.octets()
+    if !bytes[..12].eq([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]) { return .None }
+    let four: [u8; 4] = [0; 4]
+    let _ = std.slice.copy_bytes(mut four, bytes[12..])
+    .Some(four)
+}
+
+/// The four bytes of an address of IPv4, however it is written.
+priv fn four_of(address: std.sys.SocketAddr) -> Option<[u8; 4]> {
+    match address {
+        .V4 { ip, .. } => .Some(ip.octets()),
+        .V6 { ip, .. } => mapped(ip),
+    }
+}
+
+/// An address of IPv4, or the 2^64 of IPv6 that everybody has who has one.
+pub fn Area.of_one(address: std.sys.SocketAddr) -> Area {
+    if four_of(address) is .Some(four) { return area(four, false) }
+    let .V6 { ip, .. } = address else { return area([], true) }
+    area(ip.octets()[..8], true)
+}
+
+/// The 256 addresses of IPv4, or the 2^80 of IPv6, that an address is one of. Whoever rents some mostly gets them from
+/// one such network.
+pub fn Area.of_network(address: std.sys.SocketAddr) -> Area {
+    if four_of(address) is .Some(four) { return area(four[..3], false) }
+    let .V6 { ip, .. } = address else { return area([], true) }
+    area(ip.octets()[..6], true)
+}
+
+/// Whether an address is on this machine.
+pub fn is_loopback(address: std.sys.SocketAddr) -> bool {
+    if four_of(address) is .Some(four) { return four[0] == 127 }
+    let .V6 { ip, .. } = address else { return false }
+    ip.octets()[..].eq([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+}
+
+/// Whether an address is on this machine or in a network that has no addresses of the internet.
+pub fn is_private(address: std.sys.SocketAddr) -> bool {
+    if is_loopback(address) { return true }
+    if four_of(address) is .Some(four) {
+        return four[0] == 10 || four[0] == 172 && four[1] >= 16 && four[1] < 32 || four[0] == 192 && four[1] == 168 || four[0] == 169 && four[1] == 254
+            || four[0] == 100 && four[1] >= 64 && four[1] < 128
+    }
+    let .V6 { ip, .. } = address else { return false }
+    let first = ip.octets()[0]
+    first & 0xfe == 0xfc || first == 0xfe && ip.octets()[1] & 0xc0 == 0x80
+}
+
+/// Who has called lately. Those who were turned away aren't counted, so there can't be many.
+pub struct Calls {
+    pub limits: CallLimits
+    /// When the whole burst of an area is free again.
+    priv areas: std.SecureMap<Area, u64>
+    priv all: u64
+    /// When those who haven't called lately were last forgotten.
+    priv cleaned: u64
+}
+
+/// How often they are forgotten, in milliseconds.
+priv const CLEAN_EVERY: u64 = 10_000
+
+pub fn Calls.new(limits: CallLimits, key: std.crypto.SipKey) -> Calls { Calls { limits, areas: std.SecureMap.with_key(key), all: 0, cleaned: 0 } }
+
+/// Counts a call at some time in milliseconds. If the answer is no, nothing more should be done for the call.
+pub fn Calls.takes(mut c: Calls, from: std.sys.SocketAddr, now: u64) -> bool {
+    if now >= c.cleaned + CLEAN_EVERY {
+        c.cleaned = now
+        c.areas.retain { _, free_at => free_at > now }
+    }
+    let limits = c.limits
+    if limits.trusts_loopback && is_loopback(from) { return limits.of_all.takes(mut c.all, now) }
+    let (one, network) = (Area.of_one(from), Area.of_network(from))
+    let of_one = c.areas.get_cloned(one) ?? 0
+    let of_network = c.areas.get_cloned(network) ?? 0
+    let is_new = of_one <= now
+    if !limits.of_one.takes(mut of_one, now) || !limits.of_network.takes(mut of_network, now) { return false }
+    let of_all = Rate { every: limits.of_all.every, burst: if is_new { limits.of_all.burst } else { limits.of_all.burst.saturating_sub(limits.kept) } }
+    if !of_all.takes(mut c.all, now) { return false }
+    c.areas.insert(one, of_one)
+    c.areas.insert(network, of_network)
+    true
+}
+
+/// How many areas are remembered.
+pub fn Calls.len(c: Calls) -> u64 { c.areas.len() }
