@@ -430,6 +430,8 @@ The `Front` has the peers, `sync.Sync` and the topics. It touches neither a sock
 
 A peer is asked for its status once a minute. In between, only gossip says that there is something new. If none comes and the head is late, that isn't enough: a minute is five slots of 12 s, or ten of 6 s, and the statuses of the last minute say that nothing is missing. So once two slots in a row have no block and half of the second is over, the four peers whose statuses are the oldest are asked early, and none within five seconds of its last one, since others answer five in 15 seconds. If they have nothing newer either, the next four are asked after 10, 20 and 40 seconds (12, 24 and 48 with slots of 12 s), and then nobody is before it is due. A new head begins this anew. So a chain that stands still for all costs up to 16 questions more for each head, and the node says all the time that it is synced. If peers get further only after that, it can take a minute to find out.
 
+In private networks with slots of 2 s, one node was built so that it follows no topic, was away for two epochs and came back. In three runs before this it was 13 to 14 slots behind on average and 30 at most, and nearly always said that it was synced. In three with it, it was 1.1 to 1.2 behind on average and 3 at most. With gossip, there was no difference.
+
 | What | Most |
 |---|---|
 | Peers | the target and a quarter more |
