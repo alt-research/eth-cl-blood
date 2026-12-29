@@ -279,16 +279,16 @@ The chain takes one thing at a time and then starts from the top of this table a
 |---|---|---|
 | Answers of the other tasks | as many as were asked for | can't happen |
 | Whatever comes from our own validators | 1,024 | refused |
-| Blocks | 64, 64 MiB | refused |
-| Payloads | 64, 128 MiB | refused |
-| Columns | 1,024, 128 MiB | refused |
+| Blocks | 64, 64 MiB | whoever has sent most of them loses the newest |
+| Payloads | 64, 128 MiB | the same |
+| Columns | 1,024, 128 MiB | the same |
 | Parts of a search by `sync` | 4 | refused |
-| Votes of the payload committee | 2,048 | the oldest goes |
-| Aggregates | 4,096 | the oldest goes |
-| Single votes | 16,384 | the oldest goes |
+| Votes of the payload committee | 2,048 | the oldest goes of whoever has sent most of them |
+| Aggregates | 4,096 | the same |
+| Single votes | 16,384 | the same |
 | All others | 1,024 | refused |
 
-The last four take turns, and give a batch each. New votes are worth more than old ones, so the old ones go.
+The last four take turns, and give a batch each. New votes are worth more than old ones, so the old ones go. Within a queue the peers take turns, too, and a peer whose message would be the one to go is told that the queue is full. So a peer that sends thousands holds up only itself.
 
 ### What waits
 
@@ -303,7 +303,7 @@ The last four take turns, and give a batch each. New votes are worth more than o
 
 A block only waits if its proposer has signed it. What is missing is said once with `Event.Need`, and `Event.Lost` says that nobody waits for it any more.
 
-If there is no room, what matters least goes: first what strangers have sent and nobody can place, then what was asked for and can't be placed, then blocks whose chain starts at a known one. Those that can be added now, and those from a search, stay. So nobody can push out a right block with made-up ones.
+If there is no room, what matters least goes: first what strangers have sent and nobody can place, then what was asked for and can't be placed or is from the validator whose turn it is in the head's chain, then blocks whose chain starts at a known one. Those that can be added now, and those from a search, stay. Among what matters equally little, whoever has sent the most gives something up. So nobody can push out a right block with made-up ones, also not with signed ones from many validators.
 
 One validator can sign as many blocks as it likes that build on nothing known. So only two of each validator wait. What builds on a wrong block is refused, but not remembered, since nobody has checked who made it. A column from the network whose block isn't here isn't checked before the block comes, because anyone can make up a header with cells that fit.
 
@@ -313,7 +313,7 @@ A wrong signature says nothing about a block's root, since anyone can put one th
 
 Votes for a block's payload wait until the execution client has called that payload valid. Without a client, or while it catches up, nobody can say so. Then these votes count for this node's own head, since that goes on with such payloads, too, but they aren't passed on. Until December 28, 2026 they were lost after a slot. On a test network, a node without a client then had another head than all others at the end of one slot in 133.
 
-Votes that come before their block wait for it, at most 4,096 of them for two slots. The verdict on 1,024 of these stays open, so the network passes them on once the block is there. For those beyond that it is `Ignore` at once. Before, all early votes were ignored: of the messages of a slot whose block came after 3.4 seconds, this node passed on one in five.
+Votes that come before their block wait for it, at most 4,096 of them for two slots. The verdict on 1,024 of these stays open, 256 of them from one peer, so the network passes them on once the block is there. For those beyond that it is `Ignore` at once. Before, all early votes were ignored: of the messages of a slot whose block came after 3.4 seconds, this node passed on one in five.
 
 ### What the other parts see
 
@@ -375,12 +375,12 @@ The `Front` has the peers, `sync.Sync` and the topics. It touches neither a sock
 | Peers | the target and a quarter more |
 | Of these, peers that the node has chosen itself | at least a fifth of the target, as long as it knows enough nodes |
 | Connections that are being made | 16 |
-| Nodes that are remembered | 4,096: the one goes that was away most often |
+| Nodes that are remembered | 4,096, 8 of them at an address and 64 in a network. One goes that others have only named, before one that has answered, and that before one that was a peer. Every second call is for one that isn't only named |
 | Messages that wait for the chain's word | 32,768 |
 | Pings, statuses and metadata for one peer | four times the quota of `libp2p.reqresp`, then a refusal, and a goodbye once it is half a minute ahead |
-| Answers from the disk at the same time | 128 |
+| Answers from the disk at the same time | 512, which take turns by their peers. If there are more, the peer with the most gives one up |
 | Bytes of one answer that are on their way | 256 KiB, or one chunk |
-| Lines about wrong messages | 3 in a slot |
+| Lines in a slot about wrong messages, wrong blocks and peers | 3, 8 and 8, and one with the number of others |
 
 The `Server` sends the next chunks of an answer when the network says that the peer has taken the last ones. In a test, a peer that takes 150 KB in a second gets all of 128 blocks of 100 KB. The test fails if that takes a tenth and a second longer than the peer needs. How much a peer may ask for in a time follows the quotas of `libp2p.reqresp`. Each request counts, also one that finds nothing, and whoever is ahead by more than ten seconds is refused.
 
@@ -766,6 +766,89 @@ In Blood, a sum that doesn't fit into 64 bits stops the program, in finished pro
 
 It ran over all forks with the minimal preset: 3,225 operations, 740 tests with blocks and 1,816 with gossip messages, with 8.1 million numbers. None stopped it. Of four sums that we left unguarded on purpose, it noticed two. The other two come after a comparison that a single number doesn't pass. So it can't show that there are no such places. It doesn't try two numbers at once, it leaves out the middle of long messages, and it doesn't change the slot of a whole block, which fork choice compares with the clock before the state moves on to it.
 
+## What others can take, and where it ends
+
+Whatever comes from outside costs something before anybody knows if it is of use. So each thing has a limit for one peer or address, and one for all together. Three rules decide who gets what:
+
+- Whoever has the most gives something up if there is no room, but never so that the newcomer would then have more than they. So nobody can fill all places, and a newcomer can't push out somebody who has little.
+- What has to be answered at once, such as calls and packets, is limited in time: so many at once, and then so many in a second.
+- What the node needs next for itself always finds room.
+
+An address is one of IPv4, or the first 64 bits of one of IPv6. A network is the first 24 or 48 bits. Addresses in private networks and this machine's own have no limit for their network.
+
+| What | One peer or address | All together | Beyond that |
+|---|---|---|---|
+| **Calls** | | | |
+| New calls, over TCP and QUIC together | 16 at once and one in 5 s; a network 64 and 2 in a second | 128 and 50 in a second, of which 32 are for addresses that haven't called lately | closed before any key is used. A call over QUIC first has to prove its address if many come |
+| Connections | 8, and 16 of a network | 200, 32 of them getting ready. The node sets the first number to one and a half times its target and 32 | a new one is refused; of those getting ready, the oldest of the address with the most goes |
+| Peers | | the target and a quarter more. A fifth of the target is for those that the node has called | goodbye |
+| Memory of ngtcp2 | 16 MiB | 256 MiB | the connection with the most is closed |
+| Streams that a peer opens | 128 | | refused, or the connection ends |
+| Bytes that nobody has read yet | 32 MiB over TCP, 8 MiB over QUIC | | no more room is given |
+| **Discovery** | | | |
+| Packets | 50 in a second, 100 at once | those beyond 8,192 addresses share 500 in a second | dropped before they are decrypted |
+| Sessions, challenges, questions of ours | 16 questions for an address, 8 for a node | 1,000, 1,024 and 256 | the oldest goes |
+| Table | 2 of a network in a bucket, 10 in all | 26 in each of 256 buckets | not taken |
+| Nodes that are remembered | 8 at an address, 64 in a network | 4,096 | first one goes that is only known by name, then one that has answered, then one that was a peer |
+| **Gossip** | | | |
+| Messages without a verdict | a quarter | 4,096, 128 MiB; votes leave a quarter of the places and half of the bytes to others | not taken |
+| Messages of no use | 32 MiB, and 4 MiB in a second | 128 MiB, and 32 MiB in a second | nothing of that peer is unpacked for a while |
+| RPCs that have begun | 12 MB | 128 MiB | the peer that began first goes |
+| Messages that wait for a peer | 32 MiB, 2 s | 128 MiB are kept | dropped |
+| Ids announced, refused | 5,000 and 1,000 in 0.7 s | | passed over |
+| Ids that are known | | 1,000,000, two epochs | the oldest go |
+| Topics | | 1,024, only those that exist | passed over |
+| **Requests** | | | |
+| Requests at once | 2 of a kind | | refused |
+| What they ask for | in 10 s: 128 blocks, 896 blobs, 16,384 columns; in 15 s: 5 statuses | | has to wait up to 10 s, then refused |
+| Answers from the disk | whoever has the most gives up the last one | 512 at the same time, in turn | refused |
+| Bytes of answers that wait | 32 MiB | 512 MiB, 2 MB of which are there for each peer | the answer waits, and a stream that takes less than 64 KiB in 10 s ends |
+| Pings, statuses and metadata | four times the quota | 4,096 errands | refused, then goodbye |
+| **What the chain takes** | | | |
+| Queues | the peers take turns, and whoever has the most loses a message if one is full | [see above](#which-message-comes-first) | |
+| Blocks that wait | 2 of a validator; whoever has the most gives one up | 64, 64 MiB | |
+| Payloads that wait | 2 for a block | 64, 128 MiB | |
+| Columns that wait for a block | whoever has the most gives one up | 512, 128 for a block, 64 MiB, 64 blocks | |
+| Votes that wait, and those whose verdict is open | 256 open ones | 4,096 and 1,024 | `Ignore` |
+| Blocks that votes ask for | 4, one of which is always possible | 64 in a slot | not looked for |
+| **Search** | | | |
+| Names that peers give | 8 | 64 | whoever has the most gives one up |
+| Bytes of answers | 16 MiB for one, 2 requests at once | 256 MiB, 128 of them for single blocks, and 96 requests | nobody is asked |
+| Checkpoint server | | 1 GiB for a state, 32 MiB for a block | the start fails |
+| **Pools** | | | |
+| Votes, their data, their sums | | 256 MiB with signatures of their own, 256 in a slot, 16 for a committee | not taken |
+| Bids, answers about payloads, groups of the sync committee, in a slot | | 64, 64, 256 | not taken |
+| Exits, changes of credentials, slashings of proposers and attesters | | 16,384, 16,384, 1,024, 64 | not taken |
+| **Beacon API** | | | |
+| Clients, listeners | | 256, 64 | whoever takes more than 2 s for a request, or 20 s to read, goes first |
+| A head | 16 KiB, 100 fields, 10 s | | refused |
+| A body | nothing, 8 MiB, or 32 MiB for a block, by the path | 256 MiB | a slow one goes first |
+| Answers | 64 KiB in each second at least | 1 GiB, 4 MiB of events for a listener | cut off |
+| Requests that wait for a worker | | 256 | 503 |
+| Web pages from elsewhere | none | | 403 |
+| The key manager | the same, 64 MiB of bodies | 32 clients, no listeners, 16 requests that wait | the same |
+| **Execution client** | three tries for a question, and as long for each as its specs say | 64 questions, 256 MiB | the payload stays unchecked for now |
+| **Builders** | | 65,536 registered validators, 64 hosts, 16 blocks whose payloads are awaited, 16 that wait to be sent | the oldest goes, or the new one isn't taken |
+| **Disk** | 1 GiB for a record | blocks, blobs and columns stay as long as the specs want them to be given to others, and [states](#states) as said below. Only what was checked is written | |
+| **Log** | 4 KiB for a line, only printable ASCII | in a slot 3 lines about wrong messages, 8 about blocks, 8 about peers, and how many more there were | counted |
+
+Some numbers from tests with peers of our own on one machine, before and after there were such limits:
+
+| | Before | After |
+|---|---|---|
+| Handshakes over TCP that one address gets with 2,000 calls in 20 s | 2,000 | 19 |
+| The same over QUIC | 2,000 | 31 |
+| Those that 40 addresses get with 4,000 calls | 4,000 | 1,128 at most |
+| Honest newcomers that get through meanwhile | | 20 of 20 |
+| Memory that 200 connections over QUIC can take | 3.2 GB | 256 MiB |
+| Honest nodes left in the book after 12,288 made-up records | 0 of 200 | 200 of 200 |
+| Time for 100 copies of a message of 10 MB, 469 KB when packed | 893 ms | 60 ms |
+| Lines about 100 wrong blocks that come within five slots | 100 | 41 |
+
+A call costs this side about 0.18 ms over TCP and 0.36 over QUIC. So before, 2,800 calls in a second kept a thread busy.
+
+What isn't limited: packets for discovery from many made-up addresses are looked at until the system drops them. Only that one task suffers. Whoever has thousands of addresses in many networks still gets a part of the places for each.
+
 ## Payloads
 
 A consensus client can check a payload's hash without running it, and has to before it asks the execution client. `payload_hash` computes the header of the payload's block and the roots of its two tries. All items of such a trie are known at once, so it is never built: the keys are sorted, and each node is made from its part of the list.
@@ -924,7 +1007,7 @@ The slots before the oldest block that anyone gave may be empty, or somebody hid
 
 ### Single blocks
 
-A name costs nothing, and anyone can make up many. So a peer can begin 8 searches, all together 64, whoever named a block is asked first, and nobody is asked for a name again for 30 seconds after four peers didn't have it. A search goes back 32 blocks. A longer branch is looked for from the last final block on.
+A name costs nothing, and anyone can make up many. So a peer can begin 8 searches, all together 64, and if there are so many, one of the peer with the most ends for one of a peer with fewer. What the node needs itself always finds a place. Whoever named a block is asked first, and nobody is asked for a name again for 30 seconds after four peers didn't have it. A search goes back 32 blocks. A longer branch is looked for from the last final block on.
 
 ### If it stands still
 
@@ -995,7 +1078,7 @@ A node that starts from a checkpoint fills in the blocks before it from above. A
 
 Each step is on disk before the next one begins:
 
-1. A new file gets its content under a name that ends with `.part`, then `fsync`, then `rename`, then `fsync` of its folder. Only then is it used.
+1. A new file gets its content under a name that ends with `.part`, then `fsync`, then `rename`, then `fsync` of its folder. Only then is it used. When the node makes its folder, all folders above it are synced, too, as far as it may open them.
 2. A batch goes to the end of its log, then `fsync`, then it is reported as stored.
 3. The finalized checkpoint is on disk before anything goes because of it.
 4. A pack is on disk before the log goes that it was made from. If a crash brings the log back, the pack's higher number says that it isn't needed.
@@ -1117,10 +1200,11 @@ One task looks after all connections, and none of them can hold it up, since it 
 
 What a stranger can send has limits, all of them in `Settings`:
 
-- **Room.** 256 connections, 64 of them listeners; 16 KiB for a head; 8 MiB for most bodies and 32 MiB for blocks with blobs; 256 MiB for all bodies that are on their way in or whose requests have no answer yet, and 1 GiB for answers that are being collected or on their way out. If there are too many clients, those that have been silent for two seconds go first.
+- **Room.** 256 connections, 64 of them listeners; 16 KiB for a head; 8 MiB for most bodies and 32 MiB for blocks with blobs; 256 MiB for all bodies that are on their way in or whose requests have no answer yet, and 1 GiB for answers that are being collected or on their way out. If there are too many clients, whoever takes longest goes first: one that has been silent for two seconds, that has sent half a request for as long, or that hasn't read its answer for 20. If there are too many bodies, one that is on its way for more than two seconds goes.
 - **Time.** 10 seconds for a head. Bodies and answers get 20 seconds and then have to move at 64 KiB per second, or at 512 KiB per second if they keep a worker.
 - **Form.** Two lengths, a length beside chunks, spaces in the names of fields, or a bare line feed end the connection, for these are how requests are smuggled past others. An answer that fails halfway is cut off, so nobody takes it for a whole one.
 - **Names.** The server listens on 127.0.0.1 unless told otherwise, and can be given the only names that it may be called by. That keeps out web pages whose own name leads to this machine. A page can also send plain forms anywhere without asking, so a body has to say that it is JSON or SSZ.
+- **Web pages.** Browsers say which page a request comes from. If that isn't a page of this server, the answer is 403, before the request does anything. The page couldn't read the answer anyway, but making it takes time. All servers do that, the key manager as well as the node, for 127.0.0.1, `::1` and all other addresses.
 
 Listeners get each event once it is there, and a comment every 15 seconds. One for whom 4 MiB wait is cut off, and the others notice nothing. `Remote.stop` lets the answers that are being made go out, for at most 5 seconds.
 
@@ -1237,12 +1321,13 @@ All but `Node` and `Service` are values that get bytes and the time and give byt
 - A buffer for more than 64 KiB of which less than a quarter is in use gives the rest back. Each connection looks at that every 700 ms, so a long message costs its room only while it is there.
 - A peer may have two requests of a kind open, and as many of ours. After ten seconds without progress a request has failed.
 - At most 32 MiB of responses wait for a slow reader, and one more chunk, however many it has asked for, and 512 MiB for all peers together. 128 MiB of these go to whoever comes first, and each of 200 peers has 2 MB for itself, which nobody else can use up. A caller hears of a request, and after each chunk of the next ones, once there is room for 1.5 MB of them or for one chunk of any size. What was promised to one stream counts as sent for the peer's others, so none of them can take the room of a chunk that was asked for, and they take turns. Who doesn't wait may find no room. A stream on which so much waits has to take 64 KiB in every ten seconds, or it is given up.
-- 200 connections over both transports together, 32 of them getting ready, and 8 from one address. If somebody new comes when 32 are getting ready, one that came over TCP has to go: the oldest one of the address that has the most of them. So silent sockets keep nobody out. A quarter of the 32 places is always there for QUIC.
+- 200 connections over both transports together, 32 of them getting ready, 8 from one address, and 16 from one network (24 bits of IPv4, 48 of IPv6). An address can call 16 times at once and then once in five seconds, a network four times as often at once and ten times as often after that, and all together 128 times and then 50 times in a second. A quarter of the 128 is there only for addresses that haven't called lately. Whoever calls more often is cut off before any key is used. If somebody new comes when 32 are getting ready, one that came over TCP has to go: the oldest one of the address that has the most of them. So silent sockets keep nobody out. A quarter of the 32 places is always there for QUIC.
 - A peer may begin an RPC of 12 MB, but what has come of all RPCs that aren't whole may have 128 MiB together. Every 700 ms this side looks at that, and as long as it is more, the peer whose RPC began first has to go.
 - 8,192 commands with 64 MiB may wait for a `Service`. Beyond that `tell` gives the command back, and `tell_in_turn` waits for room. `backlog` says how much waits. If nobody takes a node's events, it reads nothing from the network any more, but it still obeys commands: whoever takes the events may be waiting for room for one.
 - `libp2p.reqresp.Limiter` says how long an answer has to wait when a peer asks for more than its quota. The caller has to ask it, since only the caller knows how much an answer will be.
 - Gossip that waits for a peer is limited to 32 MiB and to two seconds, or five for our own messages. After that the peer has it from somebody else. Messages without a verdict and those that are kept for others have 128 MiB each, counted with all copies of them. One peer gets a quarter of the room for a verdict, and votes leave some of it to blocks, payloads and columns. After 30 seconds a message waits no longer.
 - What was announced as longer than its kind can be is refused before anything of it is unpacked.
+- Whether a message is of use is only known once it is unpacked and hashed. So a peer may send 32 MiB of what nobody needs, and 4 MiB more in each second: copies of its own messages, copies that come when the message is long gone, and what gets the verdict `Ignore`. After that, nothing of it is unpacked for a while. If all together have sent 128 MiB of it, those above the average have to wait.
 - If a peer cuts off the stream for this side's gossip, it gets another one and hears again what this side follows. After the fifth time the connection ends.
 
 **One connection for each peer.** If two nodes dial each other at the same time, both keep the one that was dialed by the node with the smaller name. So they agree without a word. A peer that comes a second time in the same direction is turned away, unless it comes over QUIC and was there over TCP.
@@ -1282,17 +1367,17 @@ Not written: exchange of peers through gossipsub, which the consensus layer does
 | `Wire` | A connection over either transport, so that a node can treat all alike |
 | `read_certificate` | Who the peer is, or why its certificate is refused |
 
-**What is trusted.** [ngtcp2](https://github.com/ngtcp2/ngtcp2) 1.27.1 speaks QUIC, and [OpenSSL](https://github.com/openssl/openssl) 3.5.10 does TLS 1.3. `tools/get_quic.sh` builds both without what isn't used. Between them and Blood is `shim.c` in `pkg/libp2p_ngtcp2`, 1,330 lines of C. Bytes are copied at this border in both directions, so C never keeps an address of Blood's memory. Connections and keys are linear values there, and the compiler refuses a program that doesn't free them. The C code decides nothing: it takes any certificate, and Blood refuses it before the next packet goes out. ngtcp2 stops the whole program if one of its own checks fails, which is better than to go on with wrong memory. One such check is that time never goes back, so `shim.c` sees to that.
+**What is trusted.** [ngtcp2](https://github.com/ngtcp2/ngtcp2) 1.27.1 speaks QUIC, and [OpenSSL](https://github.com/openssl/openssl) 3.5.10 does TLS 1.3. `tools/get_quic.sh` builds both without what isn't used. Between them and Blood is `shim.c` in `pkg/libp2p_ngtcp2`, 1,350 lines of C. Bytes are copied at this border in both directions, so C never keeps an address of Blood's memory. Connections and keys are linear values there, and the compiler refuses a program that doesn't free them. The C code decides nothing: it takes any certificate, and Blood refuses it before the next packet goes out. ngtcp2 stops the whole program if one of its own checks fails, which is better than to go on with wrong memory. One such check is that time never goes back, so `shim.c` sees to that.
 
 **Certificates.** Each side shows one certificate that it has signed itself. An extension in it has the key of the node and its signature over the certificate's key. This is read in Blood: DER in its strict form, one certificate of at most 8 KiB, version 3, valid now, its own signature right, libp2p's extension there once and its signature right, no other critical extension, and only the algorithms of TLS 1.3. After that the peer has a name, which has to be the expected one. Peers with keys of other kinds than secp256k1 are named but not taken, since no Ethereum node has one.
 
 **Strangers cost little.** Everything has a limit:
 
-- 200 connections, 32 of them getting ready, and 8 from one address, or from one network of IPv6 (/64). If all places for handshakes are taken, somebody new whose address is right gets that of the oldest one, first from the address that has the most.
+- 200 connections, 32 of them getting ready, and 8 from one address, or from one network of IPv6 (/64). New calls are counted together with those over TCP. An address that hasn't been proved can make this side answer 16 times at once and ten times in a second, all such together. If all places for handshakes are taken, somebody new whose address is right gets that of the oldest one, first from the address that has the most.
 - From 16 open handshakes on, or two from one address, a peer first has to come back with a token, which it only gets if its address is right. For that this side keeps nothing.
 - Before an address has proved itself, it gets at most three times as many bytes as it has sent. A first packet of less than 1,200 bytes gets no answer.
 - A peer may have 128 streams open, 256 KiB on the way on each and 8 MiB on all together, until the caller has used some of it. At most 64 KiB of a stream that aren't sent yet are in C, and the rest waits in Blood. A stream on which so much waits has to take 64 KiB in every ten seconds, or it is given up.
-- ngtcp2 limits the bytes of a stream that come before others, but not in how many pieces, and it keeps 28 bytes for each byte that lies alone. So `shim.c` counts what each connection takes up. One that wants more than 16 MiB is over.
+- ngtcp2 limits the bytes of a stream that come before others, but not in how many pieces, and it keeps 28 bytes for each byte that lies alone. So `shim.c` counts what each connection takes up. One that wants more than 16 MiB is over, and if all together want more than 256 MiB, the one with the most is. What the peer hasn't acknowledged counts, too.
 - A handshake may take ten seconds, and a peer that is silent for 30 seconds is gone.
 - A connection that has ended is remembered for a moment. Packets that still come are answered with the last one again, ever more seldom.
 
