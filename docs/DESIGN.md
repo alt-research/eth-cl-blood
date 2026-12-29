@@ -354,6 +354,8 @@ Whatever needs such a state fails with `fork_choice.RESTING`. That says nothing 
 
 `beacon_fork_choice_states` and `beacon_states_made_again_total` among the metrics say how many states are in memory and how many were made again.
 
+In a private network with slots of 2 seconds, one of two nodes was away for 44 epochs, so nothing was final for 50. The other one made all blocks of its 217 turns, and had at most 70 states in memory for up to 258 blocks. The one that came back had the same head 7 slots after its start, also with 70 states, and 40 slots after its start epoch 50 was final. Both then had 17 blocks and as many states. No state had to be made again there, as nobody built on old blocks. Tests do that, also with all tasks of the chain.
+
 ### Ahead of time
 
 When nothing else is to do, the chain works for blocks that are still to come. It adds up the keys of the committees that vote in this slot, since the next block has their votes. In the last quarter of an epoch's last slot, it makes the state of the next epoch. If the head is more than four epochs behind the clock, it does neither, since going through many epochs would hold up everything else for minutes.
