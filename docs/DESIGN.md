@@ -626,9 +626,9 @@ What is left: a column that comes before its block doesn't ask the client yet, o
 
 Fork choice forgets a block once a later one is final. A node that catches up gets thousands of blocks in a few minutes, and most of them are final before the repair of their columns has its turn. If it is stopped, it forgets what it wanted to repair as well. Until December 29, 2026 these blocks kept their gaps for good, and so did a node whose folder was made with fewer columns.
 
-The disk knows what is missing. So the task for repairs also goes down the final chain (`apps/beacon/gaps.blood`), from its newest block to the oldest whose columns are kept, and makes what a block lacks if it has 64 columns. The walk begins anew with each start of the node. After that, only what has become final since is looked at, before the rest of the older ones. Each block has one attempt in each walk. So one that can't be made whole, because its columns aren't the cells of blobs, is named in the log and passed by.
+The disk knows what is missing. So the task for repairs also goes down the final chain (`apps/beacon/gaps.blood`), from its newest block to the oldest whose columns are kept, and makes what a block lacks if it has 64 columns. The walk begins anew with each start of the node. After that, only what has become final since is looked at, before the rest of the older ones, and at last older blocks that were filled in below the first one. Each block has one attempt in each walk. So one that can't be made whole, because its columns aren't the cells of blobs, is named in the log and passed by.
 
-`Reader.next_gap` finds the blocks. It reads nothing from the disk: which columns a block has is in the index of a pack, or in memory for what came later. A block without columns either has no blobs or lacks them all, and then there is nothing to make them of. With each call it looks at the slots of one file at most, since it holds up all who read meanwhile. A walk over 4,096 blocks without gaps takes 64 calls. In files that aren't packed yet, that is 3 to 4 ms in all and 0.08 ms for the longest call. In packs it is 0.12 ms.
+`Reader.next_gap` finds the blocks. It reads nothing from the disk: which columns a block has is in the index of a pack, or in memory for what came later. A block without columns either has no blobs or lacks them all, and then there is nothing to make them of here (the next section is about those). With each call it looks at the slots of one file at most, since it holds up all who read meanwhile. A walk over 4,096 blocks without gaps takes 64 calls. In files that aren't packed yet, that is 3 to 4 ms in all and 0.08 ms for the longest call. In packs it is 0.12 ms.
 
 All else goes first:
 
@@ -638,11 +638,43 @@ All else goes first:
 
 A column that is found damaged when it is read counts as missing, so it is made again, and with it the file can be packed.
 
-A folder in which every block has only half of the columns takes long: the blocks of a day, with 21 blobs each, keep one thread busy for 17 hours. That is so if a node that had kept 64 columns is told to keep all. Blocks with fewer than 64 have to come from others, and nobody asks for them yet.
+A folder in which every block has only half of the columns takes long: the blocks of a day, with 21 blobs each, keep one thread busy for 17 hours. That is so if a node that had kept 64 columns is told to keep all.
 
 What was made late goes into a new log beside the pack of its slots. Then both become one new pack, which writes the whole file again, however little came. With six blobs in each block, a file has 99 MiB. The repairs of a file come one right after another, so its log rests only when they are done: 20 gaps in one file cost one new pack, 15 MiB that were made and 99 MiB that are written. A gap in each of seven files costs seven. All at once, they took 3.2 s on a network disk for 695 MiB, and nothing else can be stored meanwhile. So only one pack is written again with each tidying, which comes with each new finality, and that takes 0.45 s here (`speed gaps`).
 
 `beacon_final_blocks_repaired_total` counts these blocks. `beacon_reconstructed_blobs_total` counts all blobs that were worked out, so together with the milliseconds it says how long one takes.
+
+#### Final blocks with less than half
+
+Nothing can be made of fewer than 64 columns, so the others have to come from peers. That is so for all old blocks if a node is told to keep more columns than before, and for single ones if files are damaged or gone. A node that keeps fewer than 64 can't make any, so it needs its own from others whenever one is missing. Until December 29, 2026 nobody asked for them.
+
+```
+                 Seek                     Sought                    ColumnsByRoot
+run_repairs <──────────── Desk (chain) ────────────> Front (peers) ───────────────> a peer
+     │  ▲                 ▲    │  ▲                    │   ▲                          │
+     │  └──── Sift ───────┼────┘  └──── Haul ──────────┘   └──────── columns ─────────┘
+     └─── right columns ──┘                 at the end: FilledUp
+```
+
+- **Which blocks** (`apps/beacon/lacking.blood`). The task for repairs has a second walk for them, at most 64 slots and 8 blocks at a time, whose missing columns have 16 MiB at most. One block always fits. It goes from the newest final block to the oldest whose columns others have to keep, counted from the current slot. A block without any column is read from the disk, which says whether it has blobs. From Gloas on, it is passed by if its payload isn't here.
+- **Whom to ask** (`apps/beacon/filling.blood`). Peers that keep some of the missing columns by what they say of themselves, and have blocks from so far back. Of those that are free, the next request goes to the one that was asked for the least so far. A node that keeps at least 64 only asks for as many as half of all needs, and makes the rest. That is less for others to send, and more work here.
+- **What is right.** The columns go to the task for repairs, which has the block on disk. The root and the slot have to be the block's, and until Gloas also the signature in the header, which the root doesn't cover, and the proof that the commitments are in the block. There have to be as many cells as blobs, and all proofs are checked. What is right goes to the disk and isn't sent on.
+
+All else goes first. The front only asks while the node has all that its peers have and searches for nothing, and not in the first 40 % of a slot. If the node falls behind, all these requests are stopped, and they count for nothing. The same happens to the one at a peer from which the search wants columns, since a peer answers two such requests at a time. The task gets a haul or a walk only while no block in fork choice waits for a repair.
+
+At most 4 requests are open, one for each peer, for 4 MiB each and 16 MiB in all with what isn't checked yet. If the first column of all is larger than that, it is asked for alone. An answer has 30 s. After a failure a peer rests for 10 s, then 20 s, and after the third it is left out for these blocks.
+
+It ends like this:
+
+- A peer isn't asked twice for the same column of a block, unless its answer was cut off or it was busy. If nobody is left who may have more, and at least two slots have passed, the block is given up for now.
+- If nothing came for any of up to 8 blocks, the next ones wait for one slot, then two, four and eight.
+- After the last block there is a rest of a slot, and then only what has become final since is looked at. If some blocks were given up, the whole walk begins again after one epoch, and then after two, four and eight. After that, only a new start looks at them again.
+
+Nothing of this is on disk but the columns. A node that is stopped begins with what is still missing.
+
+Whoever sends a column that wasn't asked for, can't be read or is wrong gets the same fault as in the search, so the second time it has to go. An answer that is cut off or refused is a small fault. One without the columns is none: an honest peer may lack them, too, as this node does. If the block can't be read here, nobody is blamed.
+
+`beacon_final_columns_fetched_total` counts these columns, and `beacon_final_blocks_without_columns_total` how often a block was given up. A line in the log says what came for each few blocks.
 
 #### Around a fork
 
@@ -973,6 +1005,7 @@ An address is one of IPv4, or the first 64 bits of one of IPv6. A network is the
 | Columns that wait for a block | whoever has the most gives one up | 512, 128 for a block, 64 MiB, 64 blocks | |
 | Columns that the node makes | nothing: it asks and works only for blocks that are in the chain or lack only their columns | 3 questions and 3 repairs for a block, one block at a time for each, on at most 8 threads and half of all. 64 MiB wait to be sent | the block keeps its gaps |
 | Final blocks that lack columns | nothing: only the disk says which | one block and one blob at a time, on one thread, and one attempt for each after a start. One that waits for a newer block keeps what is done, 28 MiB for 72 blobs | the block keeps its gaps until the next start |
+| Columns of final blocks from others | one request, 4 MiB, and three failures for a few blocks | 4 requests, 16 MiB until they are checked, 8 blocks at a time, 128 answers for each block. Only the disk says which blocks | a request ends after 30 s. The block is given up, and comes again after 1, 2, 4 and 8 epochs, and then with the next start |
 | Votes that wait, and those whose verdict is open | 256 open ones | 4,096 and 1,024 | `Ignore` |
 | Blocks that votes ask for | 4, one of which is always possible | 64 in a slot | not looked for |
 | What waits for a state that has to be made again | 8 blocks, 8 payloads, 256 votes | 32 blocks, 2,048 votes, 8 MiB of them, and the states that [fork choice makes again](#states-that-rest) in an epoch | the last one goes of whoever has most of them |
