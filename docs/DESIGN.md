@@ -431,6 +431,8 @@ Since then the node drops states and checks a block's signatures while it applie
 | Most memory | 2.1 GB, for a moment when a state was stored as a difference from the last one that is whole |
 | States in memory, with up to 91 blocks | 61 to 66 |
 
+In this hour free memory didn't go back to the system yet. With that, in a further half hour beside all own tests and two private networks, the node had 1.2 to 1.35 GB, and 1.5 at most. 155 of 155 heads were right, and a block took 13 ms.
+
 Payloads are unchecked in these runs, since there was no execution client. Nobody has measured yet how it does beside other clients on the same machine at the same time.
 
 On orb-devnet-1, a public test network with all forks up to Izar from the start, whose blocks and votes have post-quantum signatures, it ran for 67 minutes on December 28, 2026. It had TCP and QUIC, a target of 40 peers, neither an execution client nor validators, and ten threads at the lowest priority on the same kind of machine, beside other programs that made a load of 13 to 53, 26 in the middle:
