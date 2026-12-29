@@ -54,6 +54,11 @@ class Watch:
             validator -= count
         raise Trouble(f"there is a validator more than those of the nodes: {validator}")
 
+    def has_place(self, slot):
+        """Whether a later block can hold the votes made in a slot. Izar's blocks only take votes with the new keys, so
+        those of the last slot before it get into none."""
+        return slot + 1 != self.izar * self.per_epoch
+
     # ── Looking ──
 
     def look(self, slot):
@@ -181,7 +186,7 @@ class Watch:
                     tally["sync"][self.owner(validator)][0] += place in given
                     tally["sync"][self.owner(validator)][1] += 1
                 # The next block says who has seen this one's payload in time.
-                if slot in self.ptc and slot + 1 in blocks:
+                if slot in self.ptc and slot + 1 in blocks and self.has_place(slot):
                     seen = set()
                     for vote in blocks[slot + 1][2]["body"].get("payload_attestations", []):
                         if vote["data"]["payload_present"]:
@@ -189,7 +194,9 @@ class Watch:
                     for place, validator in enumerate(self.ptc[slot]):
                         tally["ptc"][self.owner(validator)][0] += place in seen
                         tally["ptc"][self.owner(validator)][1] += 1
-            for members in self.committees[epoch].values():
+            for (made, _), members in self.committees[epoch].items():
+                if not self.has_place(made):
+                    continue
                 for validator in members:
                     owner = self.owner(validator)
                     vote = voted.get((epoch, validator))

@@ -1,0 +1,145 @@
+/// The blobs of a block for the Beacon API, from the columns that the node keeps.
+///
+/// Since Fulu, nobody sends blobs as such. A blob is extended to 128 cells, one for each column: the first 64
+/// are the blob itself, and any 64 are enough to get the others back (EIP-7594). So a node with the first half
+/// of the columns has all blobs, one with any other half works them out, and one with fewer can't say what
+/// is in them.
+namespace beacon
+
+/// How many cells a blob has, and how many of all are enough.
+priv const BLOB_CELLS: u64 = kzg.CELLS_PER_EXT_BLOB / 2
+
+priv fn absent(move why: str) -> web.Refusal { web.Refusal { status: 404, why } }
+
+/// A block that may have blobs, with what it promises of them.
+priv struct Promise {
+    s: spec.Spec
+    signed: types.SignedBeaconBlock
+    commitments: Vec<[u8; 48]>
+}
+
+priv fn promise_of(chain: Chain, hall: Hall, place: beacon_api.BlockPlace) -> Promise needs { std.sys.Fs, std.sys.Clock } fails { web.Refusal } {
+    let network = hall.station.network
+    let s = network.at(network.fork_at(place.slot / network.slots_per_epoch))
+    if !s.has(.Deneb) { fail wrong("blocks have no blobs before Deneb") }
+    // Nobody makes the first block of all, and it isn't on disk.
+    if place.slot == 0 { return Promise { signed: ssz.Ssz.zero<types.SignedBeaconBlock>(s), commitments: [], s } }
+    let .Some(bytes) = read_soon(chain, .Block, place.root) else { fail absent("Block not found") }
+    let read: Result<types.SignedBeaconBlock, ssz.Fault> = try ssz.Ssz.read<types.SignedBeaconBlock>(s, bytes)
+    let .Ok(signed) = read else { fail failed("the block on the node's disk can't be read") }
+    let body = signed.message.body
+    let commitments = if s.has(.Gloas) { body.signed_execution_payload_bid.message.blob_kzg_commitments.items.clone() } else { body.blob_kzg_commitments.items.clone() }
+    Promise { signed: signed.clone(), commitments, s }
+}
+
+/// The places of the blobs that are asked for by their versioned hashes, in the order of the block, or of all of
+/// them. A hash that isn't one of the block's asks for nothing.
+priv fn wanted_blobs(commitments: Vec<[u8; 48]>, asked: Vec<[u8; 32]>) -> Vec<u64> {
+    let places: Vec<u64> = []
+    let seen: Vec<[u8; 32]> = []
+    for i in 0..commitments.len() {
+        let hash = transition.kzg_commitment_to_versioned_hash(commitments[i])
+        // Of several with the same commitment, the first one counts.
+        if !asked.is_empty() && (!asked.contains(hash) || seen.contains(hash)) { continue }
+        seen.push(hash)
+        places.push(i)
+    }
+    places
+}
+
+/// Which columns of a block are on disk. Those of one that has just come may be on their way there.
+priv fn columns_soon(chain: Chain, hall: Hall, place: beacon_api.BlockPlace) -> Vec<u64> needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + DISK_MS * 1_000_000
+    loop {
+        let found = chain.reader.indices(.Column, place.root)
+        if found.len() >= BLOB_CELLS || hall.station.columns.count_ones() < BLOB_CELLS { return found }
+        let view = chain.board.view()
+        let is_new = view.find(place.root) is .Some(_) && place.slot + 2 > view.slot
+        if !is_new || std.sys.Clock.now() >= until { return found }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Half of a block's columns, in their order and with the first ones first, if so many are on disk and whole.
+priv fn half_of_columns(reader: storage.Reader, s: spec.Spec, root: [u8; 32], count: u64, indices: Vec<u64>) -> Vec<types.DataColumnSidecar> needs { std.sys.Fs } {
+    let all = indices.clone()
+    all.sort()
+    let columns: Vec<types.DataColumnSidecar> = []
+    for index in all {
+        if columns.len() == BLOB_CELLS { break }
+        let read: Result<Option<types.DataColumnSidecar>, storage.Trouble> = try reader.read<types.DataColumnSidecar>(s, .Column, root, index)
+        if move read is .Ok(.Some(column)) && column.index == index && column.column.items.len() == count { columns.push(move column) }
+    }
+    columns
+}
+
+/// One of a block's blobs from half of its columns.
+priv fn blob_from(hall: Hall, columns: Vec<types.DataColumnSidecar>, i: u64) -> Vec<u8> needs { kzg.Ckzg } fails { web.Refusal } {
+    let blob: Vec<u8> = Vec.with_capacity(kzg.BYTES_PER_BLOB)
+    if columns[BLOB_CELLS - 1].index == BLOB_CELLS - 1 {
+        for column in columns { blob.push_bytes(column.column.items[i].items) }
+        return blob
+    }
+    let some = kzg.Cells.new()
+    for column in columns { let _ = try some.push(column.column.items[i].items) }
+    let indices: Vec<u64> = [column.index for column in columns]
+    // The numbers are free again after each blob, since a proposer may need them, too.
+    need_setup(hall)?
+    let made: Result<kzg.Cells, kzg.Error> = Shared.with_mutex(hall.setups) { mut all => try kzg.recover_cells(all[0], indices, some) }
+    let .Ok(cells) = made else { fail failed("the blobs can't be worked out from the columns") }
+    for k in 0..BLOB_CELLS { blob.push_bytes(cells.at(k)) }
+    blob
+}
+
+/// Says why there are no blobs without enough columns.
+priv fn no_blobs(chain: Chain, hall: Hall, place: beacon_api.BlockPlace, s: spec.Spec, found: u64) -> web.Refusal needs { std.sys.Clock } {
+    if !s.has(.Fulu) { return absent("the node keeps no blobs from before Fulu") }
+    let view = chain.board.view()
+    if found == 0 && view.find(place.root) is .Some(i) && view.places[i].has_envelope && !view.places[i].has_payload {
+        return absent("the block's payload isn't here, and its blobs come with it")
+    }
+    let kept = s.min_epochs_for_data_column_sidecars_requests
+    let now = hall.station.slot_at(chain.now_ms()) / s.slots_per_epoch
+    if found == 0 && place.slot / s.slots_per_epoch + kept < now { return absent("the block's blobs are gone: nodes keep them for $kept epochs") }
+    absent("the node has $found of the block's ${kzg.CELLS_PER_EXT_BLOB} columns, and blobs need any $BLOB_CELLS: --custody-group-count says how many it keeps")
+}
+
+/// Some blobs of a block, from the columns on disk.
+priv fn blobs_at(chain: Chain, hall: Hall, place: beacon_api.BlockPlace, promise: Promise, wanted: Vec<u64>) -> Vec<Vec<u8>>
+    needs { kzg.Ckzg, std.sys.Fs, std.sys.Clock } fails { web.Refusal } {
+    if wanted.is_empty() { return [] }
+    let columns = half_of_columns(chain.reader, promise.s, place.root, promise.commitments.len(), columns_soon(chain, hall, place))
+    if columns.len() < BLOB_CELLS { fail no_blobs(chain, hall, place, promise.s, columns.len()) }
+    let blobs: Vec<Vec<u8>> = []
+    for i in wanted { blobs.push(blob_from(hall, columns, i)?) }
+    blobs
+}
+
+/// The blobs of a block, or those that are asked for by their versioned hashes.
+priv fn blobs_of(chain: Chain, hall: Hall, place: beacon_api.BlockPlace, asked: Vec<[u8; 32]>) -> Vec<Vec<u8>>
+    needs { kzg.Ckzg, std.sys.Fs, std.sys.Clock } fails { web.Refusal } {
+    let promise = promise_of(chain, hall, place)?
+    blobs_at(chain, hall, place, promise, wanted_blobs(promise.commitments, asked))?
+}
+
+/// The same in the form that they had on the network until Fulu, with proofs that are made here. Since Gloas, the
+/// commitments aren't in the block itself any more, so there is no such form.
+priv fn blob_sidecars_of(chain: Chain, hall: Hall, place: beacon_api.BlockPlace, asked: Vec<u64>) -> Vec<types.BlobSidecar>
+    needs { kzg.Ckzg, std.sys.Fs, std.sys.Clock } fails { web.Refusal } {
+    let promise = promise_of(chain, hall, place)?
+    let s = promise.s
+    if s.has(.Gloas) { fail wrong("blobs have no sidecars since Gloas: /eth/v1/beacon/blobs has them") }
+    for index in asked { if index >= s.max_blob_commitments_per_block { fail wrong("Invalid blob index: $index") } }
+    let wanted: Vec<u64> = [i for i in 0..promise.commitments.len() if asked.is_empty() || asked.contains(i)]
+    if wanted.is_empty() { return [] }
+    let blobs = blobs_at(chain, hall, place, promise, wanted)?
+    need_setup(hall)?
+    let parts: Vec<produce.BlobPart> = []
+    for k in 0..wanted.len() {
+        let commitment = promise.commitments[wanted[k]]
+        let made: Result<[u8; 48], kzg.Error> = Shared.with_mutex(hall.setups) { mut all => try kzg.compute_blob_kzg_proof(all[0], blobs[k], commitment) }
+        let .Ok(proof) = made else { fail failed("the proof of a blob can't be made") }
+        parts.push(produce.BlobPart { index: wanted[k], blob: blobs[k].clone(), proof })
+    }
+    produce.sidecars_of_blobs(promise.signed, parts, s) ?? fail failed("the blobs aren't the block's")
+}

@@ -98,14 +98,49 @@ pub fn Store.begin_block(mut store: Store, signed: types.SignedBeaconBlock, is_d
 
 /// The same on all threads that `Tasks` gives.
 pub fn Store.begin_block_parallel(mut store: Store, signed: types.SignedBeaconBlock, is_data_available: bool) -> Option<Begun>
-    needs { bls.Blst, std.tasks.Tasks } fails { transition.Invalid } { begin(mut store, signed, is_data_available, true)? }
+    needs { bls.Blst, std.tasks.Tasks } fails { transition.Invalid } { begin(mut store, signed, is_data_available, .New)? }
 
 /// The same for a block whose signatures were right before, such as one that a node had on its own
 /// disk. Everything else is looked at again, also whether the block leads to the state that it says.
 pub fn Store.begin_known_block_parallel(mut store: Store, signed: types.SignedBeaconBlock) -> Option<Begun>
-    needs { bls.Blst, std.tasks.Tasks } fails { transition.Invalid } { begin(mut store, signed, true, false)? }
+    needs { bls.Blst, std.tasks.Tasks } fails { transition.Invalid } { begin(mut store, signed, true, .Signed)? }
 
-priv fn begin(mut store: Store, signed: types.SignedBeaconBlock, is_data_available: bool, is_new: bool) -> Option<Begun>
+/// The same for a block that this store's program has applied before, to the same state, such as when a node
+/// starts from its own disk: the root of the state after it isn't worked out. Once all of them are there,
+/// `wrong_state_parallel` says whether the last ones have the states that they say, and nothing of the store
+/// may be used before that.
+pub fn Store.begin_own_block_parallel(mut store: Store, signed: types.SignedBeaconBlock) -> Option<Begun>
+    needs { bls.Blst, std.tasks.Tasks } fails { transition.Invalid } { begin(mut store, signed, true, .Own)? }
+
+/// A block whose state has another root than the block says, if there is one. The state of a block that
+/// others build on is in theirs, so only the last one of each branch that is in memory is looked at.
+pub fn Store.wrong_state_parallel(mut store: Store) -> Option<[u8; 32]> needs { std.tasks.Tasks } {
+    let is_covered: Vec<bool> = Vec.filled(store.blocks.len(), false)
+    let place = store.blocks.len()
+    while place > 1 {
+        place -= 1
+        let is_here = store.seats[place] != NOTHING
+        if is_here && !is_covered[place] {
+            let s = store.rules[store.blocks[place].fork.index()].clone()
+            if transition.state_root_parallel(mut store.states[store.seats[place]], s) != store.blocks[place].state_root { return .Some(store.blocks[place].root) }
+        }
+        if (is_here || is_covered[place]) && store.blocks[place].parent is .Some(parent) { is_covered[parent] = true }
+    }
+    .None
+}
+
+/// How much of a block was right before.
+@derive(Copy, Eq)
+priv enum Seen {
+    /// Nothing.
+    New
+    /// Its signatures.
+    Signed
+    /// All of it, with this program.
+    Own
+}
+
+priv fn begin(mut store: Store, signed: types.SignedBeaconBlock, is_data_available: bool, seen: Seen) -> Option<Begun>
     needs { bls.Blst, std.tasks.Tasks } fails { transition.Invalid } {
     let block = signed.message
     let epoch = store.epoch_of(block.slot)
@@ -126,18 +161,21 @@ priv fn begin(mut store: Store, signed: types.SignedBeaconBlock, is_data_availab
     if request is .Some(asked) { transition.check(transition.has_whole_transactions(asked.execution_payload), "a payload has an empty transaction")? }
     // Making a state again takes long, so the proposer has to have signed for it. Without the last final
     // state, nobody can tell, and little is made.
-    let is_signed: Option<bool> = if is_new && needs_revival(store, parent, epoch) { is_signed_by_proposer(mut store, signed) } else { .Some(true) }
+    let is_signed: Option<bool> = if seen == .New && needs_revival(store, parent, epoch) { is_signed_by_proposer(mut store, signed) } else { .Some(true) }
     transition.check(is_signed != .Some(false), "a signature is wrong")?
-    let who: Asker = if !is_new { .Store } else if is_signed is .Some(_) { .Proposer } else { .Stranger }
+    let who: Asker = if seen != .New { .Store } else if is_signed is .Some(_) { .Proposer } else { .Stranger }
     let (state, from, known) = state_before(mut store, parent, block.slot, who)?
+    let before_root: Option<[u8; 32]> = if store.blocks[parent].state_slot == state.slot { root_after(store, parent) } else { .None }
     let s = store.rules[from.index()].clone()
     let seed = next_seed(mut store)
     let before = ssz.Live.share(state)
     let outcome: Result<(types.Checkpoint, types.Checkpoint, Option<Targets>, Vec<Vec<u32>>), transition.Invalid> = try {
         let s_new = store.rules[fork.index()]
         let was_merged = transition.is_merge_transition_complete(state, s_new)
-        if is_new { transition.apply_hashed_block_parallel(mut state, mut s, mut store.c, signed, roots, seed)? } else {
-            transition.apply_known_block_parallel(mut state, mut s, mut store.c, signed, roots)?
+        match seen {
+            .New => transition.apply_hashed_block_parallel(mut state, mut s, mut store.c, signed, roots, seed)?,
+            .Signed => transition.apply_known_block_parallel(mut state, mut s, mut store.c, signed, roots)?,
+            .Own => transition.apply_own_block_parallel(mut state, mut s, mut store.c, signed, roots, before_root)?,
         }
         if fork == .Bellatrix && !was_merged && request is .Some(_) { check_merge(store, block)? }
         let counted = store.c.take_counted()

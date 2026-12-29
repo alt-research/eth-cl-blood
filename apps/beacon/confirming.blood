@@ -1,0 +1,116 @@
+/// Which block the execution client hears of as the safe one.
+///
+/// The specs ask for the block that the fast confirmation rule has confirmed. The chain's task finds it once
+/// in each slot, after the votes of the last slot are counted. That has to happen before attesters vote. If
+/// the task has other things to do until then, the rule is left out for this slot: nothing waits for it.
+namespace beacon
+
+/// What the disk keeps the confirmed block's root as.
+priv const CONFIRMED: str = "confirmed"
+
+priv struct Confirming {
+    /// Nothing if the user doesn't want the rule.
+    rule: Option<fast_confirmation.FastConfirmation>
+    /// The last slot in which the rule could have run, and whether it did.
+    slot: Option<u64>
+    has_run: bool
+    /// At which of `Sleepers.wakes` it found that it needs a state which has to be made again.
+    slept: Option<u64>
+    /// The block that was confirmed before the node stopped.
+    before: Option<[u8; 32]>
+    /// Why the rule has failed, if it has. A line about each slot would be too much.
+    why: str
+}
+
+pub fn Confirming.new(store: fork_choice.Store, is_wanted: bool) -> Confirming {
+    Confirming { rule: if is_wanted { .Some(fast_confirmation.FastConfirmation.new(store)) } else { .None }, slot: .None, has_run: false, slept: .None, before: .None, why: "" }
+}
+
+/// The last block in the chain of `head` that surely stays, as far as the node can tell. Without the rule, that is the
+/// justified one.
+pub fn Desk.safe_root(d: Desk, head: u64) -> [u8; 32] {
+    let .Some(rule) = d.confirming.rule else { return d.store.justified.root }
+    let last = d.store.finalized.root
+    let .Some(place) = d.store.find(rule.confirmed_root) else { return last }
+    if d.store.blocks[place].slot <= d.store.finalized.epoch * d.network.slots_per_epoch { return last }
+    // Execution clients refuse a safe block that the head isn't built on.
+    let is_there = d.store.is_in_chain(fork_choice.Node { place: head, status: .Pending }, fork_choice.Node { place, status: .Pending })
+    if is_there { rule.confirmed_root } else { last }
+}
+
+priv fn Desk.safe_now(d: Desk) -> [u8; 32] { if d.store.find(d.head.root) is .Some(place) { d.safe_root(place) } else { d.store.finalized.root } }
+
+/// Runs the rule once in each slot. Whether there was something to do.
+pub fn Desk.step_confirming(mut d: Desk) -> bool needs { bls.Blst, std.tasks.Tasks } {
+    if d.confirming.rule is .None || d.confirming.slot == .Some(d.slot) || d.is_asleep(d.confirming.slept) { return false }
+    d.confirming.slot = .Some(d.slot)
+    d.confirming.has_run = false
+    let s = d.rules_at(d.slot)
+    let due = d.store.moment_ms(if s.has(.Gloas) { s.attestation_due_bps_gloas } else { s.attestation_due_bps })
+    if d.store.time_into_slot_ms() >= due { return false }
+    let was = d.safe_now()
+    let .Some(rule) = std.mem.replace(mut d.confirming.rule, .None) else { return false }
+    if d.head.slot.saturating_add(d.network.slots_per_epoch) < d.slot {
+        // While the node catches up, it knows nothing of what others vote for now.
+        rule.confirmed_root = d.store.finalized.root
+    } else {
+        let outcome: Result<(), transition.Invalid> = try {
+            rule.on_slot_parallel(mut d.store)?
+            // The node had to know the present before it could go on from what it knew before it stopped.
+            if d.confirming.before is .Some(root) { let _ = rule.resume(mut d.store, root)? }
+        }
+        d.note_confirmed(rule.confirmed_root, outcome)
+    }
+    d.confirming.rule = .Some(move rule)
+    // The execution client hears of it with the head.
+    if d.safe_now() != was { d.is_moved = true }
+    true
+}
+
+pub fn Desk.note_confirmed(mut d: Desk, root: [u8; 32], outcome: Result<(), transition.Invalid>) {
+    match outcome {
+        .Ok(_) => {
+            d.confirming.has_run = true
+            d.confirming.before = .None
+            d.confirming.why = ""
+            let slot = if d.store.find(root) is .Some(place) { d.store.blocks[place].slot } else { 0 }
+            d.say(.Confirmed { root, slot, now: d.slot })
+        }
+        .Err(transition.Invalid { why }) => {
+            if why == fork_choice.RESTING {
+                // It has another try once that state is there, if attesters haven't voted by then.
+                d.confirming.slot = .None
+                d.confirming.slept = .Some(d.sleepers.wakes)
+                return
+            }
+            d.confirming.before = .None
+            if d.confirming.why != why { d.out.lines.push("only final blocks count as safe from slot ${d.slot} on: $why") }
+            d.confirming.why = why.clone()
+        }
+    }
+}
+
+/// Does a part of the rule's work for the next slot, late in each slot, while there is nothing else to do.
+pub fn Desk.prepare_confirming(mut d: Desk) -> bool needs { bls.Blst, std.tasks.Tasks } {
+    if !d.confirming.has_run || d.store.time_into_slot_ms() < d.store.moment_ms(7500) { return false }
+    let .Some(rule) = std.mem.replace(mut d.confirming.rule, .None) else { return false }
+    let was_busy = rule.prepare(mut d.store)
+    d.confirming.rule = .Some(move rule)
+    was_busy
+}
+
+/// What the disk keeps besides blocks, to go on from after a restart.
+pub fn Desk.values_to_save(d: Desk) -> Vec<(str, Vec<u8>)> {
+    let values: Vec<(str, Vec<u8>)> = [(JOURNAL, d.journal.encode(d.journal_head()))]
+    if d.confirming.rule is .Some(rule) { values.push((CONFIRMED, rule.confirmed_root[..].to_vec())) }
+    values
+}
+
+/// The block that was confirmed when the folder was last written to.
+pub fn Desk.know_confirmed(mut d: Desk, reader: storage.Reader) {
+    let bytes = reader.value(CONFIRMED) ?? []
+    if bytes.len() != 32 { return }
+    let root: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut root, bytes)
+    d.confirming.before = .Some(root)
+}
