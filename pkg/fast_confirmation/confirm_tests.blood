@@ -2,8 +2,8 @@
 namespace fast_confirmation
 
 /// One slot in which all goes well. Calls the rule if `is_on`, at its time in the slot.
-priv fn quiet_slot(mut store: fork_choice.Store, mut rule: FastConfirmation, secrets: Secrets, mut waiting: Vec<Ballot>, slot: u64, is_on: bool)
-    needs { bls.Blst } fails { transition.Invalid } {
+priv fn next_slot(mut store: fork_choice.Store, mut rule: FastConfirmation, secrets: Secrets, mut waiting: Vec<Ballot>, slot: u64, is_on: bool)
+    -> types.SignedBeaconBlock needs { bls.Blst } fails { transition.Invalid } {
     store.on_tick(slot * SLOT_MS)
     let known: Vec<types.Attestation> = []
     for ballot in waiting {
@@ -14,10 +14,15 @@ priv fn quiet_slot(mut store: fork_choice.Store, mut rule: FastConfirmation, sec
     let head = store.head()?.place
     let is_full = head > 0 && store.blocks[head].has_late_payload()
     let wish = Wish { parent: head, slot, is_full, attestations: known, slashings: [], exposed: [], mark: 0 }
-    let place = add_block(mut store, make_block(store, secrets, wish)?)?
+    let signed = make_block(store, secrets, wish)?
+    let place = add_block(mut store, signed)?
     if store.blocks[place].has_late_payload() { store.blocks[place].payload = .Valid }
     waiting = cast(mut store, place, slot, false, Vec.filled(96, true))?
+    signed
 }
+
+priv fn quiet_slot(mut store: fork_choice.Store, mut rule: FastConfirmation, secrets: Secrets, mut waiting: Vec<Ballot>, slot: u64, is_on: bool)
+    needs { bls.Blst } fails { transition.Invalid } { let _ = next_slot(mut store, mut rule, secrets, mut waiting, slot, is_on)? }
 
 priv fn slot_of(store: fork_choice.Store, root: [u8; 32]) -> u64 { if store.find(root) is .Some(place) { store.blocks[place].slot } else { 1_000_000 } }
 
@@ -154,6 +159,62 @@ priv fn check_failure(mut store: fork_choice.Store, secrets: Secrets) needs { bl
     let all = done.confirmed_root
     done.on_slot(mut store)?
     expect(done.confirmed_root == all, "the head isn't confirmed any more")?
+}
+
+/// Makes the states again that the store needs itself.
+priv fn revive_own(mut store: fork_choice.Store, blocks: Vec<([u8; 32], types.SignedBeaconBlock)>) -> u64 needs { bls.Blst } fails { transition.Invalid } {
+    let count: u64 = 0
+    while count < 9 {
+        let .Some(work) = move store.next_own_revival() else { return count }
+        work.run() { root =>
+            for (name, signed) in blocks { if name == root { return .Some(signed.clone()) } }
+            .None
+        }
+        let why = store.finish_revival(move work)
+        transition.check(why == "", why)?
+        count += 1
+    }
+    count
+}
+
+/// Whether the rule waits for a state, and has let nothing go.
+priv fn waits(mut rule: FastConfirmation, mut store: fork_choice.Store) -> bool needs { bls.Blst } {
+    let before = rule.confirmed_root
+    (try rule.on_slot(mut store)) == .Err(transition.Invalid { why: fork_choice.RESTING }) && rule.confirmed_root == before
+}
+
+/// Without finality for long, a state that the rule needs may have to be made again. Then it comes once more in
+/// the same slot, and finds what it would have found at once.
+priv fn check_resting(mut store: fork_choice.Store, secrets: Secrets) needs { bls.Blst } fails { transition.Invalid } {
+    let rule = FastConfirmation.new(store)
+    let waiting: Vec<Ballot> = []
+    let blocks: Vec<([u8; 32], types.SignedBeaconBlock)> = []
+    for slot in 1..30 {
+        let signed = next_slot(mut store, mut rule, secrets, mut waiting, slot, true)?
+        blocks.push((store.blocks[store.blocks.len() - 1].root, signed))
+    }
+    store.on_tick(30 * SLOT_MS)
+    for ballot in waiting { store.on_checked_attestation(ballot.attestation)? }
+    // As if the last epochs had justified nothing.
+    let old = types.Checkpoint { epoch: 1, root: root_at(mut store, 6)? }
+    rule.current_observed = old
+    rule.kept.sources.clear()
+    let twin = rule.clone()
+    twin.on_slot(mut store)?
+    expect(slot_of(store, twin.confirmed_root) == 29, "slot ${slot_of(store, twin.confirmed_root)} is confirmed with all states")?
+    let head = store.head()?
+    store.rest(head, 1)
+    expect(!store.has_state(store.find(old.root) ?? 0), "the state is still there")?
+    // First the head itself isn't known.
+    let justified = std.mem.replace(mut store.justified, types.Checkpoint { epoch: 1, root: root_at(mut store, 7)? })
+    expect(waits(mut rule, mut store) && rule.slot == .Some(29), "it takes the slot for done without a head")?
+    store.justified = justified
+    expect(revive_own(mut store, blocks)? > 0, "nobody asks for the state of the justified block")?
+    expect(waits(mut rule, mut store) && rule.slot == .Some(30), "it doesn't wait for the balances")?
+    expect(waits(mut rule, mut store), "it doesn't wait the second time")?
+    expect(revive_own(mut store, blocks)? > 0, "nobody asks for the balances")?
+    rule.on_slot(mut store)?
+    expect(rule.confirmed_root == twin.confirmed_root && rule.previous_slot_head == twin.previous_slot_head && rule.current_slot_head == twin.current_slot_head, "something else is confirmed after the wait")?
 }
 
 /// After a restart, the block from before counts if it can't be wrong.
@@ -382,7 +443,7 @@ priv fn check_branches(mut store: fork_choice.Store, secrets: Secrets) needs { b
 
 priv const ETH: u64 = 1_000_000_000
 
-priv enum Case { Steady, Ahead, Again, Pause(u64), Failure, Resume, Limits, Conditions, Branches }
+priv enum Case { Steady, Ahead, Again, Pause(u64), Failure, Resting, Resume, Limits, Conditions, Branches }
 
 priv fn check_case(fork: spec.Fork, case: Case) -> Option<str> needs { bls.Blst } {
     let secrets = make_secrets()
@@ -401,6 +462,7 @@ priv fn check_case(fork: spec.Fork, case: Case) -> Option<str> needs { bls.Blst 
                     .Again => check_again(mut store, secrets)?,
                     .Pause(first_on) => check_pause(mut store, secrets, first_on)?,
                     .Failure => check_failure(mut store, secrets)?,
+                    .Resting => check_resting(mut store, secrets)?,
                     .Resume => check_resume(mut store, secrets)?,
                     .Limits => check_limits(mut store, secrets)?,
                     .Conditions => check_conditions(mut store, secrets)?,
@@ -432,6 +494,10 @@ test "a node that was off when an epoch started waits for the next one" {
 
 test "only what is final counts if something is wrong" {
     provide { bls.Blst } { for fork in [spec.Fork.Electra, .Gloas] { assert_ok(fork, check_case(fork, .Failure)) } }
+}
+
+test "a state that has to be made again first" {
+    provide { bls.Blst } { for fork in [spec.Fork.Electra, .Gloas, .Izar] { assert_ok(fork, check_case(fork, .Resting)) } }
 }
 
 test "a restart" {
