@@ -268,6 +268,7 @@ One task owns the store of fork choice and the gate of the gossip rules, so neit
                                  │  ▲
                                  │  └── answers ──┬── checks of signatures and columns, several tasks
                                  │                ├── the execution client, one task
+                                 │                ├── columns of the node's own making, two tasks
                                  │                └── the disk, one task, and one that writes states
                                  └──> Board ──> any number of readers
 
@@ -298,6 +299,7 @@ The last four take turns, and give a batch each. New votes are worth more than o
 | A payload | its block or its columns | 64, 128 MiB, and 2 for a block that isn't known | 2 epochs, or 2 slots if it came from the network and its block isn't known |
 | A column | its block, before it can be checked | 512, 64 MiB, 128 for a block, and 64 blocks that nothing else names | 2 slots |
 | A right column | its block's import | 256 MiB | as long as its block waits |
+| A column made here | its turn to go to the network | 64 MiB | 2 slots |
 | A vote | its block, or the verdict on its payload | 4,096 | 1 slot |
 | A checked vote | the next slot | 4,096 different ones | until then |
 | A block | the state of its parent, if that rests | 32, and 8 from one peer | 2 epochs |
@@ -365,6 +367,8 @@ All public keys become points before the chain starts (`Context.learn_saved_keys
 ### The execution client
 
 A block or payload goes to the execution client as soon as its signature and hash are right, and the state transition runs meanwhile. The chain doesn't wait for the answer: without it, the block counts as optimistic. The answer comes later through the inbox. If the payload is invalid, its branch goes.
+
+The program holds three links to it: one for the chain, one for new blocks, and one for [the blobs of new blocks](#columns-that-the-node-makes-itself). So a payload that takes long to check costs no block, and many blobs hold up neither.
 
 Payloads are asked about one after the other. Of the choices of a head only the newest is sent. If a call fails, it is tried again after 0.25 seconds, then twice as long up to 8 seconds. That is never a verdict. Once the client answers again, it gets the last 64 optimistic payloads of the head's chain again, the oldest first.
 
@@ -579,6 +583,40 @@ Since Fulu, nobody sends blobs as such, and a node keeps columns: one cell of ea
 A column on disk that is damaged, or isn't the one that its name says, counts as missing. If the block has just come and its columns are still on their way to the disk, the request waits for them for half a second at most.
 
 The older `/eth/v1/beacon/blob_sidecars/BLOCK` isn't in the specs any more, but rollups and explorers still ask for it. It gives the same blobs with a proof for each, which is made for the answer. From Gloas on, it is 400 and names the other request: the commitments are in the bid there, and the sidecar has no place for a proof of that.
+
+#### Columns that the node makes itself
+
+A node that keeps many columns needn't get all of them from others. Since December 29, 2026 it has two more ways:
+
+- **Its execution client has the blobs.** Most transactions with blobs are in every client's pool before a block takes them, together with the proofs of all cells. So as soon as a block is known and only its columns are missing, `engine_getBlobsV2` is asked for its blobs. Only the cells are left to work out, 4 ms for a blob. It answers with all blobs or with none. If it has none, the question comes again after a second, and once more.
+- **Half of the columns are here.** Any 64 are enough for the others. The cells come quickly, but the proofs that others need take a third of a second for each blob. So the node waits for the rest first, for a part of a slot between 6.67 and 10 percent that it draws by lot: mostly they still come, and those nodes that begin later have less to send.
+
+```
+block, columns ──> Desk (step_mill) ──> Fetch ───> run_fetches ──> the execution client
+                     ▲         │                        │
+                     │         └──────> Repair ──> run_repairs ──> 64 columns from the disk
+                     └────── Batch: columns in SSZ ─────┘
+```
+
+A block waits for no more than half of its columns, since the node can make the others. Prysm and Grandine do the same. A search already took any half from a peer when nobody had more. But the chain then went on waiting for all of them, so such a block never came in. Now it does.
+
+Two tasks beside the chain's do the work, and each has one block at a time, the newest first. For a new block, the cells are worked out on half of the threads, at most 8, and for an old one on one. The numbers for that are loaded when they are needed first, which takes 2.2 s once. The task for repairs reads its 64 columns from the disk, so they were checked before, and checks nothing again. What comes from the execution client isn't checked either: the specs say so, since the client has done it before a transaction came into its pool. Before Gloas the proposer's header and the proof of the commitments come from the block, after it a column only names the block.
+
+What was made goes to the chain as if it had come from the network and was right: it counts for the block, goes to disk, and others can ask for it. Then it is sent on, but only for blocks of the last two slots, and only what hasn't come from others by then: the first 16 a quarter of a second after they were made, and 16 more every 50 ms. Each node begins at another one, so that they don't all send the same. The gate of the gossip rules keeps a note of those that were sent, so the same column from the network isn't passed on as well. If one comes from the network while the same one waits to be sent, both are compared. If they are equal, it is right without a check, and is passed on instead.
+
+A block costs at most three questions and three repairs, four seconds apart if there weren't enough columns on disk. Only blocks that are in the chain, or wait for nothing but their columns, are worth any. So nobody can cause work with columns of made-up blocks. `--disable-get-blobs true` leaves out the questions, like the option of the same name in Lighthouse. `--withhold-columns COUNT` keeps so many columns of the node's own blocks to itself, so that tests can see what others do without them.
+
+In slots of 12 s, the wait is 0.8 to 1.2 s. Then the work begins, which `speed columns` measures. One run for each number of blobs, on an EPYC 7B12 with 32 threads on 16 cores, at a load of about 6 from other programs, at the lowest priority and with 10 threads, so with five blobs at a time at most:
+
+| Blobs | One at a time | Five at a time | Most memory, beside 5 MiB of the setup |
+|---|---|---|---|
+| 6 | 3.1 s | 0.8 s | 11 MiB |
+| 21 | 8.1 s | 1.9 s | 15 MiB |
+| 72 | 27.6 s | 6.2 s | 27 MiB |
+
+Other tasks hardly noticed. One that checked signatures beside it needed 1.3 to 1.7 ms for one instead of 1.2 to 1.4, and 14 to 21 ms for 128 on all threads instead of 9 to 14 (medians). The chain's own task only hands out the work and takes what comes of it. In a private network with slots of 2 s, one of two nodes gave only half of the columns of its blocks. The other one made the rest of 30 blocks, 1,856 columns in 18.5 s of work, and all blocks and votes came in time.
+
+What is left: a column that comes before its block doesn't ask the client yet, only the block does. `engine_getBlobsV3`, which can also give some of the blobs, isn't used. If a block is final before the repair of its columns had its turn, what it lacks stays missing on this node, so a node that catches up with thousands of blocks won't make the gaps of all of them. Blocks before Fulu have no columns, so all this begins there.
 
 #### Around a fork
 
@@ -892,6 +930,7 @@ An address is one of IPv4, or the first 64 bits of one of IPv6. A network is the
 | Blocks that wait | 2 of a validator; whoever has the most gives one up | 64, 64 MiB | |
 | Payloads that wait | 2 for a block | 64, 128 MiB | |
 | Columns that wait for a block | whoever has the most gives one up | 512, 128 for a block, 64 MiB, 64 blocks | |
+| Columns that the node makes | nothing: it asks and works only for blocks that are in the chain or lack only their columns | 3 questions and 3 repairs for a block, one block at a time for each, on at most 8 threads and half of all. 64 MiB wait to be sent | the block keeps its gaps |
 | Votes that wait, and those whose verdict is open | 256 open ones | 4,096 and 1,024 | `Ignore` |
 | Blocks that votes ask for | 4, one of which is always possible | 64 in a slot | not looked for |
 | What waits for a state that has to be made again | 8 blocks, 8 payloads, 256 votes | 32 blocks, 2,048 votes, 8 MiB of them, and the states that [fork choice makes again](#states-that-rest) in an epoch | the last one goes of whoever has most of them |
