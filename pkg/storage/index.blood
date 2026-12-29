@@ -85,8 +85,10 @@ priv struct Index {
     packed: Map<Root, u64>
     finalized: Option<(u64, [u8; 32])>
     /// The slot of the first block of the chain that ends with the finalized one. Nobody knows
-    /// yet which blocks before it are final.
+    /// yet which blocks before it are final, but for the one that it names as its parent: that is
+    /// `below`, and may still come.
     low: u64
+    below: [u8; 32]
     /// The first slot that is kept, for each kind.
     oldest: Vec<u64>
     holes: Vec<Hole>
@@ -114,6 +116,7 @@ priv fn new_index(windows: Windows) -> Index {
         packed: Map.new()
         finalized: .None
         low: 0
+        below: [0; 32]
         oldest: [0, 0, 0, 0]
         holes: []
         states: Map.new()
@@ -286,11 +289,38 @@ priv fn follow_chain(mut ix: Index) {
         root = parent
     }
     ix.low = low
+    ix.below = root
     let lost: Vec<([u8; 32], u64)> = []
     let known: Vec<[u8; 32]> = []
     ix.hot.for_each { root, hot =>
         if ix.packed.contains(root) { known.push(root.bytes) }
         else if !hot.is_final && hot.slot <= final_slot && hot.slot > low { lost.push((root.bytes, hot.slot)) }
+    }
+    for root in known { let _ = ix.hot.modify(key(root)) { mut hot => hot.is_final = true } }
+    for (root, slot) in lost { forget(mut ix, root, slot) }
+}
+
+/// Goes on from the first block of the chain to older ones that have come since. They are final too, and others
+/// between them have lost.
+priv fn go_down(mut ix: Index) {
+    if ix.finalized is .None { return }
+    let before = ix.low
+    loop {
+        let root = ix.below
+        let .Some((slot, parent)) = step_down(ix, root) else { break }
+        if slot >= ix.low { break }
+        let _ = ix.hot.modify(key(root)) { mut hot => hot.is_final = true }
+        link(mut ix, root)
+        ix.low = slot
+        ix.below = parent
+    }
+    if ix.low == before { return }
+    let low = ix.low
+    let lost: Vec<([u8; 32], u64)> = []
+    let known: Vec<[u8; 32]> = []
+    ix.hot.for_each { root, hot =>
+        if hot.is_final || hot.slot <= low || hot.slot >= before { return }
+        if ix.packed.contains(root) { known.push(root.bytes) } else { lost.push((root.bytes, hot.slot)) }
     }
     for root in known { let _ = ix.hot.modify(key(root)) { mut hot => hot.is_final = true } }
     for (root, slot) in lost { forget(mut ix, root, slot) }
@@ -439,12 +469,29 @@ priv fn outdated(ix: Index, kind: Kind) -> Vec<u64> {
     [start for start in ix.shelves[place_of(kind)].keys_view() if start + width <= ix.oldest[place_of(kind)]]
 }
 
-/// The windows of a kind that can be packed: all of it is final, no log was written to since the
-/// last time this was asked, and nothing in it is known to be damaged or unknown to be final.
+/// Whether a window can be packed: all of it is final, no log was written to since `finished` last looked, and nothing
+/// in it is known to be damaged or unknown to be final.
+priv fn is_ready(ix: Index, kind: Kind, start: u64) -> bool {
+    let .Some((final_slot, _)) = ix.finalized else { return false }
+    let width = width_of(ix.windows, kind)
+    if start + width > final_slot + 1 { return false }
+    let .Some(shelf) = ix.shelves[place_of(kind)].get_view(start) else { return false }
+    if shelf.log is .None && shelf.others.is_empty() { return false }
+    if shelf.log is .Some(log) && !log.is_quiet { return false }
+    if kind == .Block && shelf.pack.is_some() && !shelf.is_linked { return false }
+    for root in hot_in(ix, start, start + width) {
+        if ix.hot.get_view(key(root)) is .Some(hot) {
+            if !hot.is_final && hot.parts.any({ part => part.kind == kind }) { return false }
+        }
+    }
+    !ix.holes.any { hole => hole.kind == kind && start_of(ix.windows, kind, slot_of(ix, hole.root) ?? 0) == start }
+}
+
+/// The windows of a kind that can be packed.
 ///
 /// A window that has a pack already is written once more as a whole, however little came late. When a node fills the gaps of
-/// old blocks, that can be so for many windows at a time, and nothing else can be written meanwhile. So there is only one of
-/// these each time, the newest, and the others have both files until their turn comes.
+/// old blocks, that can be so for many windows at a time. So there is only one of these each time, the newest, and the others
+/// have both files until their turn comes.
 priv fn finished(mut ix: Index, kind: Kind) -> Vec<u64> {
     let ready: Vec<u64> = []
     let .Some((final_slot, _)) = ix.finalized else { return ready }
@@ -452,30 +499,13 @@ priv fn finished(mut ix: Index, kind: Kind) -> Vec<u64> {
     let again: Option<u64> = .None
     for start in ix.shelves[place_of(kind)].keys() {
         if start + width > final_slot + 1 { continue }
-        let is_quiet = true
-        let has_logs = false
-        let is_linked = true
+        let can_go = is_ready(ix, kind, start)
         let has_pack = false
         let _ = ix.shelves[place_of(kind)].modify(start) { mut shelf =>
-            has_logs = shelf.log.is_some() || shelf.others.len() > 0
             has_pack = shelf.pack.is_some()
-            if shelf.log is .Some(log) {
-                is_quiet = log.is_quiet
-                shelf.log = .Some(Log { is_quiet: true, ..log })
-            }
-            if kind == .Block && shelf.pack.is_some() { is_linked = shelf.is_linked }
+            if shelf.log is .Some(log) { shelf.log = .Some(Log { is_quiet: true, ..log }) }
         }
-        if !has_logs || !is_quiet || !is_linked { continue }
-        let is_known = true
-        for root in hot_in(ix, start, start + width) {
-            if ix.hot.get_view(key(root)) is .Some(hot) {
-                if !hot.is_final && hot.parts.any({ part => part.kind == kind }) { is_known = false }
-            }
-        }
-        for hole in ix.holes {
-            if hole.kind == kind && start_of(ix.windows, kind, slot_of(ix, hole.root) ?? 0) == start { is_known = false }
-        }
-        if !is_known { continue }
+        if !can_go { continue }
         if !has_pack { ready.push(start) } else if start >= (again ?? 0) { again = .Some(start) }
     }
     if again is .Some(start) { ready.push(start) }

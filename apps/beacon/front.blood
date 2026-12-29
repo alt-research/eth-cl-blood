@@ -118,6 +118,10 @@ pub struct FrontOut {
     /// For the chain. If it has no room for one, `Front.on_told` has to hear of it.
     pub news: Vec<News>
     pub parts: Vec<Part>
+    /// Older blocks, for the task that checks those.
+    pub past: Vec<Part>
+    /// How far they are here, to be stored after what the last events were about.
+    pub older: Option<Vec<u8>>
     pub errands: Vec<Errand>
     /// What the front has found out for the chain.
     pub answers: Vec<Answer>
@@ -130,7 +134,7 @@ pub struct FrontOut {
     pub lines: Vec<str>
 }
 
-pub fn FrontOut.new() -> FrontOut { FrontOut { commands: [], news: [], parts: [], errands: [], answers: [], is_looking: false, record_epoch: .None, gives_back: false, lines: [] } }
+pub fn FrontOut.new() -> FrontOut { FrontOut { commands: [], news: [], parts: [], past: [], older: .None, errands: [], answers: [], is_looking: false, record_epoch: .None, gives_back: false, lines: [] } }
 
 pub struct Front {
     pub station: Station
@@ -157,10 +161,10 @@ pub struct Front {
     head: ([u8; 32], u64)
     is_optimistic: bool
     finalized: types.Checkpoint
-    /// Since when this node has all blocks.
-    first_slot: u64
-    /// The slot of the final block that the search has started from.
-    search_slot: u64
+    /// The blocks from before the start.
+    older: Older
+    /// The first slot of the final chain on disk. It goes up when old blocks go.
+    low: u64
     slot: u64
     /// The epoch for which the topics and the record were set last.
     epoch: Option<u64>
@@ -228,8 +232,8 @@ pub struct FrontSettings {
     pub target: u64
     /// Random.
     pub secret: [u8; 32]
-    /// Since when all blocks are on disk.
-    pub first_slot: u64
+    /// How far the older blocks are here.
+    pub older: Older
     /// The blocks that the chain has, and what it takes for the head and for
     /// final.
     pub view: View
@@ -244,12 +248,12 @@ pub fn Front.new(move station: Station, settings: FrontSettings, now: u64, wall:
     let _ = std.slice.copy_bytes(mut secret, settings.secret[..16])
     let half: [u8; 16] = [0; 16]
     let _ = std.slice.copy_bytes(mut half, settings.secret[16..])
-    let config = sync.Config { genesis_ms: station.genesis_ms, slot_ms: station.network.slot_duration_ms, slots_per_epoch: station.network.slots_per_epoch, secret }
-    let start = sync.Start { block: facts, epoch: settings.view.finalized.epoch, record: sync.Record { is_done: true, ..sync.Record.start(facts) } }
+    let older = settings.older
+    let config = sync.Config { genesis_ms: station.genesis_ms, slot_ms: station.network.slot_duration_ms, slots_per_epoch: station.network.slots_per_epoch, genesis_root: older.genesis_root, secret }
+    let start = sync.Start { block: facts, epoch: settings.view.finalized.epoch, record: older.record_for(facts) }
     let slot = station.slot_at(wall)
-    let window = sync.Window { blocks: first.slot, columns: std.num.max<u64>(sync.Window.at(station.network, slot).columns, first.slot) }
     // The search has the same clock as slots do.
-    let search = sync.Sync.new<Load>(config, start, station.columns, window, wall)
+    let search = sync.Sync.new<Load>(config, start, station.columns, sync.Window.at(station.network, slot), wall)
     let linked: Vec<[u8; 32]> = [first.root]
     for place in settings.view.places {
         // What builds on something from before that has no place in the chain any more.
@@ -262,11 +266,13 @@ pub fn Front.new(move station: Station, settings: FrontSettings, now: u64, wall:
     }
     let pending: Vec<Awaited> = Vec.with_capacity(MOST_PENDING)
     for _ in 0..MOST_PENDING { pending.push(Awaited { ticket: 0, id: libp2p.gossip.MessageId { bytes: [0; 20] }, contact: 0 }) }
+    let out = FrontOut.new()
+    out.older = older.news()
     Front {
         own: settings.own, target: settings.target, peers: [], asked: [], numbers: 0
         book: Book.new(std.crypto.SipKey.from_bytes(half)), pending: move pending, tickets: 0, topics: [], search: move search, filling: Filling {}, kept: [], parts: [], parts_out: 0
         head: (settings.view.head, settings.view.head_slot), is_optimistic: settings.view.is_optimistic, finalized: settings.view.finalized
-        first_slot: std.num.min<u64>(settings.first_slot, first.slot), search_slot: first.slot, slot, epoch: .None, now, wall, looked_at: .None, sequence: 1, counts: Counts {}, passage: .None, payload_passage: .None, vouched: .None, about_peers: Few.new("peers and what they have sent", LINES_OF_PEERS), wanted_votes: [], wanted_parts: [], was_synced: false, late: Late { head: ssz.ZERO_ROOT, asked_at: 0, pause: SOON_STATUS_MS }, shown: (0, std.u64.MAX, ""), tidied: slot, out: FrontOut.new(), station
+        older, low: 0, slot, epoch: .None, now, wall, looked_at: .None, sequence: 1, counts: Counts {}, passage: .None, payload_passage: .None, vouched: .None, about_peers: Few.new("peers and what they have sent", LINES_OF_PEERS), wanted_votes: [], wanted_parts: [], was_synced: false, late: Late { head: ssz.ZERO_ROOT, asked_at: 0, pause: SOON_STATUS_MS }, shown: (0, std.u64.MAX, ""), tidied: slot, out, station
     }
 }
 
@@ -327,7 +333,7 @@ pub fn Front.status(f: Front) -> libp2p.reqresp.StatusV2 {
         fork_digest: f.station.era(f.now_epoch()).digest
         // The first state is final without a block that all agree on, so nodes give no name for it.
         finalized_root: if f.finalized.epoch == 0 { ssz.ZERO_ROOT } else { f.finalized.root }
-        finalized_epoch: f.finalized.epoch, head_root: f.head.0, head_slot: f.head.1, earliest_available_slot: f.first_slot
+        finalized_epoch: f.finalized.epoch, head_root: f.head.0, head_slot: f.head.1, earliest_available_slot: f.first_slot()
     }
 }
 
@@ -654,7 +660,9 @@ pub fn Front.tick(mut f: Front, now: u64, wall: u64) {
     f.follow_topics(epoch)
     f.visit_peers()
     f.dial_some()
+    f.hold_older()
     f.go_on()
+    f.note_older()
     f.fill_up()
     f.tidy()
 }
@@ -679,7 +687,7 @@ pub fn Front.begin_epoch(mut f: Front, epoch: u64) {
     f.command(.Digests { digests: f.station.heard(epoch), columns: s.data_column_sidecar_subnet_count })
     f.command(.Rules(f.rules().to_owned()))
     f.search.set_fork_digest(f.station.era(epoch).digest)
-    f.search.set_window(sync.Window { blocks: f.search_slot, columns: std.num.max<u64>(sync.Window.at(s, f.slot).columns, f.search_slot) })
+    f.search.set_window(sync.Window.at(s, f.slot))
     if is_first || f.station.subnets(epoch) != f.station.subnets(before) || f.station.fork_entry(epoch) != f.station.fork_entry(before) {
         if !is_first { f.sequence += 1 }
         f.out.record_epoch = .Some(epoch)

@@ -269,6 +269,7 @@ One task owns the store of fork choice and the gate of the gossip rules, so neit
                                  │  └── answers ──┬── checks of signatures and columns, several tasks
                                  │                ├── the execution client, one task
                                  │                ├── columns of the node's own making, two tasks
+                                 │                ├── blocks from before the start, one task
                                  │                └── the disk, one task, and one that writes states
                                  └──> Board ──> any number of readers
 
@@ -333,7 +334,7 @@ Votes that come before their block wait for it, at most 4,096 of them for two sl
 
 `Event.Added` has the same numbers as `sync.Facts`. A `Part` comes back whole from the unit on that was wrong.
 
-The program will implement the services `Chain`, `Work` and `Records` of `beacon_api` with the board, the inbox and the reader. `web.Settings.hosts` has to be `localhost`, `127.0.0.1`, `[::1]` and what the user adds: an empty list allows every name, and then a web page could reach the API through a browser on the same machine.
+The program implements the services `Chain`, `Work` and `Records` of `beacon_api` with the board, the inbox and the reader. `web.Settings.hosts` has `localhost`, `127.0.0.1`, `[::1]` and what the user adds: an empty list would allow every name, and then a web page could reach the API through a browser on the same machine.
 
 `Outbox` holds 8,192 events and 64 MiB. If nobody takes them, the newest ones go and are counted. Whoever finds that some are missing looks at the `Board`, which always has the last state of things.
 
@@ -683,6 +684,35 @@ In a private network, a node that had kept 8 columns came back with 128. It got 
 
 `beacon_final_columns_fetched_total` counts these columns, and `beacon_final_blocks_without_columns_total` how often a block was given up. A line in the log says what came for each few blocks.
 
+#### Blocks from before the start
+
+A node that starts from a checkpoint has nothing from before it. The specs want it to get the blocks that every node keeps, five months of them on mainnet, and to look at the roots and at the signatures of the proposers. [`pkg/sync`](#backward) decides whom to ask for what. The node does the rest (`apps/beacon/older.blood` and `past.blood`):
+
+- **When it asks.** Not while it is behind or looks for something newer, and in each slot only from 40 to 90 % of it, so that the slot's own block, votes and columns have the network for themselves. Votes for blocks that don't exist could keep it looking for ever. So if its head is near, older blocks have every fourth slot in any case.
+- **What it checks.** A root says for sure that a block is the right one, but not who signed it. So one task of its own checks the signatures of all proposers of a part together, and one by one only if that fails, with the keys of the newest state: each state has all validators from before. From Gloas on, it checks that a payload is the one that the block has announced, works out its hash again, and looks at its signature. If a builder has gone since, or another one has its place, nobody can say who signed, and then the payload counts by its hash alone. Columns have to belong to their block and fit its blobs. The chain's task and its fork choice never hear of any of this.
+- **What no node can check.** Izar takes the old keys of validators away. A node whose state is from after that can't check signatures from before it. The roots still say that the blocks are right.
+- **How it writes.** The newest block goes first, in pieces of 4 MiB at most, but for a single block that is larger. The next piece only goes to the task at the disk once the last one is there. So a new block waits for one of them at most. Final windows are packed one at a time, while nothing else is to be written.
+- **What it says of itself.** After each part, a record on disk names the oldest block with all that belongs to it. It is written after the blocks, and before the first of them, so it never says too much. The `earliest_available_slot` in the node's status follows it down, and goes up again when blocks get too old and are removed. Answers to peers have nothing from before that slot.
+- **After a stop** it goes on from the record. A folder without one, such as those of earlier versions, has all from the second block of its final chain on. The first one came as a checkpoint, without its columns and its payload. From Gloas on, only the next block says whether that payload counts, so the work begins once one is final.
+
+If nobody has the columns that this node keeps, but others together have half of all, it takes these. If it keeps fewer than that itself, it makes its own from them and stores them too. If it keeps more, the [task for gaps](#gaps-of-final-blocks) does that later.
+
+`--backfill false` turns this off. Then the node says that it has blocks from its start on, or from where it had got to.
+
+**In a private network** with columns and the forks to Gloas and Heze, a node started from another one's checkpoint and got everything back to genesis. A folder that an earlier version had made went on, too: for all 344 slots, both nodes gave the same blocks, headers, roots, payloads and blobs in the API. Another node was killed twelve times with SIGKILL before it had everything. It went on from its record, and ended with the same 200 blocks, headers, roots and blobs. After twelve quick starts from one address, though, the others let the node in again only after more than a minute.
+
+**On Hoodi**, on December 29, 2026, two nodes started at the same moment beside each other for 15 minutes, each with six threads at a low priority and no execution client. Only one of them got older blocks:
+
+| | with older blocks | without |
+|---|---|---|
+| Older slots that came after the head was there | 19,456 in 13 minutes, about 25 in a second | |
+| From the arrival of a new block to the event that names it as the head, 66 blocks: median / nine in ten / most | 19 / 23 / 34 ms | 17 / 24 / 36 ms |
+| Most memory | 1.59 GB | 1.60 GB |
+| CPU time | 834 s | 422 s |
+| On disk | 3.1 GB | 0.25 GB |
+
+Of 32 slots spread over the first 5,800 of them, a public node had the same roots in 30, and the other two were empty for both. At this pace and size, all blocks that Hoodi's nodes keep would take about half a day. The blocks and payloads would need some 16 GB, and the columns of the last 18 days, as many as a node keeps by default, another 17 GB. These are estimates from this run, which covered not quite three days. Mainnet hasn't been measured.
+
 #### Around a fork
 
 Peers join the topics of a fork an epoch before it, and each of them says that only once. Two mistakes with that cost blocks in the private network, and both are fixed:
@@ -1019,6 +1049,7 @@ An address is one of IPv4, or the first 64 bits of one of IPv6. A network is the
 | **Search** | | | |
 | Names that peers give | 8 | 64 | whoever has the most gives one up |
 | Bytes of answers | 16 MiB for one, 2 requests at once | 256 MiB, 128 of them for single blocks, and 96 requests | nobody is asked |
+| Older blocks | 16 MiB for an answer, one request of a kind at once | counted with the bytes above. 4 ranges of 32 slots, 3 parts that wait to be checked, one piece of 4 MiB on its way to the disk, or one block with its columns | nobody is asked |
 | Checkpoint server | | 1 GiB for a state, 32 MiB for a block | the start fails |
 | **Pools** | | | |
 | Votes, their data, their sums | | 256 MiB with signatures of their own, 256 in a slot, 16 for a committee | not taken |
@@ -1054,8 +1085,6 @@ Some numbers from tests with peers of our own on one machine, before and after t
 A call costs this side about 0.18 ms over TCP and 0.36 over QUIC. So before, 2,800 calls in a second kept a thread busy.
 
 Honest traffic costs as much as before, as far as this can be measured beside other programs. A gossip message that comes from 8 peers takes 18 µs instead of 19 (medians of three runs, which lay between 18 and 22), and answers go from one node to another with 431 MB/s instead of 436 (medians of 27 runs between 407 and 476).
-
-What isn't limited: packets for discovery from many made-up addresses are looked at until the system drops them. Only that one task suffers. Whoever has thousands of addresses in many networks still gets a part of the places for each. And while nothing is final, fork choice makes 16 states in an epoch for blocks on old branches and 4 for votes, for all peers together. Whoever uses them up keeps such blocks of others waiting until the next epoch. The node's own chain has a share of its own.
 
 ## Payloads
 
@@ -1213,8 +1242,6 @@ Whoever gave a block has to have what belongs to it. So with each peer that does
 
 A status is only a claim. For all that peers say to have, the node goes forward and says that it is syncing, so a single one that says to be ahead and never gives a block could keep it so for ever. So the node counts for how long it waited in vain for the next blocks, or for what belongs to them if nobody has it, while a peer said to be ahead. After a minute in all, that peer's head doesn't count for a minute, then for two, and so on up to 32. It doesn't count either if the peer says that there is nothing in the slots up to its own head, or doesn't have the block that it calls its head. Another status changes nothing of it, but blocks that get into the chain do. Meanwhile the peer stays, and is asked for what others have too, since an honest one that is too busy looks the same.
 
-What this doesn't stop is somebody who comes back as another peer each minute. And if the only peer that is ahead is honest but gives nothing for a minute, the node says that it is synced although it is behind, until it asks again.
-
 ### Backward
 
 Every block names the one before it, so an older block is right for sure once the next one is, but for its signature. Four batches are under way, from new to old. All that a program has to store to go on later is a record of 121 bytes. The specs let a peer cut an answer short without saying so. So where a parent is missing, the slots between are asked for once more before anybody is blamed. A peer whose blocks didn't fit four times in a row is only asked again when the others are no better: which side is wrong isn't known at that point, but a quick peer of another chain would answer first each time.
@@ -1288,7 +1315,7 @@ Each record has a head with a check of its own, a check of its body, its root, a
 
 Only one thing on disk says so: the finalized checkpoint, which is a named value. A node may set other values with it, such as the justified checkpoint, and they change together. Everything else follows from the parents that the blocks name, so no list of the chain can contradict the blocks. Blocks beside the chain are gone for readers at once. Their bytes go when their slots are packed.
 
-A node that starts from a checkpoint fills in the blocks before it from above. As long as there is a gap, nobody knows which blocks below it are final, and they stay in logs.
+The first block of the chain names the one before it. So when a node that has started from a checkpoint gets that one, it is final, too, and so is each one before it. Older blocks have to come in this order: those below a gap stay in logs, and nobody knows whether they are final.
 
 ### The order of writes
 
@@ -1299,6 +1326,8 @@ Each step is on disk before the next one begins:
 3. The finalized checkpoint is on disk before anything goes because of it.
 4. A pack is on disk before the log goes that it was made from. If a crash brings the log back, the pack's higher number says that it isn't needed.
 5. States that are stored as a difference go first, then `fsync` of the folder, then the whole states that they needed.
+
+Older blocks can make many windows final at once. `Store.trim` only finds out which, and `Store.pack_one` packs one of them. The task at the disk calls that only while nothing else is to be written.
 
 After a crash only the last batch of a log can be torn. Each record says how much of the file was on disk before its batch. So if something is wrong before that place, it is damage, and it is counted. Behind it, it is a torn tail, and it is cut off. Two things can't be told apart: a last batch that was damaged later looks torn, and a log that was cut exactly between two batches looks like one that was never longer.
 
@@ -1482,7 +1511,7 @@ What keeps others from using or stopping a node:
 - **No amplification.** A packet that can't be decrypted is answered with 63 bytes, and is itself at least that long. Everything longer goes only to a node that has answered a challenge from its address.
 - **Floods.** Each IPv4 address, and each 64 bits of IPv6, may send 50 packets per second and 100 at once. That is checked before anything is decrypted. At most 8192 addresses are watched, and all others then share one limit. Answers to our own questions always get in.
 - **A bound for everything.** 1000 sessions, 1024 open challenges, 256 open questions, 8 of them to one node and 16 to one public address, 8 lookups with at most 64 questions each, and 16 nodes in each of the 256 buckets. The oldest goes first.
-- **Packets in another node's name.** A session belongs to a node and its address. It stays when a packet can't be decrypted, and a wrong handshake doesn't end the challenge. Somebody who can send with a false address can still start a challenge that the real node then can't answer, which holds up a new session between the two for up to three seconds each time. That is so in go-ethereum too.
+- **Packets in another node's name.** A session belongs to a node and its address. It stays when a packet can't be decrypted, and a wrong handshake doesn't end the challenge.
 - **False nodes.** A node is named to others only after it has answered us. Nodes that others name count only at the distances that were asked for, with an address that the sender can know, and with a port above 1024. At most 2 nodes of one network (24 bits of IPv4, 64 of IPv6) are in a bucket and 10 in the table, except in private networks.
 
 A node sends the same packet again after a second without an answer. If that was a handshake, the message follows it in the new session, since the handshake may have come and only its answer may be lost.
@@ -1586,7 +1615,7 @@ So the first copy already pays for the hash. A long one takes 22 µs in place of
 
 Not written: exchange of peers through gossipsub, which the consensus layer doesn't use.
 
-**With others.** `apps/peer_probe` talked with eth-cl-rattle and eight other clients; [the table](../README.md#with-other-clients) says what worked. Four things came out of it: nodes without yamux, which had no way to speak with this one, peers that name the first slot of which they have blocks, a peer that cut off the stream for gossip, which ended the connection here, and calls over TCP that nobody took, which looked like connections that broke. A request for blocks before that slot is refused, so the probe asks for none. Before a peer lets another one stay, it looks at the status: the digest has to be the same, the head may be at most a slot ahead of the clock, and what is final has to be on the same chain. The probe's status is true: its head is the last block that it has been given, however old. All peers took it. It passes no gossip on, because it can't check any signature, and says goodbye before it goes.
+**With others.** `apps/peer_probe` talked with eth-cl-rattle and eight other clients; [the table](TESTS.md#with-other-clients) says what worked. Four things came out of it: nodes without yamux, which had no way to speak with this one, peers that name the first slot of which they have blocks, a peer that cut off the stream for gossip, which ended the connection here, and calls over TCP that nobody took, which looked like connections that broke. A request for blocks before that slot is refused, so the probe asks for none. Before a peer lets another one stay, it looks at the status: the digest has to be the same, the head may be at most a slot ahead of the clock, and what is final has to be on the same chain. The probe's status is true: its head is the last block that it has been given, however old. All peers took it. It passes no gossip on, because it can't check any signature, and says goodbye before it goes.
 
 ## Connections over QUIC
 

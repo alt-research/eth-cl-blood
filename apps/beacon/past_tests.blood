@@ -1,0 +1,523 @@
+/// What a node does with blocks from before its start: whether they are right, and how they get to the disk.
+namespace beacon
+
+priv fn some_columns() -> std.BitSet128 { set_of([3, 17, 64, 127]) }
+
+priv fn numbers_in(set: std.BitSet128) -> Vec<u64> {
+    let all: Vec<u64> = []
+    set.for_each_set() { index => all.push(index) }
+    all
+}
+
+priv fn is_same(a: storage.Item, b: storage.Item) -> bool { a.kind == b.kind && a.root == b.root && a.slot == b.slot && a.index == b.index && a.bytes == b.bytes }
+
+priv fn past_desk(w: World) -> PastDesk { PastDesk.new(w.network, [9; 32], some_columns(), [6; 32]) }
+
+/// Blocks of a world as the search gives them, by their places.
+priv fn units_of(w: World, places: [u64]) -> Vec<Unit> {
+    let units: Vec<Unit> = []
+    for k in places { units.push(Unit { block: .Some(w.made[k].signed.clone()), root: w.made[k].root, envelope: w.made[k].envelope.clone(), columns: w.made[k].columns.clone() }) }
+    units
+}
+
+priv fn show_flaw(found: (u64, Option<Flaw>)) -> str {
+    let name = match found.1 { .None => return "${found.0}", .Some(.Signature) => "signature", .Some(.Envelope) => "envelope", .Some(.Unready) => "unready", .Some(_) => "other" }
+    "${found.0}, $name"
+}
+
+/// Signs a block again after a change, and names it anew.
+priv fn World.seal(w: World, mut unit: Unit) needs { bls.Blst } {
+    let .Some(signed) = unit.block.clone() else { return }
+    signed.signature = w.signed_for(signed.message.proposer_index, signed.message.slot, signed.message, transition.DOMAIN_BEACON_PROPOSER)
+    unit.root = ssz.Ssz.root(signed.message, w.rules_at(signed.message.slot))
+    unit.block = .Some(signed)
+}
+
+/// Signs an envelope with one of the keys.
+priv fn World.seal_envelope(w: World, mut unit: Unit, someone: u64) needs { bls.Blst } {
+    let .Some(signed) = unit.block else { return }
+    let .Some(envelope) = unit.envelope.clone() else { return }
+    envelope.signature = w.signed_for(someone, signed.message.slot, envelope.message, transition.DOMAIN_BEACON_BUILDER)
+    unit.envelope = .Some(envelope)
+}
+
+test "older blocks count if their proposers have signed them" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        for fork in [spec.Fork.Capella, .Electra, .Fulu, .Gloas] {
+            let w = World.new(fork)
+            defer World.release(move w)
+            let last = w.grow(0, 8, 6, plain_wish())?
+            let d = past_desk(w)
+            let places: Vec<u64> = [6, 5, 4, 3, 2, 1]
+            let right = units_of(w, places)
+            std.r#test.assert_eq_str("$fork", show_flaw(d.check_signed(right, w.made[last].state)), "6")
+            // Once they were right, the next ones don't profit from it.
+            for wrong in [0u64, 3, 5] {
+                let units = units_of(w, places)
+                if units[wrong].block is .Some(signed) {
+                    let other = signed.clone()
+                    other.signature = w.made[places[(wrong + 1) % 6]].signed.signature
+                    units[wrong].block = .Some(other)
+                }
+                std.r#test.assert_eq_str("$fork, $wrong", show_flaw(d.check_signed(units, w.made[last].state)), "$wrong, signature")
+                std.r#test.assert_eq_str("$fork, after $wrong", show_flaw(d.check_signed(right, w.made[last].state)), "6")
+            }
+            // What is no signature at all.
+            let units = units_of(w, places)
+            if units[2].block is .Some(signed) {
+                let other = signed.clone()
+                other.signature = [0xff; 96]
+                units[2].block = .Some(other)
+            }
+            std.r#test.assert_eq_str("$fork, no signature", show_flaw(d.check_signed(units, w.made[last].state)), "2, signature")
+            assert d.check_signed([], w.made[last].state) == (0, .None)
+        }
+    }
+}
+
+test "a block of a validator that nobody knows doesn't stop the program" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        let w = World.new(.Gloas)
+        defer World.release(move w)
+        let last = w.grow(0, 8, 3, plain_wish())?
+        let d = past_desk(w)
+        for index in [VALIDATORS, std.u32.MAX.to_u64(), std.u64.MAX] {
+            let units = units_of(w, [3, 2, 1])
+            if units[1].block is .Some(signed) {
+                let other = signed.clone()
+                other.message.proposer_index = index
+                units[1].block = .Some(other)
+            }
+            std.r#test.assert_eq_str("$index", show_flaw(d.check_signed(units, w.made[last].state)), "1, unready")
+        }
+        let units = units_of(w, [3, 2, 1])
+        units[0].block = .None
+        std.r#test.assert_eq_str("no block", show_flaw(d.check_signed(units, w.made[last].state)), "0, unready")
+    }
+}
+
+/// Changes one thing in an envelope. False if there is nothing with this number.
+priv fn change(mut one: types.ExecutionPayloadEnvelope, what: u64) -> bool {
+    match what {
+        0 => one.builder_index = 3,
+        1 => one.beacon_block_root = [1; 32],
+        2 => one.parent_beacon_block_root = [1; 32],
+        3 => one.payload.slot_number = std.u64.MAX,
+        4 => one.payload.gas_limit += 1,
+        5 => one.payload.prev_randao = [1; 32],
+        6 => one.payload.parent_hash = [1; 32],
+        7 => one.payload.block_hash = [1; 32],
+        // Only the payload's hash shows these.
+        8 => one.payload.fee_recipient = [1; 20],
+        9 => one.payload.block_number = std.u64.MAX,
+        10 => one.payload.timestamp += 1,
+        11 => one.payload.extra_data.items = [1, 2, 3],
+        12 => one.payload.transactions.items.push(ssz.Seq { items: [2, 1] }),
+        13 => one.payload.gas_used = std.u64.MAX,
+        14 => one.payload.state_root = [1; 32],
+        // And this one only its root in the block.
+        15 => {
+            let more = ssz.Ssz.zero<types.WithdrawalRequest>(spec.Spec.minimal(.Gloas))
+            one.execution_requests.withdrawals.items.push(more)
+        }
+        _ => return false,
+    }
+    true
+}
+
+test "an older payload has to be the one that its block has announced" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        let w = World.new(.Gloas)
+        defer World.release(move w)
+        let last = w.grow(0, 8, 3, plain_wish())?
+        let d = past_desk(w)
+        let what: u64 = 0
+        loop {
+            let units = units_of(w, [3, 2, 1])
+            let is_changed = false
+            if units[1].envelope is .Some(envelope) {
+                let other = envelope.clone()
+                is_changed = change(mut other.message, what)
+                units[1].envelope = .Some(other)
+            }
+            if !is_changed { break }
+            // Its proposer has signed even that.
+            let by = w.made[2].signed.message.proposer_index
+            w.seal_envelope(mut units[1], by)
+            std.r#test.assert_eq_str("change $what", show_flaw(d.check_signed(units, w.made[last].state)), "1, envelope")
+            what += 1
+        }
+        assert what == 16
+        // The block itself says something else, and both are signed anew. The payload and its hash fit each other.
+        for what in 0u64..8 {
+            let units = units_of(w, [2])
+            if units[0].block.clone() is .Some(signed) {
+                let bid = signed.message.body.signed_execution_payload_bid.message.clone()
+                match what {
+                    0 => {}
+                    1 => { bid.builder_index = 0 }
+                    2 => { bid.gas_limit += 1 }
+                    3 => { bid.prev_randao[3] ^= 1 }
+                    4 => { bid.parent_block_hash[3] ^= 1 }
+                    5 => { bid.block_hash[3] ^= 1 }
+                    6 => { bid.execution_requests_root[3] ^= 1 }
+                    // The payload is of another slot, and that is in its hash.
+                    _ => if units[0].envelope.clone() is .Some(other) {
+                        other.message.payload.slot_number += 1
+                        other.message.payload.block_hash = payload_hash.block_hash(w.rules_at(9), other.message.payload, signed.message.parent_root, other.message.execution_requests)
+                        bid.block_hash = other.message.payload.block_hash
+                        units[0].envelope = .Some(other)
+                    }
+                }
+                signed.message.body.signed_execution_payload_bid.message = bid
+                units[0].block = .Some(signed)
+            }
+            w.seal(mut units[0])
+            if units[0].envelope.clone() is .Some(envelope) {
+                envelope.message.beacon_block_root = units[0].root
+                units[0].envelope = .Some(envelope)
+            }
+            w.seal_envelope(mut units[0], w.made[2].signed.message.proposer_index)
+            std.r#test.assert_eq_str("bid $what", show_flaw(d.check_signed(units, w.made[last].state)), if what == 0 { "1" } else { "0, envelope" })
+        }
+        // The payload of another block, and one that somebody else has signed.
+        let units = units_of(w, [3, 2, 1])
+        units[0].envelope = w.made[2].envelope.clone()
+        std.r#test.assert_eq_str("another one", show_flaw(d.check_signed(units, w.made[last].state)), "0, envelope")
+        units = units_of(w, [3, 2, 1])
+        w.seal_envelope(mut units[2], w.made[1].signed.message.proposer_index + 1)
+        std.r#test.assert_eq_str("somebody else", show_flaw(d.check_signed(units, w.made[last].state)), "2, envelope")
+        // Not every block has one that counts.
+        units[2].envelope = .None
+        std.r#test.assert_eq_str("without", show_flaw(d.check_signed(units, w.made[last].state)), "3")
+    }
+}
+
+test "a builder has to have signed its payload if it is still known" {
+    provide { bls.Blst, std.tasks.Tasks.Deterministic } {
+        let w = World.new(.Gloas)
+        defer World.release(move w)
+        let last = w.grow(0, 8, 3, plain_wish())?
+        let d = past_desk(w)
+        let s = w.rules_at(8)
+        // Its key is that of a validator, so that the world can sign for it.
+        for (index, since, signer, wanted) in [(0u64, 0u64, 7u64, "1"), (0, 0, 8, "0, envelope"), (0, 1, 8, "1"), (0, std.u64.MAX, 8, "1"), (1, 0, 8, "1"), (std.u64.MAX - 1, 0, 8, "1")] {
+            let state = share_state(w.made[last].state)
+            defer ssz.Live.release(move state)
+            let builder = ssz.Ssz.zero<types.Builder>(s)
+            builder.pubkey = w.keys[7]
+            builder.deposit_epoch = since
+            state.builders.push(builder)
+            let units = units_of(w, [2])
+            if units[0].block is .Some(signed) {
+                let other = signed.clone()
+                other.message.body.signed_execution_payload_bid.message.builder_index = index
+                units[0].block = .Some(other)
+            }
+            w.seal(mut units[0])
+            if units[0].envelope is .Some(envelope) {
+                let other = envelope.clone()
+                other.message.builder_index = index
+                other.message.beacon_block_root = units[0].root
+                units[0].envelope = .Some(other)
+            }
+            w.seal_envelope(mut units[0], signer)
+            std.r#test.assert_eq_str("builder $index since $since, signed by $signer", show_flaw(d.check_signed(units, state)), wanted)
+        }
+    }
+}
+
+test "older columns have to belong to their block and fit its blobs" {
+    provide { bls.Blst, kzg.Ckzg, std.tasks.Tasks.Deterministic } {
+        let setup = kzg.Setup.load(0)?
+        defer kzg.Setup.free(move setup)
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let w = World.new(fork)
+            defer World.release(move w)
+            let _ = w.grow(0, 8, 2, Wish { blobs: 2, ..plain_wish() })?
+            let d = past_desk(w)
+            let units = units_of(w, [2, 1])
+            assert d.wrong_columns(units[0], setup).is_empty() && units[0].columns.len() == 5
+            // One of another block, one with a wrong cell, one with a cell too few, and one with a number that is too large.
+            units[0].columns[0] = w.made[1].columns[0].clone()
+            units[0].columns[1].column.items[1].items[5] = 1
+            let _ = units[0].columns[2].column.items.try_remove(0)
+            units[0].columns.push(units[0].columns[3].clone())
+            units[0].columns[5].index = 128
+            let wrong = d.wrong_columns(units[0], setup)
+            std.r#test.assert_eq_str("$fork", "${numbers_in(wrong)}", "[3, 17, 64]")
+            units[0].columns = []
+            assert d.wrong_columns(units[0], setup).is_empty()
+            // A block without blobs has no columns, so one without cells isn't one of them.
+            let _ = w.grow(2, 10, 1, plain_wish())?
+            let bare = units_of(w, [3])
+            bare[0].columns = [units[1].columns[0].clone()]
+            bare[0].columns[0].column.items = []
+            bare[0].columns[0].kzg_proofs.items = []
+            if fork == .Gloas { bare[0].columns[0].beacon_block_root = bare[0].root }
+            std.r#test.assert_eq_str("$fork", "${numbers_in(d.wrong_columns(bare[0], setup))}", "[${bare[0].columns[0].index}]")
+        }
+    }
+}
+
+test "what a unit gives to the disk has the names that it is asked for by" {
+    provide { bls.Blst, kzg.Ckzg, std.tasks.Tasks.Deterministic } {
+        let setups: Vec<kzg.Setup> = Vec.new_linear()
+        defer std.Vec.drain_with(move setups) { move one => kzg.Setup.free(move one) }
+        let inbox = Inbox.new()
+        defer Inbox.release(move inbox)
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let w = World.new(fork)
+            defer World.release(move w)
+            let _ = w.grow(0, 8, 1, Wish { blobs: 1, ..plain_wish() })?
+            let s = w.rules_at(8)
+            let d = past_desk(w)
+            let units = units_of(w, [1])
+            let items = d.items_of(units[0], mut setups, inbox)
+            assert is_same(items[0], storage.Item.block(w.made[1].root, ssz.encode(w.made[1].signed, s))?)
+            assert items.len() == (if fork == .Gloas { 7u64 } else { 6 })
+            assert fork == .Gloas || setups.len_linear() == 0
+            // A number that no column has.
+            let strange = units[0].clone()
+            strange.columns[4].index = std.u64.MAX
+            assert d.items_of(strange, mut setups, inbox).len() == items.len() - 1
+            // The first half of all columns came, since nobody had the node's own. It makes those.
+            units[0].columns = columns_of(s, w.made[1].signed, w.made[1].root, 1, numbers(0, 64))
+            let more = d.items_of(units[0], mut setups, inbox)
+            let own = columns_of(s, w.made[1].signed, w.made[1].root, 1, [64, 127])
+            std.r#test.assert_eq_str("$fork", "${more.len()}", "${items.len() - 5 + 66}")
+            for column in own {
+                assert more.any() { item => is_same(item, storage.Item.of(.Column, w.made[1].root, 8, column.index, ssz.encode(column, s))) }
+            }
+            // With one less nobody can, and a node that keeps half of all or more has another task for that.
+            let _ = units[0].columns.try_remove(63)
+            assert d.items_of(units[0], mut setups, inbox).len() == items.len() - 5 + 63
+            units[0].columns = columns_of(s, w.made[1].signed, w.made[1].root, 1, numbers(0, 64))
+            let keeper = PastDesk.new(w.network, [9; 32], set_of(numbers(30, 94)), [6; 32])
+            assert keeper.items_of(units[0], mut setups, inbox).len() == items.len() - 5 + 64
+        }
+    }
+}
+
+// ── The task ──
+
+priv fn has_item(reader: storage.Reader, kind: storage.Kind, root: [u8; 32], index: u64) -> bool needs { std.sys.Fs } { (try reader.get(kind, root, index)) is .Ok(.Some(_)) }
+
+/// What a node says of its older blocks before a stop.
+priv struct Before {
+    /// Whether the chain from the start on is on disk.
+    has_begun: bool
+    /// The oldest slot from which on all is on disk, by the last record that was given to the disk and by the one before.
+    said: u64
+    sure: u64
+    /// Whether the task said so of all.
+    is_done: bool
+}
+
+/// A disk with the final chain from one block on. As a checkpoint comes, that one is without its payload.
+priv fn begin_past(folder: str, w: World, start: u64, last: u64) -> storage.Store needs { std.sys.Fs, std.sys.Random, kzg.Ckzg } fails { storage.Trouble } {
+    let none: Vec<kzg.Setup> = Vec.new_linear()
+    defer std.Vec.drain_with(move none) { move one => kzg.Setup.free(move one) }
+    let inbox = Inbox.new()
+    defer Inbox.release(move inbox)
+    let d = past_desk(w)
+    let first: Vec<storage.Item> = []
+    for unit in units_of(w, numbers(start, last + 1)) {
+        let part = if unit.root == w.made[start].root { Unit { envelope: .None, ..unit.clone() } } else { unit.clone() }
+        first.append_move(d.items_of(part, mut none, inbox))
+    }
+    let store = storage.Store.open(folder, [7; 32], storage.Windows { blocks: 16, columns: 4, states: 64 })?
+    errdefer storage.Store.close(move store)
+    let _ = store.put(first)?
+    store.finalize(w.made[last].slot, w.made[last].root, [])?
+    move store
+}
+
+/// Does what the tasks do, one after the other: parts of three blocks each, and after each of them how far they are here.
+priv fn go_past(w: World, start: u64, last: u64, mut before: Before) needs { std.sys.Fs, std.sys.Random, bls.Blst, kzg.Ckzg } fails { storage.Trouble } {
+    let none: Vec<kzg.Setup> = Vec.new_linear()
+    defer std.Vec.drain_with(move none) { move one => kzg.Setup.free(move one) }
+    let inbox = Inbox.new()
+    defer Inbox.release(move inbox)
+    let d = past_desk(w)
+    let store = begin_past("/data/node", w, start, last)?
+    defer storage.Store.close(move store)
+    before.has_begun = true
+    before.said = w.made[start + 1].slot
+    before.sure = before.said
+    let units = units_of(w, [start - k for k in 0..start])
+    let .Some(record) = find_older(store.reader, w.network).record else { return }
+    let first: Vec<Save> = Vec.new_linear()
+    first.push_linear(.Older(record.write()))
+    let _ = write_group(mut store, move first)?
+    let at: u64 = 0
+    while at < units.len() {
+        let end = std.num.min<u64>(at + 3, units.len())
+        for unit in units[at..end] {
+            let one: Vec<Save> = Vec.new_linear()
+            one.push_linear(.Past(d.items_of(unit, mut none, inbox)))
+            let _ = write_group(mut store, move one)?
+        }
+        at = end
+        let .Some(oldest) = units[at - 1].block else { return }
+        before.said = oldest.message.slot
+        let rest: Vec<Save> = Vec.new_linear()
+        rest.push_linear(.Older(sync.Record.start(sync.Facts.of(oldest.message, units[at - 1].root, w.network)).write()))
+        rest.push_linear(.Write(.Tidy(storage.Keep { blocks: 0, blobs: 0, columns: 0, states: 0 })))
+        let _ = write_group(mut store, move rest)?
+        before.sure = before.said
+        let _ = store.pack_one()?
+    }
+    before.is_done = true
+}
+
+/// Says what is wrong after a stop. What the disk names has to be there with all that belongs to it, and it names no less
+/// than what was there for sure.
+priv fn look_after(w: World, start: u64, last: u64, before: Before) -> str needs { std.sys.Fs, std.sys.Random } {
+    try {
+        let store = storage.Store.open("/data/node", [7; 32], storage.Windows { blocks: 16, columns: 4, states: 64 })?
+        defer storage.Store.close(move store)
+        let Depth { record, first, .. } = find_older(store.reader, w.network)
+        if store.reader.report().finalized is .None { return if before.has_begun { "nothing is final" } else { "" } }
+        let .Some(known) = record else { return "it doesn't know where to go on" }
+        if known.slot != first { return "it goes on from ${known.slot}, and has all from $first on" }
+        for k in 1..last + 1 {
+            let made = w.made[k]
+            if made.slot < first { continue }
+            let s = w.rules_at(made.slot)
+            if store.reader.get(.Block, made.root, 0)? != .Some(ssz.encode(made.signed, s)) { return "block ${made.slot} is missing" }
+            if made.envelope is .Some(envelope) { if store.reader.get(.Envelope, made.root, 0)? != .Some(ssz.encode(envelope, s)) { return "payload ${made.slot} is missing, and it says $first" } }
+        }
+        if k_of(w, known.root) is .Some(k) { if w.made[k].signed.message.parent_root != known.parent { return "it asks for a wrong block" } } else { return "it names a block that nobody has made" }
+        if first > w.made[start + 1].slot { return "it only has all from $first on" }
+        if first > before.sure && before.has_begun { return "it only has all from $first on, and had said ${before.sure}" }
+        if first < before.said && before.has_begun { return "it says $first, which nobody has said before" }
+        ""
+    } catch { trouble => "$trouble" }
+}
+
+priv fn k_of(w: World, root: [u8; 32]) -> Option<u64> {
+    for k in 0..w.made.len_linear() { if w.made[k].root == root { return .Some(k) } }
+    .None
+}
+
+@timeout(ms: 180_000)
+test "a node that is stopped at any step has all older blocks that it says it has" {
+    provide { std.tasks.Tasks.Deterministic, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, bls.Blst, kzg.Ckzg } {
+        let w = World.new(.Gloas)
+        defer World.release(move w)
+        let middle = w.grow(0, 8, 4, plain_wish())?
+        // Two slots are empty, and one payload doesn't count.
+        let start = w.grow(middle, 14, 4, plain_wish())?
+        let last = w.grow(start, 18, 3, plain_wish())?
+        let steps: u64 = 0
+        for is_before in [false, true] {
+            let step: u64 = 1
+            loop {
+                let was_hit = false
+                for seed in 0u64..2 {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let _ = std.sim.Disk.run(.Cut { at: step, before: is_before })?
+                    let before = Before { has_begun: false, said: 0, sure: 0, is_done: false }
+                    let _: Option<()> = try go_past(w, start, last, mut before)
+                    was_hit = match std.sim.Disk.run(.CutState)? { .Cut { hit, .. } => hit, _ => false }
+                    let _ = std.sim.Disk.run(.CutCrash { seed })?
+                    std.r#test.assert_eq_str("stopped at step $step, before it: $is_before, seed $seed", look_after(w, start, last, before), "")
+                    if !was_hit { assert before.is_done }
+                }
+                if !was_hit { break }
+                step += 1
+            }
+            steps += step
+        }
+        std.r#test.assert_msg(steps > 60, "only $steps steps")
+    }
+}
+
+/// How the task did with some parts: what it said of each, and what is wrong.
+priv struct Run {
+    ends: Vec<(u64, u64, Option<Flaw>, u64)>
+    why: str
+}
+
+/// Runs the task and the one at the disk with these parts. Once the task says that blocks are there, they have to be.
+priv fn run_parts(folder: str, w: World, start: u64, last: u64, parts: Vec<Vec<Unit>>) -> Run
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, bls.Blst, kzg.Ckzg } fails { storage.Trouble, transition.Invalid } {
+    let inbox = Inbox.new()
+    defer Inbox.release(move inbox)
+    let outbox = Outbox.new()
+    defer Outbox.release(move outbox)
+    let shown = Board.new()
+    defer Board.release(move shown)
+    let choice = fork_choice.Store.new(w.network, share_state(w.made[last].state), w.made[last].signed.message, [7; 32])?
+    let desk = Desk.new(move choice, Journal.new(), test_settings(w), [5; 32], 0)
+    shown.show(desk)
+    Desk.release(move desk)
+    let store = begin_past(folder, w, start, last)?
+    let reader = store.reader.share()
+    defer storage.Reader.release(move reader)
+    let disk: std.sync.Channel<storage.Store> = std.sync.Channel.new(1)
+    give<storage.Store>(disk, move store) { move back => storage.Store.close(move back) }
+    let saves: std.sync.Channel<Save> = std.sync.Channel.new(8)
+    let queue: std.sync.Channel<Part> = std.sync.Channel.new(MOST_OLD_PARTS)
+    let written: std.sync.Channel<bool> = std.sync.Channel.new(MOST_OLD_PARTS)
+    let network = w.network.clone()
+    let run = Run { ends: [], why: "" }
+    scope {
+        let saver = fork { run_saver(disk, saves, written, inbox) }
+        let elder = fork { run_past(queue, saves, written, shown, network, some_columns(), [6; 32], inbox, outbox) }
+        for i in 0..parts.len() { let _ = queue.try_send(Part { id: i, units: parts[i].clone(), size: 0 }) }
+        let begun = clock_ms()
+        while run.ends.len() < parts.len() && run.why == "" {
+            if clock_ms() - begun > LONGEST_RUN_MS { run.why = "it takes too long" }
+            let .Some(events) = outbox.next(5) else { break }
+            for event in events {
+                let .PastDone { id, done, flaw, rest } = event else { continue }
+                for unit in parts[id][..done] {
+                    if !has_item(reader, .Block, unit.root, 0) { run.why = "a block isn't there yet" }
+                    if unit.envelope is .Some(_) && !has_item(reader, .Envelope, unit.root, 0) { run.why = "a payload isn't there yet" }
+                    for column in unit.columns { if !has_item(reader, .Column, unit.root, column.index) { run.why = "a column isn't there yet" } }
+                }
+                for unit in parts[id][done..] { if has_item(reader, .Block, unit.root, 0) { run.why = "a block is there that isn't right" } }
+                if done + rest.len() != parts[id].len() { run.why = "blocks are lost" }
+                run.ends.push((id, done, flaw, rest.len()))
+            }
+        }
+        inbox.stop()
+        queue.close()
+        written.close()
+        std.tasks.Task.join_ok(move elder)
+        saves.close()
+        std.tasks.Task.join_ok(move saver)
+    }
+    std.sync.Channel.close_drain<storage.Store>(move disk) { move one => storage.Store.close(move one) }
+    std.sync.Channel.close_drain<Save>(move saves) { move one => drop_save(move one) }
+    std.sync.Channel.release<Part>(move queue)
+    std.sync.Channel.release<bool>(move written)
+    run
+}
+
+test "older blocks are on disk when the task says so, and only those that are right" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, bls.Blst, kzg.Ckzg } {
+        for fork in [spec.Fork.Fulu, .Gloas] {
+            let w = World.new(fork)
+            defer World.release(move w)
+            let last = w.grow(0, 8, 12, Wish { blobs: 1, ..plain_wish() })?
+            let parts: Vec<Vec<Unit>> = [units_of(w, [9, 8, 7]), units_of(w, [6, 5, 4]), units_of(w, [3, 2, 1])]
+            let run = run_parts("/right/$fork", w, 9, last, parts)?
+            std.r#test.assert_eq_str("$fork", run.why, "")
+            assert run.ends == [(0, 3, .None, 0), (1, 3, .None, 0), (2, 3, .None, 0)]
+            // One with a wrong column, one with a wrong signature, and one without a block.
+            parts[0][1].columns[2].column.items[0].items[7] = 1
+            if parts[1][2].block is .Some(signed) {
+                let other = signed.clone()
+                other.signature = w.made[1].signed.signature
+                parts[1][2].block = .Some(other)
+            }
+            parts[2][0].block = .None
+            let run = run_parts("/wrong/$fork", w, 9, last, parts)?
+            std.r#test.assert_eq_str("$fork, wrong", run.why, "")
+            assert run.ends == [(0, 1, .Some(.Columns(set_of([64]))), 2), (1, 2, .Some(.Signature), 1), (2, 0, .Some(.Unready), 3)]
+        }
+    }
+}
