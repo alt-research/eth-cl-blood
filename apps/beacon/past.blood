@@ -1,0 +1,263 @@
+/// Blocks from before the one that a node has started from: how they are checked, and how they get to the disk.
+///
+/// The search only gives blocks whose roots are right for sure, since each is named by the one after it (`pkg/sync`,
+/// `backward.blood`). So neither fork choice nor any state has to hear of them. What is left are the signatures of the
+/// proposers, which a root says nothing about, the payloads that come apart from their blocks, and the columns.
+///
+/// One task does this, on one thread, a part at a time. It never asks the chain's task for anything. What it gives to the
+/// disk goes there in small pieces, each only after the last one is there, so a new block has to wait for one of them at
+/// most. Within a part the newest block goes first. So whenever the node stops, what is on disk is linked to the final
+/// chain, and how far it is whole is in a record that is written after it (`older.blood`).
+namespace beacon
+
+/// How many parts the task may have: as many as the search gives at once, and one more.
+priv const MOST_OLD_PARTS: u64 = 4
+/// How many bytes go to the disk at once, but for a single block with all that belongs to it.
+priv const PIECE_BYTES: u64 = 4 << 20
+/// How long the task has nothing to do before it gives back the memory that only columns need, in milliseconds.
+priv const IDLE_MS: u64 = 60_000
+
+/// What the task needs of the node.
+pub struct PastDesk {
+    network: spec.Spec
+    validators_root: [u8; 32]
+    /// The columns that the node keeps.
+    columns: std.BitSet128
+    /// Random, and how often it was used.
+    secret: [u8; 32]
+    seeds: u64
+    context: transition.Context
+}
+
+pub fn PastDesk.new(network: spec.Spec, validators_root: [u8; 32], columns: std.BitSet128, secret: [u8; 32]) -> PastDesk {
+    let key: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut key, secret[..16])
+    PastDesk { network: network.clone(), validators_root, columns, secret, seeds: 0, context: transition.Context.new(std.crypto.SipKey.from_bytes(key)) }
+}
+
+/// The task: checks parts and writes them until there are no more.
+priv fn run_past(parts: std.sync.Channel<Part>, saves: std.sync.Channel<Save>, written: std.sync.Channel<bool>, board: Board, network: spec.Spec, columns: std.BitSet128, secret: [u8; 32], inbox: Inbox, outbox: Outbox)
+    needs { bls.Blst, kzg.Ckzg, std.sys.Fs } {
+    let desk = PastDesk.new(network, board.view().genesis_validators_root, columns, secret)
+    // At most one.
+    let setups: Vec<kzg.Setup> = Vec.new_linear()
+    loop {
+        let got = move parts.recv_timeout(IDLE_MS * 1_000_000)
+        if got is .Err(.Timeout) {
+            std.Vec.drain_with(move std.mem.replace(mut setups, Vec.new_linear())) { move setup => kzg.Setup.free(move setup) }
+            continue
+        }
+        let .Ok(part) = move got else { break }
+        let Part { id, units, .. } = move part
+        let (done, flaw) = desk.check(units, board, mut setups, inbox)
+        if done > 0 && !desk.store(units, done, mut setups, saves, written, inbox) { break }
+        let rest = move units
+        for _ in 0..done { let _ = rest.try_remove(0) }
+        outbox.put([.PastDone { id, done, flaw, rest }])
+    }
+    std.Vec.drain_with(move setups) { move setup => kzg.Setup.free(move setup) }
+}
+
+// ── What is right ──
+
+/// The state of the head, or of the last final block while that is in the making. Each has all validators from before.
+priv fn newest_state(board: Board) -> Option<types.BeaconState> {
+    let view = board.view()
+    if move board.state(view.head) is .Some(state) { return .Some(move state) }
+    board.state(view.finalized.root)
+}
+
+/// How many units are right, from the first one on, and what is wrong with the next one if there is one.
+pub fn PastDesk.check(mut d: PastDesk, units: Vec<Unit>, board: Board, mut setups: Vec<kzg.Setup>, inbox: Inbox) -> (u64, Option<Flaw>) needs { bls.Blst, kzg.Ckzg } {
+    let .Some(state) = move newest_state(board) else { return (0, .Some(.Unready)) }
+    let (count, flaw) = d.check_signed(units, state)
+    ssz.Live.release(move state)
+    for k in 0..count {
+        if units[k].columns.is_empty() { continue }
+        if inbox.is_stopping() || !load_setup(mut setups, inbox) { return (k, .Some(.Unready)) }
+        let wrong = d.wrong_columns(units[k], setups[0])
+        if !wrong.is_empty() { return (k, .Some(.Columns(wrong))) }
+    }
+    (count, flaw)
+}
+
+/// The rules of the slot of a unit's block.
+priv fn PastDesk.rules_at(d: PastDesk, slot: u64) -> spec.Spec { d.network.at(d.network.fork_at(slot / d.network.slots_per_epoch)) }
+
+/// The same without the columns.
+pub fn PastDesk.check_signed(mut d: PastDesk, units: Vec<Unit>, state: types.BeaconState) -> (u64, Option<Flaw>) needs { bls.Blst } {
+    let count: u64 = 0
+    let flaw: Option<Flaw> = .None
+    while count < units.len() && flaw is .None {
+        flaw = d.plain_flaw(units[count], state)
+        if flaw is .None { count += 1 }
+    }
+    // Nearly always all are right, and then it takes the least to look at all of them at once.
+    d.context.drop_claims()
+    for k in 0..count {
+        d.expect_block(units[k], state)
+        d.expect_envelope(units[k], state)
+    }
+    if d.are_signed(state) { return (count, flaw) }
+    for k in 0..count {
+        d.expect_block(units[k], state)
+        if !d.are_signed(state) { return (k, .Some(.Signature)) }
+        d.expect_envelope(units[k], state)
+        if !d.are_signed(state) { return (k, .Some(.Envelope)) }
+    }
+    (count, flaw)
+}
+
+/// Whether all signatures are right that were noted since the last call.
+priv fn PastDesk.are_signed(mut d: PastDesk, state: types.BeaconState) -> bool needs { bls.Blst } {
+    d.seeds += 1
+    let seed = transition.hash_with_number(d.secret, d.seeds)
+    let are_right = try {
+        d.context.verify_claims(state, seed)?
+        true
+    } catch { transition.Invalid { .. } => false }
+    d.context.drop_claims()
+    are_right
+}
+
+/// What can be seen without any signature.
+priv fn PastDesk.plain_flaw(d: PastDesk, unit: Unit, state: types.BeaconState) -> Option<Flaw> {
+    let .Some(signed) = unit.block else { return .Some(.Unready) }
+    // The root is right, so this can only be if the state is of another chain.
+    if signed.message.proposer_index >= state.validators.len() { return .Some(.Unready) }
+    let .Some(envelope) = unit.envelope else { return .None }
+    if is_payload_of(d.rules_at(signed.message.slot), signed.message, unit.root, envelope) { .None } else { .Some(.Envelope) }
+}
+
+/// Whether an envelope has the payload that a block has announced, by the specs' `verify_backfilled_execution_payload_envelope`.
+/// Without the state before it, only the payload's own hash shows that the rest of it is right, so it is worked out here.
+/// Whether the next block builds on it was clear before anybody was asked for it.
+pub fn is_payload_of(s: spec.Spec, block: types.BeaconBlock, root: [u8; 32], signed: types.SignedExecutionPayloadEnvelope) -> bool {
+    if !s.has(.Gloas) { return false }
+    let bid = block.body.signed_execution_payload_bid.message
+    let envelope = signed.message
+    let payload = envelope.payload
+    let is_for_block = envelope.beacon_block_root == root && envelope.parent_beacon_block_root == block.parent_root && payload.slot_number == block.slot
+    let is_as_promised = envelope.builder_index == bid.builder_index && payload.gas_limit == bid.gas_limit && payload.prev_randao == bid.prev_randao
+        && payload.parent_hash == bid.parent_block_hash && payload.block_hash == bid.block_hash
+    if !is_for_block || !is_as_promised || ssz.Ssz.root(envelope.execution_requests, s) != bid.execution_requests_root { return false }
+    payload_hash.block_hash(s, payload, block.parent_root, envelope.execution_requests) == payload.block_hash
+}
+
+/// Whether a state still has the keys for signatures of some rules. Izar takes the old ones away, so nobody who starts later
+/// can check what was signed before. The roots say then that the blocks are right, and nothing says that the signatures are.
+priv fn PastDesk.has_keys(d: PastDesk, s: spec.Spec, state: types.BeaconState) -> bool {
+    s.has(.Izar) || d.network.fork_at(state.slot / d.network.slots_per_epoch) < .Izar
+}
+
+priv fn PastDesk.expect_of(mut d: PastDesk, s: spec.Spec, state: types.BeaconState, index: u64, message: [u8; 32], signature: [u8; 96], pq_signature: Vec<u8>) {
+    let (pubkey, pq_pubkey) = state.validators.with(index) { validator => (validator.pubkey, validator.pq_pubkey) }
+    // The table of keys would have room for all validators, and only a few of them are needed here.
+    if s.has(.Izar) { d.context.expect_pq(s, pq_pubkey, message, pq_signature) } else { d.context.expect(s, transition.Signers.Keys { pubkeys: [pubkey] }, message, signature) }
+}
+
+/// Notes that a block's proposer has to have signed it.
+priv fn PastDesk.expect_block(mut d: PastDesk, unit: Unit, state: types.BeaconState) {
+    let .Some(signed) = unit.block else { return }
+    let s = d.rules_at(signed.message.slot)
+    if !d.has_keys(s, state) { return }
+    let domain = transition.compute_domain(transition.DOMAIN_BEACON_PROPOSER, s.version_of(s.fork), d.validators_root, s)
+    d.expect_of(s, state, signed.message.proposer_index, transition.signing_root_of(unit.root, domain), signed.signature, signed.pq_signature.items)
+}
+
+/// Notes that whoever has built a payload has to have signed it. A builder may have gone since, and another one may have its
+/// place. Then nobody can say, and the envelope counts as it came.
+priv fn PastDesk.expect_envelope(mut d: PastDesk, unit: Unit, state: types.BeaconState) {
+    let .Some(signed) = unit.block else { return }
+    let .Some(envelope) = unit.envelope else { return }
+    let s = d.rules_at(signed.message.slot)
+    if !d.has_keys(s, state) { return }
+    let domain = transition.compute_domain(transition.DOMAIN_BEACON_BUILDER, s.version_of(s.fork), d.validators_root, s)
+    let message = transition.compute_signing_root(envelope.message, domain, s)
+    let index = envelope.message.builder_index
+    if index == transition.BUILDER_INDEX_SELF_BUILD { return d.expect_of(s, state, signed.message.proposer_index, message, envelope.signature, envelope.pq_signature.items) }
+    if index >= state.builders.len() { return }
+    let builder = state.builders.at(index)
+    if builder.deposit_epoch >= signed.message.slot / d.network.slots_per_epoch { return }
+    d.context.expect_builder(s, builder, message, envelope.signature, envelope.pq_signature.items)
+}
+
+/// Those of a block's columns that aren't its own, or aren't right.
+pub fn PastDesk.wrong_columns(d: PastDesk, unit: Unit, setup: kzg.Setup) -> std.BitSet128 needs { kzg.Ckzg } {
+    let wrong = std.BitSet128.empty()
+    let .Some(signed) = unit.block else { return wrong }
+    let s = d.rules_at(signed.message.slot)
+    let commitments = commitments_in(signed.message, s.fork).to_owned()
+    let own: Vec<types.DataColumnSidecar> = []
+    for column in unit.columns {
+        if is_of_block(s, signed, column) && sidecars.is_column_whole(s, column, commitments) { own.push(column.clone()) } else { let _ = wrong.set(column.index) }
+    }
+    if own.is_empty() { return wrong }
+    let are_right = which_columns_are_proved(setup, own, commitments)
+    for i in 0..own.len() { if !are_right[i] { let _ = wrong.set(own[i].index) } }
+    wrong
+}
+
+// ── The disk ──
+
+/// What of a unit goes to the disk.
+pub fn PastDesk.items_of(d: PastDesk, unit: Unit, mut setups: Vec<kzg.Setup>, inbox: Inbox) -> Vec<storage.Item> needs { kzg.Ckzg } {
+    let items: Vec<storage.Item> = []
+    let .Some(signed) = unit.block else { return items }
+    let slot = signed.message.slot
+    let s = d.rules_at(slot)
+    if (try storage.Item.block(unit.root, ssz.encode(signed, s))) is .Ok(item) { items.push(item) }
+    if unit.envelope is .Some(envelope) { items.push(storage.Item.of(.Envelope, unit.root, slot, 0, ssz.encode(envelope, s))) }
+    let here = std.BitSet128.empty()
+    for column in unit.columns {
+        let _ = here.set(column.index)
+        items.push(storage.Item.of(.Column, unit.root, slot, column.index, ssz.encode(column, s)))
+    }
+    // If nobody had the node's own columns, half of all came for them. A node that keeps more than half has the others made
+    // later, from the disk.
+    let missing = d.columns.difference(here)
+    if here.count_ones() < HALF || missing.is_empty() || d.columns.count_ones() >= HALF { return items }
+    for column in move own_from_half(unit.columns, missing, s, mut setups, inbox) { items.push(storage.Item.of(.Column, unit.root, slot, column.index, column.bytes)) }
+    items
+}
+
+/// Makes some columns of a block from half of them. None if that doesn't work or the node ends.
+priv fn own_from_half(columns: Vec<types.DataColumnSidecar>, missing: std.BitSet128, s: spec.Spec, mut setups: Vec<kzg.Setup>, inbox: Inbox) -> Vec<MadeColumn> needs { kzg.Ckzg } {
+    let known = columns.clone()
+    known.sort_by() { a, b => a.index.cmp(b.index) }
+    known.truncate(HALF)
+    let indices: Vec<u64> = [column.index for column in known]
+    let whole: Vec<kzg.CellsAndProofs> = []
+    for i in 0..known[0].column.items.len() {
+        if inbox.is_stopping() || !load_setup(mut setups, inbox) { return [] }
+        let .Some(one) = move whole_blob(setups[0], known, indices, i) else { return [] }
+        whole.push(move one)
+    }
+    let .Some(made) = produce.columns_in(known[0], whole, missing) else { return [] }
+    in_ssz(made, s)
+}
+
+/// Writes the first units, and returns when they are on disk. False if the node ends.
+pub fn PastDesk.store(d: PastDesk, units: Vec<Unit>, count: u64, mut setups: Vec<kzg.Setup>, saves: std.sync.Channel<Save>, written: std.sync.Channel<bool>, inbox: Inbox) -> bool needs { kzg.Ckzg, std.sys.Fs } {
+    let piece: Vec<storage.Item> = []
+    let bytes: u64 = 0
+    for k in 0..count {
+        let items = d.items_of(units[k], mut setups, inbox)
+        // Something of this one may be left out then.
+        if inbox.is_stopping() { return false }
+        let size = items.fold(0u64) { sum, item => sum + item.bytes.len() }
+        if !piece.is_empty() && bytes + size > PIECE_BYTES {
+            if !write_piece(std.mem.replace(mut piece, []), saves, written) { return false }
+            bytes = 0
+        }
+        piece.append_move(items)
+        bytes += size
+    }
+    write_piece(piece, saves, written)
+}
+
+/// Gives the disk one piece and waits until it is there. The task at the disk goes on until nobody can give it anything more.
+priv fn write_piece(move piece: Vec<storage.Item>, saves: std.sync.Channel<Save>, written: std.sync.Channel<bool>) -> bool needs { std.sys.Fs } {
+    put_save(saves, .Past(piece))
+    (try written.recv()) is .Ok(_)
+}

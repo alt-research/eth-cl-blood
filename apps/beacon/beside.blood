@@ -114,6 +114,10 @@ priv enum Write {
 /// What the task at the disk gets. All of it is done in the order in which it was said.
 priv linear enum Save {
     Write(Write)
+    /// Blocks from before the first one, with what belongs to them. Whoever gives them waits until they are there.
+    Past(Vec<storage.Item>)
+    /// How far these are here. It has to come after them.
+    Older(Vec<u8>)
     /// A state that is on disk already and has no name yet.
     State(storage.Draft)
     /// The public keys for the next start.
@@ -126,11 +130,26 @@ priv const MOST_WRITES: u64 = 32
 priv const SAVES_ROOM: u64 = 256
 
 /// The task: owns the store, and writes until there is nothing more to write.
-priv fn run_saver(place: std.sync.Channel<storage.Store>, saves: std.sync.Channel<Save>, inbox: Inbox) needs { std.sys.Fs } {
+///
+/// Final windows are packed one at a time, and only while nothing waits. There can be many of them after older blocks came.
+priv fn run_saver(place: std.sync.Channel<storage.Store>, saves: std.sync.Channel<Save>, written: std.sync.Channel<bool>, inbox: Inbox) needs { std.sys.Fs } {
     let .Ok(store) = place.try_recv() else { return }
     let is_well = true
+    // Whether there may be something to pack.
+    let has_packs = false
     loop {
-        let .Ok(first) = try saves.recv() else { break }
+        if is_well && has_packs && saves.len() == 0 {
+            match (try store.pack_one()) {
+                .Ok(has_more) => { has_packs = has_more }
+                .Err(error) => {
+                    is_well = false
+                    inbox.answer(.Broken { why: "the disk doesn't take what the node writes: ${words_of_disk(error)}" })
+                }
+            }
+            if saves.is_closed() && saves.len() == 0 { break }
+            continue
+        }
+        let .Ok(first) = move try saves.recv() else { break }
         let group: Vec<Save> = Vec.new_linear()
         group.push_linear(move first)
         let _ = saves.drain(mut group)
@@ -139,7 +158,11 @@ priv fn run_saver(place: std.sync.Channel<storage.Store>, saves: std.sync.Channe
             continue
         }
         match (try write_group(mut store, move group)) {
-            .Ok(writes) => inbox.answer(.Stored { writes }),
+            .Ok(done) => {
+                if done.is_tidy { has_packs = true }
+                for _ in 0..done.pieces { let _ = written.try_send(true) }
+                inbox.answer(.Stored { writes: done.writes })
+            }
             .Err(error) => {
                 is_well = false
                 inbox.answer(.Broken { why: "the disk doesn't take what the node writes: ${words_of_disk(error)}" })
@@ -154,7 +177,7 @@ priv fn drop_group(move group: Vec<Save>) needs { std.sys.Fs } { std.Vec.drain_w
 priv fn drop_save(move save: Save) needs { std.sys.Fs } {
     match move save {
         .State(draft) => storage.Draft.discard(move draft),
-        .Write(_) | .Keys(_) => {}
+        .Write(_) | .Past(_) | .Older(_) | .Keys(_) => {}
     }
 }
 
@@ -164,18 +187,28 @@ priv struct Pending {
     values: Vec<(str, Vec<u8>)>
 }
 
+/// What a group was: how many writes of the chain, how many pieces of older blocks, and whether to tidy up was among them.
+@derive(Copy)
+priv struct Done {
+    writes: u64
+    pieces: u64
+    is_tidy: bool
+}
+
 /// Writes some things in their order, and says how many writes that were. Items that follow each other
 /// cost one `fsync` together, and of values that follow each other only the last matter. If something
 /// fails, nothing after it is written.
-priv fn write_group(mut store: storage.Store, move group: Vec<Save>) -> u64 needs { std.sys.Fs } fails { storage.Trouble } {
+priv fn write_group(mut store: storage.Store, move group: Vec<Save>) -> Done needs { std.sys.Fs } fails { storage.Trouble } {
     let pending = Pending { items: [], values: [] }
     let failure: Option<storage.Trouble> = .None
-    let writes: u64 = 0
+    let done = Done { writes: 0, pieces: 0, is_tidy: false }
     std.Vec.drain_with(move group) { move save =>
         if failure is .Some(_) {
             drop_save(move save)
         } else {
-            if save is .Write(_) { writes += 1 }
+            if save is .Write(_) { done.writes += 1 }
+            if save is .Write(.Tidy(_)) { done.is_tidy = true }
+            if save is .Past(_) { done.pieces += 1 }
             match (try write_save(mut store, mut pending, move save)) {
                 .Ok(_) => {}
                 .Err(error) => { failure = .Some(error) }
@@ -184,7 +217,7 @@ priv fn write_group(mut store: storage.Store, move group: Vec<Save>) -> u64 need
     }
     if failure is .Some(error) { fail error }
     write_pending(mut store, mut pending)?
-    writes
+    done
 }
 
 /// Values may name items, so those come first.
@@ -202,6 +235,12 @@ priv fn write_pending(mut store: storage.Store, mut pending: Pending) needs { st
 priv fn write_save(mut store: storage.Store, mut pending: Pending, move save: Save) needs { std.sys.Fs } fails { storage.Trouble } {
     match move save {
         .Write(write) => write_one(mut store, mut pending, move write)?,
+        // These go on their own, so that newer ones don't wait in one long write with them.
+        .Past(items) => {
+            write_pending(mut store, mut pending)?
+            let _ = store.put(items)?
+        }
+        .Older(record) => write_one(mut store, mut pending, .Values([(OLDER, record)]))?,
         // Without them the next start takes longer, and nothing else is wrong.
         .Keys(halves) => { let _ = try store.save_keys(halves) }
         .State(draft) => {
@@ -221,9 +260,10 @@ priv fn write_one(mut store: storage.Store, mut pending: Pending, move write: Wr
             write_pending(mut store, mut pending)?
             store.finalize(slot, root, values)?
         }
+        // What can be packed waits until there is nothing else to write.
         .Tidy(keep) => {
             write_pending(mut store, mut pending)?
-            store.tidy(keep)?
+            store.trim(keep)?
         }
     }
 }

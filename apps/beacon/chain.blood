@@ -24,8 +24,14 @@ pub struct Chain {
     pub ahead_ms: Atomic<i64>
     /// How often the chain has had nothing to do.
     pub rests: Atomic<u64>
+    /// From which slot on all is here that a node has to keep. It goes down while older blocks come.
+    pub oldest: Atomic<u64>
     priv office: Office
     priv network: spec.Spec
+    /// The columns that are kept.
+    priv columns: std.BitSet128
+    /// Random, for the task that checks older blocks.
+    priv seed: [u8; 32]
     // Tasks can't be given what they own, so that goes to them through queues.
     priv desk: std.sync.Channel<Desk>
     priv disk: std.sync.Channel<storage.Store>
@@ -33,6 +39,9 @@ pub struct Chain {
     priv fetches: std.sync.Channel<Fetch>
     priv repairs: std.sync.Channel<MillJob>
     priv saves: std.sync.Channel<Save>
+    /// Older blocks, and an entry for each piece of them that is on disk.
+    priv past: std.sync.Channel<Part>
+    priv written: std.sync.Channel<bool>
     priv jobs: std.sync.Channel<StateJob>
     /// States to make again, and those that were made.
     priv revivals: std.sync.Channel<fork_choice.Revival>
@@ -112,8 +121,11 @@ pub fn Chain.open(folder: str, settings: Settings, move anchor: Option<Anchor>, 
         reader: disk.reader.share()
         ahead_ms: Atomic.new(0)
         rests: Atomic.new(0)
+        oldest: Atomic.new(disk.reader.report().first_slot)
         office: Office.new()
         network: settings.network.clone()
+        columns: settings.columns
+        seed: ssz.hash_pair(secret, [4; 32])
         desk: std.sync.Channel.new<Desk>(1)
         disk: std.sync.Channel.new<storage.Store>(1)
         checks: std.sync.Channel.new<Check>(MOST_CHECKS + 4)
@@ -122,6 +134,8 @@ pub fn Chain.open(folder: str, settings: Settings, move anchor: Option<Anchor>, 
         // chain never waits for this queue.
         repairs: std.sync.Channel.new<MillJob>(4)
         saves: std.sync.Channel.new<Save>(SAVES_ROOM)
+        past: std.sync.Channel.new<Part>(MOST_OLD_PARTS)
+        written: std.sync.Channel.new<bool>(MOST_OLD_PARTS)
         jobs: std.sync.Channel.new<StateJob>(1)
         revivals: std.sync.Channel.new<fork_choice.Revival>(MOST_REVIVALS)
         revived: std.sync.Channel.new<fork_choice.Revival>(MOST_REVIVALS)
@@ -153,7 +167,7 @@ priv fn name_of(network: spec.Spec) -> [u8; 32] {
 
 /// Gives back all that a chain has. Nobody may use it any more.
 pub fn Chain.close(move chain: Chain) needs { std.sys.Fs } {
-    let Chain { inbox, outbox, board, replies, reader, office, desk, disk, checks, fetches, repairs, saves, jobs, revivals, revived, .. } = move chain
+    let Chain { inbox, outbox, board, replies, reader, office, desk, disk, checks, fetches, repairs, saves, past, written, jobs, revivals, revived, .. } = move chain
     std.sync.Channel.close_drain<Desk>(move desk) { move one => Desk.release(move one) }
     std.sync.Channel.close_drain<storage.Store>(move disk) { move one => storage.Store.close(move one) }
     std.sync.Channel.close_drain<Save>(move saves) { move one => drop_save(move one) }
@@ -163,6 +177,8 @@ pub fn Chain.close(move chain: Chain) needs { std.sys.Fs } {
     std.sync.Channel.release<Check>(move checks)
     std.sync.Channel.release<Fetch>(move fetches)
     std.sync.Channel.release<MillJob>(move repairs)
+    std.sync.Channel.release<Part>(move past)
+    std.sync.Channel.release<bool>(move written)
     Inbox.release(move inbox)
     Outbox.release(move outbox)
     Board.release(move board)
@@ -179,6 +195,19 @@ priv fn drop_job(move job: StateJob) {
 /// Tells the chain something. This never waits.
 pub fn Chain.tell(chain: Chain, move news: News) -> Told needs { std.sys.Clock } { chain.inbox.tell(move news) }
 
+/// Has a part with older blocks checked and stored: from new to old, each the parent of the one before it, and the first one
+/// the parent of the oldest block that is on disk with all before it. `Event.PastDone` says how that went. It never waits,
+/// and gives the part back if there are too many.
+pub fn Chain.take_past(chain: Chain, move part: Part) -> Option<Part> {
+    match move chain.past.try_send(move part) {
+        .Ok(_) => .None,
+        .Err(.Full { item } | .Closed { item }) => .Some(move item),
+    }
+}
+
+/// The slot from which on all blocks are here, with what belongs to them. What is too old goes, so it can go up again.
+pub fn Chain.first_slot(chain: Chain) -> u64 { std.num.max<u64>(chain.oldest.load(.Acquire), chain.reader.report().first_slot) }
+
 /// Asks the chain to end. `Chain.run` returns once all is on disk.
 pub fn Chain.stop(chain: Chain) { chain.inbox.stop() }
 
@@ -194,7 +223,8 @@ pub fn Chain.run(chain: Chain) -> Option<str>
     needs { Execution, bls.Blst, kzg.Ckzg, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     scope {
         let office = fork { chain.office.run(chain.inbox, chain.network) }
-        let saver = fork { run_saver(chain.disk, chain.saves, chain.inbox) }
+        let saver = fork { run_saver(chain.disk, chain.saves, chain.written, chain.inbox) }
+        let elder = fork { run_past(chain.past, chain.saves, chain.written, chain.board, chain.network, chain.columns, chain.seed, chain.inbox, chain.outbox) }
         let writer = fork { run_writer(chain.jobs, chain.saves, chain.reader, chain.network, chain.inbox) }
         let first = fork { run_checks(chain.checks, chain.inbox) }
         let second = fork { run_checks(chain.checks, chain.inbox) }
@@ -204,13 +234,18 @@ pub fn Chain.run(chain: Chain) -> Option<str>
         let other = fork { run_revivals(chain.revivals, chain.revived, chain.reader, chain.network, chain.inbox) }
         let trouble = chain.work()
         // Whoever makes something for another task ends before that one.
+        chain.inbox.stop()
         chain.checks.close()
         chain.fetches.close()
         chain.repairs.close()
         chain.jobs.close()
         chain.office.close()
+        // Whoever waits for the disk hears that nothing more comes. What is on its way still gets there.
+        chain.past.close()
+        chain.written.close()
         std.tasks.Task.cancel(move office)
         std.tasks.Task.cancel(move fetcher)
+        std.tasks.Task.join_ok(move elder)
         std.tasks.Task.join_ok(move mender)
         std.tasks.Task.join_ok(move first)
         std.tasks.Task.join_ok(move second)

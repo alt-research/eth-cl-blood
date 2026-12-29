@@ -59,6 +59,8 @@ pub struct Setup {
     pub takes_private_builders: bool = false
     /// How many columns of its own blocks it keeps to itself, for tests.
     pub withheld: u64 = 0
+    /// Whether it gets the blocks from before the state that it has started from.
+    pub goes_back: bool = true
 }
 
 /// What a running node shows to others, and what they can ask of it.
@@ -217,8 +219,10 @@ pub fn run_node(chain: Chain, setup: Setup, signs: Signs) -> Option<str>
         finder: std.sync.Channel.new<discv5_udp.Node>(1), pulse: Atomic.new(0)
     }
     give<discv5_udp.Node>(queues.finder, move finder) { move back => back.close() }
-    let first_slot = std.num.min<u64>(view.places[0].slot, chain.reader.report().first_slot)
-    let front = Front.new(station.clone(), FrontSettings { own, target: setup.target, secret, first_slot, view }, libp2p.node.clock(), chain.now_ms())
+    let genesis_root: Option<[u8; 32]> = if hall.first is .Some((root, _)) { .Some(root) } else { .None }
+    let older = Older.find(chain.reader, station.network, genesis_root, setup.goes_back)
+    chain.oldest.store(older.first_slot, .Release)
+    let front = Front.new(station.clone(), FrontSettings { own, target: setup.target, secret, older, view }, libp2p.node.clock(), chain.now_ms())
     for one in setup.boot { front.find(one, true) }
     for one in setup.trusted { front.find_trusted(one) }
     let trouble: Option<str> = .None
@@ -226,7 +230,7 @@ pub fn run_node(chain: Chain, setup: Setup, signs: Signs) -> Option<str>
         let life = fork { watch_chain(chain, queues.posts) }
         let net = fork { watch_network(service, queues.posts) }
         let search = fork { run_finder(queues.finder, queues.hunts, queues.posts, station) }
-        let server = fork { run_server(station, first_slot, queues.errands, chain.reader, chain.board, service, queues.pulse) }
+        let server = fork { run_server(station, chain, queues.errands, service, queues.pulse) }
         let from_network = fork { bring_network(service, queues.posts) }
         let from_chain = fork { bring_chain(chain, queues.posts, hall, doors) }
         let api = fork { run_role(.Api, doors, chain, hall, service) }
@@ -298,7 +302,7 @@ priv fn bring_network(service: libp2p.node.Service, posts: std.sync.Channel<Post
 
 /// Does what the front has to do until the node is to end. If something else ended before that, this says why.
 priv fn Front.run(mut f: Front, chain: Chain, service: libp2p.node.Service, queues: Queues, signs: Signs, hall: Hall) -> Option<str>
-    needs { std.sys.Clock, std.sys.Stdio, secp256k1.Native } {
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, secp256k1.Native } {
     let shown: Option<u64> = .None
     let trouble: Option<str> = .None
     while trouble is .None && !signs.stop.load(.Acquire) {
@@ -318,6 +322,8 @@ priv fn Front.run(mut f: Front, chain: Chain, service: libp2p.node.Service, queu
         f.hear_wishes(hall)
         if shown != .Some(f.slot) {
             shown = .Some(f.slot)
+            f.low = chain.reader.report().first_slot
+            if f.waits_for_older() { f.begin_older(Older.find(chain.reader, f.station.network, f.older.genesis_root, true)) }
             say(f.state_line(chain))
         }
     }
@@ -375,8 +381,8 @@ priv fn hunts_of(record_epoch: Option<u64>, parts: u8, is_looking: bool, gives_b
 }
 
 /// Hands on what the front has left for others.
-priv fn Front.give_out(mut f: Front, chain: Chain, service: libp2p.node.Service, queues: Queues) needs { std.sys.Clock, std.sys.Stdio } {
-    let FrontOut { commands, news, parts, errands, answers, is_looking, record_epoch, gives_back, lines: texts } = std.mem.replace(mut f.out, FrontOut.new())
+priv fn Front.give_out(mut f: Front, chain: Chain, service: libp2p.node.Service, queues: Queues) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let FrontOut { commands, news, parts, past, older, errands, answers, is_looking, record_epoch, gives_back, lines: texts } = std.mem.replace(mut f.out, FrontOut.new())
     for answer in move answers { chain.inbox.answer(move answer) }
     for command in move commands { let _ = service.tell_in_turn(move command) }
     for one in move news {
@@ -386,6 +392,14 @@ priv fn Front.give_out(mut f: Front, chain: Chain, service: libp2p.node.Service,
     for part in move parts {
         // The front knows how many the chain takes.
         if chain.inbox.take_in(move part) == .Full { say("the chain has no room for blocks of the search") }
+    }
+    if older is .Some(record) {
+        put_save(chain.saves, .Older(record))
+        chain.oldest.store(f.older.first_slot, .Release)
+    }
+    for part in move past {
+        let .Some(back) = move chain.take_past(move part) else { continue }
+        f.end_part(back.id, 0, .Some(.Unready), back.units, "there is no room for older blocks")
     }
     for errand in move errands {
         if errand is .Asked { conn, stream, .. } {
@@ -409,5 +423,5 @@ priv fn Front.state_line(f: Front, chain: Chain) -> str {
     let passage = if f.passage is .Some(last) && last.slot == view.head_slot { ", ${last.took_ms} ms after it came at ${last.came_ms} ms" } else { "" }
     let payload = if f.payload_passage is .Some(last) && last.slot == view.head_slot { ", the payload ${last.took_ms} ms after it came at ${last.came_ms} ms" } else { "" }
     let word = if f.vouched is .Some((slot, ms)) && slot == view.head_slot { ", valid after $ms ms" } else { "" }
-    "slot ${f.slot}: head ${view.head_slot} 0x$digits$far$how$passage$payload$word; epoch ${view.finalized.epoch} final; ${f.peer_count()} peers of ${f.known()} known; ${count.accepted} of ${count.messages} messages good, ${count.rejected} bad; ${report.requests} requests, ${report.lookups} lookups"
+    "slot ${f.slot}: head ${view.head_slot} 0x$digits$far$how$passage$payload$word; epoch ${view.finalized.epoch} final; ${f.peer_count()} peers of ${f.known()} known; ${count.accepted} of ${count.messages} messages good, ${count.rejected} bad; ${report.requests} requests, ${report.lookups} lookups${f.older_words()}"
 }

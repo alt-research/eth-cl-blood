@@ -1,0 +1,160 @@
+/// Blocks from before the one that a node has started from: how far they are here, and when others are asked for them.
+///
+/// The specs want every node to have the blocks of some months, and to get them from others if it has started from a
+/// checkpoint. The search knows how (`pkg/sync`, `backward.blood`): it asks for ranges of slots, from the oldest block of
+/// the node back, and every block is named by the one after it. `past.blood` checks what a root says nothing about, and
+/// writes. This file is what the front has to do with it.
+///
+/// **What the disk says.** A record names the oldest block with all that belongs to it. It is written after the blocks, so it
+/// never says too much, and after a stop the work goes on from it. Without one, the disk itself is asked: the final chain has
+/// all from the block after its first one on. The first one came as a checkpoint, without its payload and its columns, so it
+/// is asked for like an older one. Only the block after it shows whether it has a payload that counts, so the work begins
+/// once that is final. What was found out goes to the disk before the first older block does: of blocks that came just
+/// before a stop, some may be there and what belongs to them not, and then the chain on disk says nothing any more.
+///
+/// **Who goes first.** Older blocks have months, and new ones have seconds. So nobody is asked for older ones while the
+/// node has something newer to look for, or at the beginning of a slot, when its block, its votes and its columns come. At
+/// the end of a slot nothing is begun either that would still be under way when the next one begins.
+namespace beacon
+
+/// The name of the record on disk.
+priv const OLDER: str = "older"
+
+/// In which part of a slot others are asked for older blocks, in percent. eth-cl-rattle begins at the same time.
+priv const PAST_FROM: u64 = 40
+priv const PAST_TO: u64 = 90
+
+/// What a front knows of older blocks.
+@derive(Copy)
+pub struct Older {
+    /// Whether the node wants them.
+    pub is_on: bool = false
+    /// How far they are here, as it was said to the disk last. Nothing as long as nobody can say.
+    pub record: Option<sync.Record> = .None
+    /// The first block of all, if it is known.
+    pub genesis_root: Option<[u8; 32]> = .None
+    /// Whether the disk has this record.
+    pub is_stored: bool = false
+    /// From which slot on all is here.
+    pub first_slot: u64
+}
+
+/// What is known of a block on disk.
+priv fn facts_on_disk(reader: storage.Reader, network: spec.Spec, root: [u8; 32]) -> Option<sync.Facts> needs { std.sys.Fs } {
+    let read: Result<Option<types.SignedBeaconBlock>, storage.Trouble> = try reader.read<types.SignedBeaconBlock>(network, .Block, root, 0)
+    let .Ok(.Some(signed)) = move read else { return .None }
+    .Some(sync.Facts.of(signed.message, root, network))
+}
+
+/// The final block of a slot.
+priv fn final_root_at(reader: storage.Reader, slot: u64) -> Option<[u8; 32]> {
+    let roots = reader.roots_at(slot)
+    if roots.is_empty() { .None } else { .Some(roots[0]) }
+}
+
+/// Whether nothing more can belong to a block that came alone. From Gloas on, only the next one tells.
+priv fn is_whole_alone(network: spec.Spec, facts: sync.Facts) -> bool {
+    facts.slot == 0 || !facts.has_envelope && (facts.blobs == 0 || network.fork_at(facts.slot / network.slots_per_epoch) < .Fulu)
+}
+
+/// How far the older blocks of a folder are here.
+@derive(Copy, Eq)
+pub struct Depth {
+    pub record: Option<sync.Record>
+    /// From which slot on all is here.
+    pub first: u64
+    pub is_stored: bool = false
+}
+
+/// Looks how far the older blocks of a folder are here. If it only has the block of its checkpoint and no final one after it,
+/// the record isn't known yet.
+pub fn find_older(reader: storage.Reader, network: spec.Spec) -> Depth needs { std.sys.Fs } {
+    let report = reader.report()
+    let low = report.first_slot
+    let .Some((final_slot, _)) = report.finalized else { return Depth { record: .None, first: low } }
+    let first: Option<sync.Facts> = if final_root_at(reader, low) is .Some(root) { facts_on_disk(reader, network, root) } else { .None }
+    // One that can't be read is asked for again, too.
+    if first is .None && low == 0 { return Depth { record: .None, first: low } }
+    if reader.value(OLDER) is .Some(bytes) && sync.Record.read(bytes) is .Some(record) {
+        if record.slot >= low && record.slot <= final_slot && reader.roots_at(record.slot).contains(record.root) { return Depth { record: .Some(record), first: record.slot, is_stored: true } }
+        // What was there has gone since, since it was too old, or a file was lost. The rest is still whole.
+        if record.slot < low && first is .Some(facts) { return Depth { record: .Some(sync.Record.start(facts)), first: low } }
+    }
+    if first is .Some(facts) && is_whole_alone(network, facts) { return Depth { record: .Some(sync.Record.start(facts)), first: low } }
+    for slot in low + 1..final_slot + 1 {
+        let .Some(root) = final_root_at(reader, slot) else { continue }
+        // All that belongs to this one came with it.
+        let .Some(facts) = facts_on_disk(reader, network, root) else { return Depth { record: .None, first: slot + 1 } }
+        return Depth { record: .Some(sync.Record.start(facts)), first: slot }
+    }
+    Depth { record: .None, first: low + 1 }
+}
+
+/// From which slot on all is here by a record. Nobody has a block before the first one, or has to have it.
+priv fn oldest_of(record: sync.Record, genesis_root: Option<[u8; 32]>) -> u64 {
+    if record.slot == 0 || genesis_root == Option.Some(record.parent) { 0 } else { record.slot }
+}
+
+/// What a front starts with.
+pub fn Older.find(reader: storage.Reader, network: spec.Spec, genesis_root: Option<[u8; 32]>, is_on: bool) -> Older needs { std.sys.Fs } {
+    let Depth { record, first, is_stored } = find_older(reader, network)
+    Older { is_on, record, is_stored, genesis_root, first_slot: if record is .Some(known) { std.num.min<u64>(first, oldest_of(known, genesis_root)) } else { first } }
+}
+
+// ── The front ──
+
+/// The record that a search starts with. If older blocks aren't wanted, or it isn't known yet, there is nothing to do.
+pub fn Older.record_for(older: Older, facts: sync.Facts) -> sync.Record {
+    let record = older.record ?? sync.Record { is_done: true, ..sync.Record.start(facts) }
+    if older.is_on { record } else { sync.Record { is_done: true, ..record } }
+}
+
+/// What the disk has to have before the first older block.
+pub fn Older.news(older: Older) -> Option<Vec<u8>> {
+    let .Some(record) = older.record else { return .None }
+    if older.is_on && !older.is_stored { .Some(record.write()) } else { .None }
+}
+
+/// Whether nobody knows yet where the older blocks begin.
+pub fn Front.waits_for_older(f: Front) -> bool { f.older.is_on && f.older.record is .None }
+
+/// Begins with older blocks, once the disk can say where.
+pub fn Front.begin_older(mut f: Front, older: Older) {
+    let .Some(record) = older.record else { return }
+    f.older = older
+    f.out.older = older.news()
+    f.search.go_back(record, older.genesis_root)
+}
+
+/// Lets the search ask for older blocks only while there is nothing newer to do.
+pub fn Front.hold_older(mut f: Front) {
+    let report = f.report()
+    if !f.older.is_on || report.is_backfilled { return }
+    let length = f.station.network.slot_duration_ms
+    let since = f.wall.saturating_sub(f.station.genesis_ms) % length
+    let (from, to) = (length * PAST_FROM / 100, length * PAST_TO / 100)
+    let is_behind = !report.is_synced || report.lookups > 0 || f.head.1.saturating_add(f.station.network.slots_per_epoch) < f.slot
+    let wait = if is_behind { length / 8 } else if since < from { from - since } else if since >= to { length - since + from } else { 0 }
+    f.search.hold_back(if wait == 0 { 0 } else { f.wall.saturating_add(wait) })
+}
+
+/// Has the disk told how far the older blocks are here, if that has changed.
+pub fn Front.note_older(mut f: Front) {
+    if !f.older.is_on || f.older.record is .None { return }
+    let record = f.search.record()
+    if f.older.record == .Some(record) { return }
+    f.older.record = .Some(record)
+    f.older.is_stored = true
+    f.older.first_slot = std.num.min<u64>(f.older.first_slot, oldest_of(record, f.older.genesis_root))
+    f.out.older = .Some(record.write())
+    if record.is_done { f.out.lines.push("all older blocks are here that others may want, from slot ${f.older.first_slot} on") }
+}
+
+/// The slot from which on this node can give all that others may want.
+pub fn Front.first_slot(f: Front) -> u64 { std.num.max<u64>(f.older.first_slot, f.low) }
+
+/// How far the older blocks are, for a line about the node.
+pub fn Front.older_words(f: Front) -> str {
+    if !f.older.is_on || f.report().is_backfilled && !f.waits_for_older() { return "" }
+    "; older blocks from slot ${f.first_slot()} on"
+}
