@@ -207,6 +207,16 @@ The parts of a block of Hoodi with the program from before, which did one after 
 
 What can be done before a block comes: `Context.learn_committees_parallel` adds up a slot's committees, 3.5 ms with six threads. `Store.prepare_epoch_parallel` takes the head's state over the end of its epoch, and hashes it there. That took 78 ms with six threads, so a node can do it late in the epoch's last slot. A block only gets that state if it builds on the block that was the head then, and the state root in the block is still compared. If another block comes after all, its epoch's end is done as always.
 
+### Checking registered keys on one worker
+
+The [deposit rules](https://ethereum.github.io/consensus-specs/specs/phase0/beacon-chain/#process_deposit) check a key before it enters the registry. A cold start still has to decode the keys in the state. When one worker needs at least 16,384 missing keys without a saved file, `transition.read_keys` takes up to 16,384 at a time. The last batch may be shorter. All other paths keep their existing checks, including the ones for deposits, individual public keys and block signatures.
+
+`bls.read_registered` asks [blst](https://github.com/supranational/blst) to decode each compressed point and rejects infinity. It then checks the subgroup of 160 subset sums. If any step fails, the caller checks each key by itself. This keeps a bad key from making its neighbours unusable. Nothing from a batch enters the table before the check finishes.
+
+The subset choices come from SHA-256. The first hash covers a fixed label and the complete ordered sequence of 48-byte keys. Each position has its own second hash, over a prefix byte, that digest and its index as eight little-endian bytes. Repeated keys have different positions. Each of the first twenty bytes selects a bucket in its own pass. A bucket sums the points with that byte. Summing the upper half gives the subset selected by the high bit. Adding each upper bucket into its lower partner drops that bit. Repeating this over the lower half gives the other seven sums.
+
+**What the check guarantees.** For a valid registry every subset sum lies in G1, including an empty sum. For a fixed input with a point outside G1, hold the other points' choices fixed for one subset. The sums with and without that point differ by it. If both were in G1, their difference would be in G1 as well. Thus at most one of the two choices can pass. With independent uniform choices the probability of accepting this batch is at most 2⁻¹⁶⁰. This is a per-input bound in the random oracle model, conditional on distinct hash inputs and correct curve operations. Repeating the same input gives the same choices. The argument provides statistical assurance and does not prove the executable or give a deterministic equivalence for malformed states.
+
 ### The keys at the start
 
 A state has only one coordinate of each key's point. The other one takes a square root, and another check says whether the point is in the right group. For 1.74 million validators, that is 102 s on one thread and 17 s on six. `Context.saved_keys_parallel` gives the second coordinates, 48 bytes for each validator, and `Store.save_keys` in `pkg/storage` keeps them in the file `keys`. `Context.learn_saved_keys_parallel` puts the points together from the state and the file.

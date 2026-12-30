@@ -70,6 +70,7 @@ kept, nor the newer text Unicode-3.0, which is as permissive as MIT.
 | Examples of the Engine API, `pkg/engine/examples.jsonl` | [execution-apis](https://github.com/ethereum/execution-apis) | CC0-1.0 |
 | Calls of the Engine API, `pkg/engine/calls.jsonl` | The tests of the [execution specs](https://github.com/ethereum/execution-specs) | CC0-1.0 |
 | Examples of the builder API, `pkg/builder_link/examples.jsonl` | [builder-specs](https://github.com/ethereum/builder-specs) | CC0-1.0 |
+| The G1 deserialization case `deserialization_fails_not_in_G1` in `pkg/bls/bls_tests.blood` | [bls12-381-tests v0.1.2](https://github.com/ethereum/bls12-381-tests/releases/tag/v0.1.2) | [CC0-1.0](https://github.com/ethereum/bls12-381-tests/blob/v0.1.2/LICENSE) |
 | The words for keys, `pkg/keystore/words.blood` | [BIP-39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki), by Marek Palatinus, Pavol Rusnak, Aaron Voisine and Sean Bowe | MIT, by the notice above |
 | Keystores, seeds and paths, in the tests of `pkg/keystore` | EIP-2333, 2334 and 2335, and the tests of [Teku](https://github.com/Consensys/teku), [Lighthouse](https://github.com/sigp/lighthouse) and [Nimbus](https://github.com/status-im/nimbus-eth2) | CC0-1.0, Apache-2.0 |
 | Files with what validators have signed, in the tests of `pkg/slashing_protection` | The tests of Teku | Apache-2.0 |
