@@ -90,6 +90,10 @@ Nobody can change a page by mistake that another state has: `Shared` lends its c
 - `transition.state_root_parallel` also hashes four long lists of numbers alongside one another. Three workers take their own handles to the same pages, then return the lists with their new trees. A node uses the parallel reader for genesis, checkpoints and restarts. The `root`, `apply` and `replay` commands use it for the first state and compute its root on the same pool. Each block still has to match its signed state root.
 - `List.landmarks` gives the inner nodes at one height, so that others can ask what changed since they last looked. The end of an epoch does.
 
+Before Izar, `types.ValidatorRegistry` keeps the eight fields of the earlier validator together in each entry. The first node it keeps covers eight validators. The nodes over 32 that the end of an epoch uses are still there. On a read, the fields that only Izar uses are zero, exactly as the ordinary decoder leaves them. The same decoder checks the bytes, and the original `Validator` methods write, hash and produce JSON.
+
+Izar starts with full entries. Its upgrade replaces the whole list. An edit or addition that needs any later field also expands a compact list before writing the value. This only affects that copy. The old pages and their hash tree stay with any other state that shares them.
+
 The two sync committees are `ssz.Held`: one shared value with its root, which saves 49 KB per copy and 2,000 hashes per root.
 
 ### Times
