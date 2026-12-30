@@ -153,6 +153,9 @@ For these there are only our own:
 
 ## Beside other clients
 
+The [December 30 comparison](benchmarks/2026-12-30/README.md) covers sync from genesis on Orb and Hegota devnet 1
+with execution clients, and separate replays of signed blocks from Hoodi and Sepolia.
+
 On December 29, 2026 four clients followed Hoodi on one machine for an hour, each with an execution client that doesn't
 know the chain's blocks, so none had its payloads checked. Before that they had 45 minutes to get to the head and
 settle. All had the same 279 blocks in the end. Times are from the start of the slot to when the client's API says that
