@@ -1258,7 +1258,7 @@ int32_t lq_receive(int32_t fd, uint8_t *buffer, size_t part, lq_packet *out, siz
     while (count < most) {
         address from;
         socklen_t length = sizeof(from);
-        ssize_t size = recvfrom(fd, buffer + count * part, part, 0, &from.any, &length);
+        ssize_t size = recvfrom(fd, buffer + count * part, part, MSG_DONTWAIT, &from.any, &length);
         if (size < 0) {
             if (is_passing(errno)) continue;
             if (is_full(errno) || count > 0) break;
@@ -1286,24 +1286,26 @@ static socklen_t write_target(address *out, const lq_place *place, uint32_t is_v
     return write_address(out, &inside);
 }
 
-#ifdef __linux__
-/* Sends each packet of several by itself. */
-static void send_apart(int fd, const uint8_t *buffer, const lq_packet *packet, uint32_t is_v6) {
+/* Send a batch as separate datagrams when segmentation is unavailable. Only
+ * retry a whole batch if none of it went out, to avoid duplicating a prefix. */
+static int send_apart(int fd, const uint8_t *buffer, const lq_packet *packet, uint32_t is_v6) {
     address to;
     socklen_t length = write_target(&to, &packet->place, is_v6);
-    for (size_t at = 0; at < packet->size; at += packet->segment) {
-        size_t size = packet->size - at < packet->segment ? packet->size - at : packet->segment;
-        if (sendto(fd, buffer + packet->start + at, size, MSG_DONTWAIT, &to.any, length) < 0 && is_full(errno)) return;
-    }
+    size_t at = 0;
+    do {
+        size_t size = packet->size - at;
+        if (packet->segment && size > packet->segment) size = packet->segment;
+        ssize_t result;
+        do result = sendto(fd, buffer + packet->start + at, size, MSG_DONTWAIT, &to.any, length);
+        while (result < 0 && errno == EINTR);
+        if (result < 0 && is_full(errno)) return at != 0;
+        at += size;
+    } while (at < packet->size);
+    return 1;
 }
-#endif
 
-/*
- * Sends what the packets of a buffer say. Gives how many were taken: fewer if the socket takes no
- * more now, so that it has to be asked again when it does. One that the system refuses counts as
- * sent, since packets may get lost anywhere. Only a system that can_join may be given one with
- * several segments.
- */
+/* Return how many packets were taken. A full socket needs another attempt
+ * once writable. Other rejected datagrams count as lost on the network. */
 int32_t lq_send(int32_t fd, const uint8_t *buffer, const lq_packet *packets, size_t count, uint32_t is_v6) {
     size_t sent = 0;
 #ifdef __linux__
@@ -1343,18 +1345,12 @@ int32_t lq_send(int32_t fd, const uint8_t *buffer, const lq_packet *packets, siz
         else if (is_full(errno)) break;
         else if (errno != EINTR) {
             /* Some drivers do not take several in one piece. */
-            if (heads[sent].msg_hdr.msg_control != NULL) send_apart(fd, buffer, &packets[sent], is_v6);
+            if (heads[sent].msg_hdr.msg_control != NULL && !send_apart(fd, buffer, &packets[sent], is_v6)) break;
             sent++;
         }
     }
 #else
-    while (sent < count) {
-        address to;
-        socklen_t length = write_target(&to, &packets[sent].place, is_v6);
-        ssize_t result = sendto(fd, buffer + packets[sent].start, packets[sent].size, 0, &to.any, length);
-        if (result < 0 && is_full(errno)) break;
-        if (result >= 0 || errno != EINTR) sent++;
-    }
+    while (sent < count && send_apart(fd, buffer, &packets[sent], is_v6)) sent++;
 #endif
     return (int32_t)sent;
 }
