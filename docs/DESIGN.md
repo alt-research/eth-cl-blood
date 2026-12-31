@@ -351,6 +351,12 @@ Votes that come before their block wait for it, at most 4,096 of them for two sl
 
 The program implements the services `Chain`, `Work` and `Records` of `beacon_api` with the board, the inbox and the reader. `web.Settings.hosts` has `localhost`, `127.0.0.1`, `[::1]` and what the user adds: an empty list would allow every name, and then a web page could reach the API through a browser on the same machine.
 
+The board publishes the weights and possible heads from the last fork choice together with its view. Before Gloas each block has a single full node. From Gloas the pending block and its empty and full children can have different weights and execution hashes.
+
+For rewards the API follows parent roots to a state on the board or a saved state on disk. It replays the branch on a private copy. Block rewards come from the transition that credits the proposer. Sync rewards count each seat, and epoch rewards use the state just before settlement, including justification and inactivity updates. Missing history gives 404.
+
+The chain feeds accepted blocks to a light client collector and selects updates by the current head. On restart it rebuilds the collector from retained blocks with their states. It can also rebuild a bootstrap for a finalized block from a saved state. Updates are available for the periods the collector has seen.
+
 `Outbox` holds 8,192 events and 64 MiB. If nobody takes them, the newest ones go and are counted. Whoever finds that some are missing looks at the `Board`, which always has the last state of things.
 
 ### Views for readers
