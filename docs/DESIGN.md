@@ -574,6 +574,8 @@ In the 61 minutes above, what was in use went up and down between 109 and 142 Mi
 
 `beacon node` is the same program with the servers for the Beacon API and the metrics (`beacon follow` is its old name and does the same). A request never waits for the chain's thread to be free, but where only the chain can say something:
 
+At `/metrics`, `beacon_sync_distance` counts slots from the head to the local clock, even when all peers have the same head. Check it alongside `beacon_head_slot` and `beacon_finalized_epoch`. Each inbox lane exposes its queue length and bytes as `beacon_inbox_messages` and `beacon_inbox_bytes`. The counters `beacon_inbox_lost_total` per lane and `beacon_outbox_lost_total` for the whole outbox count dropped messages and events since startup.
+
 | Asked for | Who answers |
 |---|---|
 | The head, blocks, votes to sign | The `Board`: a list of the newest blocks and states that the chain puts up after each change |

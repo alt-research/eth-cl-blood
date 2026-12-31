@@ -35,8 +35,12 @@ blood build conformance.main --release -o conformance
 tools/official_tests.sh ./conformance VECTORS LOGS
 ```
 
-That runs all parts side by side, says what each suite gave, and ends with an error if a case failed, wasn't run
-or gave no result.
+The script runs the parts side by side and checks each suite against the counts in the tables below.
+A missing case fails the run even if all the remaining cases passed. Only two suites
+allow exclusions in these pinned vectors. The payloads suite must account for 55,521 cases with at most 118
+synthetic hashes excluded. The payload checker reports these on the individual runner lines as `made up`.
+The script includes them in the excluded count and rejects any ordinary payload skips. The secp256k1 suite must account for 1,215 cases with at most 256 unusual X.509
+encodings excluded. Review the counts and limits in `tools/official_tests.sh` when updating the vectors.
 
 One part by itself:
 
