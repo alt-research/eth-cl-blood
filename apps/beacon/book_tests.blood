@@ -9,7 +9,7 @@ priv fn made_up_node(number: u64, network: u64) -> Known {
     std.bytes.store_u64_le_slice(mut bytes, 9, network + 1)
     Known {
         id: libp2p.PublicKey { bytes }.peer_id(), tcp: .Some(std.sys.SocketAddr.v4(ip, 9000)), quic: .None
-        columns: std.BitSet128.from_bits(std.u64.MAX, std.u64.MAX), votes: std.u64.MAX, digest: [1; 4], next: [0; 4]
+        columns: std.BitSet128.from_bits(std.u64.MAX, std.u64.MAX), votes: std.u64.MAX, digest: [1; 4]
         sequence: 1, is_trusted: false, rests_until: 0, misses: 0, heard_at: 0, standing: .Named
     }
 }
@@ -85,4 +85,74 @@ test "in a full book, one that answers takes the place of one that was only name
     for i in 100..150u64 { book.add(honest_node(i), 10_000 + i) }
     for i in 0..150u64 { assert book.find(honest_node(i).id).is_some() }
     assert book.len() == MOST_KNOWN
+}
+
+test "signed records preserve the next version, epoch and optional digest" {
+    provide { secp256k1.Native } {
+        let .Some(key) = move secp256k1.SecretKey.read([1; 32]) else { assert false }
+        defer key.wipe()
+        let s = spec.Spec.mainnet(.Fulu)
+        let station = Station.new(s, 0, [0; 32], [1; 32], 4)
+        let epoch = 412_671u64
+        let digest = station.era(epoch).digest
+        let entries = discv5.Entries.new()
+        entries.set_address("tcp", std.sys.SocketAddr.parse("192.0.2.1:9000")?)
+        station.describe(mut entries, epoch, 0)
+        let .Some(record) = entries.sign(key, 1) else { assert false }
+        let .Some(peer) = read_known(record, s, [digest]) else { assert false }
+        let expected = NextFork { version: s.version_of(.Fulu), epoch: 412_672, digest: .Some(station.era(412_672).digest) }
+        assert peer.next == .Some(expected)
+        let book = new_book()
+        book.add(peer, 0)
+
+        // The same node changes its plans without changing its current fork or nfd.
+        let entry = station.fork_entry(epoch)
+        entry[4] ^= 1
+        entry[8] ^= 1
+        entries.set("eth2", entry)
+        let .Some(update) = entries.sign(key, 2) else { assert false }
+        let .Some(changed) = read_known(update, s, [digest]) else { assert false }
+        let .Some(plan) = changed.next else { assert false }
+        assert plan.version != expected.version && plan.epoch == 412_673 && plan.digest == expected.digest
+        book.add(changed, 1)
+        book.add(peer, 2)
+        assert book.find(peer.id) is .Some(latest) && latest.next == changed.next
+
+        entries.set("eth2", station.fork_entry(epoch))
+        for length in [0u64, 3, 4, 5] {
+            if length == 0 { entries.remove("nfd") } else { entries.set("nfd", Vec.zeroed_u8(length)) }
+            let .Some(other) = entries.sign(key, 3 + length) else { assert false }
+            let .Some(known) = read_known(other, s, [digest]) else { assert false }
+            let nfd: Option<[u8; 4]> = if length == 4 { .Some([0; 4]) } else { .None }
+            assert known.next == .Some(NextFork { digest: nfd, ..expected })
+        }
+    }
+}
+
+test "a matching fork breaks ties without excluding peers or overriding trust" {
+    let plan = NextFork { version: [1; 4], epoch: 123, digest: .Some([2; 4]) }
+    let wanting = Wanting { next: .Some(plan), ..wants_all() }
+    let same = Known { next: .Some(plan), ..made_up_node(1, 1) }
+    let unknown = Known { next: .Some(NextFork { digest: .None, ..plan }), ..made_up_node(2, 2) }
+    for other in [
+        NextFork { version: [3; 4], ..plan },
+        NextFork { epoch: 124, ..plan },
+        NextFork { digest: .Some([3; 4]), ..plan },
+    ] {
+        let different = Known { next: .Some(other), ..made_up_node(3, 3) }
+        let book = new_book()
+        for node in [different, unknown, same] { book.add(node, 0) }
+        let picked = book.pick(3, wanting, 1, { _ => false })
+        assert picked.len() == 3 && picked[0].id == same.id && picked[1].id == unknown.id && picked[2].id == different.id
+
+        let changed = new_book()
+        for node in [same, different] { changed.add(node, 0) }
+        let after = Wanting { next: .Some(other), ..wanting }
+        assert changed.pick(1, after, 1, { _ => false })[0].id == different.id
+
+        let trusted = new_book()
+        trusted.add(same, 0)
+        trusted.add(Known { is_trusted: true, ..different }, 0)
+        assert trusted.pick(1, wanting, 1, { _ => false })[0].id == different.id
+    }
 }

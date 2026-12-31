@@ -1521,6 +1521,8 @@ A public key is kept as its two coordinates and not in the library's own form, w
 
 `pkg/discv5` speaks [discovery v5.1](https://github.com/ethereum/devp2p/blob/master/discovery/discv5/discv5.md) and knows nothing of the consensus layer: `eth2`, `attnets` or `cgc` are entries of a node record like any others, which the caller sets and reads as bytes, numbers and bits. So an execution client can use it as well.
 
+The beacon node uses the same fork schedule for `eth2` and `nfd` in its signed record. A [blob parameter change](https://eips.ethereum.org/EIPS/eip-7892) can change the next digest while keeping the fork version. When choosing between otherwise equally useful peers, it prefers one whose next epoch, version and digest all agree with its own. A missing digest ranks between agreement and conflict. A difference alone never causes a disconnect before the fork.
+
 `Discovery` is a value without a socket, a clock or random numbers of its own. The caller brings packets with the time and gets back packets to send and events; all random numbers come from one seed. The package has no capabilities, so the compiler refuses code in it that would touch the network. `pkg/discv5_udp` adds the socket in about 100 lines. The tests run whole networks of nodes in one thread, lose packets, send them twice and change them.
 
 What keeps others from using or stopping a node:
