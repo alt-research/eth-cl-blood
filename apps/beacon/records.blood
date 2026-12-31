@@ -1,0 +1,192 @@
+/// The node's fork choice, rewards and light client data.
+namespace beacon
+
+priv fn choice_of(store: fork_choice.Store) -> (beacon_api.ForkChoice, Vec<beacon_api.Leaf>) {
+    let nodes: Vec<beacon_api.ChoiceNode> = []
+    let leaves: Vec<beacon_api.Leaf> = []
+    for place in 0..store.blocks.len() {
+        let block = store.blocks[place]
+        let late = block.has_late_payload()
+        let votes: u64 = 0
+        let present: u64 = 0
+        let available: u64 = 0
+        if late {
+            for vote in store.payload_votes(place) {
+                if vote is .Some((timely, data)) {
+                    votes += 1
+                    if timely { present += 1 }
+                    if data { available += 1 }
+                }
+            }
+        }
+        for status in [fork_choice.Status.Pending, fork_choice.Status.Empty, fork_choice.Status.Full] {
+            let child = status != .Pending
+            if child && (!late || status == .Full && block.payload == .Missing) { continue }
+            let full = !late || status == .Full
+            let optimistic = store.is_optimistic(fork_choice.Node { place, status })
+            let invalid = block.is_invalid || full && block.payload == .Invalid
+            let parent: Option<beacon_api.PayloadStatus> = if child { .Some(.Pending) } else if block.parent.is_none() {
+                .None
+            } else if block.parent_status == .Empty { .Some(.Empty) } else { .Some(.Full) }
+            nodes.push(beacon_api.ChoiceNode {
+                root: block.root, slot: block.slot, status: if full { .Full } else if child { .Empty } else { .Pending }
+                parent_root: if child { block.root } else { block.parent_root }, parent_status: parent
+                justified: block.justified, finalized: block.finalized, weight: block.weights[status.index()]
+                validity: if invalid { .Invalid } else if optimistic { .Optimistic } else { .Valid }
+                execution_block_hash: if full { block.block_hash } else { block.parent_hash }, own_block_hash: block.block_hash
+                payload_votes: votes, payload_present: present, payload_available: available
+            })
+            if block.tips[status.index()] && !invalid {
+                leaves.push(beacon_api.Leaf { root: block.root, slot: block.slot, is_optimistic: optimistic, is_full: full })
+            }
+        }
+    }
+    (beacon_api.ForkChoice { justified: store.justified, finalized: store.finalized, nodes }, leaves)
+}
+
+/// Independent of the board lock. Readers only copy the requested updates.
+priv struct LightBook {
+    collector: Option<light.Collector> = .None
+    head: Option<[u8; 32]> = .None
+    period: u64 = 0
+}
+
+pub fn Desk.collect_light(d: Desk, place: u64, block: types.BeaconBlock) {
+    let s = d.rules_at(block.slot).to_owned()
+    if !s.has(.Altair) || s.has(.Izar) || !d.store.has_state(place) || d.store.state(place).slot != block.slot { return }
+    Shared.with_mutex(d.lights) { mut book =>
+        let state = move share_state(d.store.state(place))
+        if std.mem.take(mut book.collector) is .Some(c) {
+            c.on_block(s, block, mut state)
+            book.collector = .Some(move c)
+        } else {
+            book.collector = .Some(light.Collector.start(s, block, mut state))
+        }
+        ssz.Live.release(move state)
+    }
+}
+
+pub fn Desk.restore_lights(d: Desk, reader: storage.Reader) needs { std.sys.Fs } {
+    for i in 0..d.store.blocks.len() {
+        let block = d.store.blocks[i]
+        if !d.store.has_state(i) || block.fork < .Altair || block.fork >= .Izar { continue }
+        if block_on_disk(reader, d.network, block.root) is .Some(signed) { d.collect_light(i, signed.message) }
+    }
+}
+
+pub fn Desk.publish_light(d: Desk) {
+    Shared.with_mutex(d.lights) { mut book =>
+        if book.head != .Some(d.head.root) {
+            if std.mem.take(mut book.collector) is .Some(c) {
+                book.period = light.period_of(d.network, d.head.slot)
+                book.head = if c.on_head(d.head.root) { .Some(d.head.root) } else { .None }
+                book.collector = .Some(move c)
+            }
+        }
+    }
+}
+
+priv fn no_record() -> web.Refusal { web.Refusal { status: 404, why: "the requested record is unavailable" } }
+
+pub layer NodeRecords(chain: Chain, hall: Hall): beacon_api.Records needs { bls.Blst, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    fn leaves() -> Vec<beacon_api.Leaf> fails { web.Refusal } {
+        Shared.with_mutex(chain.board.shared) { mut shelf => shelf.leaves.clone() }
+    }
+
+    fn fork_choice() -> beacon_api.ForkChoice fails { web.Refusal } {
+        Shared.with_mutex(chain.board.shared) { mut shelf => shelf.choice.clone() }
+    }
+
+    fn block_rewards(place: beacon_api.BlockPlace) -> beacon_api.BlockRewards fails { web.Refusal } {
+        let s = hall.station.rules_of(hall.station.era_at_slot(place.slot).fork).to_owned()
+        let block = record_block(chain, s, place)?
+        if place.slot == 0 { return block_income(block, transition.ProposerRewards {}) }
+        let ctx = transition.Context.new(sip_key(chain.seed, 8))
+        let state = move record_state(chain, s, block.parent_root, place.slot, mut ctx)?
+        defer ssz.Live.release(move state)
+        try { transition.process_block_parallel(mut state, s, mut ctx, block)? } catch { _ => fail record_failure() }
+        block_income(block, ctx.rewards)
+    }
+
+    fn sync_rewards(place: beacon_api.BlockPlace) -> Vec<(u64, i64)> fails { web.Refusal } {
+        let s = hall.station.rules_of(hall.station.era_at_slot(place.slot).fork).to_owned()
+        if !s.has(.Altair) || s.has(.Izar) || place.slot == 0 { fail no_record() }
+        let block = record_block(chain, s, place)?
+        let ctx = transition.Context.new(sip_key(chain.seed, 9))
+        let state = move record_state(chain, s, block.parent_root, place.slot, mut ctx)?
+        defer ssz.Live.release(move state)
+        let members = try { transition.get_sync_committee_indices(state, s, mut ctx)? } catch { _ => fail record_failure() }
+        let (unit, _) = try { transition.get_sync_rewards(state, s, mut ctx)? } catch { _ => fail record_failure() }
+        seat_rewards(members, block.body.sync_aggregate, unit)
+    }
+
+    fn attestation_rewards(epoch: u64, validators: Option<Vec<u64>>) -> beacon_api.AttestationRewards fails { web.Refusal } {
+        epoch_income(chain, hall.station.network, epoch, validators)?
+    }
+
+    fn light_bootstrap(root: [u8; 32]) -> (spec.Fork, types.LightClientBootstrap) fails { web.Refusal } {
+        let view = chain.board.view()
+        let network = hall.station.network
+        let slot = if view.find(root) is .Some(i) {
+            if !view.places[i].is_canonical { fail no_record() }
+            view.places[i].slot
+        } else {
+            let old = chain.reader.slot_of(root) ?? fail no_record()
+            if view.places.is_empty() || old >= view.places[0].slot || !chain.reader.roots_at(old).contains(root) { fail no_record() }
+            old
+        }
+        let s = network.at(network.fork_at(slot / network.slots_per_epoch))
+        if slot > view.finalized.epoch * network.slots_per_epoch || !s.has(.Altair) || s.has(.Izar) { fail no_record() }
+        let found: Option<light.Forked<types.LightClientBootstrap>> = Shared.with_mutex(chain.lights) { mut book =>
+            if book.collector is .Some(c) {
+                for (known, value) in c.bootstraps { if known == root { return .Some(value.clone()) } }
+            }
+            .None
+        }
+        if found is .Some(value) { return (value.fork, value.data) }
+        // The collector only keeps epoch boundaries. A finalized block between them, or one
+        // from before a restart, can also be used while its state can be recovered.
+        let signed = block_on_disk(chain.reader, network, root) ?? fail no_record()
+        let ctx = transition.Context.new(sip_key(chain.seed, 10))
+        let state = move record_state(chain, network, root, slot, mut ctx)?
+        defer ssz.Live.release(move state)
+        if ssz.Ssz.root(signed.message, s) != root || transition.state_root_parallel(mut state, s) != signed.message.state_root { fail no_record() }
+        let parts = light.parts_of(mut state, s)
+        (s.fork, types.LightClientBootstrap {
+            header: light.header_of(s, signed.message)
+            current_sync_committee: state.current_sync_committee.with { it => it.clone() }
+            current_sync_committee_branch: ssz.Seq { items: parts.current_committee_branch }
+        })
+    }
+
+    fn light_updates(start: u64, count: u64) -> Vec<beacon_api.LightUpdate> fails { web.Refusal } {
+        let updates: Vec<beacon_api.LightUpdate> = []
+        Shared.with_mutex(chain.lights) { mut book =>
+            if book.head.is_some() && book.collector is .Some(c) {
+                for offset in 0..std.num.min<u64>(count, 128) {
+                    if start > book.period || offset > book.period - start { break }
+                    let .Some(value) = c.best_update(start + offset) else { break }
+                    let digest = hall.station.era_at_slot(value.data.attested_header.beacon.slot).digest
+                    updates.push(beacon_api.LightUpdate { fork: value.fork, digest, update: value.data })
+                }
+            }
+        }
+        updates
+    }
+
+    fn light_finality_update() -> (spec.Fork, types.LightClientFinalityUpdate) fails { web.Refusal } {
+        let found: Option<light.Forked<types.LightClientFinalityUpdate>> = Shared.with_mutex(chain.lights) { mut book =>
+            if book.head.is_some() && book.collector is .Some(c) { c.finality_update() } else { .None }
+        }
+        let value = found ?? fail no_record()
+        (value.fork, value.data)
+    }
+
+    fn light_optimistic_update() -> (spec.Fork, types.LightClientOptimisticUpdate) fails { web.Refusal } {
+        let found: Option<light.Forked<types.LightClientOptimisticUpdate>> = Shared.with_mutex(chain.lights) { mut book =>
+            if book.head.is_some() && book.collector is .Some(c) { c.optimistic_update() } else { .None }
+        }
+        let value = found ?? fail no_record()
+        (value.fork, value.data)
+    }
+}

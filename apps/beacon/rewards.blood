@@ -1,0 +1,130 @@
+/// Replay a block from its own parent. A request may name a side branch or old, finalized data.
+namespace beacon
+
+priv fn record_block(chain: Chain, network: spec.Spec, place: beacon_api.BlockPlace) -> types.BeaconBlock
+    needs { std.sys.Fs, std.sys.Clock } fails { web.Refusal } {
+    let bytes = read_soon(chain, .Block, place.root) ?? fail no_record()
+    let s = network.at(network.fork_at(place.slot / network.slots_per_epoch))
+    let signed = try { ssz.Ssz.read<types.SignedBeaconBlock>(s, bytes)? } catch { _ => fail no_record() }
+    if signed.message.slot != place.slot || ssz.Ssz.root(signed.message, s) != place.root { fail no_record() }
+    signed.message
+}
+
+/// Follow parent roots to a retained snapshot. A checkpoint state may be later than its block.
+priv fn record_state(chain: Chain, network: spec.Spec, root: [u8; 32], slot: u64, mut c: transition.Context) -> types.BeaconState
+    needs { std.sys.Fs, bls.Blst, std.tasks.Tasks } fails { web.Refusal } {
+    let path: Vec<[u8; 32]> = []
+    let state = move snapshot_for(chain, network, root, slot, mut path)?
+    errdefer ssz.Live.release(move state)
+    let s = network.at(network.fork_at(state.slot / network.slots_per_epoch))
+    path.reverse()
+    for hash in path {
+        let signed = block_on_disk(chain.reader, network, hash) ?? fail no_record()
+        try { transition.state_transition_parallel(mut state, mut s, mut c, signed)? } catch { _ => fail no_record() }
+    }
+    if state.slot < slot {
+        try { transition.process_slots_parallel(mut state, mut s, mut c, slot)? } catch { _ => fail no_record() }
+    }
+    move state
+}
+
+priv fn snapshot_for(chain: Chain, network: spec.Spec, root: [u8; 32], slot: u64, mut path: Vec<[u8; 32]>) -> types.BeaconState
+    needs { std.sys.Fs, std.tasks.Tasks } fails { web.Refusal } {
+    let at = root
+    let saved = chain.reader.states()
+    let limit = slot
+    loop {
+        if move chain.board.state(at) is .Some(state) {
+            if state.slot <= limit { return move state }
+            ssz.Live.release(move state)
+        }
+        for item in saved {
+            if item.block != at || item.slot > limit { continue }
+            let s = network.at(network.fork_at(item.slot / network.slots_per_epoch))
+            let loaded = move try { chain.reader.state_parallel(s, item.root)? } catch { _ => fail no_record() }
+            if move loaded is .Some(state) {
+                if state.slot == item.slot && transition.state_root_parallel(mut state, s) == item.root { return move state }
+                ssz.Live.release(move state)
+            }
+        }
+        let block = block_on_disk(chain.reader, network, at) ?? fail no_record()
+        if block.message.slot == 0 || block.message.slot > limit { fail no_record() }
+        limit = block.message.slot - 1
+        path.push(at)
+        at = block.message.parent_root
+    }
+}
+
+priv fn record_failure() -> web.Refusal { web.Refusal { status: 500, why: "could not compute rewards for the stored block" } }
+
+priv fn block_income(block: types.BeaconBlock, r: transition.ProposerRewards) -> beacon_api.BlockRewards {
+    beacon_api.BlockRewards {
+        proposer: block.proposer_index, total: r.attestations + r.sync_aggregate + r.proposer_slashings + r.attester_slashings
+        attestations: r.attestations, sync_aggregate: r.sync_aggregate, proposer_slashings: r.proposer_slashings, attester_slashings: r.attester_slashings
+    }
+}
+
+/// A validator can occupy several seats, with a different bit for each.
+priv fn seat_rewards(indices: Vec<u64>, aggregate: types.SyncAggregate, unit: u64) -> Vec<(u64, i64)> {
+    let seats: Vec<(u64, i64)> = []
+    for i in 0..indices.len() {
+        let amount = if aggregate.sync_committee_bits.get(i) { unit.to_i64() } else { -unit.to_i64() }
+        seats.push((indices[i], amount))
+    }
+    seats.sort()
+    let result: Vec<(u64, i64)> = []
+    for (index, amount) in seats {
+        let n = result.len()
+        if n > 0 && result[n - 1].0 == index { result[n - 1].1 += amount } else { result.push((index, amount)) }
+    }
+    result
+}
+
+priv fn net(part: transition.Deltas, index: u64) -> i64 { part.rewards[index].to_i64() - part.penalties[index].to_i64() }
+
+priv fn epoch_income(chain: Chain, s: spec.Spec, epoch: u64, validators: Option<Vec<u64>>) -> beacon_api.AttestationRewards
+    needs { std.sys.Fs, bls.Blst, std.tasks.Tasks } fails { web.Refusal } {
+    let view = chain.board.view()
+    // All inclusions are known just before processing the end of the following epoch.
+    if epoch.saturating_add(2) > (view.head_slot + 1) / s.slots_per_epoch {
+        fail web.Refusal { status: 400, why: "the epoch's rewards are not known yet" }
+    }
+    let slot = (epoch + 2) * s.slots_per_epoch - 1
+    let optimistic = false
+    let root = ssz.ZERO_ROOT
+    if view.last_at(slot) is .Some(i) {
+        root = view.places[i].root
+        optimistic = view.is_unchecked(i)
+    } else {
+        let at = slot
+        loop {
+            let roots = chain.reader.roots_at(at)
+            if !roots.is_empty() { root = roots[0]; break }
+            if at == 0 || at <= chain.first_slot() { fail no_record() }
+            at -= 1
+        }
+    }
+    let ctx = transition.Context.new(sip_key(chain.seed, 7))
+    let state = move record_state(chain, s, root, slot, mut ctx)?
+    defer ssz.Live.release(move state)
+    let rules = s.at(s.fork_at(epoch + 1))
+    let (ideal, eligible, parts) = try { transition.reward_table(mut state, rules, mut ctx)? } catch { _ => fail record_failure() }
+    let rewards = beacon_api.AttestationRewards { is_finalized: slot <= view.finalized.epoch * s.slots_per_epoch, is_optimistic: optimistic, ideal: [], each: [] }
+    let early = !rules.has(.Altair)
+    for i in 0..ideal.len() {
+        rewards.ideal.push(beacon_api.IdealReward {
+            effective_balance: i * rules.effective_balance_increment, source: ideal[i][0], target: ideal[i][1], head: ideal[i][2]
+            inclusion_delay: if early { .Some(ideal[i][3]) } else { .None }
+        })
+    }
+    for i in 0..eligible.len() {
+        if validators is .Some(asked) {
+            if (try asked.binary_search(i)) is .Err(_) { continue }
+        } else if !eligible[i] { continue }
+        rewards.each.push(beacon_api.AttestationReward {
+            validator: i, source: net(parts[0], i), target: net(parts[1], i), head: net(parts[2], i)
+            inactivity: net(parts[parts.len() - 1], i), inclusion_delay: if early { .Some(parts[3].rewards[i]) } else { .None }
+        })
+    }
+    rewards
+}
