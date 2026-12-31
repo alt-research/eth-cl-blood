@@ -104,6 +104,8 @@ def read_extras(options, count):
 
 def make(options):
     kinds = read_kinds(options.nodes)
+    if options.fulu != "0" and any(kind["execution"] == "eth-blood" for kind in kinds):
+        raise Trouble("eth-blood needs Osaka at genesis on a private network. Use --fulu 0")
     net = Network(options.folder, options.port, find_programs(options, kinds), kinds, stall=options.stall, blobs=options.blobs, extras=read_extras(options, len(kinds)))
     if os.path.exists(net.folder):
         raise Trouble(f"{net.folder} is there already")

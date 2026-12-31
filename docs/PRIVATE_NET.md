@@ -1,12 +1,12 @@
 # A private network of two nodes
 
-`tools/private_net/private_net.py` makes a small network on one Linux machine, watches it for some epochs, says what it saw and stops it. Each of the two nodes is a beacon node, a validator client and an execution client, and each of these programs can be another one. So a program of this repository can be tried with finished ones beside it.
+`tools/private_net/private_net.py` makes a small network on one machine, watches it for some epochs, says what it saw and stops it. Each of the two nodes is a beacon node, a validator client and an execution client, and each of these programs can be another one. So a program of this repository can be tried with finished ones beside it.
 
 It is for tests only. Its keys come from words that everybody knows, its passwords are the same for all, and it isn't for real ETH. All programs listen on 127.0.0.1 only, and call nobody but each other.
 
 ## Run it
 
-It needs Python 3 on Linux, `apps/genesis`, and the programs of the nodes, which are those of this repository or [eth-cl-rattle](https://github.com/alt-research/eth-cl-rattle/releases) v0.5.2 with its `beacon`, `validator` and `trusted_setup_4096.json` in one folder, and the execution client [eth-rattle](https://github.com/alt-research/eth-rattle).
+It needs Python 3 on Linux or macOS, `apps/genesis`, and the programs of the nodes, which are those of this repository or [eth-cl-rattle](https://github.com/alt-research/eth-cl-rattle/releases) v0.5.2 with its `beacon`, `validator` and `trusted_setup_4096.json` in one folder, and the execution client [eth-rattle](https://github.com/alt-research/eth-rattle).
 
 ```sh
 blood build genesis.main -o genesis
@@ -145,7 +145,7 @@ Near the end of each slot it asks both beacon nodes for their head, their finali
 - how many of its votes got into blocks, how many of them had the right target and head, and how many slots that took,
 - how many messages of its validators in the sync committee are in blocks, and from Gloas on how many of their votes that a payload was there.
 
-All is well if 95 % of the blocks, votes and right targets are there, and 90 % of the right heads, sync messages and payload votes; if both nodes had the same head in 90 % of the looks, the same blocks in all slots, and everything final but the last two epochs; and if both execution clients have about as many blocks as the chain. After `--away`, the epochs in which the node was away and the one after don't count, and the node should have the same head again within two epochs.
+The run needs 95 % of blocks, votes and right targets, and 90 % of right heads, sync messages and payload votes. Nodes must agree on blocks and finality, with all but the last two epochs final. Their heads must match in at least 90 % of scheduled slots. Missing observations count against that threshold. The report also tracks each node's head, distance from the current slot, execution height and final epoch. At least 90 % of progress samples must be complete. Both chains must advance over the observation window, and execution clients must have about as many blocks as the beacon chain. After `--away`, the epochs in which the node was away and the one after don't count, and the node should have the same head again within two epochs.
 
 ## Add a program
 
@@ -178,5 +178,5 @@ In between, an execution client has to start with `genesis.json`, and `BLOCK.jso
 - The chain has no transactions but those that come with `--stall` and `--blobs`, and nobody deposits, exits or is slashed.
 - With blobs, eth-rattle takes at most 16 transactions of the account at once. So if no block takes them for a while, they aren't sent anew before one does.
 - With 32 validators each, finality needs both nodes. eth-cl-rattle makes no blocks without another node.
-- eth-blood, an execution client in Blood, isn't public yet. It runs no Amsterdam yet, so it can't be used from Gloas on.
+- eth-blood needs Osaka at genesis here (`--fulu 0`). Gloas selects Amsterdam. When Heze is scheduled, the generator selects Bogotá with `hegotaDevnet: 1`, including on the default chain ID 1337. Use a matching draft of the execution client.
 - What is said about eth-cl-rattle here holds for v0.5.2, which these runs used. v0.5.5 no longer gives blocks of dead branches. The rest wasn't tried again with it.

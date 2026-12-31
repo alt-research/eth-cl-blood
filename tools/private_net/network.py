@@ -6,6 +6,7 @@ import secrets
 import signal
 import socket
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -66,6 +67,13 @@ def wait_for(what, seconds, test, each=0.2):
 def born(pid):
     """When a process began, so that another one with its number isn't mistaken for it."""
     try:
+        if sys.platform == "darwin":
+            result = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "stat=,lstart="],
+                                    env=dict(os.environ, LC_ALL="C"), capture_output=True, text=True)
+            fields = result.stdout.strip().split(None, 1)
+            if result.returncode or len(fields) != 2 or fields[0].startswith("Z"):
+                return None
+            return fields[1]
         with open(f"/proc/{pid}/stat") as file:
             fields = file.read().rsplit(")", 1)[1].split()
         return None if fields[0] == "Z" else int(fields[19])
@@ -126,9 +134,10 @@ class Node:
         self.net.save()
 
     def is_up(self, part):
-        for process in self.net.processes:
-            process.poll()
         pid, birth = self.net.running.get(f"{self.number} {part}", (0, 0))
+        for process in reversed(self.net.processes):
+            if process.pid == pid:
+                return process.poll() is None
         return bool(pid) and birth is not None and born(pid) == birth
 
     def dead(self):

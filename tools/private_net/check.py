@@ -34,6 +34,7 @@ class Watch:
         self.count = [len(net_keys(node)) for node in net.nodes]
         self.heads = {}
         self.final = {}
+        self.heights = {}
         self.committees, self.duties, self.sync, self.ptc = {}, {}, {}, {}
         self.away = {}
         self.crashes = set()
@@ -66,35 +67,43 @@ class Watch:
         """What all nodes say near the end of a slot, and once in each epoch who has which duty."""
         self.wait_until(slot, 0.85)
         epoch = slot // self.per_epoch
-        self.heads[slot], self.final[slot] = {}, {}
+        self.heads[slot], self.final[slot], self.heights[slot] = {}, {}, {}
         for i, node in enumerate(self.net.nodes):
             if i in self.away:
                 continue
             dead = node.dead()
             if dead:
                 raise Trouble(f"node {node.number}: the {dead[0]} program has ended:\n{node.last_lines(dead[0])}")
+
+            def data(path):
+                reply = node.beacon(path, timeout=2)
+                if reply is None:
+                    raise Trouble(f"{path} returned 404")
+                return reply["data"]
+
             try:
-                head = node.beacon("/eth/v1/beacon/headers/head", timeout=2)["data"]
+                head = data("/eth/v1/beacon/headers/head")
                 self.heads[slot][i] = (int(head["header"]["message"]["slot"]), head["root"])
-                points = node.beacon("/eth/v1/beacon/states/head/finality_checkpoints", timeout=2)["data"]
+                points = data("/eth/v1/beacon/states/head/finality_checkpoints")
                 self.final[slot][i] = (int(points["finalized"]["epoch"]), points["finalized"]["root"])
+                self.heights[slot][i] = int(node.execution("eth_blockNumber")["result"], 16)
                 # Later, nodes don't keep the states that say this.
                 if epoch not in self.sync:
-                    lists = node.beacon(f"/eth/v1/beacon/states/head/committees?epoch={epoch}")["data"]
+                    lists = data(f"/eth/v1/beacon/states/head/committees?epoch={epoch}")
                     self.committees[epoch] = {(int(c["slot"]), int(c["index"])): [int(v) for v in c["validators"]] for c in lists}
-                    lists = node.beacon(f"/eth/v1/validator/duties/proposer/{epoch}")["data"]
+                    lists = data(f"/eth/v1/validator/duties/proposer/{epoch}")
                     self.duties[epoch] = {int(duty["slot"]): int(duty["validator_index"]) for duty in lists}
                     # There are no sync committees any more, and payload votes don't get into blocks.
                     if epoch >= self.izar:
                         self.sync[epoch] = []
                         continue
-                    seats = node.beacon(f"/eth/v1/beacon/states/head/sync_committees?epoch={epoch}")["data"]["validators"]
+                    seats = data(f"/eth/v1/beacon/states/head/sync_committees?epoch={epoch}")["validators"]
                     self.sync[epoch] = [int(v) for v in seats]
                 # The state of a block from before Gloas has no such committees.
                 if self.heads[slot][i][0] >= self.gloas * self.per_epoch and epoch < self.izar and slot not in self.ptc:
-                    seats = node.beacon(f"/eth/v1/beacon/states/head/ptc?slot={slot}")["data"]["validators"]
+                    seats = data(f"/eth/v1/beacon/states/head/ptc?slot={slot}")["validators"]
                     self.ptc[slot] = [int(v) for v in seats]
-            except (Trouble, TypeError) as error:
+            except (Trouble, KeyError, TypeError, ValueError) as error:
                 print(f"slot {slot}: node {node.number} doesn't answer: {error}")
 
     def looks(self, first, last):
@@ -161,7 +170,9 @@ class Watch:
                     members += self.committees[made // per].get((made, index), [])
                 places = bits(vote["aggregation_bits"], is_list=True)
                 if isinstance(vote["signature"], list):
-                    for validator, one in zip(sorted(members[place] for place in places), vote["signature"], strict=True):
+                    if len(places) != len(vote["signature"]):
+                        raise Trouble(f"slot {slot}: different numbers of signers and signatures")
+                    for validator, one in zip(sorted(members[place] for place in places), vote["signature"]):
                         leaves.setdefault((validator, one[2:10]), set()).add(str(data))
                 for place in places:
                     who = (made // per, members[place])
@@ -234,11 +245,27 @@ class Watch:
         return bad
 
     def report_heads(self, calm, bad):
-        looks = [slot for slot in self.heads if slot // self.per_epoch in calm and len(self.net.nodes) == len(self.heads[slot])]
+        slots = [slot for epoch in calm for slot in range(max(1, epoch * self.per_epoch), (epoch + 1) * self.per_epoch)]
+        looks = [slot for slot in slots if len(self.heads.get(slot, {})) == len(self.net.nodes)]
         same = sum(len(set(self.heads[slot].values())) == 1 for slot in looks)
-        print(f"same head on all nodes: {same} of {len(looks)} looks near the end of a slot")
-        if not looks or same / len(looks) < LEAST["same head"]:
-            bad.append(f"the nodes had the same head in only {same} of {len(looks)} slots")
+        print(f"same head on all nodes: {same} of {len(looks)} complete looks, {len(slots) - len(looks)} missing")
+        if not slots or same / len(slots) < LEAST["same head"]:
+            bad.append(f"confirmed the same head in only {same} of {len(slots)} scheduled slots")
+        for i, node in enumerate(self.net.nodes):
+            samples = [slot for slot in slots if i in self.heads.get(slot, {}) and i in self.heights.get(slot, {}) and i in self.final.get(slot, {})]
+            if not samples:
+                bad.append(f"node {node.number}: no complete progress samples")
+                continue
+            first, last = samples[0], samples[-1]
+            head = self.heads[last][i][0]
+            height = self.heights[last][i]
+            print(f"node {node.number}: head {self.heads[first][i][0]} to {head}, distance {max(0, last - head)}, "
+                  f"execution {self.heights[first][i]} to {height}, final epoch {self.final[first][i][0]} to {self.final[last][i][0]}, "
+                  f"{len(slots) - len(samples)} missing samples")
+            if len(samples) < LEAST["same head"] * len(slots):
+                bad.append(f"node {node.number}: incomplete progress data in {len(slots) - len(samples)} slots")
+            if last - first >= self.per_epoch - 1 and (head <= self.heads[first][i][0] or height <= self.heights[first][i]):
+                bad.append(f"node {node.number}: beacon or execution chain stalled between slots {first} and {last}")
         now = max(self.final)
         points = self.final[now]
         epoch = now // self.per_epoch
