@@ -207,9 +207,9 @@ The parts of a block of Hoodi with the program from before, which did one after 
 
 What can be done before a block comes: `Context.learn_committees_parallel` adds up a slot's committees, 3.5 ms with six threads. `Store.prepare_epoch_parallel` takes the head's state over the end of its epoch, and hashes it there. That took 78 ms with six threads, so a node can do it late in the epoch's last slot. A block only gets that state if it builds on the block that was the head then, and the state root in the block is still compared. If another block comes after all, its epoch's end is done as always.
 
-### Checking registered keys on one worker
+### Checking registered keys in batches
 
-The [deposit rules](https://ethereum.github.io/consensus-specs/specs/phase0/beacon-chain/#process_deposit) check a key before it enters the registry. A cold start still has to decode the keys in the state. When one worker needs at least 16,384 missing keys without a saved file, `transition.read_keys` takes up to 16,384 at a time. The last batch may be shorter. All other paths keep their existing checks, including the ones for deposits, individual public keys and block signatures.
+The [deposit rules](https://ethereum.github.io/consensus-specs/specs/phase0/beacon-chain/#process_deposit) check a key before it enters the registry. A cold start still has to decode the keys in the state. When at least 16,384 keys are missing and there is no saved file, `transition.read_keys` checks batches of up to 16,384 keys on one worker. With several workers it divides up to 65,536 keys at a time into batches of 2,048 and enters the results in input order. The last batch may be shorter. Deposits, individual public keys and block signatures keep their existing checks.
 
 `bls.read_registered` asks [blst](https://github.com/supranational/blst) to decode each compressed point and rejects infinity. It then checks the subgroup of 160 subset sums. If any step fails, the caller checks each key by itself. This keeps a bad key from making its neighbours unusable. Nothing from a batch enters the table before the check finishes.
 
