@@ -30,6 +30,26 @@ priv fn hex_of(root: [u8; 32]) -> str {
     digits
 }
 
+/// Subscribe before importing blocks so a fast node cannot outrun the test.
+priv fn hear_light(chain: Chain, port: u64, parcels: [Parcel]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { web.Failure } {
+    let client = move web.Client.open("http://127.0.0.1:$port", web.Limits {})?
+    defer client.close()
+    let ear = move client.listen("/eth/v1/events?topics=light_client_optimistic_update,light_client_finality_update", ANSWER_MS)?
+    defer ear.close()
+    give_all(chain, parcels)
+    let optimistic = false
+    let finality = false
+    for i in 0..128 {
+        let .Some(word) = ear.next(ANSWER_MS)? else { break }
+        if !word.data.contains("\"signature_slot\"") || !word.data.contains("\"version\"") { return "unversioned light event" }
+        if word.name == "light_client_optimistic_update" { optimistic = true }
+        if word.name == "light_client_finality_update" && word.data.contains("\"finality_branch\"") { finality = true }
+        if optimistic && finality { return "" }
+    }
+    "missing light events: optimistic=$optimistic finality=$finality"
+}
+
 /// Runs a node with a chain and servers, and asks it things. What was wrong.
 priv fn question_node(w: World, last: u64, work: Labour, place: str) -> str
     needs {
@@ -47,13 +67,14 @@ priv fn question_node(w: World, last: u64, work: Labour, place: str) -> str
     let trouble = ""
     scope {
         let run = fork { try run_node(chain, setup, signs) }
-        give_all(chain, w.parcels_for([setup.clone()]))
-        if wait_for_head(chain, w.made[last].root) {
-            let _ = wait_for_record(signs)
+        let _ = wait_for_record(signs)
+        let heard: Result<str, web.Failure> = try hear_light(chain, signs.api_port.load(.Acquire), w.parcels_for([setup.clone()]))
+        trouble = match heard { .Ok(text) => text, .Err(_) => "light event connection failed" }
+        if trouble == "" && wait_for_head(chain, w.made[last].root) {
             trouble = wrong_answers(w, last, signs.api_port.load(.Acquire), signs.metrics_port.load(.Acquire), chain.board.view())
             if trouble == "" { trouble = wrong_work(w, chain, work, signs.api_port.load(.Acquire)) }
             if trouble == "" { trouble = wrong_when_behind(w, chain, signs.api_port.load(.Acquire)) }
-        } else { trouble = "the head is of slot ${chain.board.view().head_slot}" }
+        } else if trouble == "" { trouble = "the head is of slot ${chain.board.view().head_slot}" }
         let before = clock_ms()
         signs.stop.store(true, .Release)
         let end = std.tasks.Task.join_ok(move run)
@@ -181,4 +202,31 @@ test "sync rewards count all seats of a validator and keep negative amounts" {
     transition.set_bit(mut aggregate.sync_committee_bits, 0, true)
     transition.set_bit(mut aggregate.sync_committee_bits, 3, true)
     assert seat_rewards([4, 2, 4, 7, 2], aggregate, 9) == [(2u64, -18i64), (4, 0), (7, 9)]
+}
+
+test "light events use the attested fork and suppress stale signatures" {
+    let seen = LightNews {}
+    let s = spec.Spec.minimal(.Electra)
+    let optimistic = light.Forked { fork: spec.Fork.Electra, data: ssz.Ssz.zero<types.LightClientOptimisticUpdate>(s) }
+    optimistic.data.attested_header.beacon.slot = 12
+    optimistic.data.signature_slot = 14
+    let .Some(event) = optimistic_news(mut seen, s.at(.Gloas), optimistic) else { fail std.NotFound {} }
+    assert event.topic == .LightClientOptimisticUpdate
+    let text = std.text.from_utf8_lossy(event.data.view_of())
+    assert text.contains("\"version\":\"electra\"") && text.contains("\"signature_slot\":\"14\"")
+    assert optimistic_news(mut seen, s, optimistic).is_none()
+    optimistic.data.attested_header.beacon.slot = 11
+    assert optimistic_news(mut seen, s, optimistic).is_none()
+    optimistic.data.attested_header.beacon.slot = 13
+    assert optimistic_news(mut seen, s, optimistic).is_some()
+
+    let finality = light.Forked { fork: spec.Fork.Electra, data: ssz.Ssz.zero<types.LightClientFinalityUpdate>(s) }
+    finality.data.finalized_header.beacon.slot = 8
+    assert finality_news(mut seen, s, finality) is .Some(news) && news.topic == .LightClientFinalityUpdate
+    assert finality_news(mut seen, s, finality).is_none()
+    for i in 0..4 { finality.data.sync_aggregate.sync_committee_bits.bytes[i] = 255 }
+    assert finality_news(mut seen, s, finality).is_some()
+    assert finality_news(mut seen, s, finality).is_none()
+    finality.data.finalized_header.beacon.slot = 7
+    assert finality_news(mut seen, s, finality).is_none()
 }
