@@ -31,6 +31,7 @@ priv const SETTLED_KEPT: u64 = 8
 /// How many keys one thread reads or compares at a time.
 priv const READ_AT_ONCE: u64 = 64
 priv const MANY_KEYS: u64 = 16_384
+priv const KEYS_PER_TASK: u64 = 2048
 
 /// Whether a state comes after a block, as far as it still knows.
 priv fn comes_after(state: types.BeaconState, mark: Mark) -> bool {
@@ -111,13 +112,49 @@ priv fn settle_keys(mut c: Context, state: types.BeaconState, at: u64) -> bool n
     true
 }
 
+/// Workers check disjoint batches. Publish in input order and retry only failed batches
+/// one key at a time. A window holds results for at most 65,536 validators.
+priv fn read_registry_batches(mut c: Context, state: types.BeaconState, indices: Vec<u32>) -> u64 needs { bls.Blst, std.tasks.Tasks } {
+    let anew: u64 = 0
+    let from: u64 = 0
+    while from < indices.len() {
+        let to = std.num.min<u64>(indices.len(), from + 32 * KEYS_PER_TASK)
+        let starts: Vec<u64> = Vec.from_fn((to - from + KEYS_PER_TASK - 1) / KEYS_PER_TASK) { i => from + i * KEYS_PER_TASK }
+        let batches = std.tasks.par_map_dynamic(starts, 1) { start =>
+            let end = std.num.min<u64>(to, start + KEYS_PER_TASK)
+            let bytes: Vec<[u8; 48]> = Vec.with_capacity(end - start)
+            for j in start..end {
+                bytes.push(state.validators.with(indices[j].to_u64()) { v => v.pubkey })
+            }
+            bls.read_registered(bytes)
+        }
+        for i in 0..starts.len() {
+            let start = starts[i]
+            let end = std.num.min<u64>(to, start + KEYS_PER_TASK)
+            if batches[i] is .Some(keys) {
+                for j in start..end { enter_key(mut c, state, indices[j].to_u64(), .Key { key: keys[j - start] }) }
+                anew += end - start
+            } else {
+                for j in start..end {
+                    let (entry, is_new) = read_key(state, indices[j], [])
+                    enter_key(mut c, state, indices[j].to_u64(), entry)
+                    anew += is_new
+                }
+            }
+        }
+        from = to
+    }
+    anew
+}
+
 /// Reads the keys of some validators that the table doesn't have. For those whose half in `saved` fits,
 /// that takes little time. Returns how many of the others are valid.
 priv fn read_keys(mut c: Context, state: types.BeaconState, indices: Vec<u32>, saved: [u8]) -> u64 needs { bls.Blst, std.tasks.Tasks } {
     let anew: u64 = 0
     // A large set of missing validator keys, with nothing saved from the last start.
     // Read a bounded number at once and only publish a batch after all checks pass.
-    if saved.is_empty() && indices.len() >= MANY_KEYS && std.tasks.Tasks.width() == 1 {
+    if saved.is_empty() && indices.len() >= MANY_KEYS {
+        if std.tasks.Tasks.width() > 1 { return read_registry_batches(mut c, state, indices) }
         let from: u64 = 0
         while from < indices.len() {
             let to = std.num.min<u64>(indices.len(), from + MANY_KEYS)
