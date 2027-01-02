@@ -394,7 +394,9 @@ A block or payload goes to the execution client as soon as its signature and has
 
 The program holds three links to it: one for the chain, one for new blocks, and one for [the blobs of new blocks](#columns-that-the-node-makes-itself). So a payload that takes long to check costs no block, and many blobs hold up neither.
 
-Payloads are asked about one after the other. Of the choices of a head only the newest is sent. If a call fails, it is tried again after 0.25 seconds, then twice as long up to 8 seconds. That is never a verdict. Once the client answers again, it gets the last 64 optimistic payloads of the head's chain again, the oldest first.
+Payloads are asked about one after the other. Of the choices of a head only the newest is sent. A client following from genesis may need every parent. While it gives verdicts, a search pauses between units when the queue is half full by count or bytes. It resumes once the client has taken the waiting payloads and the latest choice of head. Live messages still get through.
+
+If a call fails, it is tried again after 0.25 seconds, then twice as long up to 8 seconds. That is never a verdict. Once the client answers again, it gets the last 64 optimistic payloads of the head's chain again, the oldest first.
 
 ### The safe block
 
@@ -1253,11 +1255,19 @@ It never looks at a block. The program gives it a few facts of each (slot, root,
 
 ### Peers
 
-Each peer has points for its faults: slow 1, nothing useful 5, wrong 10. They halve every ten minutes, and four good answers take one away. At 20 a peer has to go. The one to ask next is the one that should answer first, by its last times and by how much it has to do already. After twice its usual time, someone else is asked too.
+Each peer has points for its faults: slow 1, nothing useful 5, wrong 10. They halve every ten minutes, and four good answers take one away. At 20 a peer has to go. The one to ask next is the one that should answer first, by its last times and by how much it has to do already.
+
+After twice its usual time and a little more without progress, someone else is asked too. A chunk that comes in time starts that wait again, up to ten seconds from the request. An answer ends after ten seconds of silence or thirty seconds in all.
+
+When the node is more than an epoch behind and has only its minimum number of outbound peers or fewer peers in total, it may retry a slow peer after one minute instead of five. This does not shorten a ban or apply to peers that gave wrong answers.
 
 Somebody is only blamed for what is certain. A peer that says that slots are empty may be on another branch, so this is noted. It is blamed when a block in these slots turns out to be one that its own head or its own final block builds on.
 
 ### Forward
+
+Payload envelopes can be much larger than the blocks. Requests by root and by range share a connection. The search favors peers with neither kind under way. Until it has timed a peer's first answer of a kind, it allows at least the time it expects that peer to take for a batch of blocks, subject to the usual four-second limit on the initial wait.
+
+The search starts by asking for up to two batches of envelopes at once. Each late request halves that allowance down to four envelopes. Each complete answer in time adds one, up to the number of slots in all batches. Only for the first batch can a second peer be asked for an envelope while the first is still answering. After four seconds since the request or its last timely chunk, a late answer in that batch no longer counts against the envelope allowance. Its full byte reservation stays in place until it ends.
 
 Up to 10 batches of 32 slots are under way at once. Their blocks can come in any order, but the program gets them in the order of the chain, and up to three parts at a time, so that it can check one while it applies another. If the first block of a batch builds on something unknown, its peer has to show where that branch leaves ours. If it can't, all that it gave is dropped. The same goes for a branch whose payloads or columns nobody has, and then its peer isn't asked for blocks for five minutes if there are others, on this node's branch or ahead on another one. When all who are ahead are on other branches, the node starts again from the last final block, which all share, and first asks those whose head it doesn't have.
 

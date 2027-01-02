@@ -311,6 +311,31 @@ priv fn ask_for_block<T: std.Storable>(mut b: Batch<T>, mut d: Desk, goal: Goal,
 }
 
 priv fn ask_for_envelopes<T: std.Storable>(mut b: Batch<T>, mut d: Desk, goal: Goal, most: u64, is_first: bool) -> bool {
+    // Large answers share the same link. When several are late, make fewer and smaller
+    // requests. What is already on its way for later batches must not block the first.
+    let limit = MOST_ENVELOPES
+    if goal == .Forward {
+        let left = d.envelope_window
+        let retry_at = std.u64.MAX
+        for open in d.open {
+            if open.goal != .Forward || !is_for_envelopes(open.kind) { continue }
+            if is_first && open.batch != b.id { continue }
+            // After a reduction even one stalled answer can occupy the whole window.
+            // Leave room to ask another peer for the oldest missing payloads. The first
+            // request still counts against the byte limit and the overlap check below.
+            if is_first && open.is_late {
+                let when = std.num.max<u64>(open.asked_at, open.last_chunk_at) + LATEST_MS
+                if d.now >= when { continue }
+                retry_at = std.num.min<u64>(retry_at, when)
+            }
+            left = left.saturating_sub(open.wanted.len())
+        }
+        if left == 0 {
+            wake_at(mut d, retry_at)
+            return false
+        }
+        limit = std.num.min<u64>(limit, std.num.min<u64>(left, d.envelope_window / 2))
+    }
     // The program gets the oldest first, and on the way back the newest.
     let is_back = goal == .Backward
     let count = b.units.len()
@@ -321,20 +346,34 @@ priv fn ask_for_envelopes<T: std.Storable>(mut b: Batch<T>, mut d: Desk, goal: G
         let slot = b.units[i].facts.slot
         if b.units[i].envelope_need == .No || b.units[i].envelope.is_some() || b.units[i].is_envelope_asked { continue }
         if places.len() == 0 { start = slot }
-        if places.len() == MOST_ENVELOPES || (if is_back { start - slot } else { slot - start }) >= MOST_RANGE { break }
+        if places.len() == limit || (if is_back { start - slot } else { slot - start }) >= MOST_RANGE { break }
         places.push(i)
     }
     if places.len() == 0 || !fits(mut d, goal, MOST_ANSWER, is_first) { return false }
     if is_back { places.reverse() }
     let from = b.units[places[0]].facts.slot
     let last = b.units[places[places.len() - 1]].facts.slot
+    // A late answer can still arrive. Racing it with the same peer, or repeatedly asking
+    // more peers for the same megabytes, makes a slow connection slower for everyone.
+    let waiting: Option<u64> = .None
+    for open in d.open {
+        if open.batch != b.id || !open.is_late || !is_for_envelopes(open.kind) { continue }
+        if open.from > last || open.to <= from { continue }
+        if waiting is .Some(_) || goal == .Forward && !is_first { return false }
+        waiting = .Some(open.peer)
+    }
     let is_range = places.len() > MOST_ROOTS
     let kind: Kind = if is_range { .Envelopes } else { .EnvelopeRoots }
     // Whoever gave the blocks has what belongs to them. On a branch, perhaps nobody else does.
     let source = b.witness ?? b.units[places[0]].block_from
     let trust = trust_of(b)
     let place = choose(d.peers, kind, most, d.now) { peer =>
-        if is_avoided(b, peer.id, d.now) { 0 } else { reach_of(peer, from, last) * (if peer.id == source { trust } else { 1 }) }
+        if waiting == .Some(peer.id) || is_avoided(b, peer.id, d.now) { return 0 }
+        // Roots and ranges share the same connection. Prefer a free one for another
+        // large transfer, unless the busy peer is much faster or knows this branch.
+        let idle = peer.lines[index_of(.Envelopes)].open == 0 && peer.lines[index_of(.EnvelopeRoots)].open == 0
+        let free = if goal == .Forward && idle { 8 } else { 1 }
+        reach_of(peer, from, last) * (if peer.id == source { trust } else { 1 }) * free
     }
     let .Some(at) = place else {
         wait_for_peers(b, mut d)
@@ -527,6 +566,9 @@ priv fn put_sides<T: std.Storable>(mut b: Batch<T>, mut d: Desk, open: Open, mov
     }
     let end = real_end(end, !is_wrong, count)
     settle(mut d, open, end, count)
+    if is_envelope && open.goal == .Forward && end == .Done && !open.is_late && given.all({ bits => !bits.is_empty() }) {
+        d.envelope_window = std.num.min<u64>(d.envelope_window + 1, MOST_BATCHES * BATCH_SLOTS)
+    }
     let is_whole = end == .Done || end == .Missing
     let lacks = end_sides(mut b, mut d, open, is_whole, given)
     if lacks && is_whole { b.doubts += 1 }

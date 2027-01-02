@@ -200,6 +200,34 @@ test "a late answer is asked for elsewhere, and the slower one is stopped" {
     assert s.report().bytes == 30_000
 }
 
+test "a range that is still arriving is not asked for twice until it stalls" {
+    let s = node_at(100, std.BitSet128.empty())
+    join_peers(mut s, 2, 130)
+    let first = listen(mut s, TEST_MS).asks[0].clone()
+    let delay = 2 * FIRST_GUESS_MS + LEEWAY_MS
+    let last = TEST_MS + delay - 1
+    s.on_chunk(first.id, last)
+    assert listen(mut s, TEST_MS + delay).asks.is_empty()
+    assert listen(mut s, last + delay - 1).asks.is_empty()
+    assert points_of_peer(s, first.peer) == 0
+    let again = listen(mut s, last + delay)
+    assert again.asks.len() == 1 && again.asks[0].peer != first.peer
+    assert points_of_peer(s, first.peer) == 1
+}
+
+test "a trickle cannot keep a second peer from being asked" {
+    let s = node_at(100, std.BitSet128.empty())
+    join_peers(mut s, 2, 130)
+    let first = listen(mut s, TEST_MS).asks[0].clone()
+    for i in 1..10 {
+        s.on_chunk(first.id, TEST_MS + i * 1000)
+        assert listen(mut s, TEST_MS + i * 1000).asks.is_empty()
+    }
+    let again = listen(mut s, TEST_MS + ANSWER_MS)
+    assert again.asks.len() == 1 && again.asks[0].peer != first.peer
+    assert again.stops.is_empty()
+}
+
 test "an answer that keeps coming may take longer, but not for ever" {
     let s = node_at(100, std.BitSet128.empty())
     join_peers(mut s, 1, 130)
@@ -966,6 +994,87 @@ priv fn envelopes_of(request: Request) -> Vec<SideItem<u64>> {
     let all: Vec<SideItem<u64>> = []
     for one in request.wanted { all.push(SideItem { root: one.root, slot: std.bytes.load_u64_le(one.root, 0) - 1, size: 5000, data: 0 }) }
     all
+}
+
+test "forward payload requests use idle peers before queuing on the same connection" {
+    let s = node_at(100, std.BitSet128.empty())
+    join_peers(mut s, 4, 132)
+    let body = listen(mut s, TEST_MS).asks[0].clone()
+    s.on_blocks(body.id, full_items(101, 133), .Done, TEST_MS + 10)
+    let asks = listen(mut s, TEST_MS + 10).asks
+    assert asks.len() == 2 && asks[0].peer != asks[1].peer
+    assert asks[0].from + asks[0].count == asks[1].from
+}
+
+test "the first payload request takes the peer's block response time into account" {
+    let s = node_at(100, std.BitSet128.empty())
+    join_peers(mut s, 2, 110)
+    let body = listen(mut s, TEST_MS).asks[0].clone()
+    let now = TEST_MS + 1_100
+    s.on_blocks(body.id, full_items(101, 111), .Done, now)
+    let first = listen(mut s, now).asks[0].clone()
+    assert listen(mut s, now + 1_300).asks.is_empty()
+    s.on_chunk(first.id, now + 1_400)
+    assert listen(mut s, now + 2_600).asks.is_empty()
+    assert listen(mut s, now + 3_800).asks.len() == 1
+}
+
+test "a full window of stalled ranges leaves room for the first batch to recover" {
+    let s = node_at(100, std.BitSet128.empty())
+    join_peers(mut s, 8, 196)
+    let bodies = listen(mut s, TEST_MS)
+    let now = TEST_MS + 10
+    for r in bodies.asks { s.on_blocks(r.id, full_items(r.from, r.from + r.count), .Done, now) }
+    let first = listen(mut s, now).asks
+    assert first.len() == 4
+    assert listen(mut s, now + 2 * FIRST_GUESS_MS + LEEWAY_MS).asks.is_empty()
+    assert s.wake_at() <= now + LATEST_MS
+    let rescue = listen(mut s, now + LATEST_MS).asks
+    assert !rescue.is_empty() && rescue[0].from == 101 && rescue[0].peer != first[0].peer
+    for r in rescue { assert r.from < 133 }
+    assert listen(mut s, now + LATEST_MS + 1).asks.is_empty()
+}
+
+test "a slow link gets fewer envelopes at once and recovers after prompt answers" {
+    let s = node_at(100, std.BitSet128.empty())
+    join_peers(mut s, 12, 196)
+    let bodies = listen(mut s, TEST_MS)
+    let now = TEST_MS + 10
+    for r in bodies.asks { s.on_blocks(r.id, full_items(r.from, r.from + r.count), .Done, now) }
+    let first = listen(mut s, now)
+    assert first.asks.len() == 4
+    now += 2 * FIRST_GUESS_MS + LEEWAY_MS
+    let _ = listen(mut s, now)
+    for r in first.asks { s.on_end(r.id, .Cut, now) }
+    let small = listen(mut s, now)
+    assert !small.asks.is_empty()
+    let count: u64 = 0
+    for r in small.asks {
+        count += r.wanted.len()
+        s.on_sides(r.id, envelopes_of(r), .Done, now + 10)
+    }
+    assert count == 4
+    let more = listen(mut s, now + 10)
+    let next: u64 = 0
+    for r in more.asks { next += r.wanted.len() }
+    assert next > count
+}
+
+test "a late envelope range gets one other peer even if both are slow" {
+    let s = node_at(100, std.BitSet128.empty())
+    join_peers(mut s, 4, 110)
+    let body = listen(mut s, TEST_MS).asks[0].clone()
+    let now = TEST_MS + 10
+    s.on_blocks(body.id, full_items(101, 111), .Done, now)
+    let first = listen(mut s, now).asks[0].clone()
+    let delay = 2 * FIRST_GUESS_MS + LEEWAY_MS
+    let second = listen(mut s, now + delay)
+    assert second.asks.len() == 1 && second.asks[0].peer != first.peer
+    assert listen(mut s, now + 2 * delay).asks.is_empty()
+    s.on_sides(first.id, envelopes_of(first), .Done, now + 2 * delay + 1)
+    let done = listen(mut s, now + 2 * delay + 1)
+    assert done.parts.len() == 1 && done.parts[0].units.len() == 10
+    assert done.stops == [(second.asks[0].peer, second.asks[0].id)]
 }
 
 test "a wrong envelope is asked for again, and who sent it is blamed" {
